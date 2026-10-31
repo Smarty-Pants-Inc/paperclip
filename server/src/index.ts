@@ -1134,6 +1134,7 @@ async function startServerWithDatabaseTeardown(
     authPublicBaseUrl: config.authPublicBaseUrl,
     chatWebhookPublicBaseUrl: config.chatWebhookPublicBaseUrl,
     authReady,
+    authOidc: config.authOidc && { providerId: config.authOidc.providerId, displayName: config.authOidc.displayName },
     companyDeletionEnabled: config.companyDeletionEnabled,
     companyDeletionDisabled: config.companyDeletionDisabled,
     announcements: { enabled: config.announcementsEnabled, feedUrl: config.announcementsFeedUrl },
