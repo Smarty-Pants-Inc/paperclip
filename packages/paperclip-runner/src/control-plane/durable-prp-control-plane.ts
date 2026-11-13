@@ -346,6 +346,7 @@ export interface DurablePrpControlPlaneOptions {
   ) => void;
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
+  onAuthenticatedDisconnect?: () => void;
   connectionLeaseTtlMs?: number;
 }
 
@@ -971,6 +972,7 @@ export interface RunnerProcessHandle {
   processGroupId?: number | null;
   startedAt?: string;
   isExitConfirmed?(): boolean;
+  requestExitVerification?(): void;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
@@ -2444,6 +2446,7 @@ export class DurablePrpControlPlane {
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
+  #onAuthenticatedDisconnect?: DurablePrpControlPlaneOptions["onAuthenticatedDisconnect"];
   readonly #runnerExitListeners = new Set<() => void>();
   #protocolIntegrityError: NativeSessionProtocolIntegrityError | null = null;
   #eventDeliveryStall: { runId: string; ackedSourceSeq: number; since: number; failures: number } | null = null;
@@ -2511,6 +2514,7 @@ export class DurablePrpControlPlane {
     this.#onCommandJournalFull = options.onCommandJournalFull;
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
+    this.#onAuthenticatedDisconnect = options.onAuthenticatedDisconnect;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
   }
 
@@ -3552,8 +3556,10 @@ export class DurablePrpControlPlane {
       onClose: () => {
         this.#recordLeaseFailureIfLapsed(connection);
         this.#connections.delete(connection);
-        if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0)
+        if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
+          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+        }
       },
     });
     this.#connections.add(connection);
