@@ -88,6 +88,7 @@ import {
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
+  executionStageHandoffByRun,
   NativeStatusRaceError,
   nativeRunTurnStopRequested,
   type NativeStatusCommitFailpoint,
@@ -1977,6 +1978,7 @@ export async function finalizeNativeRun(input: {
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
       executionStageApprovedByRun: await executionStageApprovedByRun(input.db, run, authoritativeIssue),
+      executionStageHandoffByRun: (await executionStageHandoffByRun(input.db, run, authoritativeIssue))?.status,
       executionReviewStageStarts: reviewStage.kind === "starts",
       caseHandoffAuthorized: Boolean(await assertNativeCaseHandoffResult(input.db, run.id, authoritativeIssue.id, result)),
       monitorWaitDispatched: monitorDelivery !== null,
