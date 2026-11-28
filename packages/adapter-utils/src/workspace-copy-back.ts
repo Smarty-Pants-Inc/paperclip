@@ -19,9 +19,18 @@ import { withWorkspaceRestoreStep } from "./workspace-restore-diagnostics.js";
 
 const quote = (value: string) => `'${value.replace(/'/g, `'"'"'`)}'`;
 
+/** Counts reported by the frozen checkpoint, not a later scan of live files. */
+export interface WorkspaceCopyBackCounts {
+  changedFiles: number | null;
+  payloadBytes: number | null;
+  scannedFiles: number | null;
+}
+
 /** An immutable box-side checkpoint. Neither transfer nor replay reads the live
  * workspace. The manifest is also the successor turn's baseline, not host state. */
 export interface WorkspaceCopyBackCapture {
+  /** Optional for captures persisted before counts were recorded. */
+  counts?: WorkspaceCopyBackCounts;
   schema: "paperclip.workspace-copy-back.v1";
   remoteRoot: string;
   localRoot: string;
@@ -146,6 +155,14 @@ fi`;
       "node", path.posix.join(remoteRoot, "checkpoint.mjs"), input.workspaceRemoteDir,
       path.posix.join(remoteRoot, "baseline.sqlite"), path.posix.join(remoteRoot, "output"), JSON.stringify(input.baseline.exclude),
     ].map(quote).join(" "), { timeoutMs: input.spec.timeoutMs }));
+    // The checkpoint already counted these bytes and entries while freezing
+    // them. Receipt observability must never gate the actual capture or copy.
+    let counts: WorkspaceCopyBackCounts = { changedFiles: null, payloadBytes: null, scannedFiles: null };
+    try {
+      const receipt = JSON.parse(text(await input.client.readFile(path.posix.join(remoteRoot, "output", "receipt.json"))));
+      const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+      if (receipt?.version === 1) counts = { changedFiles: count(receipt.files), payloadBytes: count(receipt.bytes), scannedFiles: count(receipt.scanned) };
+    } catch { /* Missing/unreadable legacy receipt: retain unknown counts. */ }
     const manifest = path.join(localRoot, "end.sqlite");
     await input.client.syncOut(operation([{ sourcePath: path.posix.join(remoteRoot, "output", "manifest.sqlite"), targetPath: manifest, kind: "file" }]));
     await flush(manifest);
@@ -157,7 +174,7 @@ fi`;
     const snapshot = readCheckpointSnapshot(immutableManifest, input.baseline);
     try {
       const capture: WorkspaceCopyBackCapture = { schema: "paperclip.workspace-copy-back.v1", remoteRoot, localRoot,
-        snapshot: serializeDirectorySnapshot(snapshot), git };
+        snapshot: serializeDirectorySnapshot(snapshot), git, counts };
       captured = true;
       return capture;
     } finally { await disposeDirectorySnapshot(snapshot); }

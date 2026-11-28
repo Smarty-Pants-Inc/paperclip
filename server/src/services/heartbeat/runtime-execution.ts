@@ -1060,7 +1060,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             const reference = nativeWorkspaceSync.reference;
             await publishNativeWorkspaceCopyBack(db, { companyId: run.companyId, runId: run.id,
               workspaceId: reference.workspaceId, leaseId: reference.leaseId, providerLeaseId: reference.providerLeaseId,
-              predecessorRunId: captured.predecessorRunId, lastWholeCopyAt: captured.lastWholeCopyAt });
+              predecessorRunId: captured.predecessorRunId, lastWholeCopyAt: captured.lastWholeCopyAt, counts: captured.counts });
             copyBackPending = true;
           } else if (exported.length) adapterFinalizeOutcome = "succeeded";
           else if (nativeWorkspaceSync.reference.predecessorRunId && !await nativeCopyBackPredecessorSaved(db, run.companyId,

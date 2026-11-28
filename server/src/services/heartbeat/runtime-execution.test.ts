@@ -596,7 +596,8 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         // Its real filesystem capture/replay is covered in the copy-back suite.
         await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)
           || ${JSON.stringify({ nativeWorkspaceSync: reference })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
-        return { predecessorRunId: null, lastWholeCopyAt: new Date().toISOString() };
+        return { predecessorRunId: null, lastWholeCopyAt: new Date().toISOString(),
+          counts: { changedFiles: 2, payloadBytes: 4096, scannedFiles: 17 } };
       }, restoreWorkspace: vi.fn(async () => { throw new Error("download must not be on the message path"); }), cleanup: vi.fn(async () => {}) };
     vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async () => {
       const port = new PaperclipControlPlanePort(db, { companyId: run.companyId, issueId: issue.id, runId: run.id,
@@ -624,6 +625,8 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(await execution).toMatchObject({ dispatched: true, adapterResult: { nativeFinalization: { workspaceFinalizeStatus: "pending" } } });
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe("committed");
     expect((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id)))[0].metadata?.copyBack).toMatchObject({ state: "pending", runId: run.id });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].runnerProfileJson?.nativeWorkspaceCopyBack)
+      .toMatchObject({ state: "pending", runId: run.id, changedFiles: 2, payloadBytes: 4096, scannedFiles: 17 });
     expect(await finalizations()).toHaveLength(0);
     expect(input.workspace.nativeWorkspaceSync.restoreWorkspace).not.toHaveBeenCalled();
     expect(input.workspace.nativeWorkspaceSync.cleanup).not.toHaveBeenCalled();

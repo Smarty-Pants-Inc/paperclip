@@ -165,6 +165,55 @@ describe("workspace-owned copy-back after a settled turn", () => {
     return { companyId, agentId, issueId, workspaceId, host, box, providerLeaseId, runner, turn, capture, service, environment, sessionId, provider, calls, runtime };
   }
 
+  it.each(["saved", "incomplete"] as const)("keeps the frozen checkpoint counts on the source run after %s and the next capture", async state => {
+    const f = await fixture(), first = await f.turn();
+    await fs.writeFile(path.join(f.box, "file"), "turn one\n"); await f.capture(first);
+    const counts = { changedFiles: 1, payloadBytes: 9, scannedFiles: 1 };
+    const sourceCopy = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId)))[0].runnerProfileJson?.nativeWorkspaceCopyBack;
+    expect(await sourceCopy()).toMatchObject({ state: "pending", ...counts });
+    const next = await f.turn(first.lease.id);
+    await fs.writeFile(path.join(f.box, "file"), "different bytes for the next turn\n"); await f.capture(next);
+    if (state === "saved") await resumeNativeWorkspaceSync({ db, runId: first.runId, target: first.target });
+    await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId,
+      state === "incomplete" ? { reason: "workspace_copy_failed", permanent: true } : undefined);
+    expect(await sourceCopy()).toMatchObject({ state, ...counts });
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.runId));
+    expect(successor.runnerProfileJson?.nativeWorkspaceCopyBack).toMatchObject({ state: "pending", changedFiles: 1, payloadBytes: 34, scannedFiles: 1 });
+  });
+
+  it("a missing checkpoint receipt records unknown counts without blocking capture or saving", async () => {
+    const f = await fixture(), first = await f.turn();
+    const run = f.runner.execute;
+    f.runner.execute = async input => {
+      if (input.args?.some(arg => arg.includes("receipt.json"))) throw new Error("injected count receipt unavailable");
+      return run(input);
+    };
+    // Exercise the actual capture, descriptor and database publication path.
+    await fs.writeFile(path.join(f.box, "file"), "still saved\n");
+    await f.capture(first);
+    const [captured] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId));
+    expect(captured.runnerProfileJson?.nativeWorkspaceCopyBack).toMatchObject({ state: "pending", changedFiles: null, payloadBytes: null, scannedFiles: null });
+    await resumeNativeWorkspaceSync({ db, runId: first.runId, target: first.target });
+    await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId);
+    expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("still saved\n");
+  });
+
+  it("full-export fallback saves normally without inventing sparse counts or a captured-copy record", async () => {
+    const f = await fixture(), first = await f.turn();
+    const run = f.runner.execute;
+    f.runner.execute = async input => {
+      if (input.args?.some(arg => arg.includes("node:sqlite"))) throw new Error("injected sparse checkpoint unavailable");
+      return run(input);
+    };
+    await fs.writeFile(path.join(f.box, "file"), "full export\n");
+    expect(await first.prepared.captureCopyBack!()).toBeNull();
+    await first.prepared.restoreWorkspace();
+    expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("full export\n");
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId));
+    expect(source.runnerProfileJson?.nativeWorkspaceCopyBack ?? null).toBeNull();
+    expect(source.runnerProfileJson?.nativeWorkspaceSync).toMatchObject({ state: "finalized" });
+  });
+
   it.each(["pending", "saved"] as const)("uses the captured box END, never stale inbound host bytes, whether admission races %s", async state => {
     const f = await fixture(), first = await f.turn();
     await fs.writeFile(path.join(f.box, "file"), "turn one\n"); await f.capture(first);

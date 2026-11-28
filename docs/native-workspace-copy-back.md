@@ -100,7 +100,15 @@ Current reasons include `sandbox_copy_unavailable`, `workspace_copy_failed`, and
 as `runnerProfileJson.nativeWorkspaceCopyBack` with schema
 `paperclip.native-workspace-copy-back.v1`. It includes source bindings,
 predecessor, transfer completion and an independent three-attempt copy retry
-budget (30-second retry floor). It is not the page DTO and is not a substitute
+budget (30-second retry floor). At sparse capture publication it also records
+`changedFiles`, `payloadBytes` and `scannedFiles` from that frozen checkpoint's
+own receipt (`files`, `bytes` and `scanned`); `scannedFiles` counts scanned entries,
+including directories. These per-run counts survive later captures and copy
+settlement. Reading the count receipt is best-effort: unavailable or invalid
+counts are `null`, and older persisted captures/records may omit them. There is
+no extra filesystem scan, path list or file content in these new fields.
+Synchronous full-export fallback is unchanged: it does not fabricate a captured
+copy-back record or sparse counts. It is not the page DTO and is not a substitute
 for an applied-workspace receipt. Workspace metadata's
 `nativeWorkspaceCopyBackTail.runId` is also internal baseline ownership; its
 `synchronous: true` marker means a verified full-export successor superseded the

@@ -62,6 +62,40 @@ async function fixture(git = false) {
 }
 
 describe("immutable turn-end workspace copy", () => {
+  it("freezes the checkpoint's own counts without scanning the payload again", async () => {
+    const f = await fixture();
+    try {
+      await fs.writeFile(path.join(f.box, "file"), "new bytes\n");
+      await fs.mkdir(path.join(f.box, "dir"));
+      await fs.writeFile(path.join(f.box, "dir", "added"), "added\n");
+      const checkpoint = (await f.capture())!;
+      const receipt = JSON.parse(await fs.readFile(path.join(checkpoint.remoteRoot, "output", "receipt.json"), "utf8"));
+      expect(checkpoint.counts).toEqual({ changedFiles: receipt.files, payloadBytes: receipt.bytes, scannedFiles: receipt.scanned });
+      expect(checkpoint.counts).toEqual({ changedFiles: 2, payloadBytes: 16, scannedFiles: 3 });
+      await fs.writeFile(path.join(f.box, "file"), "a later writer's different bytes\n");
+      await f.restore(checkpoint);
+      expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("new bytes\n");
+      expect(checkpoint.counts?.payloadBytes).toBe(16);
+    } finally { await disposeDirectorySnapshot(f.baseline); }
+  });
+
+  it.each(["missing", "invalid", "unsafe counts"])("a %s count receipt never fails the frozen copy", async mode => {
+    const f = await fixture();
+    try {
+      const readFile = f.client.readFile;
+      f.client.readFile = async p => {
+        if (!p.endsWith("/receipt.json")) return readFile(p);
+        if (mode === "missing") throw new Error("injected receipt read failure");
+        return Buffer.from(mode === "invalid" ? "not json" : JSON.stringify({ version: 1, files: -1, bytes: "secret/path", scanned: 1 }));
+      };
+      await fs.writeFile(path.join(f.box, "file"), "still saved\n");
+      const checkpoint = (await f.capture())!;
+      expect(checkpoint.counts).toEqual({ changedFiles: null, payloadBytes: null, scannedFiles: mode === "unsafe counts" ? 1 : null });
+      await f.restore(checkpoint);
+      expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("still saved\n");
+    } finally { await disposeDirectorySnapshot(f.baseline); }
+  });
+
   it("rf-5: overlapping writers cannot change the prior END, and the next delta uses that END rather than stale host", async () => {
     const f = await fixture();
     try {

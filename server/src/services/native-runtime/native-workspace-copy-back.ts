@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import type { WorkspaceCopyBackCounts } from "@paperclipai/adapter-utils/workspace-copy-back";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
@@ -7,7 +8,7 @@ import { notifyNativeEnvironmentSettlement } from "../native-environment-settlem
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { publishLiveEvent } from "../live-events.js";
 
-export interface NativeWorkspaceCopyBack {
+export interface NativeWorkspaceCopyBack extends Partial<WorkspaceCopyBackCounts> {
   schema: "paperclip.native-workspace-copy-back.v1";
   state: "pending" | "saved" | "incomplete";
   runId: string;
@@ -90,7 +91,7 @@ export async function runHasCapturedCopyBack(db: Db, companyId: string, runId: s
  * from a mere result row or a checkpoint process that has not returned. */
 export async function publishNativeWorkspaceCopyBack(db: Db, input: {
   companyId: string; runId: string; workspaceId: string; leaseId: string; providerLeaseId: string;
-  predecessorRunId: string | null; lastWholeCopyAt: string;
+  predecessorRunId: string | null; lastWholeCopyAt: string; counts?: WorkspaceCopyBackCounts;
 }) {
   let changed = false, issueId: string | null = null;
   const published = await db.transaction(async tx => {
@@ -109,7 +110,9 @@ export async function publishNativeWorkspaceCopyBack(db: Db, input: {
     const copy: NativeWorkspaceCopyBack = { schema: "paperclip.native-workspace-copy-back.v1", state: "pending", attempt: 0,
       runId: input.runId, workspaceId: input.workspaceId, leaseId: input.leaseId, providerLeaseId: input.providerLeaseId,
       predecessorRunId: input.predecessorRunId, startedAt: new Date().toISOString(),
-      lastWholeCopyAt: previous?.lastWholeCopyAt ?? input.lastWholeCopyAt };
+      lastWholeCopyAt: previous?.lastWholeCopyAt ?? input.lastWholeCopyAt,
+      changedFiles: input.counts?.changedFiles ?? null, payloadBytes: input.counts?.payloadBytes ?? null,
+      scannedFiles: input.counts?.scannedFiles ?? null };
     await notifyNativeWorkspaceFinalization(tx, { companyId: input.companyId, runId: input.runId });
     await notifyNativeResultCommit(tx, { companyId: input.companyId, runId: input.runId });
     await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)

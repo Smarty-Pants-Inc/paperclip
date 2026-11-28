@@ -108,7 +108,7 @@ export interface NativeWorkspaceSyncReference {
 export interface PreparedNativeWorkspaceSync {
   mode: WorkspaceInboundMode;
   reference: NativeWorkspaceSyncReference;
-  captureCopyBack?(): Promise<{ predecessorRunId: string | null; lastWholeCopyAt: string } | null>;
+  captureCopyBack?(): Promise<{ predecessorRunId: string | null; lastWholeCopyAt: string; counts?: WorkspaceCopyBackCapture["counts"] } | null>;
   restoreWorkspace(assertOwnership?: () => Promise<void>): Promise<void>;
   cleanup(): Promise<void>;
 }
@@ -1286,7 +1286,8 @@ export async function prepareNativeWorkspaceSync(input: {
         reference = await writeDescriptor(descriptor);
         await persistRunReference(input.db, input.runId, reference);
       }
-      return { predecessorRunId: descriptor.predecessorRunId ?? null, lastWholeCopyAt: descriptor.createdAt };
+      return { predecessorRunId: descriptor.predecessorRunId ?? null, lastWholeCopyAt: descriptor.createdAt,
+        counts: descriptor.copyBackCapture?.counts };
     },
     restoreWorkspace: async (assertOwnership) => {
       if (!restorePromise) {
