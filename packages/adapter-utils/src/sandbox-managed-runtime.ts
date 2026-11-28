@@ -650,6 +650,10 @@ export interface PreparedSandboxManagedRuntime {
     repositories?: NonNullable<GitWorkspaceSnapshot["repositories"]>;
   } | null;
   cleanupWorkspaceSnapshot(): Promise<void>;
+  captureWorkspaceCopyBack?(localRoot: string): Promise<import("./workspace-copy-back.js").WorkspaceCopyBackCapture | null>;
+  restoreWorkspaceCopyBack?(capture: import("./workspace-copy-back.js").WorkspaceCopyBackCapture, options?: {
+    assertOwnership?: () => Promise<void>; onTransferred?: () => Promise<void>;
+  }): Promise<void>;
   restoreWorkspace(onProgress?: RuntimeProgressSink): Promise<void>;
 }
 
@@ -1433,7 +1437,7 @@ export async function prepareSandboxManagedRuntime(input: {
   // A selected subfolder has no cloneable Git snapshot, but its parent
   // repository's ignore rules still govern which files may leave the host.
   // Use the same bounded, path-relative resolver as referenced project trees.
-  const directoryIgnore = syncWorkspace && !gitSnapshot && input.workspaceFileMode !== "all"
+  const directoryIgnore = syncWorkspace && !input.workspaceBaseline && !gitSnapshot && input.workspaceFileMode !== "all"
     ? await runStepSpan("workspace.ignore_rules", () => resolveReferencedSourceIgnore(input.workspaceLocalDir))
     : null;
   if (directoryIgnore?.kind === "failed") {
@@ -2011,6 +2015,19 @@ export async function prepareSandboxManagedRuntime(input: {
         ? { baseline: baselineSnapshot, gitSnapshot, ...(!gitSnapshot && repositories.length ? { repositories } : {}) }
         : null,
     cleanupWorkspaceSnapshot,
+    captureWorkspaceCopyBack: async (localRoot) => {
+      if (!input.workspaceCheckpoint || !syncWorkspace || !baselineSnapshot || (input.assets ?? []).some(asset => asset.restore)) return null;
+      const { captureWorkspaceCopyBack } = await import("./workspace-copy-back.js");
+      return captureWorkspaceCopyBack({ client: input.client, spec: input.spec, runtimeRoot: runtimeRootDir,
+        workspaceRemoteDir, localRoot, baseline: baselineSnapshot, gitSnapshot, repositories });
+    },
+    restoreWorkspaceCopyBack: async (capture, options) => {
+      if (!baselineSnapshot) throw new Error("workspace_copy_back_baseline_missing");
+      const { restoreWorkspaceCopyBack } = await import("./workspace-copy-back.js");
+      await restoreWorkspaceCopyBack({ client: input.client, capture, baseline: baselineSnapshot,
+        workspaceLocalDir: input.workspaceLocalDir, gitSnapshot, repositories,
+        workspaceSnapshotIsolation: input.workspaceSnapshotIsolation, ...options });
+    },
     restoreWorkspace: async (onProgress?: RuntimeProgressSink) => {
       try {
       const restoreSink = onProgress ?? input.onProgress;

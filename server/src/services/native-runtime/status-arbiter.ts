@@ -214,7 +214,7 @@ export function supersedeHandedOffDecision(
 export function arbitrateNativeStatus(input: {
   assessment: NativeEvidenceAssessment;
   terminalState: "succeeded" | "failed" | "cancelled";
-  workspaceFinalizeStatus: "succeeded" | "failed";
+  workspaceFinalizeStatus: "pending" | "succeeded" | "failed";
   governanceGate?: NativeGovernanceGate | null;
   completionClaimPolicyAccepted?: boolean;
   /** Canonical exact-output human verdicts, only for an explicitly opted-in requirement. */
@@ -304,7 +304,7 @@ export function arbitrateNativeStatus(input: {
       effects: [],
     };
   }
-  if (input.workspaceFinalizeStatus !== "succeeded") {
+  if (input.workspaceFinalizeStatus === "failed") {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "preserve",

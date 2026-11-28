@@ -1,4 +1,5 @@
-import { and, asc, eq, exists, gt, not, notInArray, sql, type SQL } from "drizzle-orm";
+import { capturedCopyBackCondition, runHasCapturedCopyBack } from "./native-workspace-copy-back.js";
+import { and, asc, eq, exists, gt, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations,
   type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -51,11 +52,11 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
         notInArray(nativeRunFinalizations.phase, ["committed", "terminal_failure"]),
         not(pendingNativeStatusEffectsCondition(db)),
         not(recordedFinalizationErrorCondition(db)),
-        exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+        or(capturedCopyBackCondition(), exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
           eq(workspaceOperations.companyId, nativeRunFinalizations.companyId),
           eq(workspaceOperations.issueId, nativeRunFinalizations.issueId), eq(workspaceOperations.heartbeatRunId, nativeRunFinalizations.runId),
           eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "succeeded"),
-        ))),
+        )))),
         scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
         scope?.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
@@ -95,7 +96,8 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
       // This worker often finishes a run in place of its live heartbeat. Post
       // the agent's reply in the same pass, as the heartbeat would; the
       // presentation worker remains the retry owner if this attempt fails.
-      await finalize({ db, runId: current.id, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
+      const detached = await runHasCapturedCopyBack(db, current.companyId, current.id);
+      await finalize({ db, runId: current.id, workspaceFinalizeStatus: detached ? "pending" : "succeeded", projectRunStatus: true,
         onlyWhenDue: true, skipNativeReviewResponse: true,
         preserveProviderAttempt: Boolean(readNativeWorkspaceSyncReference(run.profile?.nativeWorkspaceSync)),
       });

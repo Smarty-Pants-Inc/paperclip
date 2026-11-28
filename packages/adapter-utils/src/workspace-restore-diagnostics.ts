@@ -3,7 +3,7 @@ import type { RuntimeProgressSink } from "./runtime-progress.js";
 
 type RestorePhase = "workspace" | "asset";
 const RESTORE_STEPS = new Set([
-  "git_export", "git_import", "workspace_transfer", "workspace_extract",
+  "git_export", "git_import", "checkpoint_capture", "workspace_transfer", "workspace_extract",
   "directory_merge", "git_integration", "index_reset", "git_ref_cleanup", "asset_restore",
 ] as const);
 export type WorkspaceRestoreStep = typeof RESTORE_STEPS extends Set<infer T> ? T : never;

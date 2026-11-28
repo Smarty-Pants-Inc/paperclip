@@ -11,6 +11,7 @@ import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from 
 import type { SshRemoteExecutionSpec } from "./ssh.js";
 import {
   prepareCommandManagedRuntime,
+  createCommandManagedRuntimeClient,
   type CommandManagedDuplexChannel,
   type CommandManagedRuntimeAsset,
   type CommandManagedRuntimeRunner,
@@ -291,6 +292,10 @@ export interface PreparedAdapterExecutionTargetRuntime {
     repositories?: NonNullable<GitWorkspaceSnapshot["repositories"]>;
   } | null;
   cleanupWorkspaceSnapshot?(): Promise<void>;
+  captureWorkspaceCopyBack?(localRoot: string): Promise<import("./workspace-copy-back.js").WorkspaceCopyBackCapture | null>;
+  restoreWorkspaceCopyBack?(capture: import("./workspace-copy-back.js").WorkspaceCopyBackCapture, options?: {
+    assertOwnership?: () => Promise<void>; onTransferred?: () => Promise<void>;
+  }): Promise<void>;
   disposeRuntime?(): Promise<void>;
   restoreWorkspace(onProgress?: RuntimeProgressSink): Promise<void>;
 }
@@ -1662,8 +1667,21 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     additionalSourceFailures: prepared.additionalSourceFailures,
     workspaceSyncSnapshot: prepared.workspaceSyncSnapshot,
     cleanupWorkspaceSnapshot: prepared.cleanupWorkspaceSnapshot,
+    captureWorkspaceCopyBack: prepared.captureWorkspaceCopyBack,
+    restoreWorkspaceCopyBack: prepared.restoreWorkspaceCopyBack,
     restoreWorkspace: prepared.restoreWorkspace,
   };
+}
+
+/** Replay a frozen checkpoint without staging or probing the live workspace.
+ * Once transferred, replay can finish even when the provider no longer exists. */
+export async function restoreAdapterWorkspaceCopyBack(input: Omit<Parameters<typeof import("./workspace-copy-back.js").restoreWorkspaceCopyBack>[0], "client"> & {
+  target: AdapterSandboxExecutionTarget;
+}): Promise<void> {
+  const client = createCommandManagedRuntimeClient({ runner: requireSandboxRunner(input.target),
+    commandCwd: input.target.remoteCwd, timeoutMs: input.target.timeoutMs ?? 300_000, shellCommand: input.target.shellCommand });
+  const { restoreWorkspaceCopyBack } = await import("./workspace-copy-back.js");
+  await restoreWorkspaceCopyBack({ ...input, client });
 }
 
 export function runtimeAssetDir(

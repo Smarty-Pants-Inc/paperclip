@@ -783,8 +783,47 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))
         .orderBy(heartbeatRuns.createdAt)).filter(run => run.id !== previous.id);
     }
-    return { ...f, queue, comments, defer, enqueue, complete, runs, release };
+    return { ...f, previous, queue, comments, defer, enqueue, complete, runs, release };
   }
+
+  it.each(["before-settlement", "pending-copy", "saved-copy"] as const)("copy-back never forks or holds the conversation when a message arrives %s", async timing => {
+    const f = await fifoFixture(["Continue this conversation"]);
+    const workspaceId = randomUUID();
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.company.id, issueId: f.issue.id,
+      heartbeatRunId: f.previous.id, provider: "fake", providerLeaseId: randomUUID(), status: "active" }).returning();
+    // Queue-boundary setup: production capture/manifest/binding is exercised by
+    // native-workspace-copy-back.test.ts; here its durable fact is already owned.
+    const copy = { schema: "paperclip.native-workspace-copy-back.v1", state: timing === "saved-copy" ? "saved" : "pending",
+      runId: f.previous.id, workspaceId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId!, predecessorRunId: null,
+      startedAt: new Date().toISOString(), attempt: 0 };
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.issue.id,
+      status: timing === "before-settlement" ? "running" : "succeeded",
+      runnerProfileJson: { nativeWorkspaceCopyBack: copy, nativeWorkspaceSync: { copyBackCaptured: true,
+        workspaceId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId } } }).where(eq(heartbeatRuns.id, f.previous.id));
+    await db.insert(nativeRunFinalizations).values({ companyId: f.company.id, issueId: f.issue.id,
+      runId: f.previous.id, phase: timing === "before-settlement" ? "workspace_finalizing" : "committed" });
+    await db.insert(agentTaskSessions).values({ companyId: f.company.id, agentId: f.agent.id,
+      adapterType: f.agent.adapterType, taskKey: f.issue.id, sessionDisplayId: "the-same-provider-conversation" });
+    await db.update(issues).set({ executionRunId: f.previous.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issue.id));
+    if (timing === "before-settlement") {
+      expect(await f.enqueue(0)).toBeNull();
+      expect(await f.runs()).toHaveLength(0);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.previous.id));
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, f.previous.id));
+      await f.release({ companyId: f.company.id, runId: f.previous.id, now: new Date(), suppressImmediateRecovery: true });
+    } else await f.enqueue(0);
+    const [next] = await f.runs();
+    expect(next).toMatchObject({ status: "queued", sessionIdBefore: "the-same-provider-conversation",
+      contextSnapshot: { issueId: f.issue.id, wakeCommentIds: [f.comments[0].id] } });
+    expect(await prepareConversationTurn(db, next)).toMatchObject({ reset: false, context: { conversationSessionGeneration: 0 } });
+    expect((await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issue.id)))[0].sessionDisplayId)
+      .toBe("the-same-provider-conversation");
+    f.deps.isRunAdmissionClosed = () => false;
+    expect(await createHeartbeatQueue(db, f.deps).claimQueuedRun(next)).toMatchObject({ id: next.id, status: "running" });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].executionRunId).toBe(next.id);
+    expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id)))[0].status).toBe("active");
+    expect(await f.runs()).toHaveLength(1);
+  });
 
   it("FIFO admission: deferred /new precedes a question five seconds later and resets before its new-session answer", async () => {
     const f = await fifoFixture(["/new", "What session is this?"]);

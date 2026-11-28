@@ -21,7 +21,7 @@ export async function recordNativeWorkAssessment(input: {
   policyVersion: string;
   assessment: NativeEvidenceAssessment;
   /** Workspace repair changes the status decision even when work evidence is unchanged. */
-  workspaceFinalizeStatus?: "succeeded" | "failed";
+  workspaceFinalizeStatus?: "pending" | "succeeded" | "failed";
   /** Timer delivery can settle an old wait without changing the work evidence. */
   monitorDelivery?: NativeMonitorDelivery | null;
   /** A persisted schedule can regain settlement authority after a policy repair. */

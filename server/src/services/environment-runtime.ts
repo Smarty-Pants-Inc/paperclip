@@ -32,6 +32,7 @@ import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
+import { capturedCopyBackLeaseMayContinue, nativeCopyBackTransferPendingForLease } from "./native-runtime/native-workspace-copy-back.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -1130,7 +1131,8 @@ async function waitForSettlingReusableLease(db: Db, input: {
         inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
         sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
       )).limit(1);
-    if (!settling || Date.now() >= deadline) return;
+    if (!settling || await capturedCopyBackLeaseMayContinue(db, { companyId: input.companyId, leaseId: settling.id,
+      workspaceId: input.executionWorkspaceId, issueId: input.issueId, runId: input.heartbeatRunId }) || Date.now() >= deadline) return;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
 }
@@ -1143,12 +1145,28 @@ async function resumeLeaseLastRun(db: Db, lease: Pick<EnvironmentLease, "company
 }
 
 function reusableLeaseCanBeResumed(input: {
-  lease: Pick<EnvironmentLease, "status" | "heartbeatRunId" | "metadata">;
+  lease: Pick<EnvironmentLease, "status" | "heartbeatRunId" | "metadata"> & { capturedCopyBackContinuation?: true };
   heartbeatRunId: string | null;
 }): boolean {
   if (abandonedWorkspaceFilesParked(input.lease)) return false;
   if (input.lease.status === "released" || input.lease.status === "retained") return true;
+  if (input.lease.status === "active" && input.lease.capturedCopyBackContinuation) return true;
   return input.lease.status === "active" && input.heartbeatRunId !== null && input.lease.heartbeatRunId === input.heartbeatRunId;
+}
+
+async function listCapturedContinuationLeases(db: Db, leases: Promise<EnvironmentLease[]>, input: {
+  runId: string; companyId: string; executionWorkspaceId: string | null; issueId: string | null; agentId: string | null;
+}): Promise<Array<EnvironmentLease & { capturedCopyBackContinuation?: true }>> {
+  return Promise.all((await leases).map(async lease => {
+    // Do not fan out proof queries across every other agent/workspace using
+    // this environment. The final selection below retains the same scoping.
+    if (lease.companyId !== input.companyId || lease.executionWorkspaceId !== input.executionWorkspaceId
+      || lease.issueId !== input.issueId || lease.metadata?.agentId !== input.agentId
+      || !["active", "released", "retained"].includes(lease.status)) return lease;
+    const allowed = await capturedCopyBackLeaseMayContinue(db, { companyId: lease.companyId, leaseId: lease.id,
+      workspaceId: lease.executionWorkspaceId, issueId: lease.issueId, runId: input.runId });
+    return allowed ? { ...lease, capturedCopyBackContinuation: true as const } : lease;
+  }));
 }
 
 function reusableLeaseCanBeCleanedUp(lease: Pick<EnvironmentLease, "status" | "metadata">): boolean {
@@ -1829,14 +1847,15 @@ function createSandboxEnvironmentDriver(
             executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
             heartbeatRunId: input.heartbeatRunId });
         }
+        const continuationLeases = supportsReusableLeases && parsed.config.reuseLease && input.heartbeatRunId
+          ? await listCapturedContinuationLeases(db, environmentsSvc.listLeases(input.environment.id), { ...input, runId: input.heartbeatRunId }) : [];
         const reusableCandidateLeases =
           supportsReusableLeases &&
           parsed.config.reuseLease &&
           input.heartbeatRunId !== null &&
           (input.executionWorkspaceId !== null || input.issueId !== null) &&
           input.agentId !== null
-          ? (await environmentsSvc.listLeases(input.environment.id))
-              .filter((lease) =>
+          ? continuationLeases.filter((lease) =>
                 lease.leasePolicy === "reuse_by_environment" &&
                 !reusableSandboxKeptAfterReplacement(lease) &&
                 reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
@@ -1847,7 +1866,8 @@ function createSandboxEnvironmentDriver(
           : [];
         for (let index = reusableCandidateLeases.length - 1; index >= 0; index--) {
           // Protected allocations must stay out of both selection and obsolete cleanup.
-          if (await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId)
+          if ((await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId,
+            { allowCapturedContinuation: reusableCandidateLeases[index]!.capturedCopyBackContinuation }))
             || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!))
             reusableCandidateLeases.splice(index, 1);
         }
@@ -1869,6 +1889,9 @@ function createSandboxEnvironmentDriver(
               lease.heartbeatRunId === input.heartbeatRunId,
           }),
         );
+        if (reusableCandidateLeases.some(lease => lease.capturedCopyBackContinuation && !reusableExistingLeases.includes(lease))) {
+          throw new Error("native_workspace_copy_back_source_must_be_retained");
+        }
         if (reusableCandidateLeases.length > reusableExistingLeases.length) {
           await cleanupObsoleteReusableSandboxLeases({
             environment: input.environment,
@@ -2240,14 +2263,15 @@ function createSandboxEnvironmentDriver(
           executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
           heartbeatRunId: input.heartbeatRunId });
       }
+      const continuationLeases = supportsReusableLeases && parsed.config.reuseLease && input.heartbeatRunId
+        ? await listCapturedContinuationLeases(db, environmentsSvc.listLeases(input.environment.id), { ...input, runId: input.heartbeatRunId }) : [];
       const reusableCandidateLeases =
         supportsReusableLeases &&
         parsed.config.reuseLease &&
         input.heartbeatRunId !== null &&
         (input.executionWorkspaceId !== null || input.issueId !== null) &&
         input.agentId !== null
-          ? (await environmentsSvc.listLeases(input.environment.id))
-              .filter((lease) =>
+          ? continuationLeases.filter((lease) =>
                 lease.leasePolicy === "reuse_by_environment" &&
                 !reusableSandboxKeptAfterReplacement(lease) &&
                 reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
@@ -2258,7 +2282,8 @@ function createSandboxEnvironmentDriver(
           : [];
       for (let index = reusableCandidateLeases.length - 1; index >= 0; index--) {
         // Protected allocations must stay out of both selection and obsolete cleanup.
-        if (await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId)
+        if ((await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId,
+          { allowCapturedContinuation: reusableCandidateLeases[index]!.capturedCopyBackContinuation }))
           || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!))
           reusableCandidateLeases.splice(index, 1);
       }
@@ -2280,6 +2305,9 @@ function createSandboxEnvironmentDriver(
             lease.heartbeatRunId === input.heartbeatRunId,
         }),
       );
+      if (reusableCandidateLeases.some(lease => lease.capturedCopyBackContinuation && !reusableExistingLeases.includes(lease))) {
+        throw new Error("native_workspace_copy_back_source_must_be_retained");
+      }
       if (reusableCandidateLeases.length > reusableExistingLeases.length) {
         await cleanupObsoleteReusableSandboxLeases({
           environment: input.environment,
@@ -4293,6 +4321,8 @@ export function environmentRuntimeService(
       const requestedDisposition = providerResourceDisposition;
       for (let leaseRow of leaseRows) {
         try {
+          // The physical allocation stays pinned across logical handoffs.
+          if (await nativeCopyBackTransferPendingForLease(db, leaseRow.companyId, leaseRow.id)) continue;
           const borrowed = status === "expired" && await isBorrowedReusableSandboxLease(db, leaseRow);
           const providerResourceDisposition = borrowed
             ? unstartedStop && leaseRow.status === "active" && !hasStopOnlyCleanup(leaseRow)

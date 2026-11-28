@@ -1,3 +1,6 @@
+import type { WorkspaceCopyBackCapture } from "@paperclipai/adapter-utils/workspace-copy-back";
+import { pendingWorkspaceCopyBack, markNativeWorkspaceCopyBackTransferred, nativeCopyBackPredecessorSaved,
+  settleSynchronousWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-migration.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
@@ -17,6 +20,7 @@ import { environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import {
   prepareAdapterExecutionTargetRuntime,
+  restoreAdapterWorkspaceCopyBack,
   type AdapterExecutionTarget,
   type PreparedAdapterExecutionTargetRuntime,
 } from "@paperclipai/adapter-utils/execution-target";
@@ -57,6 +61,8 @@ export type NativeWorkspaceResourceDisposition =
   "keep_running" | "stop_and_retain" | "destroy";
 
 interface NativeWorkspaceSyncDescriptor {
+  copyBackCapture?: WorkspaceCopyBackCapture;
+  predecessorRunId?: string;
   schema: DescriptorSchema;
   binding: {
     runId: string;
@@ -83,6 +89,8 @@ interface NativeWorkspaceSyncDescriptor {
 }
 
 export interface NativeWorkspaceSyncReference {
+  copyBackCaptured?: true;
+  predecessorRunId?: string;
   schema: DescriptorSchema;
   state: NativeWorkspaceSyncState;
   descriptorSha256: string;
@@ -98,6 +106,7 @@ export interface NativeWorkspaceSyncReference {
 export interface PreparedNativeWorkspaceSync {
   mode: WorkspaceInboundMode;
   reference: NativeWorkspaceSyncReference;
+  captureCopyBack?(): Promise<{ predecessorRunId: string | null; lastWholeCopyAt: string } | null>;
   restoreWorkspace(assertOwnership?: () => Promise<void>): Promise<void>;
   cleanup(): Promise<void>;
 }
@@ -284,13 +293,19 @@ async function writeDescriptor(
   try {
     if (existingBody === null) {
       await fs.writeFile(tempPath, body, { encoding: "utf8", mode: 0o600 });
+      const file = await fs.open(tempPath, "r");
+      try { await file.sync(); } finally { await file.close(); }
       await fs.rename(tempPath, finalPath);
+      const directory = await fs.open(dir, "r");
+      try { await directory.sync(); } finally { await directory.close(); }
     }
   } finally {
     await fs.rm(tempPath, { force: true }).catch(() => undefined);
   }
   return {
     schema: descriptor.schema,
+    ...(descriptor.copyBackCapture ? { copyBackCaptured: true as const } : {}),
+    ...(descriptor.predecessorRunId ? { predecessorRunId: descriptor.predecessorRunId } : {}),
     state: descriptor.state,
     descriptorSha256,
     baselineSha256: descriptor.baselineSha256,
@@ -322,6 +337,7 @@ export function readNativeWorkspaceSyncReference(
     typeof candidate.leaseId !== "string" ||
     typeof candidate.providerLeaseId !== "string" ||
     typeof candidate.remoteCwd !== "string" ||
+    (candidate.predecessorRunId !== undefined && (typeof candidate.predecessorRunId !== "string" || !SAFE_SEGMENT_RE.test(candidate.predecessorRunId))) ||
     (candidate.resourceDisposition !== null &&
       candidate.resourceDisposition !== undefined &&
       candidate.resourceDisposition !== "keep_running" &&
@@ -332,6 +348,8 @@ export function readNativeWorkspaceSyncReference(
   }
   return {
     schema: candidate.schema,
+    ...(candidate.copyBackCaptured === true ? { copyBackCaptured: true as const } : {}),
+    ...(typeof candidate.predecessorRunId === "string" ? { predecessorRunId: candidate.predecessorRunId } : {}),
     state: candidate.state,
     descriptorSha256: candidate.descriptorSha256,
     baselineSha256: candidate.baselineSha256,
@@ -403,9 +421,13 @@ async function persistSnapshotManifests(runId: string, snapshot: NonNullable<Pre
       assertWorkspaceManifestDiskSpace(descriptorDirectory(runId), sourceStat.size);
       await fs.copyFile(oldPath, temporary);
       await fs.chmod(temporary, 0o600);
+      const file = await fs.open(temporary, "r");
+      try { await file.sync(); } finally { await file.close(); }
       const digest = await manifestFileSha256(temporary);
       const target = path.join(descriptorDirectory(runId), `manifest.${digest}.sqlite`);
       await fs.rename(temporary, target);
+      const directory = await fs.open(descriptorDirectory(runId), "r");
+      try { await directory.sync(); } finally { await directory.close(); }
       copies.set(oldPath, target);
       manifest.filePath = target;
     } finally { await fs.rm(temporary, { force: true }); }
@@ -580,9 +602,34 @@ async function readDescriptor(input: {
   ) {
     throw new Error("native_workspace_sync_descriptor_binding_mismatch");
   }
+  let copyBackCapture: WorkspaceCopyBackCapture | undefined;
+  if (candidate.copyBackCapture !== undefined) {
+    const capture = candidate.copyBackCapture as WorkspaceCopyBackCapture;
+    if (capture?.schema !== "paperclip.workspace-copy-back.v1" || !input.reference.copyBackCaptured
+      || typeof capture.remoteRoot !== "string" || !path.posix.isAbsolute(capture.remoteRoot)
+      || !/^checkpoint-[0-9a-f-]{36}$/.test(path.posix.basename(capture.remoteRoot))
+      || typeof capture.localRoot !== "string" || path.dirname(capture.localRoot) !== descriptorDirectory(input.runId)
+      || !/^capture-[A-Za-z0-9_-]+$/.test(path.basename(capture.localRoot))
+      || capture.snapshot?.version !== 2 || !validManifestShape(capture.snapshot.entries)
+      || !Array.isArray(capture.git) || capture.git.some(g => !g || typeof g.relative !== "string"
+        || (g.relative !== "" && !/^\.paperclip-repositories\/[A-Za-z0-9_-]+$/.test(g.relative))
+        || typeof g.exportRef !== "string" || !g.exportRef.startsWith("refs/paperclip/")
+        || !/^[0-9a-f]{40,64}$/.test(g.head) || typeof g.clean !== "boolean")) {
+      throw new Error("native_workspace_copy_back_capture_invalid");
+    }
+    await verifyManifest(input.runId, capture.snapshot.entries);
+    if (capture.snapshot.ignoredPaths && isPathManifest(capture.snapshot.ignoredPaths)) await verifyManifest(input.runId, capture.snapshot.ignoredPaths);
+    copyBackCapture = capture;
+  } else if (input.reference.copyBackCaptured) throw new Error("native_workspace_copy_back_capture_missing");
+  if (candidate.predecessorRunId !== input.reference.predecessorRunId
+    || candidate.predecessorRunId !== undefined && (typeof candidate.predecessorRunId !== "string" || !SAFE_SEGMENT_RE.test(candidate.predecessorRunId))) {
+    throw new Error("native_workspace_copy_back_predecessor_invalid");
+  }
   return {
     descriptor: {
       schema: candidate.schema,
+      ...(copyBackCapture ? { copyBackCapture } : {}),
+      ...(typeof candidate.predecessorRunId === "string" ? { predecessorRunId: candidate.predecessorRunId } : {}),
       binding: {
         runId: binding.runId as string,
         companyId: binding.companyId,
@@ -850,22 +897,37 @@ async function finalizePreparedRuntime(input: {
   db: Db;
   runId: string;
   target: Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
-  runtime: PreparedAdapterExecutionTargetRuntime;
+  runtime?: PreparedAdapterExecutionTargetRuntime;
   descriptor: NativeWorkspaceSyncDescriptor;
   assertOwnership?: () => Promise<void>;
   onPhase?: RuntimeSpanRunner;
   onCheckpoint?: (metrics: WorkspaceCheckpointMetrics) => Promise<void>;
 }): Promise<NativeWorkspaceSyncReference> {
-  if (input.onPhase) await input.onPhase("workspace.restore", () => input.runtime.restoreWorkspace());
-  else await input.runtime.restoreWorkspace();
+  // Also fence direct recovery and a successor whose sparse probe became
+  // unavailable: a synchronous/full export may not jump its frozen predecessor.
+  if (!await nativeCopyBackPredecessorSaved(input.db, input.descriptor.binding.companyId,
+    { predecessorRunId: input.descriptor.predecessorRunId ?? null })) throw new Error("native_copy_back_predecessor_pending");
+  const capturedBaseline = input.descriptor.copyBackCapture
+    ? openDirectorySnapshot(input.descriptor.baseline as Extract<SerializedDirectorySnapshot, { version: 2 }>) : null;
+  const restore = () => input.descriptor.copyBackCapture && capturedBaseline
+    ? restoreAdapterWorkspaceCopyBack({ target: input.target, capture: input.descriptor.copyBackCapture,
+        baseline: capturedBaseline, gitSnapshot: input.descriptor.gitSnapshot, repositories: input.descriptor.repositories ?? [],
+        workspaceLocalDir: input.descriptor.binding.localCwd, workspaceSnapshotIsolation: "worker",
+        assertOwnership: input.assertOwnership,
+        onTransferred: () => markNativeWorkspaceCopyBackTransferred(input.db, input.descriptor.binding.companyId, input.runId),
+      }) : input.runtime!.restoreWorkspace();
+  try {
+    if (input.onPhase) await input.onPhase("workspace.restore", restore);
+    else await restore();
+  } finally { await disposeDirectorySnapshot(capturedBaseline); }
   return measureRunPhase("execution.workspace_commit", async () => {
     await input.assertOwnership?.();
     const finalSnapshot =
       await import("@paperclipai/adapter-utils/workspace-restore-merge").then(
         ({ captureDirectorySnapshotOffThread: captureDirectorySnapshot }) =>
           captureDirectorySnapshot(input.descriptor.binding.localCwd, {
-            exclude: input.runtime.workspaceSyncSnapshot?.baseline.exclude ?? [],
-            ignoredPaths: input.runtime.workspaceSyncSnapshot?.baseline.ignoredPaths,
+            exclude: input.descriptor.baseline.exclude,
+            ignoredPaths: input.descriptor.baseline.version === 2 ? input.descriptor.baseline.ignoredPaths : undefined,
             diskBacked: true,
           }),
       );
@@ -875,7 +937,9 @@ async function finalizePreparedRuntime(input: {
       descriptor: input.descriptor,
       hostSha256: finalHostSha256,
     });
-    await writeRemoteStamp({ target: input.target, stamp });
+    // A later turn may already own the live sandbox. Never stamp its live
+    // tree as if it still represented this older frozen checkpoint.
+    if (!input.descriptor.copyBackCapture) await writeRemoteStamp({ target: input.target, stamp });
     const finalizedDescriptor: NativeWorkspaceSyncDescriptor = {
       ...input.descriptor,
       state: "finalized",
@@ -885,10 +949,15 @@ async function finalizePreparedRuntime(input: {
     await input.assertOwnership?.();
     const reference = await writeDescriptor(finalizedDescriptor);
     await persistRunReference(input.db, input.runId, reference);
+    if (input.descriptor.copyBackCapture) await fs.rm(input.descriptor.copyBackCapture.localRoot, { recursive: true, force: true });
     await persistLeaseStamp({
       db: input.db,
       leaseId: input.descriptor.binding.leaseId,
       stamp,
+    });
+    if (!input.descriptor.copyBackCapture && input.descriptor.predecessorRunId) await settleSynchronousWorkspaceCopyBack(input.db, {
+      companyId: input.descriptor.binding.companyId, runId: input.runId, workspaceId: input.descriptor.binding.workspaceId,
+      predecessorRunId: input.descriptor.predecessorRunId, startedAt: input.descriptor.createdAt,
     });
     return reference;
   });
@@ -939,6 +1008,7 @@ export async function prepareNativeWorkspaceSync(input: {
   let descriptor: NativeWorkspaceSyncDescriptor;
   let mode: WorkspaceInboundMode = "host_current";
   let reuseReason: StartupReuseReason = "created";
+  const priorCopyBack = existingReference ? null : await pendingWorkspaceCopyBack(input.db, input.companyId, input.workspaceId);
   const seedPaths = durableSeedPaths(input.runId);
   await measureRunPhase("workspace_sync.descriptor_directory", () => ensureRunDirectory(input.runId));
 
@@ -999,6 +1069,40 @@ export async function prepareNativeWorkspaceSync(input: {
         providerLeaseId,
       },
     };
+  } else if (priorCopyBack && (priorCopyBack.copy.state === "pending" || readNativeWorkspaceSyncReference(priorCopyBack.reference)?.providerLeaseId === providerLeaseId)) {
+    const pending = priorCopyBack;
+    const previousReference = readNativeWorkspaceSyncReference(pending.reference);
+    if (!previousReference?.copyBackCaptured || previousReference.providerLeaseId !== providerLeaseId
+      || previousReference.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_copy_back_source_must_be_retained");
+    const previous = await readDescriptor({ runId: pending.runId, reference: previousReference });
+    if (!previous.descriptor.copyBackCapture || previous.descriptor.binding.companyId !== input.companyId
+      || path.resolve(previous.descriptor.binding.localCwd) !== path.resolve(input.workspaceLocalDir)) throw new Error("native_workspace_copy_back_binding_mismatch");
+    const baseline = openDirectorySnapshot(previous.descriptor.copyBackCapture.snapshot as Extract<SerializedDirectorySnapshot, { version: 2 }>);
+    const gitSnapshot = previous.descriptor.gitSnapshot;
+    const repositories = previous.descriptor.repositories;
+    const advance = (snapshot: GitWorkspaceSnapshot | null, relative = "") => {
+      if (!snapshot) return;
+      const git = previous.descriptor.copyBackCapture!.git.find(g => g.relative === relative);
+      if (!git) throw new Error("native_workspace_copy_back_git_binding_missing");
+      snapshot.headCommit = git.head;
+      for (const child of snapshot.repositories ?? []) advance(child.snapshot, relative ? `${relative}/${child.path}` : child.path);
+    };
+    if (gitSnapshot) advance(gitSnapshot);
+    else for (const child of repositories ?? []) advance(child.snapshot, child.path);
+    mode = "adopt_remote";
+    reuseReason = "verified_reuse";
+    runtime = await prepareRuntime({ runId: input.runId, target, workspaceLocalDir: input.workspaceLocalDir,
+      mode, baseline, gitSnapshot, repositories, onPhase: input.onPhase, onCheckpoint: input.onCheckpoint });
+    const snapshot = runtime.workspaceSyncSnapshot!;
+    await persistSnapshotManifests(input.runId, snapshot);
+    descriptor = { schema: DESCRIPTOR_SCHEMA, state: "prepared",
+      binding: { runId: input.runId, companyId: input.companyId, workspaceId: input.workspaceId,
+        leaseId: target.leaseId ?? input.lease.id, providerLeaseId, localCwd: path.resolve(input.workspaceLocalDir), remoteCwd: target.remoteCwd },
+      baselineSha256: directorySnapshotSha256(snapshot.baseline), baseline: serializeDirectorySnapshot(snapshot.baseline),
+      gitSnapshot: snapshot.gitSnapshot, ...(snapshot.repositories?.length ? { repositories: snapshot.repositories } : {}),
+      seed: null, createdAt: new Date().toISOString(), finalizedAt: null, finalHostSha256: null,
+      resourceDisposition: input.resourceDisposition ?? null, predecessorRunId: pending.runId };
+    await disposeDirectorySnapshot(previous.baseline);
   } else {
     const acquisition = target.sandboxLeaseAcquisition?.outcome ?? null;
     reuseReason = acquisition === "resumed" ? "cache_miss" : acquisition === "replacement" ? "replacement" : "created";
@@ -1123,6 +1227,18 @@ export async function prepareNativeWorkspaceSync(input: {
     get reference() {
       return reference;
     },
+    captureCopyBack: async () => {
+      if (!descriptor.copyBackCapture) {
+        const capture = await preparedRuntime.captureWorkspaceCopyBack?.(descriptorDirectory(input.runId));
+        if (!capture) return null;
+        const baseline = openDirectorySnapshot(capture.snapshot as Extract<SerializedDirectorySnapshot, { version: 2 }>);
+        await persistSnapshotManifests(input.runId, { baseline, gitSnapshot: null });
+        descriptor = { ...descriptor, copyBackCapture: capture };
+        reference = await writeDescriptor(descriptor);
+        await persistRunReference(input.db, input.runId, reference);
+      }
+      return { predecessorRunId: descriptor.predecessorRunId ?? null, lastWholeCopyAt: descriptor.createdAt };
+    },
     restoreWorkspace: async (assertOwnership) => {
       if (!restorePromise) {
         restorePromise = finalizePreparedRuntime({
@@ -1145,7 +1261,10 @@ export async function prepareNativeWorkspaceSync(input: {
       }
       await restorePromise;
     },
-    cleanup: async () => { await preparedRuntime.cleanupWorkspaceSnapshot?.(); await cleanupNativeWorkspaceSync(input.runId); },
+    cleanup: async () => { await preparedRuntime.cleanupWorkspaceSnapshot?.();
+      // Captures are durable predecessor baselines, including after their merge.
+      if (!descriptor.copyBackCapture) await cleanupNativeWorkspaceSync(input.runId);
+    },
   };
   } catch (error) {
     await runtime?.cleanupWorkspaceSnapshot?.();
@@ -1214,6 +1333,7 @@ export async function resumeNativeWorkspaceSync(input: {
     existing.descriptor.state === "finalized" &&
     existing.descriptor.finalHostSha256
   ) {
+    if (existing.descriptor.copyBackCapture) return true;
     const stamp = finalizedWorkspaceStamp({
       descriptor: existing.descriptor,
       hostSha256: existing.descriptor.finalHostSha256,
@@ -1228,6 +1348,15 @@ export async function resumeNativeWorkspaceSync(input: {
       leaseId: existing.descriptor.binding.leaseId,
       stamp,
     });
+    if (existing.descriptor.predecessorRunId) await settleSynchronousWorkspaceCopyBack(input.db, {
+      companyId: existing.descriptor.binding.companyId, runId: input.runId, workspaceId: existing.descriptor.binding.workspaceId,
+      predecessorRunId: existing.descriptor.predecessorRunId, startedAt: existing.descriptor.createdAt,
+    });
+    return true;
+  }
+  if (existing.descriptor.copyBackCapture) {
+    await finalizePreparedRuntime({ ...input, target: input.target, descriptor: existing.descriptor });
+    await disposeDirectorySnapshot(existing.baseline);
     return true;
   }
   const runtime = await prepareRuntime({
@@ -1255,7 +1384,15 @@ export async function resumeNativeWorkspaceSync(input: {
 }
 
 export async function cleanupNativeWorkspaceSync(runId: string): Promise<void> {
-  await fs.rm(descriptorDirectory(runId), { recursive: true, force: true });
+  // A committed turn's frozen manifest can still be the next turn's baseline.
+  // The age- and ownership-aware retention worker is the only collector.
+  const directory = descriptorDirectory(runId);
+  for (const name of await fs.readdir(directory).catch(() => [] as string[])) {
+    if (!/^descriptor\.[0-9a-f]{64}\.json$/.test(name)) continue;
+    const descriptor = JSON.parse(await fs.readFile(path.join(directory, name), "utf8")) as NativeWorkspaceSyncDescriptor;
+    if (descriptor.copyBackCapture) return;
+  }
+  await fs.rm(directory, { recursive: true, force: true });
 }
 
 export const nativeWorkspaceSyncInternals = {

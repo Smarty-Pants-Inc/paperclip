@@ -804,6 +804,8 @@ export async function mergeDirectoryWithBaseline(input: {
   conflictPolicy?: "reject";
   workspaceSnapshotIsolation?: "worker";
   beforeApply?: () => Promise<void>;
+  /** Runs under the writer lock after strict conflict validation, before writes. */
+  afterPreflight?: () => Promise<void>;
   afterApply?: () => Promise<void>;
   /** Caller holds the target's writer lock and validated an immutable sparse
    * source. Unchanged entries need no payload and are never copied. */
@@ -822,6 +824,7 @@ export async function mergeDirectoryWithBaseline(input: {
     await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
       await input.beforeApply?.();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
+        await input.afterPreflight?.();
         await input.afterApply?.();
         return;
       }
@@ -848,6 +851,7 @@ export async function mergeDirectoryWithBaseline(input: {
           const conflicts = directoryMergeConflicts(input.baseline, source, current);
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
+        await input.afterPreflight?.();
         for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
           if (baselineEntry.kind === "dir" || source.entries.has(relative)) continue;
           if (!entriesMatch(await currentEntry(relative), baselineEntry)) continue;
