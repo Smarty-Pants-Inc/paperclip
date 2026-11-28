@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import type { PluginEnvironmentResumeLeaseResult } from "@paperclipai/plugin-sdk";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { resumeReplyConfirmsAbsence } from "../retained-sandbox-absent-error.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -7,12 +8,20 @@ import { notifyNativeEnvironmentSettlement } from "../native-environment-settlem
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { publicCopyBack, publishCopyBackRefresh, readNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 
-/** Default OFF. Enable only after Boat's guarded gone reply ships (boat4 >=0.4.11). */
+/** Default OFF. Enable only with Boat's explicit absence replies (boat4 >=0.4.12). */
 export function nativeCopyBackGoneContinuationEnabled() {
   return process.env.PAPERCLIP_NATIVE_COPY_BACK_GONE_CONTINUATION === "true";
 }
 interface GoneInput {
-  db: Db; companyId: string; workspaceId: string; issueId: string; leaseId: string; runId: string; reply: unknown;
+  db: Db; companyId: string; workspaceId: string; issueId: string; leaseId: string; runId: string; reply: PluginEnvironmentResumeLeaseResult | undefined;
+}
+
+/** An expired reply also covers unrecorded/mismatched workspace sentinels on
+ * LIVE boxes. Only explicit provider absence proof may release a copy-back pin. */
+function resumeReplyProvesCopyBackAbsence(reply: PluginEnvironmentResumeLeaseResult | undefined) {
+  if (!resumeReplyConfirmsAbsence(reply)) return false;
+  const absence = reply?.metadata?.absence;
+  return absence === "not_found_proven" || absence === "data_expired" || absence === "cancelled";
 }
 
 /** The caller already owns EVERY listed physical source copy fence (the F1
@@ -20,7 +29,7 @@ interface GoneInput {
 export async function recordProviderConfirmedGoneCopyBack(input: GoneInput & {
   ownership: NativeWorkspaceFinalizationOwnership; sourceIds: string[];
 }) {
-  if (!nativeCopyBackGoneContinuationEnabled() || !resumeReplyConfirmsAbsence(input.reply)) return false;
+  if (!nativeCopyBackGoneContinuationEnabled() || !resumeReplyProvesCopyBackAbsence(input.reply)) return false;
   await input.ownership.assertHeld();
   const events: Array<{ workspaceId: string; state: "incomplete" }> = [];
   const recorded = await input.db.transaction(async tx => {
@@ -80,7 +89,7 @@ export async function recordProviderConfirmedGoneCopyBack(input: GoneInput & {
 export async function abandonProviderConfirmedGoneCopyBack(input: Omit<GoneInput, "workspaceId" | "issueId" | "runId"> & {
   workspaceId: string | null; issueId: string | null; runId: string | null;
 }) {
-  if (!nativeCopyBackGoneContinuationEnabled() || !input.workspaceId || !input.issueId || !input.runId || !resumeReplyConfirmsAbsence(input.reply)) return false;
+  if (!nativeCopyBackGoneContinuationEnabled() || !input.workspaceId || !input.issueId || !input.runId || !resumeReplyProvesCopyBackAbsence(input.reply)) return false;
   const [lease] = await input.db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, input.leaseId)));
   if (!lease?.providerLeaseId) return false;
   const sources = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),

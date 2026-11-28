@@ -148,13 +148,29 @@ permission to discard source files.
 ## Provider-confirmed gone (default OFF)
 
 `PAPERCLIP_NATIVE_COPY_BACK_GONE_CONTINUATION=true` enables the lost-source
-replacement road. It defaults **OFF**: **turn on only with a boat4 plug-in >= 0.4.11**,
-whose guarded gone reply requires three agreeing reads (including
-list-by-id under the same key). Leave this switch OFF with any older plug-in,
-including 0.4.9 and 0.4.10; the current rollout minimum is 0.4.11.
+replacement road. It defaults **OFF**: **turn on only with a boat4 plug-in >= 0.4.12**,
+which distinguishes proven absence from a live box's workspace-sentinel refusal.
+Leave this switch OFF with any older plug-in, including 0.4.11; the current
+rollout minimum is 0.4.12.
 The server accepts only a normalized resume reply with no provider lease,
-`metadata.expired: true`, and no mismatched workspace identity. Error strings,
-timeouts, 5xx, unknown replies and identity mismatches are never gone evidence.
+`metadata.expired: true`, no mismatched workspace identity, and an explicit
+`metadata.absence` proof with one of these values:
+
+- `not_found_proven`: three agreeing 404 reads, including list-by-id under the
+  same key. The plug-in must not set this before completing that proof.
+- `data_expired`: the provider explicitly answered that the sandbox data expired.
+- `cancelled`: the provider explicitly answered that the sandbox was cancelled.
+
+The plug-in must set a gone proof only for that three-read 404 proof or an
+explicit data-expired/cancelled provider answer, never for an unrecorded or
+mismatched workspace sentinel. `absence: "sentinel_unrecorded"`,
+`absence: "sentinel_mismatch"`, a missing field, and any unknown value are **not**
+gone evidence, even with `{ providerLeaseId: null, metadata: { expired: true } }`.
+They keep pending copies fail-closed and incomplete copies on the F1
+`source_unreachable` continuation above: the source lease is not expired or
+released, its files stay physically pinned, and the next agent is told it is
+continuing from the last whole copy. Error strings, timeouts, 5xx and identity
+mismatches are never gone evidence either.
 
 With the switch ON, the bound pending/incomplete copies become incomplete with
 `reason: "source_sandbox_gone"` and a separate internal `sourceGoneAt` receipt
