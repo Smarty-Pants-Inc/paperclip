@@ -73,11 +73,24 @@ describe("TaskChatSystemNotice (PAP-443)", () => {
   });
 
   it("formats the last whole copy time in the confirmed save-failure notice", () => {
-    const at = "2026-11-28T09:50:00.000Z";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 28, 10, 1, 5));
+    const at = new Date(2026, 10, 28, 9, 50).toISOString();
     renderNotice({ text: `Some files from the last turn could not be saved.\n\nLast whole copy: ${at}.` });
     flushSync(() => toggleButton().click());
     const details = container.querySelector('[data-testid="task-chat-system-notice-details"]');
     expect(details?.textContent).toContain(`Last whole copy: ${new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`);
+    expect(details?.textContent).not.toContain(at);
+  });
+
+  it("includes the date when the confirmed last whole copy is from yesterday", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 28, 10, 1, 5));
+    const at = new Date(2026, 10, 27, 9, 50).toISOString();
+    renderNotice({ text: `Some files from the last turn could not be saved.\n\nLast whole copy: ${at}.` });
+    flushSync(() => toggleButton().click());
+    const details = container.querySelector('[data-testid="task-chat-system-notice-details"]');
+    expect(details?.textContent).toContain("Last whole copy: Nov 27, 9:50 AM.");
     expect(details?.textContent).not.toContain(at);
   });
 

@@ -10,6 +10,7 @@
 import type { Agent } from "@paperclipai/shared";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { resolveCommentAttribution } from "@/lib/comment-attribution";
+import { formatDateTime } from "@/lib/utils";
 import { isUnrecoveredFilesNotice } from "./adjacent-errors";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import type { CompanyUserProfile } from "@/lib/company-members";
@@ -58,6 +59,16 @@ export function formatTaskChatTimestamp(value: unknown): string | undefined {
   const d = value instanceof Date ? value : new Date(value as string);
   if (Number.isNaN(d.getTime())) return undefined;
   return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+/** An older whole copy needs a date so its time cannot be mistaken for today. */
+export function formatLastWholeCopyTimestamp(value: unknown): string | undefined {
+  if (!value) return undefined;
+  const date = value instanceof Date ? value : new Date(value as string);
+  if (Number.isNaN(date.getTime())) return undefined;
+  return date.toDateString() === new Date().toDateString()
+    ? formatTaskChatTimestamp(date)
+    : formatDateTime(date, { includeYear: false });
 }
 
 /** Keep every comment footer on the same compact, user-visible timestamp. */
