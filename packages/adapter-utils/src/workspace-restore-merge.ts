@@ -198,8 +198,11 @@ async function readSnapshotEntry(root: string, relative: string): Promise<Snapsh
   let stats;
   try {
     stats = await fs.lstat(fullPath);
-  } catch {
-    return null;
+  } catch (error) {
+    // Only proved absence is 'no entry'; any other error (EACCES, EIO, ...) is unknown state and fails the merge.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
   }
 
   if (stats.isDirectory()) return { kind: "dir" };
@@ -602,16 +605,46 @@ async function withCanonicalDirectoryMergeLock<T>(
 
 type StagedFile = { temporary: string; targetPath: string; symlink?: boolean };
 
+/** Every mutation of the target goes through a parent that is exactly its own plain path under the target: the nearest
+ * existing ancestor of `absolute`'s parent must resolve to itself (no symlinked segment), or the path is refused. A full
+ * capture never descends a symlink; a per-path read or write would (Astra M7 / M8). `plain` caches proved directories
+ * for this merge (the target is written only by this merge, under its lock). */
+async function isConfinedParent(targetDir: string, absolute: string, plain: Set<string>): Promise<boolean> {
+  for (let dir = path.dirname(absolute); ; dir = path.dirname(dir)) {
+    if (dir !== targetDir && !dir.startsWith(`${targetDir}${path.sep}`)) return false;
+    if (plain.has(dir)) return true;
+    let real: string;
+    try { real = await fs.realpath(dir); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code === "ENOENT" || code === "ENOTDIR") && dir !== targetDir) continue; // not made yet: its nearest existing ancestor decides
+      throw error;
+    }
+    if (real !== dir) return false;
+    plain.add(dir);
+    return true;
+  }
+}
+
+async function requireConfinedParent(targetDir: string, absolute: string, plain: Set<string>): Promise<void> {
+  if (!await isConfinedParent(targetDir, absolute, plain))
+    throw Object.assign(new Error("Directory merge refused a path whose parent is not a plain directory inside the target"),
+      { code: "PAPERCLIP_MERGE_UNSAFE_PARENT" });
+}
+
 /** Directories and symlinks are applied in path order at once; a regular file is copied to a temporary sibling and
  * returned for the batch publish in mergeDirectoryWithBaseline (Smarty speed/one: the per-file fsync made a 16k-file
  * repository merge take ~80 s). */
 async function copySnapshotEntry(sourceDir: string, targetDir: string, relative: string, entry: SnapshotEntry,
-  temporaryFor: (targetPath: string) => string, changed: string[]): Promise<StagedFile | null> {
+  temporaryFor: (targetPath: string) => string, changed: string[], plain: Set<string>): Promise<StagedFile | null> {
   const sourcePath = path.join(sourceDir, relative);
   const targetPath = path.join(targetDir, relative);
+  await requireConfinedParent(targetDir, targetPath, plain);
 
   if (entry.kind === "dir") {
-    const existing = await fs.lstat(targetPath).catch(() => null);
+    const existing = await fs.lstat(targetPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
     if (existing?.isDirectory()) {
       return null;
     }
@@ -651,13 +684,22 @@ const execFileAsync = promisify(execFile);
 /** One flush of the target filesystem (syncfs through coreutils `sync -f`); if that is unavailable, fsync every given
  * path (the staged files before the renames, their directories after), MERGE_COPY_CONCURRENCY at a time. Either way
  * nothing is renamed into place before its bytes are durable, and success is not recorded before the renames are. */
-async function flushTargetFilesystem(targetDir: string, files: readonly string[]): Promise<void> {
+async function flushTargetFilesystem(targetDir: string, files: readonly string[], removed?: ReadonlySet<string>): Promise<void> {
   try {
     await execFileAsync("sync", ["-f", targetDir], { timeout: 120_000 });
     return;
   } catch { /* fall through to per-file fsync */ }
+  // A directory this merge removed (or one under it) is proved absent: its surviving parent is in the list and flushed.
+  const removedHere = (file: string) => {
+    for (let dir = file; dir.startsWith(targetDir) && dir !== targetDir; dir = path.dirname(dir)) if (removed?.has(dir)) return true;
+    return false;
+  };
   await runBounded(files, async file => {
-    const handle = await fs.open(file, "r");
+    const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" && removedHere(file)) return null;
+      throw error;
+    });
+    if (!handle) return;
     try { await handle.sync(); } finally { await handle.close(); }
   });
 }
@@ -849,6 +891,9 @@ export async function mergeDirectoryWithBaseline(input: {
   if (!input.snapshots?.source) timing.captureSourceMs = since();
   try {
     await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
+      // The staging directory is cleared first under the lock, on every merge (a no-change one too), and again at its end.
+      const staging = await prepareMergeStaging(canonicalTargetDir);
+      try {
       await input.beforeApply?.();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
         await input.afterApply?.();
@@ -866,10 +911,10 @@ export async function mergeDirectoryWithBaseline(input: {
       // A per-path read resolves every parent segment (lstat follows all but the last), while a full capture never
       // descends a symlink. So a path whose parent is no longer the plain directory under the target never matches,
       // and the delete pass can never reach outside the target through a symlinked parent.
+      const plain = new Set<string>();
       const currentEntry = async (relative: string) => {
+        if (!await isConfinedParent(canonicalTargetDir, path.join(canonicalTargetDir, relative), plain)) return null;
         if (current) return current.entries.get(relative);
-        const parent = path.dirname(path.join(canonicalTargetDir, relative));
-        if (await fs.realpath(parent).catch(() => null) !== parent) return null;
         return await readSnapshotEntry(canonicalTargetDir, relative);
       };
       try {
@@ -878,8 +923,7 @@ export async function mergeDirectoryWithBaseline(input: {
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
         // Every path this merge removes, creates or replaces; their directories are flushed before success is recorded.
-        const changed: string[] = [];
-        const staging = await prepareMergeStaging(canonicalTargetDir);
+        const changed: string[] = [], removed = new Set<string>();
         let nextTemporary = 0;
         const temporaryFor = (targetPath: string) => staging
           ? path.join(staging, String(nextTemporary++)) : path.join(path.dirname(targetPath), `.paperclip-merge-${randomUUID()}`);
@@ -891,15 +935,18 @@ export async function mergeDirectoryWithBaseline(input: {
             if (baselineEntry.kind === "dir" || source.entries.has(relative)) continue;
             if (!entriesMatch(await currentEntry(relative), baselineEntry)) continue;
             await fs.rm(path.join(canonicalTargetDir, relative), { recursive: true, force: true });
-            changed.push(path.join(canonicalTargetDir, relative));
+            changed.push(path.join(canonicalTargetDir, relative)); removed.add(path.join(canonicalTargetDir, relative));
             timing.entriesRemoved++;
           }
-          // Reverse path order visits descendants before their parent directory.
+          // Reverse path order visits descendants before their parent directory. A directory under a symlinked parent is
+          // not this target's and is never removed (Astra M8).
           for (const [relative, entry] of orderedEntries(input.baseline, true)) {
-            if (entry.kind === "dir" && !source.entries.has(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative))
-              .then(() => { changed.push(path.join(canonicalTargetDir, relative)); }, (error: NodeJS.ErrnoException) => {
-                if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "ENOTDIR") throw error;
-              });
+            if (entry.kind !== "dir" || source.entries.has(relative)) continue;
+            const absolute = path.join(canonicalTargetDir, relative);
+            if (!await isConfinedParent(canonicalTargetDir, absolute, plain)) continue;
+            await fs.rmdir(absolute).then(() => { changed.push(absolute); removed.add(absolute); }, (error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "ENOTDIR") throw error;
+            });
           }
           // Directories in path order; regular files and symlinks made aside (files in a bounded pool), the files' bytes
           // made durable in one flush, everything renamed into place, then every changed directory up to the target
@@ -909,11 +956,11 @@ export async function mergeDirectoryWithBaseline(input: {
                 (input.conflictPolicy === "reject" && entriesMatch(current?.entries.get(relative), entry))) continue;
             if (entry.kind === "dir") {
               await settle();
-              await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, temporaryFor, changed);
+              await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, temporaryFor, changed, plain);
               continue;
             }
             if (pending.length >= MERGE_COPY_CONCURRENCY) await settle();
-            pending.push(copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, temporaryFor, changed)
+            pending.push(copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, temporaryFor, changed, plain)
               .then(file => { if (file) staged.push(file); }, error => { failure ??= error; }));
           }
           await settle();
@@ -925,7 +972,11 @@ export async function mergeDirectoryWithBaseline(input: {
             timing.filesWritten = files.length;
           }
           for (const file of staged) {
-            const existing = await fs.lstat(file.targetPath).catch(() => null);
+            await requireConfinedParent(canonicalTargetDir, file.targetPath, plain);
+            const existing = await fs.lstat(file.targetPath).catch((error: NodeJS.ErrnoException) => {
+              if (error.code === "ENOENT") return null;
+              throw error;
+            });
             if (existing?.isDirectory()) await fs.rm(file.targetPath, { recursive: true, force: true });
             await fs.rename(file.temporary, file.targetPath);
             file.temporary = "";
@@ -933,18 +984,18 @@ export async function mergeDirectoryWithBaseline(input: {
           }
           if (changed.length) {
             const flushStart = performance.now();
-            await flushTargetFilesystem(canonicalTargetDir, ancestorDirectories(canonicalTargetDir, changed));
+            await flushTargetFilesystem(canonicalTargetDir, ancestorDirectories(canonicalTargetDir, changed), removed);
             timing.flushMs += Math.round(performance.now() - flushStart);
           }
         } finally {
           await Promise.allSettled(pending);
-          if (staging) await fs.rm(staging, { recursive: true, force: true });
-          else await Promise.all(staged.filter(file => file.temporary).map(file => fs.rm(file.temporary, { force: true })));
+          if (!staging) await Promise.all(staged.filter(file => file.temporary).map(file => fs.rm(file.temporary, { force: true })));
         }
         timing.applyMs = since();
         try { input.onTiming?.(timing); } catch { /* timing is evidence only */ }
         await input.afterApply?.();
       } finally { await disposeDirectorySnapshot(current); }
+      } finally { if (staging) await fs.rm(staging, { recursive: true, force: true }); }
     });
   } finally { await disposeDirectorySnapshot(source); }
 }

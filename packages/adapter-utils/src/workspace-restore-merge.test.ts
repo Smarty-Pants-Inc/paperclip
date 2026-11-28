@@ -164,6 +164,92 @@ describe("workspace restore merge", () => {
     } finally { await disposeDirectorySnapshot(baseline); }
   });
 
+  it("never removes a directory outside the target through a symlinked parent (Astra M8)", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-symlink-rmdir-")));
+    cleanupDirs.push(rootDir);
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    const outsideDir = path.join(rootDir, "outside");
+    await mkdir(path.join(targetDir, "a", "sub"), { recursive: true });
+    await mkdir(sourceDir);
+    await mkdir(path.join(outsideDir, "sub"), { recursive: true });
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [], diskBacked: true });
+    try {
+      await rm(path.join(targetDir, "a"), { recursive: true });
+      await symlink(outsideDir, path.join(targetDir, "a"));
+      await writeFile(path.join(sourceDir, "other.txt"), "sandbox change");
+      await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+      expect((await stat(path.join(outsideDir, "sub"))).isDirectory()).toBe(true);
+      expect(await readFile(path.join(targetDir, "other.txt"), "utf8")).toBe("sandbox change");
+    } finally { await disposeDirectorySnapshot(baseline); }
+  });
+
+  it("never writes through a symlinked parent (a new file under it is refused)", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-symlink-write-")));
+    cleanupDirs.push(rootDir);
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    const outsideDir = path.join(rootDir, "outside");
+    await mkdir(path.join(targetDir, "a"), { recursive: true });
+    await mkdir(path.join(sourceDir, "a"), { recursive: true });
+    await mkdir(outsideDir);
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [], diskBacked: true });
+    try {
+      await rm(path.join(targetDir, "a"), { recursive: true });
+      await symlink(outsideDir, path.join(targetDir, "a"));
+      await writeFile(path.join(sourceDir, "a", "new.txt"), "sandbox change");
+      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir })).rejects.toMatchObject({ code: "PAPERCLIP_MERGE_UNSAFE_PARENT" });
+      expect(await readdir(outsideDir)).toEqual([]);
+    } finally { await disposeDirectorySnapshot(baseline); }
+  });
+
+  it("fails, never reports success, when an intended deletion cannot be observed (Astra M6)", async () => {
+    if (process.getuid?.() === 0) return; // root reads through any mode
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-unreadable-")));
+    cleanupDirs.push(rootDir);
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    await mkdir(path.join(targetDir, "d"), { recursive: true });
+    await writeFile(path.join(targetDir, "d", "f.txt"), "baseline");
+    await mkdir(path.join(sourceDir, "d"), { recursive: true });
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [], diskBacked: true });
+    let afterApply = false;
+    try {
+      await chmod(path.join(targetDir, "d"), 0o000);
+      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir, afterApply: async () => { afterApply = true; } }))
+        .rejects.toMatchObject({ code: "EACCES" });
+      expect(afterApply).toBe(false);
+    } finally {
+      await chmod(path.join(targetDir, "d"), 0o755);
+      await disposeDirectorySnapshot(baseline);
+    }
+    expect(await readFile(path.join(targetDir, "d", "f.txt"), "utf8")).toBe("baseline");
+  });
+
+  it("completes on the per-file fsync fallback after removing a directory (Astra M9)", async () => {
+    const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-fallback-rmdir-")));
+    cleanupDirs.push(rootDir);
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    await mkdir(path.join(targetDir, "d"), { recursive: true });
+    await writeFile(path.join(targetDir, "d", "f.txt"), "baseline");
+    await mkdir(sourceDir);
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [], diskBacked: true });
+    const savedPath = process.env.PATH;
+    let afterApply = false;
+    try {
+      await writeFile(path.join(sourceDir, "kept.txt"), "sandbox change");
+      process.env.PATH = path.join(rootDir, "no-sync-here"); // 'sync -f' cannot run: the per-file fallback flushes
+      await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir, afterApply: async () => { afterApply = true; } });
+    } finally {
+      process.env.PATH = savedPath;
+      await disposeDirectorySnapshot(baseline);
+    }
+    expect(afterApply).toBe(true);
+    await expect(lstat(path.join(targetDir, "d"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(path.join(targetDir, "kept.txt"), "utf8")).toBe("sandbox change");
+  });
+
   it("never deletes outside the target through a parent directory replaced by a symlink", async () => {
     const rootDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-symlink-parent-")));
     cleanupDirs.push(rootDir);
