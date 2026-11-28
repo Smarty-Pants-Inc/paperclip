@@ -175,6 +175,15 @@ can miss otherwise harmless project directories named `sessions` or `.claude`.
 It is not detection of arbitrary secret bytes or custom-named session homes.
 Publication must classify those too, including actual `.git/config` bytes.
 
+The [protected-name policy](../server/src/services/native-runtime/native-workspace-seed-path-policy.ts)
+covers credential/config files, session stores, and controller/runtime/upload
+state through exact names, prefixes, suffixes, parent/child pairs, and SQLite-name
+patterns. These rules also match ordinary repository content, for example
+`.env.example`, a source folder named `sessions/`, and `*.key` or `*.pem` test
+fixtures. Any hit stops setup, so a repository containing such paths must not be
+published as a seed: the publisher's clean audit must refuse it before admission
+ever encounters it.
+
 Keep the audit's credential/session findings as separate private record files,
 one non-secret finding identifier per line, **never credential or conversation
 values**. The auditor must account for every path (including ignored files,
