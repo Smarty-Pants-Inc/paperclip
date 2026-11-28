@@ -75,7 +75,10 @@ predecessor time, not the time remembered when that successor was captured.
 
 Incomplete creates exactly one system comment for that run:
 
-> Some files from the last turn could not be saved. Last whole copy: <ISO time>.
+> Some files from the last turn could not be saved.
+
+The timestamp remains in `metadata.copyBack.lastWholeCopyAt`, so the page can
+show it in the reader's local time rather than duplicating raw ISO time here.
 
 Current reasons include `sandbox_copy_unavailable`, `workspace_copy_failed`, and
 `previous_copy_incomplete`. The durable internal run fact is separately versioned

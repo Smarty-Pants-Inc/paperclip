@@ -246,8 +246,7 @@ describe("workspace-owned copy-back after a settled turn", () => {
     expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("old\n");
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first.runId)))[0].phase).toBe("committed");
     const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
-    expect(notices).toHaveLength(1); expect(notices[0].body).toContain("Some files from the last turn could not be saved");
-    expect(notices[0].body).toContain(copy.lastWholeCopyAt!);
+    expect(notices).toHaveLength(1); expect(notices[0].body).toBe("Some files from the last turn could not be saved.");
     await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId, { reason: "another failure", permanent: true });
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(1);
     await expect(f.turn(first.lease.id)).rejects.toThrow();
@@ -264,7 +263,7 @@ describe("workspace-owned copy-back after a settled turn", () => {
     const incomplete = await settleNativeWorkspaceCopyBack(db, f.companyId, next.runId, { reason: "sandbox_copy_unavailable", permanent: true });
     expect(incomplete!.lastWholeCopyAt).toBe(saved!.lastWholeCopyAt);
     expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("whole predecessor\n");
-    expect((await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))[0].body).toContain(saved!.lastWholeCopyAt!);
+    expect((await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))[0].body).toBe("Some files from the last turn could not be saved.");
   });
 
   it.each(["saved", "incomplete"] as const)("publishes one live issue refresh after the %s transition commits, none on replay", async state => {
