@@ -1,6 +1,6 @@
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
-import { controllerWorkspaceSeedMetadata } from "./native-runtime/native-workspace-seed-candidate.js";
+import { controllerWorkspaceSeedMetadata, nativeWorkspaceSeedRegistryAvailable } from "./native-runtime/native-workspace-seed-candidate.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
@@ -2182,6 +2182,7 @@ function createSandboxEnvironmentDriver(
           : null;
 
         const pluginLeaseMetadata = controllerWorkspaceSeedMetadata({
+          seedFeatureAvailable: !providerLease && !reusableLease?.providerLeaseId && await nativeWorkspaceSeedRegistryAvailable(),
           companyId: input.companyId, environmentId: input.environment.id, runId: input.heartbeatRunId,
           provider: parsed.config.provider, providerLeaseId: acquiredLease.providerLeaseId,
           outcome: providerLease ? "resumed" : reusableLease?.providerLeaseId ? "replacement" : "created",
@@ -2426,6 +2427,7 @@ function createSandboxEnvironmentDriver(
         : null;
 
       const builtinLeaseMetadata = controllerWorkspaceSeedMetadata({
+        seedFeatureAvailable: !reusableLease?.providerLeaseId && await nativeWorkspaceSeedRegistryAvailable(),
         companyId: input.companyId, environmentId: input.environment.id, runId: input.heartbeatRunId,
         provider: parsed.config.provider, providerLeaseId: providerLease.providerLeaseId,
         outcome: reusableLease && providerLease.providerLeaseId === reusableLease.providerLeaseId

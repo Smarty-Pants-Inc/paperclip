@@ -64,7 +64,7 @@ suite("created seed admission through the real command-managed transport", { tim
     await db.insert(issueComments).values({ companyId, issueId, body: "Keep this comment", authorAgentId: agentId });
     await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionDisplayId: "provider-session", sessionParamsJson: { conversationId: "conversation" }, lastRunId: runId });
     const config = { provider: "fake", image: `image@sha256:${"a".repeat(64)}`, reuseLease: false };
-    const metadata = controllerWorkspaceSeedMetadata({ metadata: { sandboxLeaseAcquisition: { outcome: "created" }, sandboxProviderPlugin: true }, outcome: "created", companyId, environmentId, runId, provider: "fake", providerLeaseId: "allocation", effectiveConfig: config, immutableSnapshotId: null, executionPath: "plugin" });
+    const metadata = controllerWorkspaceSeedMetadata({ seedFeatureAvailable: true, metadata: { sandboxLeaseAcquisition: { outcome: "created" }, sandboxProviderPlugin: true }, outcome: "created", companyId, environmentId, runId, provider: "fake", providerLeaseId: "allocation", effectiveConfig: config, immutableSnapshotId: null, executionPath: "plugin" });
     const [lease] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: runId, executionWorkspaceId: workspaceId, issueId, provider: "fake", providerLeaseId: "allocation", status: "active", leasePolicy: "ephemeral", metadata }).returning();
     const protectedLeaseIds: string[] = [];
     for (const name of ["predecessor", "unrelated"]) { const [row] = await db.insert(environmentLeases).values({ companyId, environmentId, provider: "fake", providerLeaseId: name, status: "released", leasePolicy: "ephemeral", metadata: { conversationId: name, [SEED_SOURCE_KEY]: "not-yours" } }).returning(); protectedLeaseIds.push(row.id); }
@@ -186,6 +186,22 @@ suite("created seed admission through the real command-managed transport", { tim
     if (mismatch === "execute-path") { launch.executePath = "builtin"; launch.rpcMs = 20000; }
     await f.publish(); if (mismatch === "revoked") await fs.rm(path.join(nativeWorkspaceSyncStateRoot(), SEED_REGISTRY_NAME));
     const prepared = await f.prepare(); expect(prepared?.mode).toBe("host_current"); expect(f.commands.some(command => command.command === "/usr/bin/env")).toBe(false); await f.invariant(); await prepared?.cleanup();
+  });
+  it.each(["absent", "empty"] as const)("registry OFF: %s keeps the ordinary synchronization decision", async state => {
+    const f = await fixture();
+    const registry = path.join(nativeWorkspaceSyncStateRoot(), SEED_REGISTRY_NAME);
+    if (state === "absent") await fs.rm(registry);
+    else await fs.writeFile(registry, canonical({ version: 1, entries: [] }) + "\n", { mode: 0o600 });
+    const prepared = await f.prepare();
+    const decision = JSON.stringify({ mode: prepared?.mode, events: f.events });
+    expect(prepared?.mode).toBe("host_current");
+    expect(f.commands.some(command => command.command === "/usr/bin/env")).toBe(false);
+    expect(f.events.some(event => event.eventType === "run.workspace.seed_admission")).toBe(false);
+    if (process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR) {
+      await fs.mkdir(process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR, { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR, `off-${state}-decision.json`), decision, { mode: 0o600 });
+    }
+    await f.invariant(); await prepared?.cleanup();
   });
   it.each(["no-project", "builtin-execute", "same-run-no-descriptor"])("does not enter admission for excluded %s", async excluded => {
     const f = await fixture();

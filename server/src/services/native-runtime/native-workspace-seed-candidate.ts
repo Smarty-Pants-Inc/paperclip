@@ -8,6 +8,7 @@ import type { EnvironmentLease } from "@paperclipai/shared";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { GitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { nativeWorkspaceSeedPathDisqualified } from "./native-workspace-seed-path-policy.js";
+import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 export const SEED_SOURCE_KEY = "nativeWorkspaceSeedSource";
 export const SEED_REGISTRY_NAME = "trusted-project-seeds-v1.json";
@@ -78,13 +79,16 @@ export function readNativeWorkspaceSeedSource(value: unknown): NativeWorkspaceSe
  */
 export function controllerWorkspaceSeedMetadata(input: {
   metadata: Record<string, unknown>; outcome: "created" | "resumed" | "replacement";
+  seedFeatureAvailable: boolean;
   companyId: string; environmentId: string; runId: string | null;
   provider: string; providerLeaseId: string | null; effectiveConfig: Record<string, unknown>;
   immutableSnapshotId: string | null; executionPath: "plugin" | "builtin";
 }): Record<string, unknown> {
   const metadata = { ...input.metadata };
   delete metadata[SEED_SOURCE_KEY];
-  if (input.outcome !== "created" || !input.runId || !input.providerLeaseId) return metadata;
+  // OFF still removes forged authority, but never inspects/hashes config or
+  // creates a receipt. Availability is controller-read, never provider metadata.
+  if (!input.seedFeatureAvailable || input.outcome !== "created" || !input.runId || !input.providerLeaseId) return metadata;
   const config = input.effectiveConfig;
   const source = !config.template && !config.templateRef && input.immutableSnapshotId && config.snapshot === input.immutableSnapshotId && !config.image
     ? { kind: "snapshot" as const, id: input.immutableSnapshotId }
@@ -159,6 +163,10 @@ export async function readTrustedProjectSeeds(stateRoot: string): Promise<Native
     } finally { await handle.close(); }
   } catch { return []; }
   finally { await directory?.close(); }
+}
+
+export async function nativeWorkspaceSeedRegistryAvailable(stateRoot = path.join(resolvePaperclipInstanceRoot(), "native-workspace-sync")): Promise<boolean> {
+  return (await readTrustedProjectSeeds(stateRoot)).length > 0;
 }
 
 export function seedRepositoryIdentityMatches(expected: readonly SeedRepository[], git: GitWorkspaceSnapshot | null, repositories: NonNullable<GitWorkspaceSnapshot["repositories"]> = []): boolean {
