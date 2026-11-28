@@ -2643,10 +2643,13 @@ describe("bounded run output notes", () => {
 
 describe("turn-end copy-back feedback", () => {
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 28, 10, 1, 5));
     nativeTranscriptState.hydratedRunIds = new Set(["copy-run", "new-run"]);
   });
+  afterEach(() => vi.useRealTimers());
   const startedAt = "2026-11-28T10:00:00.000Z";
-  const wholeCopyAt = "2026-11-28T09:50:00.000Z";
+  const wholeCopyAt = new Date(2026, 10, 28, 9, 50).toISOString();
   const failure = "Some files from the last turn could not be saved.";
   const savedRun = {
     runId: "copy-run", status: "succeeded", runtimeMode: "native" as const,
@@ -2691,6 +2694,14 @@ describe("turn-end copy-back feedback", () => {
     expect(container.textContent).toContain("Some files from the last turn could not be saved");
     render(<TaskChatThread {...props} comments={[{ ...notice, runId: undefined, createdByRunId: undefined }]} linkedRuns={[run]} />);
     expect(container.textContent).not.toContain(`The last whole copy is from ${time}.`);
+  });
+
+  it("includes the date when the last whole copy is from yesterday", async () => {
+    const lastWholeCopyAt = new Date(2026, 10, 27, 9, 50).toISOString();
+    const run = { ...savedRun, resultJson: { copyBack: { ...receipt("incomplete"), lastWholeCopyAt } } };
+    render(<TaskChatThread {...props} linkedRuns={[run]} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("The last whole copy is from Nov 27, 9:50 AM.");
   });
 
   it("reads the execution workspace home and omits an unavailable last-whole-copy time", async () => {

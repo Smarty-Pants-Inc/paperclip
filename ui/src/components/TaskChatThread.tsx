@@ -68,7 +68,7 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
-import { commentsToTaskChatItems, formatTaskChatTimestamp } from "@/components/task-chat/task-chat-adapter";
+import { commentsToTaskChatItems, formatLastWholeCopyTimestamp } from "@/components/task-chat/task-chat-adapter";
 import { readCopyBack } from "@/lib/copy-back";
 import {
   taskChatStatusRelevance,
@@ -2378,7 +2378,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     for (const [runId, copyBack] of copyBackByRunId) {
       if (copyBack.state !== "incomplete" || copyNoticeRunIds.has(runId)) continue;
-      const time = formatTaskChatTimestamp(copyBack.lastWholeCopyAt);
+      const time = formatLastWholeCopyTimestamp(copyBack.lastWholeCopyAt);
       const id = `${runId}:copy-back-incomplete`;
       entriesWithFailures.push({ id, ms: toMs(copyBack.finishedAt ?? copyBack.startedAt), order: 4,
         item: { id, kind: "marker", variant: "interrupted", tone: "neutral", runId, retryable: false,
