@@ -99,7 +99,9 @@ receive no candidate; their normal synchronization is unchanged.
 
 Each entry has these fields (unknown fields invalidate the policy):
 
-- `publicationId`: the publisher's independently retained clean audit receipt.
+- `publicationId`: reference to the publisher's independently retained **Publisher
+  clean audit** record below. The code trusts this nonempty reference; it does not
+  fetch, authenticate, sign or independently verify the audit it names.
 - `companyId`, `projectId`, `environmentId`, `provider`: exact authorization scope.
 - `accountConfigSha256`: opaque SHA-256 of the controller's canonical effective
   acquire configuration, including account routing, never a returned provider
@@ -137,9 +139,89 @@ freshly hashes **all actual** metadata bytes/paths/types/modes against that
 reference, then binds the reference's commit/origin/branch/layout to today's
 captured controller snapshot. Equivalent repacks can conservatively miss.
 
+#### Publisher clean audit (required recorded publication step)
+
+Before computing/publishing a metadata digest or adding a registry entry, the
+**authorized snapshot publisher** performs a separate clean audit on the exact
+immutable source. Keep its own private, independently reviewed record, named by
+`publicationId`; do not fold it into the launcher qualification or call a runtime
+hash match a clean audit. Record publisher/reviewer, time, immutable source ID,
+company/project/environment/account binding, each repository's commit, branch,
+credential-free remote identity, metadata digest, tool/recipe versions, and the
+following counts and pass/fail disposition. A missing record, nonzero count,
+unclassified path or uncertain result means **do not publish**. Never read or
+remove an inherited session to turn a dirty image into an audited clean one;
+rebuild from the clean recipe instead.
+
+The seed-only disqualifying-name policy is deliberately stricter than normal
+archive selection. It rejects a name before stat/open/readlink/descent, at any
+worktree or Git-metadata depth, even if selected in the controller baseline:
+
+| Names (case-insensitive) | Why they cannot be reconciled as seed content / owning source |
+| --- | --- |
+| `.env*` | Environment credentials; extends the existing [file-resource denial](../server/src/services/workspace-file-resources.ts#L340-L347) conservatively to all `.env` prefixes, including `.envrc` and templates. |
+| `.codex` | Auth/config and conversation home, not just selected source files: [Codex home](../packages/adapters/codex-local/src/server/codex-home.ts#L13-L24), [default home](../packages/adapters/codex-local/src/server/codex-home.ts#L162). |
+| `.claude`, `.claude.json` | Claude credentials, account configuration and conversation/project home: [credential copying](../packages/adapters/claude-local/src/server/claude-config.ts#L270-L272), [home config mount](../packages/adapters/claude-local/src/server/execute.ts#L597). This also excludes harmless `.claude/skills` from seed admission, not from ordinary staging. |
+| `.pi` | Pi's agent/auth home and retained `paperclips` conversations: [Pi homes](../packages/adapters/pi-local/src/server/execute.ts#L69-L70). |
+| `.gitconfig`, `.git-credentials`, `.config/git`, `.config/gh`, `.ssh` | Git/GitHub/SSH credential homes explicitly isolated by the [Codex driver](../packages/paperclip-runner/src/drivers/codex/codex-security-config.ts#L171). `.config` itself is not forbidden; its `git`/`gh` children are refused before entry. |
+| `.aws`, `.netrc`, `.npmrc`, `.pypirc`, `kubeconfig`, `id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `.docker/config.json`, `.kube/config` | Existing product [credential-file denial](../server/src/services/workspace-file-resources.ts#L340-L347). No attempt to distinguish a dummy/example key by reading it. |
+| `sessions`, `archived_sessions`, `session_index.jsonl`, `history.jsonl`, `state_*.sqlite*`, `thread_history_*.sqlite*` | Actual [preserved Codex session stores and indexes](../packages/adapters/codex-local/src/server/ssh-session-state.ts#L17), including SQLite sidecars. |
+| `durable-sessions`, `pi-sessions` | Actual [durable session root](../server/src/services/native-runtime/native-session-executor.ts#L2809) and [Pi session home](../server/src/services/native-runtime/native-session-executor.ts#L662). `.acpx` is also conservatively reserved as a conventional ACPX conversation home; custom renamed homes still require publisher classification. |
+| `.paperclip`, `.paperclip-runtime`, `.paperclip-upload-*` | Controller/runtime and unowned upload state, already denied by [remote file access](../server/src/services/remote-workspace-files.ts#L95-L101) or preserved by [staging](../packages/adapter-utils/src/sandbox-managed-runtime.ts#L711-L739). Unknown owners must not be read or cleaned. |
+
+These are **disqualifiers**, not prune/ignore rules: finding one stops setup,
+without fallback-upload permission, admission or deletion. This intentionally
+can miss otherwise harmless project directories named `sessions` or `.claude`.
+It is not detection of arbitrary secret bytes or custom-named session homes.
+Publication must classify those too, including actual `.git/config` bytes.
+
+Keep the audit's credential/session findings as separate private record files,
+one non-secret finding identifier per line, **never credential or conversation
+values**. The auditor must account for every path (including ignored files,
+metadata, symlinks and alternate/custom homes), not only grep for familiar names.
+Record counts with `grep -c`, for example in the audit's private directory:
+
+```sh
+# The two finding lists are produced by the independent clean audit, not by
+# reading conversations or dumping credentials. Empty files mean zero findings.
+# Under set -e, grep exit 1 means zero matches; any other failure must stop.
+credential_count=$(LC_ALL=C grep -c '^' credential-findings.txt) || test "$?" -eq 1
+session_count=$(LC_ALL=C grep -c '^' session-findings.txt) || test "$?" -eq 1
+printf 'credential_findings=%s\nsession_findings=%s\n' "$credential_count" "$session_count" > clean-counts.txt
+```
+
+For **each** repository, including private-repository seeds, independently check
+that `.git/config` and every fetch/push remote URL contain **no token**, password,
+HTTP userinfo, query or fragment. A private repository's token must stay in the
+controller's credential path, never in the published image or URL. Check includes,
+credential helpers, `extraHeader`, URL rewrites, hooks and object/worktree pointers
+without executing inherited Git configuration. Sanitizing the registry's reference
+is not proof that the actual config is clean. Retain count-only checks, not raw
+config/URL output; for example these conservative `grep -c` screening checks
+operate on a pre-audited regular, internal config file:
+
+```sh
+credential_config_count=$(LC_ALL=C grep -c -iE 'credential|extraheader|authorization|insteadof|pushinsteadof|include|hookspath|fsmonitor' "$git_config") || test "$?" -eq 1
+remote_token_surface_count=$(LC_ALL=C grep -c -iE '^[[:space:]]*(url|pushurl)[[:space:]]*=.*(https?://[^/[:space:]]*@|ssh://[^/[:space:]]*:[^/[:space:]]*@|[?#])' "$git_config") || test "$?" -eq 1
+printf 'credential_config_lines=%s\nremote_token_surface_lines=%s\n' "$credential_config_count" "$remote_token_surface_count" >> clean-counts.txt
+```
+
+Zero grep counts are necessary screening evidence, **not** semantic proof: a
+token in an ordinary-looking path or an obfuscated/multiline configuration can
+escape these patterns. The independent audit must inspect/classify config and
+remote identities from clean recipe provenance, record zero actual-token
+findings, and reject ambiguity. Never log `git remote -v`, config values, raw
+findings or a token-bearing URL. There is no publisher/audit tool or signature
+verification in this patch. The server checks policy storage/schema/bindings and
+**trusts `publicationId` and the publisher's clean audit**; runtime byte attestation
+cannot replace that trust boundary.
+
 Both acquisition drivers reserve `nativeWorkspaceSeedSource` in the **new**
 lease's metadata, after provider spreads, from the exact effective immutable
-source/config and company/environment/run/allocation. Non-created,
+source/config and company/environment/run/allocation **only when the private
+registry has at least one valid entry**. With absent/empty/invalid policy, neither
+constructor inspects/hashes effective configuration for this feature or persists
+a new receipt. Forged provider receipts are still stripped. Non-created,
 mutable/ambiguous-boot or unbound allocations omit it; provider-forged values
 are removed, not adopted. Admission
 also requires the company-scoped current execution-workspace's project, active
@@ -160,9 +242,11 @@ controller baseline plus the registered `.git` trees and workspace root. Ignore,
 heavy-directory and staging exclusions remain archive/baseline policy; they
 never hide actual paths in admission. The scanner enumerates all actual paths,
 including ignored/pruned trees. Extra ignored files or hidden repositories miss.
-Inherited `.paperclip-runtime` and `.paperclip-upload-*` names are disqualifying
-without entering/reading them: the ordinary wipe preserves those names and cannot
-reconcile unknown owners. No session is inspected, deleted or adopted to pass.
+Inherited credential/session/runtime names listed in **Publisher clean audit**
+are disqualifying without entering/reading them. The same name policy rejects
+candidate roots/repository paths and selected baseline expectations. Such state
+is never an ordinary content mismatch: no fallback is allowed to inspect or wipe
+it. No session is inspected, deleted or adopted to pass.
 Seed-only local expectations add the missing directory/root permission bits
 (mask `07777`) with no-follow source ancestry and stability checks, without
 changing recovery baseline schemas. Regular files compare the same mode mask;
