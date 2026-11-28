@@ -922,6 +922,13 @@ async function prepareRuntime(input: {
   }));
 }
 
+async function settleCompletedSynchronousCopyBack(db: Db, descriptor: NativeWorkspaceSyncDescriptor) {
+  const input = { companyId: descriptor.binding.companyId, runId: descriptor.binding.runId,
+    workspaceId: descriptor.binding.workspaceId, startedAt: descriptor.createdAt };
+  if (descriptor.predecessorRunId) await settleSynchronousWorkspaceCopyBack(db, { ...input, predecessorRunId: descriptor.predecessorRunId });
+  else await (await import("./native-workspace-copy-back-recovery.js")).settleSynchronousCopyBackRecovery(db, input);
+}
+
 async function finalizePreparedRuntime(input: {
   db: Db;
   runId: string;
@@ -984,10 +991,7 @@ async function finalizePreparedRuntime(input: {
       leaseId: input.descriptor.binding.leaseId,
       stamp,
     });
-    if (!input.descriptor.copyBackCapture && input.descriptor.predecessorRunId) await settleSynchronousWorkspaceCopyBack(input.db, {
-      companyId: input.descriptor.binding.companyId, runId: input.runId, workspaceId: input.descriptor.binding.workspaceId,
-      predecessorRunId: input.descriptor.predecessorRunId, startedAt: input.descriptor.createdAt,
-    });
+    if (!input.descriptor.copyBackCapture) await settleCompletedSynchronousCopyBack(input.db, input.descriptor);
     return reference;
   });
 }
@@ -1400,10 +1404,7 @@ export async function resumeNativeWorkspaceSync(input: {
       leaseId: existing.descriptor.binding.leaseId,
       stamp,
     });
-    if (existing.descriptor.predecessorRunId) await settleSynchronousWorkspaceCopyBack(input.db, {
-      companyId: existing.descriptor.binding.companyId, runId: input.runId, workspaceId: existing.descriptor.binding.workspaceId,
-      predecessorRunId: existing.descriptor.predecessorRunId, startedAt: existing.descriptor.createdAt,
-    });
+    await settleCompletedSynchronousCopyBack(input.db, existing.descriptor);
     return true;
   }
   if (existing.descriptor.copyBackCapture) {

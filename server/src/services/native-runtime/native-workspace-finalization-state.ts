@@ -1,4 +1,4 @@
-import { capturedCopyBackLeaseMayContinue, nativeCopyBackTransferPendingForLease } from "./native-workspace-copy-back.js";
+import { capturedCopyBackLeaseMayContinue, nativeCopyBackTransferPendingForLease, readNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { and, eq, exists, sql } from "drizzle-orm";
@@ -53,6 +53,7 @@ function nativeWorkspaceRunProjection() {
     issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
     runtimeMode: heartbeatRuns.runtimeMode, driverKind: heartbeatRuns.driverKind,
     reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'`,
+    copyBack: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceCopyBack'`,
     observedRemoteWorkspace: sql<boolean>`${heartbeatRuns.status} = 'failed'
       and ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace' is not null
       and ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace' <> 'null'::jsonb
@@ -76,7 +77,7 @@ function nativeWorkspaceRunProjection() {
 
 function nativeWorkspaceSourcePending(run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "runtimeMode" | "driverKind"> & {
-    reference: unknown; executionScope: Record<string, unknown>; observedRemoteWorkspace: boolean;
+    reference: unknown; copyBack: unknown; executionScope: Record<string, unknown>; observedRemoteWorkspace: boolean;
     cancelledBeforeRunnerLaunch: boolean;
   }, lease: WorkspaceSourceLease) {
   if (run.runtimeMode !== "native") return false;
@@ -84,6 +85,10 @@ function nativeWorkspaceSourcePending(run: Pick<typeof heartbeatRuns.$inferSelec
   if (run.cancelledBeforeRunnerLaunch) return false;
   if (nativeRunHasNoWorkspaceAccess({ ...run, runnerProfileJson: { nativeExecutionInput: run.executionScope } })) return false;
   const reference = readNativeWorkspaceSyncReference(run.reference);
+  const copy = readNativeWorkspaceCopyBack(run.copyBack);
+  if (copy?.state === "incomplete" && copy.reason === "source_sandbox_gone" && copy.sourceGoneAt
+    && reference?.copyBackCaptured && copy.runId === run.id && copy.leaseId === lease.id
+    && copy.providerLeaseId === lease.providerLeaseId && copy.workspaceId === reference.workspaceId) return false;
   return reference?.state === "prepared" && reference.leaseId === lease.id
     && reference.providerLeaseId === lease.providerLeaseId;
 }

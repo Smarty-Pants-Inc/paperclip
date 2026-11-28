@@ -644,11 +644,11 @@ describe("native serialized-command budget", () => {
     expect(input.continuationPrompt).not.toContain("History was cut");
     expect(decideNativeContinuation({ ...args, ...extra, hasSession: true, previousRunId: "previous" }).promptOnly).toBe(sessionContinuity === "continuous");
   });
-  it.each(["fresh", "continuous", "paperclip", "fallback"] as const)("delivers a server workspace-recovery note once in the selected %s input without rotating the session", mode => {
+  it.each((["fresh", "continuous", "paperclip", "fallback"] as const).flatMap(mode => ["unreachable", "gone"].map(reason => ({ mode, reason }))))("delivers a server workspace-recovery note once in the selected $mode input ($reason) without rotating the session", ({ mode, reason }) => {
     const c = shape(3, 100);
     c.trigger.reason = "issue_commented"; c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const note = "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here. The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
+    const note = (reason === "gone" ? "The files from your last turn were not saved: the sandbox they were on is gone." : "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here.") + " The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
     const { input } = prepare(c, { workspaceRecoveryNote: note, resumedSession: mode !== "fresh", sessionContinuity: mode === "continuous" ? "continuous" : "paperclip",
       previousTurn: mode !== "fresh" ? { runId: "previous", task: args.issue } : null,
       wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } });

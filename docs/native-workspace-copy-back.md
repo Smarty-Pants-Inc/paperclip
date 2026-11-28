@@ -40,7 +40,9 @@ The execution claim belongs to the provider turn; pending file recovery belongs
 to the execution workspace. Logical lease handoff is not provider release: a
 physical provider allocation stays pinned until **every** bound source checkpoint
 has durable local bytes. Per-turn keep, stop, release and destroy all honor that
-pin. The ordinary export guard continues protecting non-captured sources.
+pin. The separate default-OFF guarded provider-absence receipt below is the only
+new exception: proven lost bytes are labeled incomplete, never transferred or
+saved. The ordinary export guard continues protecting non-captured sources.
 
 Frozen capture scratch lives **outside the agent's editable workspace**, in
 `<workspace-parent>/.paperclip-copy-back/<workspace-path-sha256>/checkpoint-<uuid>`.
@@ -83,12 +85,15 @@ Pending is not saved. An older successful copy can advance lastWholeCopyAt while
 leaving the newer pending fact visible. A successor failure uses the newest saved
 predecessor time, not the time remembered when that successor was captured.
 
-Incomplete creates exactly one system comment for that run:
+Generic incomplete settlement creates exactly one system comment for that run:
 
 > Some files from the last turn could not be saved.
 
 The timestamp remains in `metadata.copyBack.lastWholeCopyAt`, so the page can
 show it in the reader's local time rather than duplicating raw ISO time here.
+If a later admission learns a more specific unreachable/gone fact, its specific
+notice below is additional information, not a duplicate of this earlier generic
+notice; earlier conversation comments are never rewritten or removed.
 
 Current reasons include `sandbox_copy_unavailable`, `workspace_copy_failed`, and
 `previous_copy_incomplete`. The durable internal run fact is separately versioned
@@ -131,9 +136,48 @@ assignment makes same-run retries idempotent; setup that never dispatches cannot
 consume the note. Fresh, plain-text continued, and JSON-delta inputs retain it.
 An early host snapshot prepared before repair is discarded, not uploaded after
 the repair. This continuation does not revise the earlier result or session.
+If that warned successor completes by synchronous full export instead of sparse
+capture, its real completed export advances the WHOLE workspace tail. The old
+run stays incomplete (and an unreachable source stays pinned); later messages
+must not re-export that obsolete source over the successor's newer saved work.
+Finalized-descriptor replay also finishes this tail update idempotently.
 Missing source bindings, missing verified session backup, real merge errors, or
 an unverified live physical copy owner remain separate safety failures, not
 permission to discard source files.
+
+## Provider-confirmed gone (default OFF)
+
+`PAPERCLIP_NATIVE_COPY_BACK_GONE_CONTINUATION=true` enables the lost-source
+replacement road. It defaults **OFF**: **turn on only with a boat4 plug-in >= 0.4.11**,
+whose guarded gone reply requires three agreeing reads (including
+list-by-id under the same key). Leave this switch OFF with any older plug-in,
+including 0.4.9 and 0.4.10; the current rollout minimum is 0.4.11.
+The server accepts only a normalized resume reply with no provider lease,
+`metadata.expired: true`, and no mismatched workspace identity. Error strings,
+timeouts, 5xx, unknown replies and identity mismatches are never gone evidence.
+
+With the switch ON, the bound pending/incomplete copies become incomplete with
+`reason: "source_sandbox_gone"` and a separate internal `sourceGoneAt` receipt
+under all physical copy-owner fences. No transfer or successful export is
+fabricated. The exact one system notice is:
+
+> Some files from the last turn could not be saved: the sandbox they were on is gone.
+
+Only then may the next turn use the last whole host copy on the existing
+replacement/session-backup road. The old logical lease expires without a stop or
+destroy RPC; the allocation is proven absent, and an id might later be recycled.
+The selected actual agent input contains this one server system note:
+
+> The files from your last turn were not saved: the sandbox they were on is gone. The workspace is at the last whole copy from <ISO time>; redo any work from that turn that is not there.
+
+The result and conversation are unchanged. Replay does not duplicate the notice
+or live transition event. A durable local download must be replayed, not discarded
+as gone. If replacement creation fails after the proof, the durable source copy
+still binds the last-whole baseline and original session backup for retry.
+With the switch OFF, a **pending** source retains fail-closed behavior. An already
+**incomplete** source uses the bounded unreachable continuation above, remaining
+pinned (STEER 4), even if the provider reports absence. Disabling the switch does
+not undo a previously recorded guarded proof or resurrect a gone allocation.
 
 ## Safety boundaries and limitations
 

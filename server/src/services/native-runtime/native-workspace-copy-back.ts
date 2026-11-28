@@ -17,6 +17,8 @@ export interface NativeWorkspaceCopyBack {
   predecessorRunId: string | null;
   startedAt: string;
   transferredAt?: string;
+  /** Guarded provider absence, published under the physical copy-owner fences. */
+  sourceGoneAt?: string;
   finishedAt?: string;
   lastWholeCopyAt?: string;
   reason?: string;
@@ -31,7 +33,7 @@ export function readNativeWorkspaceCopyBack(value: unknown): NativeWorkspaceCopy
   return v.schema === "paperclip.native-workspace-copy-back.v1" && ["pending", "saved", "incomplete"].includes(v.state)
     && [v.runId, v.workspaceId, v.leaseId, v.providerLeaseId].every(s => typeof s === "string" && s.length > 0)
     && (v.predecessorRunId === null || typeof v.predecessorRunId === "string") && date(v.startedAt)
-    && [v.transferredAt, v.finishedAt, v.lastWholeCopyAt, v.nextAttemptAt].every(d => d === undefined || date(d))
+    && [v.transferredAt, v.sourceGoneAt, v.finishedAt, v.lastWholeCopyAt, v.nextAttemptAt].every(d => d === undefined || date(d))
     && (v.reason === undefined || typeof v.reason === "string")
     && Number.isSafeInteger(v.attempt) && v.attempt >= 0 ? v : null;
 }
@@ -196,6 +198,8 @@ export async function nativeCopyBackTransferPendingForLease(db: Db, companyId: s
         and source.provider_lease_id = ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,providerLeaseId}')`,
     sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}' in ('pending', 'incomplete')`,
     sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,transferredAt}' is null`,
+    sql`not coalesce(${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,reason}' = 'source_sandbox_gone'
+      and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,sourceGoneAt}' is not null, false)`,
   )).limit(1);
   return Boolean(run);
 }
