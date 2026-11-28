@@ -11,6 +11,7 @@ import { agents, companies, completionContracts, createDb, environments, environ
   heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { workspaceCopyBackScratchBase } from "@paperclipai/adapter-utils/workspace-copy-back";
 import { assertSyncOperationsConfined, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { environmentService } from "../environments.js";
@@ -71,7 +72,8 @@ describe("workspace-owned copy-back after a settled turn", () => {
       }),
     };
     const transfer = async (operations: SandboxSyncOperation[], outbound = false) => {
-      assertSyncOperationsConfined(operations, outbound ? { sourceRoots: [box], targetRoots: [os.tmpdir()] } : { sourceRoots: [os.tmpdir()], targetRoots: [box] });
+      assertSyncOperationsConfined(operations, outbound ? { sourceRoots: [box, workspaceCopyBackScratchBase(box)!], targetRoots: [os.tmpdir()] }
+        : { sourceRoots: [os.tmpdir()], targetRoots: [box, workspaceCopyBackScratchBase(box)!] });
       for (const operation of operations) {
         for (const file of operation.files) {
           await fs.mkdir(path.dirname(file.targetPath), { recursive: true });

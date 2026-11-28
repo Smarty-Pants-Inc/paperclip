@@ -42,12 +42,22 @@ physical provider allocation stays pinned until **every** bound source checkpoin
 has durable local bytes. Per-turn keep, stop, release and destroy all honor that
 pin. The ordinary export guard continues protecting non-captured sources.
 
-Git scratch lives in the framework-reserved `.paperclip-runtime` directory. A
+Frozen capture scratch lives **outside the agent's editable workspace**, in
+`<workspace-parent>/.paperclip-copy-back/<workspace-path-sha256>/checkpoint-<uuid>`.
+The server reserves it with no symlink ancestors and verifies the same filesystem
+before selecting sparse capture; checkpoint publication renames stay atomic.
+`git clean -fdx` or removal of the workspace's `.paperclip-runtime` cannot erase
+an earlier turn's held capture. A root workspace, unsafe/unwritable parent,
+cross-device placement, or a provider which confines sync to the editable root
+keeps synchronous full export instead. Existing descriptors still point to
+old captures where applicable; no in-flight capture is silently relocated.
+
+Ordinary adapter assets remain in framework-reserved `.paperclip-runtime`. A
 root repository's local `.git/info/exclude` is extended with that reserved path
 before a next turn can `git add .`; a person's `.gitignore` is not edited. Existing
 exclude lines are preserved. Symlinked exclude paths and already tracked runtime
 files fail closed rather than being followed or silently changed. Frozen export
-refs are removed after bundle capture; the bundle owns its objects.
+refs are removed after bundle capture; the external bundle owns its objects.
 
 ## Fact for the page
 

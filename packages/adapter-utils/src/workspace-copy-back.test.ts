@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { captureWorkspaceCopyBack, restoreWorkspaceCopyBack } from "./workspace-copy-back.js";
+import { captureWorkspaceCopyBack, restoreWorkspaceCopyBack, workspaceCopyBackScratchBase } from "./workspace-copy-back.js";
 import { assertSyncOperationsConfined, type SandboxManagedRuntimeClient, type SandboxSyncOperation } from "./sandbox-managed-runtime.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, openDirectorySnapshot, serializeDirectorySnapshot } from "./workspace-restore-merge.js";
 import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
@@ -37,7 +37,8 @@ async function fixture(git = false) {
   const gitSnapshot = git ? await readGitWorkspaceSnapshot(host) : null;
   const transfer = async (operations: SandboxSyncOperation[], outbound = false) => {
     assertSyncOperationsConfined(operations, outbound
-      ? { sourceRoots: [box], targetRoots: [state] } : { sourceRoots: [state], targetRoots: [box] });
+      ? { sourceRoots: [box, workspaceCopyBackScratchBase(box)!], targetRoots: [state] }
+      : { sourceRoots: [state], targetRoots: [box, workspaceCopyBackScratchBase(box)!] });
     for (const operation of operations) for (const file of operation.files) {
       await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
       await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", dereference: false, verbatimSymlinks: true });
@@ -84,6 +85,44 @@ describe("immutable turn-end workspace copy", () => {
       expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("turn two\n");
       expect(await fs.readFile(path.join(f.host, "second"), "utf8")).toBe("only turn two\n");
       await disposeDirectorySnapshot(nextBaseline);
+    } finally { await disposeDirectorySnapshot(f.baseline); }
+  });
+
+  it("workspace clean/removal during a held N download cannot erase its external capture; N and N+1 reach the host", async () => {
+    const f = await fixture(true);
+    try {
+      await fs.writeFile(path.join(f.box, "file"), "turn one\n");
+      const first = (await f.capture())!;
+      expect(path.relative(f.box, first.remoteRoot).startsWith("..")).toBe(true);
+      expect((await fs.stat(first.remoteRoot)).dev).toBe((await fs.stat(f.box)).dev);
+      const nextBaseline = openDirectorySnapshot(first.snapshot as Extract<typeof first.snapshot, { version: 2 }>);
+      const started = gate(), release = gate(), original = f.client.syncOut!;
+      f.client.syncOut = async operations => { started.resolve(); await release.promise; return original(operations); };
+      const copying = f.restore(first);
+      await started.promise;
+      try {
+        // Both former capture locations are removed by ordinary daily work.
+        await exec("git", ["-C", f.box, "clean", "-fdx"]);
+        await fs.rm(path.join(f.box, ".paperclip-runtime"), { recursive: true, force: true });
+        expect((await fs.stat(first.remoteRoot)).isDirectory()).toBe(true);
+        await fs.writeFile(path.join(f.box, "next-only"), "turn two\n");
+      } finally { release.resolve(); await copying; f.client.syncOut = original; }
+      expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("turn one\n");
+      const next = (await f.capture(nextBaseline))!;
+      await f.restore(next, nextBaseline);
+      expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("turn one\n");
+      expect(await fs.readFile(path.join(f.host, "next-only"), "utf8")).toBe("turn two\n");
+      await disposeDirectorySnapshot(nextBaseline);
+    } finally { await disposeDirectorySnapshot(f.baseline); }
+  });
+
+  it("keeps synchronous export if the external scratch parent is unsafe or no outside root exists", async () => {
+    const f = await fixture();
+    try {
+      await fs.symlink(f.box, path.join(f.root, ".paperclip-copy-back"));
+      expect(await f.capture()).toBeNull();
+      expect(workspaceCopyBackScratchBase("/")).toBeNull();
+      expect(await fs.readdir(f.state)).toEqual([]);
     } finally { await disposeDirectorySnapshot(f.baseline); }
   });
 
