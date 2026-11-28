@@ -62,6 +62,7 @@ import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } fro
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
+import { readPublicNativeWorkspaceCopyBack } from "../services/native-runtime/native-workspace-copy-back.js";
 import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
@@ -8265,6 +8266,7 @@ export function issueRoutes(
     workspace: ExecutionWorkspace | null,
   ) {
     if (!workspace) return null;
+    const copyBack = readPublicNativeWorkspaceCopyBack(workspace.metadata?.copyBack);
     return {
       id: workspace.id,
       companyId: workspace.companyId,
@@ -8301,7 +8303,7 @@ export function issueRoutes(
             serviceStates: workspace.config.serviceStates,
           }
         : null,
-      metadata: null,
+      metadata: copyBack ? { copyBack } : null,
       runtimeServices: (workspace.runtimeServices ?? [])
         .filter(
           (service) =>
