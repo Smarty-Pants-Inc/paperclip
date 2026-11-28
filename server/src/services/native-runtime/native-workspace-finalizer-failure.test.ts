@@ -28,14 +28,18 @@ import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, RemoteWorkspaceOperationError } from "../remote-workspace-transport.js";
 
 function fixtureDb(workspace?: Record<string, unknown>): Db {
+  const runnerProfileJson = { nativeWorkspaceSync: {}, nativeExecutionInput: { binding: {} } };
   const responses = [[{
     companyId: "company", runtimeMode: "native", issueId: "issue", resultId: "result", issueWorkspaceId: workspace?.id,
-    runnerProfileJson: { nativeWorkspaceSync: {}, nativeExecutionInput: { binding: {} } },
-  }], [{ phase: "result_accepted", nextAttemptAt: null, resultId: "result" }], [], [], ...(workspace ? [[workspace]] : [])];
+    runnerProfileJson,
+  }], [{ phase: "result_accepted", nextAttemptAt: null, resultId: "result" }],
+    [{ profile: runnerProfileJson }], [], [], ...(workspace ? [[workspace]] : [])];
   return { select: () => {
     const query = {
       from: () => query, innerJoin: () => query, where: () => query, orderBy: () => query,
       limit: async () => responses.shift() ?? [],
+      // Drizzle queries are also awaitable without a terminal limit call.
+      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(responses.shift() ?? []).then(resolve),
     };
     return query;
   } } as unknown as Db;
