@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { manifestFileSha256 } from "./workspace-manifest.js";
 
 const text = (value: Buffer | Uint8Array | ArrayBuffer) => Buffer.from(value instanceof ArrayBuffer ? new Uint8Array(value) : value).toString("utf8");
@@ -29,6 +29,15 @@ export interface WorkspaceCopyBackCapture {
   git: Array<{ relative: string; exportRef: string; head: string; clean: boolean }>;
 }
 
+/** Outside the editable tree, but under its same-filesystem parent. A root
+ * workspace cannot provide that boundary and retains synchronous export. */
+export function workspaceCopyBackScratchBase(workspaceRemoteDir: string): string | null {
+  if (!path.posix.isAbsolute(workspaceRemoteDir) || path.posix.normalize(workspaceRemoteDir) !== workspaceRemoteDir
+    || workspaceRemoteDir === "/" || workspaceRemoteDir.includes("\0")) return null;
+  return path.posix.join(path.posix.dirname(workspaceRemoteDir), ".paperclip-copy-back",
+    createHash("sha256").update(workspaceRemoteDir).digest("hex"));
+}
+
 function operation(files: SandboxSyncOperation["files"]): SandboxSyncOperation[] {
   return [{ operationId: randomUUID(), files }];
 }
@@ -49,19 +58,41 @@ export async function captureWorkspaceCopyBack(input: {
   const supports = await input.client.run(`node --input-type=module -e ${quote("import {DatabaseSync} from 'node:sqlite'; new DatabaseSync(':memory:').close()")}`,
     { timeoutMs: 15_000 }).then(() => true, () => false);
   if (!supports) return null;
+  const remoteBase = workspaceCopyBackScratchBase(input.workspaceRemoteDir);
+  if (!remoteBase) return null;
+  const remoteRoot = path.posix.join(remoteBase, `checkpoint-${randomUUID()}`);
+  // Check every existing ancestor, create private framework directories, and
+  // verify device identity before selecting the sparse road. Never follow an
+  // agent-created sibling symlink back into its editable workspace.
+  const reserve = `import fs from 'node:fs/promises'; import path from 'node:path';
+const workspace = ${JSON.stringify(input.workspaceRemoteDir)}, root = ${JSON.stringify(remoteRoot)};
+const workspaceStat = await fs.lstat(workspace);
+if (!workspaceStat.isDirectory() || workspaceStat.isSymbolicLink()) throw new Error('workspace_copy_back_root_unsafe');
+let current = '/';
+for (const name of root.split('/').filter(Boolean)) {
+  current = path.posix.join(current, name);
+  try { await fs.mkdir(current, {mode: 0o700}); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const stat = await fs.lstat(current);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('workspace_copy_back_root_unsafe');
+}
+if ((await fs.stat(root)).dev !== workspaceStat.dev) throw new Error('workspace_copy_back_cross_device');`;
+  const reserved = await input.client.run(`node --input-type=module -e ${quote(reserve)}`, { timeoutMs: 15_000 }).then(() => true, () => false);
+  if (!reserved) return null;
   await fs.mkdir(input.localRoot, { recursive: true, mode: 0o700 });
   const localRoot = await fs.mkdtemp(path.join(input.localRoot, "capture-"));
-  const remoteRoot = path.posix.join(input.runtimeRoot, `checkpoint-${randomUUID()}`);
   let captured = false;
   try {
     const baselinePath = path.join(localRoot, "baseline.sqlite");
     const helperPath = path.join(localRoot, "checkpoint.mjs");
     await writeCheckpointBaseline(input.baseline, baselinePath);
     await fs.writeFile(helperPath, workspaceCheckpointScript(), { mode: 0o600 });
-    await input.client.syncIn(operation([
+    const uploaded = await input.client.syncIn(operation([
       { sourcePath: baselinePath, targetPath: path.posix.join(remoteRoot, "baseline.sqlite"), kind: "file" },
       { sourcePath: helperPath, targetPath: path.posix.join(remoteRoot, "checkpoint.mjs"), kind: "file" },
-    ]));
+    ])).then(() => true, () => false);
+    // A provider may confine transfer to the editable root even though exec
+    // can reserve a sibling. That layout is synchronous, not unsafe sparse.
+    if (!uploaded) return null;
     const git: WorkspaceCopyBackCapture["git"] = [];
     const repositories: Array<{ relative: string; snapshot: GitWorkspaceSnapshot }> = [];
     const visit = (snapshot: GitWorkspaceSnapshot | null, relative = "") => {
