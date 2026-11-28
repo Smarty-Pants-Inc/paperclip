@@ -63,6 +63,23 @@ afterEach(() => {
 });
 
 describe("loadIssueChatBootstraps", () => {
+  it.each(["waiting", "expired"])("filters a %s intent from shared bootstrap reads as well as seeded caches", async (state) => {
+    const presence = { id: "intent", status: state === "expired" ? "succeeded" : "running",
+      runModel: null, invocationSource: "on_demand", triggerDetail: null, startedAt: null, finishedAt: null,
+      createdAt: "2026-11-01T00:00:00Z", agentId: "agent", agentName: "Assistant", adapterType: "codex_local",
+      contextSnapshot: { conversationIntent: { state } } };
+    const source = item("ABC-1", { liveRuns: [presence], activeRun: presence,
+      recentRuns: [{ ...presence, runId: presence.id, usageJson: null, resultJson: null }] });
+    chatBootstrap.mockResolvedValue({ items: [source] });
+    await loadIssueChatBootstraps(client, "company-1", ["ABC-1"]);
+    const read = vi.fn();
+    expect(await readFromIssueChatBootstrap(client, ["unread-live"], "ABC-1", entry => entry.liveRuns, read)).toEqual([]);
+    expect(await readFromIssueChatBootstrap(client, ["unread-active"], "ABC-1", entry => entry.activeRun, read)).toBeNull();
+    expect(await readFromIssueChatBootstrap(client, ["unread-runs"], "ABC-1", entry => entry.recentRuns, read)).toEqual([]);
+    expect(source.liveRuns).toEqual([presence]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("loads 30 tasks as three requests of ten, one at a time, and seeds the page's keys", async () => {
     let concurrent = 0;
     let maxConcurrent = 0;

@@ -3,6 +3,7 @@ import { resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChang
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
+import { isHiddenIntentRun } from "../lib/conversation-intent";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -2158,7 +2159,7 @@ function handleLiveEvent(
   gate: ToastGate,
   currentActor: { userId: string | null; agentId: string | null },
 ) {
-  if (event.companyId !== expectedCompanyId) return;
+  if (event.companyId !== expectedCompanyId || isHiddenIntentRun(event.payload)) return;
 
   const nameOf = (id: string) =>
     resolveAgentName(queryClient, expectedCompanyId, id);
@@ -2618,6 +2619,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
+          // Do not let reserved runs patch caches, toast, or reach subscribers.
+          if (isHiddenIntentRun(parsed.payload)) return;
           if (transcripts.receive(parsed, recoverQueries)) {
             if ((parsed as { type: string }).type === "live.resync") {
               refreshPendingTaskBrowserReads(queryClient);

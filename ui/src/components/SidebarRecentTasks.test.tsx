@@ -13,6 +13,8 @@ import {
   pruneRecentTasks,
 } from "@/lib/recent-tasks";
 import { queryKeys } from "@/lib/queryKeys";
+import { api } from "@/api/client";
+import { heartbeatsApi } from "@/api/heartbeats";
 
 const mockAuthApi = vi.hoisted(() => ({ getSession: vi.fn() }));
 const mockAgentsApi = vi.hoisted(() => ({ wakeup: vi.fn() }));
@@ -85,13 +87,13 @@ describe("SidebarRecentTasks", () => {
     vi.useRealTimers();
   });
 
-  async function render() {
+  async function render(liveIssueIds = new Set(["issue-1"])) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <TooltipProvider>
-            <SidebarRecentTasks companyId="company-1" liveIssueIds={new Set(["issue-1"])} />
+            <SidebarRecentTasks companyId="company-1" liveIssueIds={liveIssueIds} />
           </TooltipProvider>
         </QueryClientProvider>,
       );
@@ -125,6 +127,23 @@ describe("SidebarRecentTasks", () => {
     setter?.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }
+
+  it.each(["waiting", "expired", "attached", "unmarked"])("renders no live badge for a hidden intent (%s)", async (state) => {
+    const task = { id: "issue-1", companyId: "company-1", title: "Conversation", identifier: "PAP-1",
+      status: "in_progress" as const, hiddenAt: null, updatedAt: new Date(1) };
+    recordRecentTask(task, "user-1");
+    mockIssuesApi.get.mockResolvedValue(task);
+    const read = vi.spyOn(api, "get").mockResolvedValue([{ id: "intent", issueId: task.id, status: "running",
+      contextSnapshot: state === "unmarked" ? null : { conversationIntent: { state } } }]);
+    try {
+      const runs = await heartbeatsApi.liveRunsForCompany("company-1");
+      const qc = await render(new Set(runs.flatMap(run => run.issueId ? [run.issueId] : [])));
+      const link = container.querySelector('a[href="/issues/PAP-1"]');
+      expect(link?.textContent).toContain("Conversation");
+      expect(link?.textContent?.includes("1 live")).toBe(state === "attached" || state === "unmarked");
+      qc.clear();
+    } finally { read.mockRestore(); }
+  });
 
   it("hides the section when there are no recent tasks", async () => {
     await render();

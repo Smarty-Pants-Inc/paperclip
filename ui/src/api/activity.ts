@@ -1,5 +1,6 @@
 import type { ActivityEvent, ExecutionProjection, IssueDisplayStatus, IssueUnblockDescriptor, RunLivenessState } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
+import { isHiddenIntentRun } from "@/lib/conversation-intent";
 
 export type { RunLivenessState } from "@paperclipai/shared";
 
@@ -98,13 +99,15 @@ export const activityApi = {
     return (await Promise.all(batches)).flat();
   },
   forIssue: (issueId: string) => api.get<ActivityEvent[]>(`/issues/${issueId}/activity`),
-  recentRunsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
-  runsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs`),
+  recentRunsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`)
+    .then((runs) => runs.filter((run) => !isHiddenIntentRun(run))),
+  runsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs`)
+    .then((runs) => runs.filter((run) => !isHiddenIntentRun(run))),
   runsByIdsForIssue: (issueId: string, runIds: string[]) => {
     const ids = [...new Set(runIds)];
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
       api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`),
-    )).then(pages => pages.flat());
+    )).then(pages => pages.flat().filter((run) => !isHiddenIntentRun(run)));
   },
   issuesForRun: (runId: string) => api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),
 };

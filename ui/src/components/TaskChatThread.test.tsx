@@ -24,6 +24,8 @@ import type {
   TaskBrowser,
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { activityApi } from "@/api/activity";
+import { api } from "@/api/client";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
 import { genericPendingRequestConfirmationInteraction, pendingConnectionIntentInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { TaskChatScrollNavigation, useTaskChatScrollNavigation } from "./task-chat/scroll-navigation";
@@ -877,6 +879,32 @@ it.each([true, false])("keeps an upload attached when a conversation draft becom
   expect(onAdd).toHaveBeenCalledTimes(1);
   expect(onAdd.mock.calls[0]?.[0]).toBe(`[chat-notes.txt](/api/attachments/${id}/content)`);
   expect(onAdd.mock.calls[0]?.[3]).toEqual([id]);
+});
+
+it.each(["waiting", "expired", "attached", "unmarked"])("renders status and thread only for visible ingested runs (%s)", async (state) => {
+  const hidden = state === "waiting" || state === "expired";
+  const presence = { ...nativeRunningRun(), id: "intent", agentId: "agent", agentName: "Assistant",
+    status: state === "expired" ? "cancelled" : "running", runtimeMode: "legacy", adapterType: "codex_local",
+    contextSnapshot: state === "unmarked" ? null : { conversationIntent: { state } } };
+  const linked = { ...presence, runId: presence.id, usageJson: null, resultJson: null };
+  vi.spyOn(api, "get").mockImplementation(async (path) =>
+    (path.endsWith("/active-run") ? presence : path.endsWith("/runs") ? [linked] : [presence]) as never);
+  const [activeRun, liveRuns, linkedRuns] = await Promise.all([
+    heartbeatsApi.activeRunForIssue("issue"), heartbeatsApi.liveRunsForIssue("issue"), activityApi.runsForIssue("issue"),
+  ]);
+  render(<TaskChatThread issueId="issue" issueStatus="in_progress" comments={[]} onAdd={async () => {}}
+    issueAssigneeAgentId="agent" agentMap={new Map([["agent", { id: "agent", name: "Assistant" } as Agent]])}
+    activeRun={activeRun} liveRuns={liveRuns} linkedRuns={linkedRuns} />);
+  await settleThreadLayout();
+  if (hidden) {
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-runner-turn"]')).toBeNull();
+    expect(container.textContent).not.toMatch(/Preparing run|Working|Stopped|Cancelled/);
+    expect(transcriptHookRuns.legacy.flat().some((run) => (run as { id: string }).id === "intent")).toBe(false);
+  } else {
+    expect(container.textContent).toContain("Preparing run…");
+    expect(transcriptHookRuns.legacy.flat().some((run) => (run as { id: string }).id === "intent")).toBe(true);
+  }
 });
 
 it("does not let an older interruption hide a different live run's responder", () => {

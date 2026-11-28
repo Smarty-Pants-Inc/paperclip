@@ -13,9 +13,20 @@ import {
   recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
 import { queryKeys } from "./queryKeys";
+import { isHiddenIntentRun } from "./conversation-intent";
 
 export type IssueChatBootstrapResponse = IssueChatBootstrap<RunForIssue, LiveRunForIssue, ActiveRunForIssue>;
 export type IssueChatBootstrapEntry = IssueChatBootstrapResponse["items"][number];
+
+/** Bootstrap reads bypass the individual run API clients, including on hard load. */
+export function visibleIssueChatBootstrapRuns(item: IssueChatBootstrapEntry): IssueChatBootstrapEntry {
+  return {
+    ...item,
+    recentRuns: item.recentRuns?.filter((run) => !isHiddenIntentRun(run)),
+    liveRuns: item.liveRuns?.filter((run) => !isHiddenIntentRun(run)),
+    activeRun: isHiddenIntentRun(item.activeRun) ? null : item.activeRun,
+  };
+}
 
 /** How long seeded first-frame data counts as fresh: the app's query stale time. */
 export const ISSUE_CHAT_BOOTSTRAP_FRESH_MS = 30_000;
@@ -107,6 +118,7 @@ export function seedIssueChatBootstrap(
 ) {
   const { companyId, requestedAt } = options;
   if (!item?.issue || item.issue.companyId !== companyId) return false;
+  item = visibleIssueChatBootstrapRuns(item);
   const inputCommentIds = item.recentComments ? issueInputCommentIds(item.recentComments.comments) : [];
   for (const ref of bootstrapRefs(item)) {
     seedKey(queryClient, coreKey(ref), item.issue, requestedAt, true);

@@ -186,6 +186,36 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     })));
   }
 
+  it.each(["waiting", "expired"].flatMap(state => ["queued", "status", "progress"].map(kind => ({ state, kind }))))(
+    "ignores a $state intent $kind event before cache patches, toasts and subscriber fanout", async ({ state, kind }) => {
+    const subscriber = vi.fn();
+    function Consumer() { useCompanyLiveEvent(subscriber); return null; }
+    queryClient.setQueryData(queryKeys.runDetail("intent"), { id: "intent", status: "queued" });
+    queryClient.setQueryData(queryKeys.liveRuns("company-1"), []);
+    await reactAct(async () => {
+      root!.render(<QueryClientProvider client={queryClient}><LiveUpdatesProvider><Consumer /></LiveUpdatesProvider></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
+      data: JSON.stringify({ id: 50, companyId: "company-1", type: `heartbeat.run.${kind}`,
+        createdAt: new Date().toISOString(), toastEligible: true,
+        payload: { runId: "intent", agentId: "other-agent", status: state === "waiting" ? "running" : "succeeded",
+          contextSnapshot: { conversationIntent: { state } } } }),
+    })));
+    expect(queryClient.getQueryData(queryKeys.runDetail("intent"))).toMatchObject({ status: "queued" });
+    expect(queryClient.getQueryData(queryKeys.liveRuns("company-1"))).toEqual([]);
+    expect(queryClient.getQueryState(queryKeys.liveRuns("company-1"))?.isInvalidated).toBe(false);
+    expect(subscriber).not.toHaveBeenCalled();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("processes the same intent run normally once attached", async () => {
+    queryClient.setQueryData(queryKeys.runDetail("intent"), { id: "intent", status: "queued" });
+    await receiveStatus({ runId: "intent", agentId: "other-agent", status: "running",
+      contextSnapshot: { conversationIntent: { state: "attached" } } });
+    expect(queryClient.getQueryData(queryKeys.runDetail("intent"))).toMatchObject({ status: "running" });
+  });
+
   it.each([false, undefined])("keeps ineligible runs quiet (%s) while updating their cache", async (eligibility) => {
     queryClient.setQueryData(queryKeys.runDetail("other-run"), { id: "other-run", status: "running" });
     // Pass an event directly to exercise a missing property, not the helper default.

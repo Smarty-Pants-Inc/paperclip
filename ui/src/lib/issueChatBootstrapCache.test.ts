@@ -81,6 +81,21 @@ describe("seedIssueChatBootstrap", () => {
     expect(getCachedIssueDetail(qc, IDENTIFIER)).toBeUndefined();
   });
 
+  it.each(["waiting", "expired"])("keeps %s intent runs out of the first-frame status and thread caches", (state) => {
+    const qc = client();
+    const hidden = { ...run("intent"), contextSnapshot: { conversationIntent: { state } } };
+    const presence = { id: "intent", status: state === "expired" ? "succeeded" : "running", contextSnapshot: hidden.contextSnapshot,
+      runModel: null, invocationSource: "on_demand", triggerDetail: null, startedAt: null, finishedAt: null,
+      createdAt: "2026-11-01T00:00:00Z", agentId: "agent", agentName: "Assistant", adapterType: "codex_local" };
+    const entry = item({ recentRuns: [hidden], liveRuns: [presence], activeRun: presence });
+    seedIssueChatBootstrap(qc, entry, { companyId: "company-1", requestedAt: REQUESTED_AT });
+    for (const ref of [ID, IDENTIFIER]) {
+      expect(qc.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({ runs: [], hasEarlierRuns: false });
+      expect(qc.getQueryData(queryKeys.issues.liveRuns(ref))).toEqual([]);
+      expect(qc.getQueryData(queryKeys.issues.activeRun(ref))).toBeNull();
+    }
+  });
+
   it("stores an explicit null active run but leaves missing fields unset", () => {
     const qc = client();
     const entry = item({ activeRun: null });

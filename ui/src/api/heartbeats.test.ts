@@ -10,6 +10,7 @@ vi.mock("./client", () => ({
 }));
 
 import { heartbeatsApi } from "./heartbeats";
+import { activityApi } from "./activity";
 import {
   createTenantSessionRecoveryCoordinator,
   tenantSessionRecovery,
@@ -77,6 +78,49 @@ describe("heartbeatsApi.liveRunsForCompany", () => {
     await heartbeatsApi.liveRunsForCompany("company-1", { minCount: 4, limit: 4, distinctTasks: true });
 
     expect(mockApi.get).toHaveBeenCalledWith("/companies/company-1/live-runs?minCount=4&limit=4&distinctTasks=true");
+  });
+});
+
+describe("conversation intent run ingestion", () => {
+  const waiting = { id: "waiting", runId: "waiting", status: "running", contextSnapshot: { conversationIntent: { state: "waiting" } } };
+  const expired = { id: "expired", runId: "expired", status: "succeeded", contextSnapshot: { conversationIntent: { state: "expired" } } };
+  const cancelled = { ...expired, id: "cancelled", runId: "cancelled", status: "cancelled" };
+  const attached = { id: "attached", runId: "attached", status: "running", contextSnapshot: { conversationIntent: { state: "attached" } } };
+  const ordinary = { id: "ordinary", runId: "ordinary", status: "running" };
+  const rows = [waiting, expired, cancelled, attached, ordinary];
+  const visible = [attached, ordinary];
+
+  it.each([
+    ["company run history", () => heartbeatsApi.list("company-1")],
+    ["agent run history", () => heartbeatsApi.list("company-1", "agent-1", 200, { summary: true })],
+    ["issue live runs", () => heartbeatsApi.liveRunsForIssue("issue-1")],
+    ["company live badges", () => heartbeatsApi.liveRunsForCompany("company-1")],
+    ["padded dashboard live runs", () => heartbeatsApi.liveRunsForCompany("company-1", { minCount: 4, distinctTasks: true })],
+    ["thread and run ledger", () => activityApi.runsForIssue("issue-1")],
+    ["recent thread", () => activityApi.recentRunsForIssue("issue-1")],
+    ["selected thread history", () => activityApi.runsByIdsForIssue("issue-1", ["waiting", "expired", "attached", "ordinary"])],
+  ] as const)("omits waiting and expired intent runs from %s", async (_surface, read) => {
+    mockApi.get.mockResolvedValue(rows);
+    expect(await read()).toEqual(visible);
+  });
+
+  it.each([waiting, expired, cancelled])("leaves no active status for $id", async (run) => {
+    mockApi.get.mockResolvedValue(run);
+    expect(await heartbeatsApi.activeRunForIssue("issue-1")).toBeNull();
+  });
+
+  it.each([attached, ordinary, null])("preserves an attached or unmarked active run ($id)", async (run) => {
+    mockApi.get.mockResolvedValue(run);
+    expect(await heartbeatsApi.activeRunForIssue("issue-1")).toBe(run);
+  });
+
+  it.each([undefined, null, "waiting", [], { conversationIntent: "waiting" }, { conversationIntent: [] },
+    { conversationIntent: { state: null } }, { conversationIntent: { state: ["waiting"] } },
+    { conversationIntent: { state: "future" } }, { wakeReason: "conversation_intent" },
+  ])("does not hide a missing or malformed marker (%j)", async (contextSnapshot) => {
+    const run = { ...ordinary, contextSnapshot };
+    mockApi.get.mockResolvedValue([run]);
+    expect(await heartbeatsApi.list("company-1")).toEqual([run]);
   });
 });
 

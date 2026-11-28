@@ -10,6 +10,7 @@ import type {
   ProviderTraceMetadata,
 } from "@paperclipai/shared";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
+import { isHiddenIntentRun } from "@/lib/conversation-intent";
 import { api, type RequestOptions } from "./client";
 
 export interface RunLivenessFields {
@@ -140,7 +141,7 @@ export const heartbeatsApi = {
     const qs = searchParams.toString();
     return api.get<HeartbeatRun[]>(
       `/companies/${companyId}/heartbeat-runs${qs ? `?${qs}` : ""}`,
-    );
+    ).then((runs) => runs.filter((run) => !isHiddenIntentRun(run)));
   },
   get: (runId: string) => api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`),
   conversationEvents: (runId: string, afterSeq = 0, limit = 200, options?: RequestOptions) =>
@@ -256,9 +257,11 @@ export const heartbeatsApi = {
       snoozedUntil: input.snoozedUntil ?? null,
     }),
   liveRunsForIssue: (issueId: string) =>
-    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
+    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`)
+      .then((runs) => runs.filter((run) => !isHiddenIntentRun(run))),
   activeRunForIssue: (issueId: string) =>
-    api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
+    api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`)
+      .then((run) => isHiddenIntentRun(run) ? null : run),
   liveRunsForCompany: (
     companyId: string,
     options?: number | { minCount?: number; limit?: number; distinctTasks?: boolean },
@@ -275,6 +278,6 @@ export const heartbeatsApi = {
     const qs = searchParams.toString();
     return api.get<LiveRunForIssue[]>(
       `/companies/${companyId}/live-runs${qs ? `?${qs}` : ""}`,
-    );
+    ).then((runs) => runs.filter((run) => !isHiddenIntentRun(run)));
   },
 };

@@ -9,6 +9,7 @@ import {
   hasFreshIssueChatFirstFrame,
   ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
   seedIssueChatBootstrap,
+  visibleIssueChatBootstrapRuns,
   type IssueChatBootstrapEntry,
 } from "@/lib/issueChatBootstrapCache";
 
@@ -400,7 +401,7 @@ export async function readFromIssueChatBootstrap<T>(
       return read();
     }
     const item = answer;
-    const value = item ? pick(item) : undefined;
+    const value = item ? pick(visibleIssueChatBootstrapRuns(item)) : undefined;
     if (value !== undefined) return value;
   }
   return read();
