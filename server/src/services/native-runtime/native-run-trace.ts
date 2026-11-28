@@ -2,6 +2,7 @@ import { getRunExecutionTraceContext } from "../execution-preparation-timing.js"
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { isSpanContextValid, ROOT_CONTEXT, trace } from "@opentelemetry/api";
+import type { RunnerdCodexTransportOptions } from "@paperclipai/paperclip-runner";
 
 import { runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
@@ -21,6 +22,33 @@ export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
 export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
 
 export type NativeRunSpanOutcome = "ok" | "failed";
+
+type NativeRunnerLifecycleStep = Parameters<NonNullable<RunnerdCodexTransportOptions["onLifecycleStep"]>>[0];
+const RUNNER_LIFECYCLE_PARENTS: Record<NativeRunnerLifecycleStep["name"], "runner.session.resume" | "runner.session.bootstrap"> = {
+  "runner.attach.owner_selection": "runner.session.resume",
+  "runner.attach.claim": "runner.session.resume",
+  "runner.attach.readiness": "runner.session.resume",
+  "runner.attach.registration": "runner.session.resume",
+  "runner.attach.prepare": "runner.session.resume",
+  "runner.attach.command_ack": "runner.session.resume",
+  "runner.attach.identity_rotation": "runner.session.resume",
+  "runner.attach.activation": "runner.session.resume",
+  "runner.bootstrap.process_launch": "runner.session.bootstrap",
+  "runner.bootstrap.prp_authenticate": "runner.session.bootstrap",
+  "runner.bootstrap.run_prepare_ack": "runner.session.bootstrap",
+  "runner.bootstrap.session_open_ack": "runner.session.bootstrap",
+  "runner.bootstrap.provider_ready": "runner.session.bootstrap",
+};
+
+// Resolve at each operation's beginning, never at transport construction or in
+// an unrelated PRP socket callback's async context. The clock retains this sink.
+const runnerLifecycleStorage = new AsyncLocalStorage<(step: NativeRunnerLifecycleStep) => void>();
+export function getNativeRunnerLifecycleStepRecorder(): ((step: NativeRunnerLifecycleStep) => void) | undefined {
+  const record = runnerLifecycleStorage.getStore();
+  return record ? step => {
+    try { record(step); } catch { /* Timing cannot fail attachment or bootstrap. */ }
+  } : undefined;
+}
 
 export interface NativeRunHistoricalSpan {
   name: string;
@@ -325,6 +353,9 @@ export function createNativeRunTrace(input: {
   const scopes = new WeakSet<NativeRunSpanScope>();
   const openScopes = new Set<NativeRunSpanScopeState>();
   const namedScopes = new Map<string, NativeRunSpanScopeState>();
+  // Bootstrap/resume are historical parents, recorded at session.started /
+  // turn.submitted. Keep their children until the real parent context exists.
+  const pendingRunnerSteps = new Map<string, NativeRunHistoricalSpan[]>();
   let runtimeParentScope: NativeRunSpanScopeState | undefined;
   let ended = false;
 
@@ -603,9 +634,9 @@ export function createNativeRunTrace(input: {
         },
       },
     );
-    return scopeStorage.run(state, () =>
+    return runnerLifecycleStorage.run(recordRunnerStep, () => scopeStorage.run(state, () =>
       runWithRuntimeParent(dynamicContext, fn),
-    );
+    ));
   };
 
   const record = async (span: NativeRunHistoricalSpan, options: { persistRunLog?: boolean; deferRunLog?: boolean } = {}): Promise<void> => {
@@ -615,6 +646,11 @@ export function createNativeRunTrace(input: {
       attributes: span.attributes,
       persistRunLog: options.persistRunLog,
     });
+    const children = pendingRunnerSteps.get(span.name);
+    pendingRunnerSteps.delete(span.name);
+    for (const child of children ?? []) {
+      void record(child, { deferRunLog: true }).catch(() => undefined);
+    }
     await end(scope, {
       endedAtMs: span.endedAtMs,
       outcome: span.outcome,
@@ -622,11 +658,31 @@ export function createNativeRunTrace(input: {
     });
   };
 
+  const recordRunnerStep = (step: NativeRunnerLifecycleStep): void => {
+    if (ended || !Object.hasOwn(RUNNER_LIFECYCLE_PARENTS, step.name)
+      || !Number.isFinite(step.startedAtMs) || !Number.isFinite(step.endedAtMs)
+      || step.startedAtMs < 0 || step.endedAtMs < step.startedAtMs
+      || (step.outcome !== "ok" && step.outcome !== "failed")) return;
+    const parentName = RUNNER_LIFECYCLE_PARENTS[step.name];
+    // Copy only names, controller-clock times and outcome. Never spread a
+    // transport object into a run event (payloads, env, paths or authority).
+    const child: NativeRunHistoricalSpan = { name: step.name, parentName,
+      startedAtMs: step.startedAtMs, endedAtMs: step.endedAtMs, outcome: step.outcome };
+    if (namedScopes.has(parentName)) {
+      void record(child, { deferRunLog: true }).catch(() => undefined);
+    } else {
+      const pending = pendingRunnerSteps.get(parentName) ?? [];
+      pending.push(child);
+      pendingRunnerSteps.set(parentName, pending);
+    }
+  };
+
   const measure = async <T>(
     name: string,
     fn: () => Promise<T>,
     options: {
       parentName?: string;
+      startedAtMs?: number;
       attributes?: Record<string, string | number | boolean>;
     } = {},
   ): Promise<T> => {
@@ -676,6 +732,14 @@ export function createNativeRunTrace(input: {
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
     try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
+    // An aborted startup may never emit its historical parent milestone. Keep
+    // its measured children, with a bounded parent, on that same failure trace.
+    for (const [parentName, children] of pendingRunnerSteps) {
+      void record({ name: parentName, parentName: "runner.session.startup",
+        startedAtMs: Math.min(...children.map(child => child.startedAtMs)),
+        endedAtMs: Math.max(...children.map(child => child.endedAtMs)), outcome },
+      { deferRunLog: true }).catch(() => undefined);
+    }
     // Settled diagnostics can defer more (a budget breach after a deferred
     // measurement), so drain until none remain. Judge restart recovery after
     // the first drain, so a deferred provider span is counted, then drain its
@@ -761,6 +825,7 @@ export function createNativeRunTrace(input: {
     end,
     run,
     record,
+    recordRunnerStep,
     measure,
     defer,
     finish,

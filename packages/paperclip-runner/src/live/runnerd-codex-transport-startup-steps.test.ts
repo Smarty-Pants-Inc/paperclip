@@ -86,6 +86,7 @@ it("reports local stage, launch and provider session load for bootstrap and cold
 it("never lets a failing startup-step sink change startup", async () => {
   const root = await mkdtemp(join(tmpdir(), "runnerd-startup-steps-sink-"));
   const names: string[] = [];
+  const lifecycleNames: string[] = [];
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(),
     codexCommand: fakeCodex,
@@ -95,11 +96,22 @@ it("never lets a failing startup-step sink change startup", async () => {
       names.push(step.name);
       throw new Error("diagnostic sink unavailable");
     },
+    onLifecycleStep: step => {
+      lifecycleNames.push(step.name);
+      throw new Error("lifecycle diagnostic sink unavailable");
+    },
   });
   try {
     const opened = await bundle.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] });
     expect((opened.thread as { id?: string }).id).toEqual(expect.any(String));
     expect(names).toEqual(BOOTSTRAP_STEP_ORDER);
+    await bundle.transport.attachRun!({ runId: "sink-failure-warm", turnId: "sink-failure-turn", itemId: "sink-failure-item" });
+    expect(lifecycleNames).toEqual([
+      "runner.bootstrap.process_launch", "runner.bootstrap.prp_authenticate", "runner.bootstrap.run_prepare_ack",
+      "runner.bootstrap.session_open_ack", "runner.bootstrap.provider_ready",
+      "runner.attach.claim", "runner.attach.readiness", "runner.attach.registration", "runner.attach.prepare",
+      "runner.attach.command_ack", "runner.attach.identity_rotation", "runner.attach.activation",
+    ]);
   } finally {
     await bundle.transport.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });

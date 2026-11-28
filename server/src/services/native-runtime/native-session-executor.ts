@@ -351,6 +351,7 @@ import {
   nativeRunPreparationStarts,
   recordNativeProviderPerformanceSpans,
   recordNativeRunnerStartupStep,
+  getNativeRunnerLifecycleStepRecorder,
   resolveNativeTimeToFirstTokenStart,
   type NativeRunHistoricalSpan,
   type NativeRunSpanScope,
@@ -12719,6 +12720,8 @@ async function executePaperclipNativeSessionAttempt(
     executionContext = undefined;
     startupForAdmission!.executionContext = undefined;
   };
+  const warmOwnerSelectionStartedAtMs = Date.now();
+  let warmOwnerSelectedAtMs: number | undefined;
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
     const registered = warmNativeSessions.get(warmSessionId);
     const entry = registered && forgetUnretiredOwnerOnOtherSandbox(warmSessionId, registered, input.runnerExecutionTarget)
@@ -12851,6 +12854,11 @@ async function executePaperclipNativeSessionAttempt(
         input.runnerExecutionTarget?.kind ?? "local",
       );
     }
+  }
+  if (existingWarmSession || relaunchReleased) {
+    warmOwnerSelectedAtMs = warmOwnerSelectionStartedAtMs;
+    trace.recordRunnerStep({ name: "runner.attach.owner_selection", startedAtMs: warmOwnerSelectionStartedAtMs,
+      endedAtMs: Date.now(), outcome: "ok" });
   }
   if ((claimedStartupContext && executionContext !== claimedStartupContext) || (executionContext && !existingWarmSession && !remoteWarmRecovery?.releasedSource)) {
     await finishStartupContextForFallback();
@@ -13205,7 +13213,9 @@ async function executePaperclipNativeSessionAttempt(
       });
       await trace.measure("runner.port_holders.retire", () => executionContext ? executionContext.wait(retirePortHolders) : retirePortHolders());
     }
-    nativeSessionExecuteStartedAtMs = Date.now();
+    // Warm owner selection is real startup work. Include it in all enclosing
+    // intervals rather than emit a child predating its resume/startup parent.
+    nativeSessionExecuteStartedAtMs = warmOwnerSelectedAtMs ?? Date.now();
     native = await trace.measure(
       "native.session.execute",
       async () => {
@@ -13843,7 +13853,7 @@ async function executePaperclipNativeSessionAttempt(
         });
         return result;
       },
-      { parentName: "task.provider_session" },
+      { parentName: "task.provider_session", startedAtMs: nativeSessionExecuteStartedAtMs },
     );
     // A detached consumer can resolve successfully after its stream closes.
     // Only the replacement controller may settle the run or certify accounting.
@@ -17950,6 +17960,7 @@ async function createRunnerdBackendWithinSessionClaim(
         return nativeCompletionFeedback(input.db, current.runId, result);
       },
       codexTransportFactory: recovery => createRunnerdCodexTransport({ provider: provider.kind, stateDirectory: root,
+        get onLifecycleStep() { return getNativeRunnerLifecycleStepRecorder(); },
         ...accountingTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
@@ -19756,6 +19767,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ),
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
+        get onLifecycleStep() { return getNativeRunnerLifecycleStepRecorder(); },
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,

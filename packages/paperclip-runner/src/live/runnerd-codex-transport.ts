@@ -1860,6 +1860,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    * at each milestone; the controller must not wait on it before turn.start.
    */
   onStartupStep?(step: RunnerdStartupStep): void;
+  /** Content-free, same-controller-clock intervals; a failing observer never changes execution. */
+  onLifecycleStep?(step: RunnerdLifecycleStep): void;
   onDiagnostic?: (message: string) => void;
   onEvidence?: (evidence: Readonly<CapabilityRunnerdProcessEvidence>) => void;
   /** Persist process ownership immediately after spawn, before waiting for
@@ -1935,6 +1937,29 @@ export interface RunnerdStartupStep {
   endedAtMs: number;
   outcome: "ok" | "failed";
 }
+
+/** Inner lifecycle intervals for the existing controller run trace. */
+export interface RunnerdLifecycleStep {
+  name:
+    | "runner.attach.owner_selection"
+    | "runner.attach.claim"
+    | "runner.attach.readiness"
+    | "runner.attach.registration"
+    | "runner.attach.prepare"
+    | "runner.attach.command_ack"
+    | "runner.attach.identity_rotation"
+    | "runner.attach.activation"
+    | "runner.bootstrap.process_launch"
+    | "runner.bootstrap.prp_authenticate"
+    | "runner.bootstrap.run_prepare_ack"
+    | "runner.bootstrap.session_open_ack"
+    | "runner.bootstrap.provider_ready";
+  startedAtMs: number;
+  endedAtMs: number;
+  outcome: "ok" | "failed";
+}
+
+type LifecycleStepEnd = (outcome?: RunnerdLifecycleStep["outcome"]) => void;
 
 export type RunnerdCodexTransportOptions =
   CapabilityRunnerdCodexTransportOptions;
@@ -4370,6 +4395,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     advance(from: RunnerdStartupStep["name"], to: RunnerdStartupStep["name"]): void;
     end(): void;
   } | null = null;
+  // Diagnostic state only. Existing attachment/startup owners serialize these clocks.
+  #attachLifecycleStepEnd: LifecycleStepEnd | null = null;
+  #attachLifecycleSucceeded = false;
+  #bootstrapLifecycleStep: { name: RunnerdLifecycleStep["name"]; end: LifecycleStepEnd } | null = null;
+  #bootstrapProcessLaunchEnd: LifecycleStepEnd | null = null;
+  #startupLifecycleObserver: ((step: RunnerdLifecycleStep) => void) | undefined;
   #pendingTraceRehydrations: PendingTraceRehydration[] = [];
   #pendingDriverTraceInterpretations: PendingDriverTraceInterpretation[] = [];
   #restoredRuntimeRequests: CodexRpcServerRequest[] = [];
@@ -5191,7 +5222,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.#closed || this.#failure !== null) throw new NativeRunnerClosedBeforeAttachmentError();
       this.#assertStartupOpen();
       return this.#attachRun(input, earlyClaim);
-    }).finally(() => { this.#attachmentOperation = null; });
+    }).finally(() => {
+      this.#attachLifecycleStepEnd?.(this.#attachLifecycleSucceeded ? "ok" : "failed");
+      this.#attachLifecycleStepEnd = null;
+      this.#attachmentOperation = null;
+    });
     this.#attachmentOperation = operation;
     return operation;
   }
@@ -5233,6 +5268,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     currentRunGrant?: NativeRunRuntimeGrant;
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
+    this.#attachLifecycleSucceeded = false;
+    this.#advanceAttachLifecycleStep("runner.attach.claim");
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
     if (earlyClaim) {
       await earlyClaim;
@@ -5241,6 +5278,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     }
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
+    this.#advanceAttachLifecycleStep("runner.attach.readiness");
     await this.#awaitWarmRunAttachmentReady();
     if (retainingSource && !core.semanticToolResultsSettled()) {
       throw new NativeRunnerSourceReconciliationRequiredError("semantic");
@@ -5259,9 +5297,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       turnId: input.turnId,
       itemId: input.itemId,
     };
+    this.#advanceAttachLifecycleStep("runner.attach.registration");
     const registration = this.options.controlPlaneRegistration
       ? await this.#registerControlPlane(core, desired)
       : null;
+    this.#advanceAttachLifecycleStep("runner.attach.prepare");
     const previousRelease = this.#controlPlaneRelease;
     let previousReleased = false;
     let activationStarted = false;
@@ -5347,6 +5387,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
+      // Includes provider attach-in-place (compatibility, tail drain, quiet window)
+      // and PRP transit. No remote-clock subtraction or payload/result recording.
+      this.#advanceAttachLifecycleStep("runner.attach.command_ack");
       core.queueCommand("run.attach", payload, commandId, true);
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
@@ -5364,8 +5407,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
 
+      this.#advanceAttachLifecycleStep("runner.attach.identity_rotation");
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
+      this.#advanceAttachLifecycleStep("runner.attach.activation");
       this.#restartConnection = connection;
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
@@ -5448,6 +5493,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       throw failure;
     }
+    this.#attachLifecycleSucceeded = true;
 
     }
 
@@ -6575,24 +6621,63 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return this.options.measureOperation ? this.options.measureOperation("runner.transport.cold_start", work) : work();
   }
 
+  #beginLifecycleStep(name: RunnerdLifecycleStep["name"]): LifecycleStepEnd {
+    const onStep = this.#startupLifecycleObserver ?? this.options.onLifecycleStep;
+    if (!onStep) return () => undefined;
+    const startedAtMs = Date.now();
+    let ended = false;
+    return (outcome = "ok") => {
+      if (ended) return;
+      ended = true;
+      try { onStep({ name, startedAtMs, endedAtMs: Date.now(), outcome }); }
+      catch { /* Timing must never change authority or execution. */ }
+    };
+  }
+
+  #advanceAttachLifecycleStep(name: RunnerdLifecycleStep["name"]): void {
+    this.#attachLifecycleStepEnd?.();
+    this.#attachLifecycleStepEnd = this.#beginLifecycleStep(name);
+  }
+
+  #advanceBootstrapLifecycleStep(name: RunnerdLifecycleStep["name"]): void {
+    this.#bootstrapLifecycleStep?.end();
+    this.#bootstrapLifecycleStep = { name, end: this.#beginLifecycleStep(name) };
+  }
+
+  #finishBootstrapLifecycleSteps(outcome: RunnerdLifecycleStep["outcome"]): void {
+    this.#bootstrapProcessLaunchEnd?.(outcome);
+    this.#bootstrapLifecycleStep?.end(outcome);
+    this.#bootstrapProcessLaunchEnd = null;
+    this.#bootstrapLifecycleStep = null;
+  }
+
   /**
    * Time this startup's sub-steps for the controller's run log. A nested
    * startup (exact adoption from thread/start) keeps the outer clock.
    */
   async #withStartupSteps<T>(mode: RunnerdStartupStep["mode"], work: () => Promise<T>): Promise<T> {
     const onStep = this.options.onStartupStep;
-    if (!onStep || this.#startupSteps !== null) return work();
+    if (this.#startupSteps !== null) return work();
+    const lifecycleObserver = this.options.onLifecycleStep;
+    if (!onStep && !lifecycleObserver) return work();
+    // Authentication runs on an ingress socket, not necessarily the initiating
+    // request's async context. Capture this startup's observer before dispatch.
+    this.#startupLifecycleObserver = lifecycleObserver;
     let open: { name: RunnerdStartupStep["name"]; startedAtMs: number } | null = null;
     const close = (outcome: RunnerdStartupStep["outcome"]) => {
       if (!open) return;
       const step = { ...open, mode, endedAtMs: Date.now(), outcome };
       open = null;
-      try { onStep(step); } catch { /* Diagnostics never change startup. */ }
+      try { onStep?.(step); } catch { /* Diagnostics never change startup. */ }
     };
     this.#startupSteps = {
       begin: name => { close("ok"); open = { name, startedAtMs: Date.now() }; },
       advance: (from, to) => {
         if (open?.name !== from) return;
+        if (mode === "bootstrap" && from === "runner.process.launch"
+          && this.#bootstrapLifecycleStep?.name === "runner.bootstrap.prp_authenticate") {
+          this.#advanceBootstrapLifecycleStep("runner.bootstrap.run_prepare_ack");
+        }
         close("ok");
         open = { name: to, startedAtMs: Date.now() };
       },
@@ -6601,12 +6686,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     try {
       const value = await work();
       close("ok");
+      this.#finishBootstrapLifecycleSteps("ok");
       return value;
     } catch (error) {
       close("failed");
+      this.#finishBootstrapLifecycleSteps("failed");
       throw error;
     } finally {
       this.#startupSteps = null;
+      this.#startupLifecycleObserver = undefined;
     }
   }
 
@@ -6740,6 +6828,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     this.#startupSteps?.begin("runner.process.launch");
+    this.#advanceBootstrapLifecycleStep("runner.bootstrap.prp_authenticate");
+    this.#bootstrapProcessLaunchEnd = this.#beginLifecycleStep("runner.bootstrap.process_launch");
     const handle = spawnRunner({
       connection: registration?.connection ?? {
         mode: "connect",
@@ -6772,6 +6862,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // A remote launcher returns before runnerd exists; only a local spawn reaches this gap.
     if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
     await this.#publishSpawnedProcess(handle);
+    this.#bootstrapProcessLaunchEnd?.();
     this.#assertStartupOpen();
     await registration?.activate?.();
     this.#assertStartupOpen();
@@ -6789,9 +6880,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#publish();
     this.#startPump();
     await this.#waitCommand("run.prepare", undefined, undefined, true);
+    this.#advanceBootstrapLifecycleStep("runner.bootstrap.session_open_ack");
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
     await this.#waitCommand("session.open", undefined, admissionDeadline, true);
+    this.#advanceBootstrapLifecycleStep("runner.bootstrap.provider_ready");
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
+    this.#bootstrapLifecycleStep?.end();
     this.#startupSteps?.end();
     this.#startupComplete = true;
     this.#diagnostic("runnerd authenticated to the durable PRP control plane");
