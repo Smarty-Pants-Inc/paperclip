@@ -875,6 +875,8 @@ export async function mergeDirectoryWithBaseline(input: {
   conflictPolicy?: "reject";
   workspaceSnapshotIsolation?: "worker";
   beforeApply?: () => Promise<void>;
+  /** Runs under the writer lock after strict conflict validation, before writes. */
+  afterPreflight?: () => Promise<void>;
   afterApply?: () => Promise<void>;
   /** Caller holds the target's writer lock and validated an immutable sparse
    * source. Unchanged entries need no payload and are never copied. */
@@ -896,6 +898,7 @@ export async function mergeDirectoryWithBaseline(input: {
       try {
       await input.beforeApply?.();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
+        await input.afterPreflight?.();
         await input.afterApply?.();
         return;
       }
@@ -922,6 +925,7 @@ export async function mergeDirectoryWithBaseline(input: {
           const conflicts = directoryMergeConflicts(input.baseline, source, current);
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
+        await input.afterPreflight?.();
         // Every path this merge removes, creates or replaces; their directories are flushed before success is recorded.
         const changed: string[] = [], removed = new Set<string>();
         let nextTemporary = 0;

@@ -1,3 +1,4 @@
+import { readNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization, releaseNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
@@ -188,6 +189,14 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
               && ["failed", "interrupted", "timed_out", "cancelled", "succeeded"].includes(currentRun.status)
               && (!issue.executionRunId || issue.executionRunId === independentRun)
               && (!issue.checkoutRunId || issue.checkoutRunId === independentRun) ? repair : null;
+          }
+          // The immutable checkpoint remains owned by its original workspace
+          // even if a successor turn now owns the issue execution lock.
+          const copy = readNativeWorkspaceCopyBack(currentRun?.runnerProfileJson?.nativeWorkspaceCopyBack);
+          if (copy?.state === "pending" && copy.runId === input.runId && coordinator?.resultId
+            && currentRun?.runnerProfileJson?.nativeWorkspaceSync
+            && (currentRun.runnerProfileJson.nativeWorkspaceSync as Record<string, unknown>).copyBackCaptured === true) {
+            return { id: coordinator.resultId };
           }
           return coordinator && issue && currentRun ? currentNativeWorkspaceRecoveryResult(db, {
             companyId: input.companyId, coordinator, issue, run: currentRun,

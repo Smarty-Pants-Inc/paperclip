@@ -1,3 +1,4 @@
+import { capturedCopyBackCondition } from "./native-runtime/native-workspace-copy-back.js";
 import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
@@ -12,7 +13,7 @@ import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1653,10 +1654,23 @@ export function environmentService(db: Db) {
                         environmentLeases.providerLeaseId,
                         input.providerLeaseId!,
                       ),
-                      inArray(environmentLeases.status, [
-                        "released",
-                        "retained",
-                      ]),
+                      or(inArray(environmentLeases.status, ["released", "retained"]), and(
+                        eq(environmentLeases.status, "active"),
+                        sql`${environmentLeases.metadata}->>'agentId' = ${input.metadata?.agentId ?? ""}`,
+                        sql`exists (select 1 from ${heartbeatRuns} inner join native_run_finalizations f
+                          on f.run_id = ${heartbeatRuns.id} and f.company_id = ${heartbeatRuns.companyId}
+                          where ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+                            and ${heartbeatRuns.companyId} = ${input.companyId}
+                            and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out') and f.phase = 'committed'
+                            and ${capturedCopyBackCondition()}
+                            and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,leaseId}' = ${environmentLeases.id}::text
+                            and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,workspaceId}' = ${environmentLeases.executionWorkspaceId}::text
+                            and f.issue_id = ${environmentLeases.issueId}
+                            and exists (select 1 from heartbeat_runs successor where successor.id = ${input.heartbeatRunId}
+                              and successor.company_id = ${input.companyId} and successor.agent_id = ${heartbeatRuns.agentId}
+                              and coalesce(successor.native_issue_id::text, successor.issue_id::text, successor.context_snapshot->>'issueId') = f.issue_id::text)
+                            and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}' in ('pending', 'saved'))`,
+                      )),
                       // A source whose harness backup was restored into another
                       // lease holds older session state. That claim and this
                       // handoff compete on this row, so only one of them wins.

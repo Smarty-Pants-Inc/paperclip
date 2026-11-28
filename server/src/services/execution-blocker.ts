@@ -1,3 +1,4 @@
+import { capturedCopyBackCondition } from "./native-runtime/native-workspace-copy-back.js";
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -79,6 +80,21 @@ export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
 
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
   if (await nativeManualAdmissionHoldsExecution(db, { companyId, runId })) return true;
+  // Captured file recovery owns a workspace, not the conversation's execution
+  // lock. Only the original bound lease may be ignored; unrelated cleanup is
+  // still a blocker. Session/result settlement must already be committed.
+  const [detached] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), capturedCopyBackCondition(),
+      eq(nativeRunFinalizations.phase, "committed"),
+      inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}' in ('pending', 'saved')`,
+      sql`not exists (select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${companyId}
+        and ${environmentLeases.heartbeatRunId} = ${runId}
+        and ${environmentLeases.id}::text <> ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,leaseId}'
+        and (${environmentLeases.status} in ('active', 'pending_cleanup') or ${environmentLeases.cleanupStatus} = 'failed'))`,
+    )).limit(1);
+  if (detached) return false;
   // Recovery saved the files and re-stopped this sandbox before queueing its
   // destroy. That destroy is resource cleanup, not a live owner of the run.
   const recoveredStopped = (await db.select().from(environmentLeases).where(and(

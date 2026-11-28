@@ -1,3 +1,4 @@
+import { capturedCopyBackLeaseMayContinue, nativeCopyBackTransferPendingForLease } from "./native-workspace-copy-back.js";
 import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { and, eq, exists, sql } from "drizzle-orm";
@@ -90,6 +91,7 @@ function nativeWorkspaceSourcePending(run: Pick<typeof heartbeatRuns.$inferSelec
 export async function nativeWorkspaceExportPendingForLease(db: Db, lease: WorkspaceSourceLease,
   options: { destructive?: boolean } = {}): Promise<boolean> {
   if (!lease.provider || lease.provider === "local" || !lease.providerLeaseId) return false;
+  if (await nativeCopyBackTransferPendingForLease(db, lease.companyId, lease.id)) return true;
   const held = () => options.destructive === false ? Promise.resolve(false) : abandonedWorkspaceFilesHeldOnLease(db, lease);
   if (!lease.heartbeatRunId) return await held();
   const [run] = await db.select(nativeWorkspaceRunProjection()).from(heartbeatRuns).where(and(
@@ -102,7 +104,10 @@ export async function nativeWorkspaceExportPendingForLease(db: Db, lease: Worksp
   return await held();
 }
 
-export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {
+export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease & {
+  executionWorkspaceId?: string | null; issueId?: string | null;
+}, resumingRunId: string | null,
+  options: { allowCapturedContinuation?: boolean } = {}) {
   if (!lease.provider || !lease.providerLeaseId || lease.provider === "local") return false;
   const sources = await db.select({ lease: { id: environmentLeases.id, companyId: environmentLeases.companyId,
     heartbeatRunId: environmentLeases.heartbeatRunId, provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId,
@@ -121,7 +126,14 @@ export async function nativeWorkspaceExportPendingForResource(db: Db, lease: Wor
     const remote = matchPreparedRemoteWorkspaceSource({ lease: source.lease, run: { ...source.run,
       issueId: source.run.nativeIssueId ?? source.run.issueId ?? source.run.contextIssueId,
       reference: source.run.remoteReference, legacyReference: source.run.reference } }, source.workspace);
-    if (remote || nativeWorkspaceSourcePending(source.run, source.lease)) return true;
+    if (remote) return true;
+    if (nativeWorkspaceSourcePending(source.run, source.lease)) {
+      const mayContinue = options.allowCapturedContinuation && resumingRunId
+        && source.lease.executionWorkspaceId === lease.executionWorkspaceId && source.lease.issueId === lease.issueId
+        && await capturedCopyBackLeaseMayContinue(db, { companyId: source.lease.companyId, leaseId: source.lease.id,
+          workspaceId: source.lease.executionWorkspaceId, issueId: source.lease.issueId, runId: resumingRunId });
+      if (!mayContinue) return true;
+    }
   }
   return false;
 }

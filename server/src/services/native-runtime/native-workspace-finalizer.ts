@@ -1,3 +1,4 @@
+import { readNativeWorkspaceCopyBack, nativeCopyBackPredecessorSaved, settleNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
@@ -118,7 +119,28 @@ export async function attemptNativeWorkspaceFinalization(input: {
   if (!admission || admission.resultId !== bound.resultId) {
     throw new Error("native_workspace_finalization_binding_missing");
   }
-  if (admission.phase === "terminal_failure") return { kind: "inactive" } as const;
+  const copyBack = readNativeWorkspaceCopyBack(record(bound.runnerProfileJson).nativeWorkspaceCopyBack);
+  const syncReference = readNativeWorkspaceSyncReference(record(bound.runnerProfileJson).nativeWorkspaceSync);
+  if (!copyBack && syncReference?.predecessorRunId) {
+    try {
+      if (!await nativeCopyBackPredecessorSaved(input.db, bound.companyId, { predecessorRunId: syncReference.predecessorRunId })) {
+        return { kind: "retry", retryAt: new Date(Date.now() + 30_000) } as const;
+      }
+    } catch {
+      return { kind: "failed", operation: { stderrExcerpt: "workspace_sync_out_unrecoverable\nprevious_copy_incomplete" } } as const;
+    }
+  }
+  if (copyBack) {
+    if (copyBack.state !== "pending") return { kind: "inactive" } as const;
+    if (copyBack.nextAttemptAt && Date.parse(copyBack.nextAttemptAt) > Date.now()) return { kind: "retry", retryAt: new Date(copyBack.nextAttemptAt) } as const;
+    try {
+      if (!await nativeCopyBackPredecessorSaved(input.db, bound.companyId, copyBack)) return { kind: "retry", retryAt: new Date(Date.now() + 30_000) } as const;
+    } catch {
+      await settleNativeWorkspaceCopyBack(input.db, bound.companyId, input.runId, { reason: "previous_copy_incomplete", permanent: true });
+      return { kind: "inactive" } as const;
+    }
+  }
+  if (!copyBack && admission.phase === "terminal_failure") return { kind: "inactive" } as const;
   if (admission.nextAttemptAt && admission.nextAttemptAt > new Date()) {
     return { kind: "retry", retryAt: admission.nextAttemptAt } as const;
   }
@@ -131,6 +153,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
   )).orderBy(desc(workspaceOperations.createdAt)).limit(1).then((rows) => rows[0] ?? null);
   // A stale failure from a pre-fencing controller cannot invalidate exported work.
   if (successful) {
+    if (copyBack) await settleNativeWorkspaceCopyBack(input.db, bound.companyId, input.runId);
     await settleSuperseded(ownership, successful);
     return { kind: "completed", operation: successful } as const;
   }
@@ -148,7 +171,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     record(bound.runnerProfileJson).nativeWorkspaceSync,
   );
   const binding = record(persistedInput.binding);
-  const workspaceId = previous?.executionWorkspaceId
+  const workspaceId = copyBack?.workspaceId ?? previous?.executionWorkspaceId
     ?? bound.issueWorkspaceId
     ?? readString(binding.executionWorkspaceId);
   const workspace = workspaceId
@@ -260,9 +283,9 @@ export async function attemptNativeWorkspaceFinalization(input: {
           return workspaceSyncFailure("workspace_sync_out_unrecoverable");
         }
         if (
-          lease.status === "expired" ||
+          (!nativeWorkspaceSync.copyBackCaptured && (lease.status === "expired" ||
           lease.status === "failed" ||
-          lease.status === "pending_cleanup" ||
+          lease.status === "pending_cleanup")) ||
           !lease.providerLeaseId ||
           lease.providerLeaseId !== nativeWorkspaceSync.providerLeaseId
         ) {
@@ -286,14 +309,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
           };
         }
         try {
-          const restored = await restoreNativeWorkspaceBestEffort({
-            db: input.db,
-            runId: input.runId,
-            assertOwnership: ownership.assertHeld,
-            restore: () => resumeNativeWorkspaceSync({
-              db: input.db, runId: input.runId, target, assertOwnership: ownership.assertHeld,
-              onPhase: measureWorkspaceSyncPhase,
-            }),
+          const restore = () => resumeNativeWorkspaceSync({
+            db: input.db, runId: input.runId, target, assertOwnership: ownership.assertHeld, onPhase: measureWorkspaceSyncPhase });
+          // Frozen copy failure must be visible as incomplete; never silently
+          // convert an omitted unsafe export into a successful saved copy.
+          const restored = copyBack ? await restore() : await restoreNativeWorkspaceBestEffort({
+            db: input.db, runId: input.runId, assertOwnership: ownership.assertHeld, restore,
           });
           await ownership.assertHeld();
           if (restored === false) {
@@ -384,6 +405,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
       };
     },
   });
+  if (copyBack && operation.status === "succeeded") await settleNativeWorkspaceCopyBack(input.db, bound.companyId, input.runId);
   await settleSuperseded(ownership, operation);
   return { kind: "completed", operation } as const;
   });

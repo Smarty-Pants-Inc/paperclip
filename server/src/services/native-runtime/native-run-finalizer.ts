@@ -1,3 +1,4 @@
+import { runHasCapturedCopyBack } from "./native-workspace-copy-back.js";
 import { recoverContinuousNativeReplies } from "./native-continuous-reply.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -1449,7 +1450,7 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
 export async function finalizeNativeRun(input: {
   db: Db;
   runId: string;
-  workspaceFinalizeStatus: "succeeded" | "failed";
+  workspaceFinalizeStatus: "pending" | "succeeded" | "failed";
 
   onlyWhenDue?: boolean;
   /** Reconciliation owns terminal run projection; the live heartbeat does it afterward. */
@@ -1476,6 +1477,9 @@ export async function finalizeNativeRun(input: {
     .then((rows) => rows[0] ?? null);
   if (!admittedRun || admittedRun.runtimeMode !== "native")
     throw new Error("native_finalization_run_missing");
+  if (input.workspaceFinalizeStatus === "pending" && !await runHasCapturedCopyBack(input.db, admittedRun.companyId, input.runId)) {
+    throw new Error("native_copy_back_capture_binding_missing");
+  }
   await recoverContinuousNativeReplies(input.db, admittedRun);
   const claim = await claimCoordinator({
     db: input.db,
@@ -1672,13 +1676,13 @@ export async function finalizeNativeRun(input: {
           })
         : "not_applicable";
     const monitorWaitAt = scheduledIssueMonitorWait(authoritativeIssue, run.agentId);
-    const preservedMonitorWait = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+    const preservedMonitorWait = terminalState === "succeeded" && input.workspaceFinalizeStatus !== "failed" &&
       assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
       ? await readNativePreservedMonitorWait(input.db, {
         companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
       }, authoritativeIssue) : null;
     if (preservedMonitorWait && preservedMonitorWait.resultId !== resultRow.id) throw new NativeStatusRaceError();
-    const supersededReviews = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+    const supersededReviews = terminalState === "succeeded" && input.workspaceFinalizeStatus !== "failed" &&
       assessment.attentionRequests.length === 0 && (assessment.reportedDisposition === "done" ||
         (assessment.reportedDisposition === "yielded" && (externalChatResponseWaitAuthorization === "authorized" ||
           (assessment.continuation?.kind === "monitor" && monitorWaitAt !== null && !preservedMonitorWait))))
@@ -1764,7 +1768,7 @@ export async function finalizeNativeRun(input: {
       authoritativeIssue.executionRunId !== run.id && authoritativeIssue.checkoutRunId !== run.id
       ? await readNativeMonitorDelivery(input.db, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id })
       : null;
-    const supersededMonitorWait = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+    const supersededMonitorWait = terminalState === "succeeded" && input.workspaceFinalizeStatus !== "failed" &&
       assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
       ? await readNativeSupersededMonitorWait(input.db, {
         companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,

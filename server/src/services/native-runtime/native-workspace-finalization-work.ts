@@ -1,4 +1,5 @@
-import { and, asc, eq, gt, ne, notExists } from "drizzle-orm";
+import { readNativeWorkspaceCopyBack, settleNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
+import { and, asc, eq, gt, ne, notExists, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -9,7 +10,7 @@ import { measureRunPhase, withRunWorkspaceFinalizationTiming } from "../executio
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
 
-type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
+type Entry = { id: string; companyId: string; issueId: string; agentId: string; workspaceId: string | null; dueAt: number };
 type AttemptInput = Parameters<typeof attemptNativeWorkspaceFinalization>[0];
 
 
@@ -25,7 +26,7 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
-      updatedAt: nativeRunFinalizations.updatedAt,
+      updatedAt: nativeRunFinalizations.updatedAt, profile: heartbeatRuns.runnerProfileJson,
     }).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
@@ -35,11 +36,12 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
         eq(nativeRunResults.issueId, nativeRunFinalizations.issueId), eq(nativeRunResults.schemaStatus, "accepted")))
       .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
         ne(nativeRunFinalizations.phase, "terminal_failure"),
-        notExists(db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+        sql`coalesce(${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}', '') <> 'incomplete'`,
+        or(sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}' = 'pending'`, notExists(db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
           eq(workspaceOperations.companyId, nativeRunFinalizations.companyId),
           eq(workspaceOperations.heartbeatRunId, nativeRunFinalizations.runId), eq(workspaceOperations.issueId, nativeRunFinalizations.issueId),
           eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "succeeded"),
-        ))),
+        )))),
         scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
         scope?.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
@@ -52,7 +54,8 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     // The database clock may lead this process slightly; never defer such work.
     const pendingSince = Math.min(row.updatedAt.getTime(), Date.now());
     return { id: row.id, companyId: row.companyId, issueId: row.issueId, agentId: row.agentId,
-      dueAt: Math.max(row.nextAttemptAt?.getTime() ?? pendingSince,
+      workspaceId: readNativeWorkspaceCopyBack(row.profile?.nativeWorkspaceCopyBack)?.workspaceId ?? null,
+      dueAt: Math.max(Date.parse(readNativeWorkspaceCopyBack(row.profile?.nativeWorkspaceCopyBack)?.nextAttemptAt ?? "") || row.nextAttemptAt?.getTime() || pendingSince,
         row.leaseOwner ? row.leaseExpiresAt?.getTime() ?? 0 : 0) };
   }
   async function load(scope?: NativeWorkspaceFinalizationScope, signal?: AbortSignal, canRun = () => true): Promise<Entry[]> {
@@ -93,6 +96,14 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
       return null;
     }
     if (outcome.kind === "inactive" || (outcome.kind === "completed" && outcome.operation.status === "succeeded")) return null;
+    const detached = readNativeWorkspaceCopyBack(row.profile?.nativeWorkspaceCopyBack);
+    if (detached) {
+      const copy = await settleNativeWorkspaceCopyBack(db, row.companyId, current.id, {
+        reason: outcome.operation.stderrExcerpt?.includes("workspace_sync_out_unrecoverable") ? "sandbox_copy_unavailable" : "workspace_copy_failed",
+        permanent: outcome.operation.stderrExcerpt?.includes("workspace_sync_out_unrecoverable"),
+      });
+      return copy?.state === "pending" ? { ...due, dueAt: Date.parse(copy.nextAttemptAt!) } : null;
+    }
     const failure = await recordNativeWorkspaceFinalizationFailure(db, current.id, outcome.operation);
     if (failure.phase === "terminal_failure") {
       await options.onWorkspaceSettled({ runId: row.id, companyId: row.companyId, agentId: row.agentId, succeeded: false });
@@ -109,7 +120,7 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
       // in parallel; runs that share a task keep their copy-backs serialized.
       // Retries saved while another copy-back is still exporting are admitted
       // on schedule instead of waiting for that export to finish.
-      concurrentChecks: { limit: 4, key: (item: Entry) => `issue:${item.companyId}:${item.issueId}`, admitDueWhileActive: true },
+      concurrentChecks: { limit: 4, key: (item: Entry) => `workspace:${item.companyId}:${item.workspaceId ?? item.issueId}`, admitDueWhileActive: true },
       decodeScope: (hint: string): NativeWorkspaceFinalizationScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
       matches: (item: Entry, scope?: NativeWorkspaceFinalizationScope) => !scope || item.companyId === scope.companyId
         && (!scope.issueId || item.issueId === scope.issueId) && (!scope.runId || item.id === scope.runId),
