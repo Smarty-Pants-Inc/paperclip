@@ -269,7 +269,7 @@ export async function settleNativeWorkspaceCopyBack(db: Db, companyId: string, r
     }
     if (copy.state === "incomplete" && binding?.issueId) {
       await insertIssueComment(tx, { companyId, issueId: binding.issueId, authorType: "system", createdByRunId: runId,
-        body: `Some files from the last turn could not be saved. Last whole copy: ${copy.lastWholeCopyAt ?? "no whole copy has been recorded"}.` });
+        body: "Some files from the last turn could not be saved." });
     }
     changed = copy.state !== current.state; issueId = binding?.issueId ?? null;
     return copy;
