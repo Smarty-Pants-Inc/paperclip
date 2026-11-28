@@ -16,6 +16,10 @@ export const MAX_NATIVE_HARNESS_PATH_BYTES = 4096;
 export const MAX_NATIVE_HARNESS_TAR_OVERHEAD_BYTES = MAX_NATIVE_HARNESS_ENTRIES
   * (2 * MAX_NATIVE_HARNESS_PATH_BYTES + 2048) + 1024;
 const fail = () => new Error("native_harness_archive_invalid");
+// Langfuse's Pi plug-in reads its secret from <Pi agent dir>/langfuse.json once at load; our Pi driver writes it right
+// before Pi starts and removes it once Pi answers. A run killed inside that window leaves it (or its temp) on disk:
+// it never enters a saved archive (rf-5, 2026-11-28).
+const PI_LANGFUSE_SECRET_FILE = /(?:^|\/)pi-home\/agent\/langfuse\.json(?:\.[0-9a-f-]{36}\.tmp)?$/u;
 export function nativeHarnessArchiveSizeLimit(contentBytes: number) {
   if (!Number.isSafeInteger(contentBytes) || contentBytes < 0 || contentBytes > MAX_NATIVE_HARNESS_BYTES) throw fail();
   return Math.min(MAX_NATIVE_HARNESS_OBJECT_BYTES, contentBytes + MAX_NATIVE_HARNESS_TAR_OVERHEAD_BYTES);
@@ -62,6 +66,7 @@ export async function captureNativeHarnessArchive(root: string, target: string, 
       const entry = relative ? `${relative}/${name}` : name;
       if (!safeName(entry) || ++count > MAX_NATIVE_HARNESS_ENTRIES) throw fail();
       const file = join(root, entry), stat = await readNativeHarnessBackupSourceInput(() => lstat(file));
+      if (stat.isFile() && PI_LANGFUSE_SECRET_FILE.test(entry)) { count--; continue; }
       if (stat.isDirectory()) {
         await new Promise<void>((resolve, reject) => archive.entry({ name: entry, type: "directory", mode: stat.mode & 0o777 },
           error => error ? reject(error) : resolve()));
