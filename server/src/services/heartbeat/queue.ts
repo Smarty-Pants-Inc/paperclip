@@ -1,3 +1,4 @@
+import { CONVERSATION_INTENT_REASON, conversationIntentBindingCurrent, isConversationIntentAuthority, readConversationIntent } from "../conversation-intent-run.js";
 import { hasUnchangedNativeInputRefusal, latestTaskRunIsNativeInputSizeRefusal } from "../native-input-refusal.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -1040,6 +1041,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // do once another run finished or cancelled the task before this one
     // started. A person's message on a done task is not one of these reasons.
     const runContext = parseObject(run.contextSnapshot);
+    const pendingIntent = readConversationIntent(runContext);
+    if (pendingIntent?.state === "waiting" && Date.now() >= Date.parse(pendingIntent.deadlineAt)) {
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), errorCode: null, error: null,
+        contextSnapshot: { ...runContext, conversationIntent: { ...pendingIntent, state: "expired" } } });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date() });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      return null;
+    }
+    // Initial-input runtime gate is wired in the next implementation step.
+    // Until then a reserved intent must never enter ordinary prompt dispatch.
+    if (pendingIntent?.state === "waiting") return null;
     const systemContinuationReason = readNonEmptyString(runContext.wakeReason);
     const continuedIssueId = readNonEmptyString(runContext.issueId);
     if (systemContinuationReason === ONBOARDING_CHAT_GREETING_REASON && !run.startedAt) {
@@ -2871,6 +2885,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ...(opts.contextSnapshot ?? {}),
     };
     const reason = opts.reason ?? null;
+    const intentAuthority = isConversationIntentAuthority(opts.conversationIntentAuthority) ? opts.conversationIntentAuthority : null;
+    // Public reason/context are never execution authority. Strip forged nested
+    // markers on every ordinary wake, including copied retry contexts.
+    delete contextSnapshot.conversationIntent;
+    delete contextSnapshot.conversationIntentBinding;
+    if (reason === CONVERSATION_INTENT_REASON && !intentAuthority) return null;
+    if (intentAuthority) {
+      if (reason !== CONVERSATION_INTENT_REASON || opts.requestedByActorType !== "user" ||
+          opts.requestedByActorId !== intentAuthority.binding.userId || agentId !== intentAuthority.binding.agentId) return null;
+      Object.assign(contextSnapshot, { conversationIntent: intentAuthority.intent, conversationIntentBinding: intentAuthority.binding,
+        conversationSessionGeneration: intentAuthority.binding.generation, wakeReason: CONVERSATION_INTENT_REASON });
+    }
     let payload = opts.payload ? { ...opts.payload } : null;
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
@@ -2909,7 +2935,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && readContextCompactionRequest(enrichedContextSnapshot)?.requestId === payload.requestId,
     );
     const hasIndependentConversationWakeCause = () => Boolean(
-      wakeCommentId || opts.taskRetryRequestId ||
+      intentAuthority || wakeCommentId || opts.taskRetryRequestId ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
@@ -3462,6 +3488,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       : false;
     let operatorResponsibleUserId: string | null = opts.manualUserWake ? opts.requestedByActorId! : null;
     const resolveQueuedResponsibleUserId = async (issueContext: IssueAttributionSnapshot | null) => {
+      if (intentAuthority) return intentAuthority.binding.userId;
       if (operatorResponsibleUserId) return operatorResponsibleUserId;
       const queuedRoutineEnvContext = await getRoutineEnvForExecutionIssue(
         agent.companyId,
@@ -3911,6 +3938,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          if (intentAuthority) {
+            const binding = intentAuthority.binding;
+            const [intentIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+            if (!intentIssue || !await conversationIntentBindingCurrent(tx as unknown as Db, binding, intentIssue) ||
+                Date.now() >= Date.parse(intentAuthority.intent.deadlineAt)) return { kind: "skipped" as const };
+            const [live] = await tx.select().from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+              or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
+                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+            )).limit(1);
+            if (live) return { kind: "coalesced" as const, run: live };
+            // Speculation never jumps ahead of durable, real work, or creates
+            // an intent-only deferred wake that could later submit a prompt.
+            const [owed] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+              inArray(agentWakeupRequests.status, ["pending", "deferred_issue_execution"]),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+            )).limit(1);
+            if (owed) return { kind: "skipped" as const };
+          }
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (isWaitingConversation(issue) && !hasIndependentConversationWakeCause()) {
@@ -4150,6 +4198,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
+            if (intentAuthority) return { kind: "skipped" as const };
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause);
             return recovery.defer({
