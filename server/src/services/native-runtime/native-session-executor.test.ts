@@ -20602,10 +20602,13 @@ describe("runnerd provider runtime wiring", () => {
 
   // Keep reason: never allow a second writer on a retained provider conversation.
   it.each(["live", "new-boot", "new-start", "other-owner", "current-owner-changed", "identity-mismatch", "ready-no-process", "unsettled", "unsettled-checkpoint", "authentication-failed",
-    "backend-created", "claim-failed", "rotation-failed", "detach-failed", "creation-failed", "before-claim", "cleanup-lease-failed"] as const)(
+    "backend-created", "claim-failed", "rotation-failed", "detach-failed", "creation-failed", "before-claim", "cleanup-lease-failed",
+    "describe-suspended", "describe-suspended-diagnostic", "describe-suspension-unproven", "backend-suspended"] as const)(
     "rechecks durable live admission after a cached warm transport closes: %s", async mode => {
-      const partialRecovery = ["backend-created", "claim-failed", "rotation-failed", "detach-failed", "creation-failed", "cleanup-lease-failed"].includes(mode);
-      const blocked = partialRecovery || ["new-boot", "new-start", "current-owner-changed", "identity-mismatch", "ready-no-process", "authentication-failed"].includes(mode);
+      const describeAttempt = mode.startsWith("describe-");
+      const suspendedFallback = mode === "describe-suspended" || mode === "describe-suspended-diagnostic";
+      const partialRecovery = ["backend-created", "claim-failed", "rotation-failed", "detach-failed", "creation-failed", "cleanup-lease-failed", "backend-suspended"].includes(mode);
+      const blocked = partialRecovery || ["new-boot", "new-start", "current-owner-changed", "identity-mismatch", "ready-no-process", "authentication-failed", "describe-suspension-unproven"].includes(mode);
       const actual = await vi.importActual<typeof import("../../vendor/paperclip-runner/index.js")>("../../vendor/paperclip-runner/index.js");
       const first = scopedNativeExecution(`closed-owner-live-${mode}`);
       first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
@@ -20637,6 +20640,7 @@ describe("runnerd provider runtime wiring", () => {
       await writeFile(join(proc, "sys/kernel/random/boot_id"), mode === "new-boot" ? "abcd-5678\n" : "abcd-1234\n");
       const marker = `nonce\n${pid}\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n`;
       await writeFile(markerPath, marker);
+      let runnerSuspended = false;
       const execute = vi.fn(async (request: { args: string[] }) => {
         const args = [...request.args], script = args[1] ?? "";
         let exitCode = 0, stdout = "";
@@ -20648,7 +20652,7 @@ describe("runnerd provider runtime wiring", () => {
             catch (error) { exitCode = (error as { status?: number }).status ?? 4; }
           }
         } else if (script.includes("base64")) stdout = Buffer.from(JSON.stringify({ ...identity,
-          ...(mode === "identity-mismatch" ? { itemId: "another-item" } : {}), lifecycle: "ready", outbox: [], pendingTerminalDelivery: null })).toString("base64");
+          ...(mode === "identity-mismatch" ? { itemId: "another-item" } : {}), lifecycle: runnerSuspended ? "suspended" : "ready", outbox: [], pendingTerminalDelivery: null })).toString("base64");
         else if (script.includes("cat --")) stdout = marker;
         else if (args[0] === "--version") stdout = "codex-cli 0.170.0";
         else if (args[0] === "--build-metadata") stdout = JSON.stringify({ schema: "paperclip-runner/runnerd-build-metadata/v1",
@@ -20699,8 +20703,37 @@ describe("runnerd provider runtime wiring", () => {
         if (mode === "detach-failed") throw new Error("fixture_controller_detach_failed");
       });
       state.createTransport.mockImplementation(() => ({ transport: {}, detachControllerForRestart: detachRecovery }));
-      const coldStart = vi.fn(() => { liveRunner.writers++; });
-      let backendsAtClosedAttachment = 0, recoveredReturned = false;
+      const coldStart = vi.fn(() => { liveRunner.alive = true; liveRunner.writers++; });
+      const proveSuspension = async () => {
+        runnerSuspended = true;
+        liveRunner.alive = false; liveRunner.writers = 0;
+        // Use the production identity/settlement verifier, not an error-name stand-in.
+        return verifyRemoteRunnerReattachment({
+          claim: { runId: identity.runId, remote: { providerLeaseId: "same-box", remoteCwd: target.remoteCwd } },
+          target: { ...target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } },
+          identity, runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, requireIdle: true,
+        });
+      };
+      let backendsAtClosedAttachment = 0, recoveredReturned = false, describedClosedOwner = false;
+      const description = { kind: "description", taskId: "same-box",
+        launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1,
+        runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
+      const task = vi.fn(async (_operation: unknown) => description);
+      if (describeAttempt) task.mockImplementation(async operation => {
+        if (!backendsAtClosedAttachment || describedClosedOwner) return description;
+        describedClosedOwner = true;
+        expect(operation).toEqual({ kind: "describe" });
+        if (mode === "describe-suspension-unproven") throw new Error("warm_recovery_refused=runner_suspended");
+        if (mode === "describe-suspended-diagnostic") {
+          runnerSuspended = true;
+          liveRunner.alive = false; liveRunner.writers = 0;
+          throw new Error("wrapped suspension proof", { cause: new RemoteRunnerRecoveryError({ stage: "runner_state", reason: "runner_suspended" }) });
+        }
+        await proveSuspension();
+        throw new Error("suspension proof unexpectedly returned");
+      });
+      const pluginCredentials = describeAttempt ? vi.spyOn(await import("./plugin-runner-credentials.js"), "preparePluginRunnerCredentials")
+        .mockResolvedValue({ accountIdentity: "fixture-account" }) : undefined;
       const recoverSession = vi.fn(async (checkpoint: unknown) => {
         expect(checkpoint).toEqual(snapshot);
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
@@ -20709,6 +20742,7 @@ describe("runnerd provider runtime wiring", () => {
         expect(transport.prpIdentity).toEqual(identity);
         if (mode === "backend-created") throw new Error("fixture_failed_after_backend_creation");
         await transport.prepareExternalRunnerState();
+        if (mode === "backend-suspended") await proveSuspension();
         // Model transport claim/rotation acknowledgements being lost after the
         // live owner accepted them. Controller detach must not undo or stop it.
         if (["claim-failed", "rotation-failed", "detach-failed"].includes(mode)) {
@@ -20740,6 +20774,15 @@ describe("runnerd provider runtime wiring", () => {
         }
         expect(options.existingSession).toBeUndefined();
         expect(options.persistedSession).toMatchObject({ providerSessionId: snapshot.providerSessionId });
+        if (suspendedFallback) {
+          expect(options.persistedSession).toMatchObject({ ...snapshot,
+            identity: { runId: next.binding.runId, sessionId: identity.normalizedSessionId,
+              companyId: next.binding.companyId, issueId: next.binding.issueId, agentId: next.binding.agentId },
+            terminal: null, semanticResult: null, terminalTurns: [], pendingRuntimeRequests: [] });
+          expect(runnerSuspended).toBe(true);
+          coldStart();
+          return result;
+        }
         if (partialRecovery) {
           // A cold fallback is itself the forbidden launch admission. Do not
           // let a second suspended-state check accidentally hide this bug.
@@ -20755,6 +20798,7 @@ describe("runnerd provider runtime wiring", () => {
       try {
         await executePaperclipNativeSession({ db: leaseDb(first), execution: first, runnerInstanceId: identity.runnerInstanceId,
           useRunnerd: true, runnerIngressAuthorized: true, runnerExecutionTarget: { ...target,
+            ...(describeAttempt ? { runnerTask: task } : {}),
             sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "same-box" } } as never });
         if (mode === "unsettled") await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
           ...durableControlPlaneState(identity), commands: [{ status: "pending" }], committedEvents: [{ eventType: "run.terminal", envelope: identity }] }));
@@ -20769,8 +20813,16 @@ describe("runnerd provider runtime wiring", () => {
         }) as Db["select"];
         const following = executePaperclipNativeSession({ db, execution: next, runnerInstanceId: identity.runnerInstanceId, leaseOwner,
           useRunnerd: true, runnerIngressAuthorized: true, runnerExecutionTarget: { ...target,
+            ...(describeAttempt ? { runnerTask: task } : {}),
             sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } } as never });
-        if (mode === "live") await expect(following).resolves.toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
+        if (suspendedFallback) {
+          expect(await following).toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
+          expect(coldStart).toHaveBeenCalledOnce();
+          expect(state.execute).toHaveBeenCalledTimes(3);
+          expect(state.createBackend.mock.calls.length - backendsAtClosedAttachment).toBe(1);
+          expect(updates.filter(update => update.table === nativeRunFinalizations).map(update => update.values))
+            .not.toContainEqual(expect.objectContaining({ recoveryState: "blocked" }));
+        } else if (mode === "live") await expect(following).resolves.toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
         else if (blocked) {
           const failure = await following.then(() => null, error => error);
           expect(coldStart).not.toHaveBeenCalled();
@@ -20785,10 +20837,11 @@ describe("runnerd provider runtime wiring", () => {
           expect(state.execute).toHaveBeenCalledTimes(3);
           expect(state.createBackend.mock.calls.length - backendsAtClosedAttachment).toBe(1);
         }
-        expect(inspected).toHaveBeenCalledOnce();
+        expect(inspected).toHaveBeenCalledTimes(describeAttempt ? 0 : 1);
+        if (describeAttempt) expect(task).toHaveBeenNthCalledWith(1, { kind: "describe" });
         expect(recoverSession).toHaveBeenCalledTimes(mode === "live" || mode === "authentication-failed" || partialRecovery && mode !== "creation-failed" ? 1 : 0);
         expect(detachRecovery).toHaveBeenCalledTimes(mode === "authentication-failed" || partialRecovery && mode !== "creation-failed" ? 1 : 0);
-        expect(liveRunner).toEqual({ alive: true, writers: 1, identity,
+        expect(liveRunner).toEqual({ alive: mode !== "backend-suspended", writers: mode === "backend-suspended" ? 0 : 1, identity,
           claimed: ["claim-failed", "rotation-failed", "detach-failed"].includes(mode), rotated: mode === "rotation-failed" });
         expect(adoptedClose).not.toHaveBeenCalled();
         expect(adopted.attachRun).toHaveBeenCalledTimes(mode === "live" ? 1 : 0);
@@ -20796,6 +20849,8 @@ describe("runnerd provider runtime wiring", () => {
         expect(owner.close).not.toHaveBeenCalled();
         expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-launch") || request.args.join(" ").includes('kill -"$6"'))).toBe(false);
         const reason = mode === "live" ? "verified_live_runner"
+          : mode === "describe-suspended-diagnostic" ? "runner_state/runner_suspended"
+          : ["describe-suspended", "describe-suspension-unproven", "backend-suspended"].includes(mode) ? "runner_suspended"
           : mode === "new-boot" || mode === "new-start" ? "process_verification/process_generation_changed"
           : mode === "ready-no-process" ? "process_verification/process_not_running"
           : mode === "unsettled" ? "journal_unsettled" : mode === "unsettled-checkpoint" ? "checkpoint_unsettled"
@@ -20809,6 +20864,7 @@ describe("runnerd provider runtime wiring", () => {
       } finally {
         await closeIdleWarmNativeSessionsForRestart();
         inspected.mockRestore(); projection.mockRestore(); restore.mockRestore(); issueProjection.mockRestore(); logged.mockRestore();
+        pluginCredentials?.mockRestore();
         state.createBackend.mockReset().mockImplementation(originalBackend);
         state.createTransport.mockReset().mockImplementation(originalTransport);
       }
