@@ -111,6 +111,7 @@ import {
 import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
+import { readCopyBack } from "../lib/copy-back";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
@@ -1263,6 +1264,7 @@ type IssueDetailChatTabProps = {
   issueAssigneeAgentId: Issue["assigneeAgentId"];
   issueWorkMode: IssueWorkMode;
   executionRunId: string | null;
+  currentExecutionWorkspace?: Issue["currentExecutionWorkspace"];
   blockedBy: Issue["blockedBy"];
   liveIssueIds: ReadonlySet<string>;
   blockerAttention: Issue["blockerAttention"] | null;
@@ -1435,6 +1437,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   issueStatus,
   issueAssigneeAgentId,
   executionRunId,
+  currentExecutionWorkspace,
   blockedBy,
   liveIssueIds,
   blockerAttention,
@@ -1689,12 +1692,25 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchLinkedRuns,
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
     queryKey: linkedRunsKey,
-    queryFn: () => historyExpanded
-      ? activityApi.runsForIssue(issueQueryRef)
-      : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
+    queryFn: () => {
+      // Reuse the run-status refresh while a workspace-owned copy is pending;
+      // no independent copy-back poller or composer execution state.
+      if (readCopyBack(undefined, currentExecutionWorkspace)?.state === "pending") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueQueryRef), exact: true });
+      }
+      return historyExpanded
+        ? activityApi.runsForIssue(issueQueryRef)
+        : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode });
+    },
     enabled: !!issueId,
-    refetchInterval:
-      hasLiveRuns || issueStatus === "in_progress" ? 1000 : false,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      const runs = Array.isArray(data) ? data : data?.runs ?? [];
+      const latest = runs.reduce<RunForIssue | undefined>((newest, run) =>
+        !newest || new Date(run.createdAt).getTime() > new Date(newest.createdAt).getTime() ? run : newest, undefined);
+      const saving = latest && readCopyBack(latest, currentExecutionWorkspace)?.state === "pending";
+      return hasLiveRuns || issueStatus === "in_progress" || saving ? 1000 : false;
+    },
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   const observedRunIds = useMemo(() => [...new Set([
@@ -2741,6 +2757,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              currentExecutionWorkspace,
               onFailureNoticeChange,
               onExpandHistory: conversationMode ? undefined : onExpandHistory,
               scrollingHistory,
@@ -8938,6 +8955,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   assigneeAdapterOverrides={issue.assigneeAdapterOverrides}
                   issueWorkMode={issue.workMode ?? "standard"}
                   executionRunId={issue.executionRunId ?? null}
+                  currentExecutionWorkspace={issue.currentExecutionWorkspace}
                   blockedBy={issue.blockedBy ?? []}
                   liveIssueIds={liveIssueIds}
                   blockerAttention={issue.blockerAttention ?? null}

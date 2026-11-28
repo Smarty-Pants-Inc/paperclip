@@ -2420,6 +2420,31 @@ describe("IssueDetail", () => {
     expect(mockIssuesApi.listComments).not.toHaveBeenCalled();
   });
 
+  it.each(["run", "workspace"])("refreshes a pending copy on a finished task through the existing run query (%s home)", async home => {
+    queryClient.setQueryData(["issues", "history-expanded", "PAP-1"], false);
+    const copyBack = { state: "pending", runId: "copy-run", startedAt: "2026-11-28T10:00:00Z" };
+    const run = { runId: "copy-run", runtimeMode: "native", status: "succeeded", agentId: "agent-1", createdAt: "2026-11-28T09:58:00Z",
+      ...(home === "run" ? { resultJson: { copyBack } } : {}) };
+    const workspace = home === "workspace" ? { id: "workspace", metadata: { copyBack } } : null;
+    const issue = { ...createIssue({ status: "done" }), currentExecutionWorkspace: workspace };
+    mockIssuesApi.get.mockResolvedValue(issue);
+    mockActivityApi.recentRunsForIssue.mockResolvedValue([run]);
+    await act(async () => renderIssueView());
+    await waitForAssertion(() => {
+      const props = mockIssueChatThreadRender.mock.calls.at(-1)?.[0];
+      expect(props?.linkedRuns).toMatchObject([run]);
+      if (workspace) expect(props?.currentExecutionWorkspace).toEqual(workspace);
+    });
+    const saved = { ...copyBack, state: "saved", finishedAt: "2026-11-28T10:01:00Z" };
+    if (home === "run") mockActivityApi.recentRunsForIssue.mockResolvedValue([{ ...run, resultJson: { copyBack: saved } }]);
+    else mockIssuesApi.get.mockResolvedValue({ ...issue, currentExecutionWorkspace: { ...workspace, metadata: { copyBack: saved } } });
+    await vi.waitFor(() => {
+      const props = mockIssueChatThreadRender.mock.calls.at(-1)?.[0];
+      const receipt = home === "run" ? props?.linkedRuns?.[0]?.resultJson?.copyBack : props?.currentExecutionWorkspace?.metadata?.copyBack;
+      expect(receipt).toMatchObject({ state: "saved" });
+    }, { timeout: 3_000, interval: 50 });
+  });
+
   it("forwards exact Stop proof and runtime mode from run history into the task thread", async () => {
     queryClient.setQueryData(["issues", "history-expanded", "PAP-1"], false);
     const issue = createIssue();

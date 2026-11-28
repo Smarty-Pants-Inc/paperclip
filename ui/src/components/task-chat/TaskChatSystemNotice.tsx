@@ -24,6 +24,7 @@ import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-co
 import { timeAgo } from "@/lib/timeAgo";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./adjacent-errors";
+import { formatTaskChatTimestamp } from "./task-chat-adapter";
 
 const TONE_ICON: Record<SystemNoticeTone, LucideIcon> = {
   neutral: Info,
@@ -69,7 +70,11 @@ export function TaskChatSystemNotice({
   const [detailsOpen, setOpen] = useState(Boolean(item.presentation?.detailsDefaultOpen));
   const open = persistent || detailsOpen;
   const detailsId = useId();
-  const body = useProviderLimitMessage(item.text);
+  const providerBody = useProviderLimitMessage(item.text);
+  const body = providerBody.startsWith("Some files from the last turn could not be saved.")
+    ? providerBody.replace(/(Last whole copy: )(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/, (_match, prefix: string, at: string) =>
+      `${prefix}${formatTaskChatTimestamp(at) ?? at}`)
+    : providerBody;
   const { title: humanizedTitle, tone, detail } = humanizeSystemNotice({
     body,
     presentation: item.presentation,

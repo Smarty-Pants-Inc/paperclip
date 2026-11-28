@@ -72,6 +72,22 @@ describe("TaskChatSystemNotice (PAP-443)", () => {
     expect(details?.textContent).toContain("in 43 minutes (Nov 18, 2099, 12:17 PM");
   });
 
+  it("formats the last whole copy time in the confirmed save-failure notice", () => {
+    const at = "2026-11-28T09:50:00.000Z";
+    renderNotice({ text: `Some files from the last turn could not be saved.\n\nLast whole copy: ${at}.` });
+    flushSync(() => toggleButton().click());
+    const details = container.querySelector('[data-testid="task-chat-system-notice-details"]');
+    expect(details?.textContent).toContain(`Last whole copy: ${new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`);
+    expect(details?.textContent).not.toContain(at);
+  });
+
+  it("does not rewrite a copy timestamp quoted by another system notice", () => {
+    const body = "Another system update. Last whole copy: 2026-11-28T09:50:00.000Z.";
+    renderNotice({ text: body });
+    flushSync(() => toggleButton().click());
+    expect(container.querySelector('[data-testid="task-chat-system-notice-details"]')?.textContent).toContain(body);
+  });
+
   it("collapses to a humanized one-liner with relative time and hides the raw body", () => {
     renderNotice();
     const button = toggleButton();

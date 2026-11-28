@@ -2641,6 +2641,83 @@ describe("bounded run output notes", () => {
   });
 });
 
+describe("turn-end copy-back feedback", () => {
+  beforeEach(() => {
+    nativeTranscriptState.hydratedRunIds = new Set(["copy-run", "new-run"]);
+  });
+  const startedAt = "2026-11-28T10:00:00.000Z";
+  const wholeCopyAt = "2026-11-28T09:50:00.000Z";
+  const failure = "Some files from the last turn could not be saved.";
+  const savedRun = {
+    runId: "copy-run", status: "succeeded", runtimeMode: "native" as const,
+    adapterType: "paperclip_runner", agentId: "agent",
+    createdAt: "2026-11-28T09:58:00.000Z", startedAt: "2026-11-28T09:58:00.000Z",
+    finishedAt: "2026-11-28T09:59:59.000Z",
+  };
+  const props = { issueId: "copy-task", comments: [], onAdd: async () => {} };
+  const receipt = (state: string) => ({ state, runId: savedRun.runId, startedAt, lastWholeCopyAt: wholeCopyAt });
+
+  it("shows pending copy elapsed time in the one status line without blocking the composer, then hides it when saved", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(new Date(startedAt).getTime() + 65_000);
+    const run = { ...savedRun, contextSnapshot: { copyBack: receipt("pending") } };
+    render(<TaskChatThread {...props} linkedRuns={[run]} />);
+    await settleThreadLayout();
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent).toContain("Saving the work…");
+    expect(line?.textContent).toContain("1m 5s");
+    expect(container.querySelector('[data-testid="mock-editor"]')).not.toBeNull();
+    render(<TaskChatThread {...props} linkedRuns={[{ ...run, contextSnapshot: { copyBack: receipt("saved") } }]} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+  });
+
+  it("shows incomplete once at its run and replaces the fallback with the server notice", async () => {
+    const run = { ...savedRun, resultJson: { copyBack: receipt("incomplete") } };
+    render(<TaskChatThread {...props} linkedRuns={[run]} />);
+    await settleThreadLayout();
+    expect(container.textContent?.split(failure)).toHaveLength(2);
+    const time = new Date(wholeCopyAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(container.textContent).toContain(`The last whole copy is from ${time}.`);
+    expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
+    render(<TaskChatThread {...props} linkedRuns={[run]} />);
+    expect(container.textContent?.split(failure)).toHaveLength(2);
+    const notice = { id: "server-copy-notice", companyId: "company", issueId: "copy-task", metadata: null,
+      body: failure, authorType: "system" as const,
+      authorAgentId: null, authorUserId: null, runId: run.runId, createdByRunId: run.runId,
+      createdAt: new Date("2026-11-28T10:01:05.000Z"), updatedAt: new Date("2026-11-28T10:01:05.000Z"),
+      presentation: { kind: "system_notice" as const, title: failure, tone: "neutral" as const, detailsDefaultOpen: false } };
+    render(<TaskChatThread {...props} comments={[notice]} linkedRuns={[run]} />);
+    expect(container.textContent).not.toContain(`The last whole copy is from ${time}.`);
+    expect(container.textContent).toContain("Some files from the last turn could not be saved");
+    render(<TaskChatThread {...props} comments={[{ ...notice, runId: undefined, createdByRunId: undefined }]} linkedRuns={[run]} />);
+    expect(container.textContent).not.toContain(`The last whole copy is from ${time}.`);
+  });
+
+  it("reads the execution workspace home and omits an unavailable last-whole-copy time", async () => {
+    const copyBack = { state: "pending", runId: savedRun.runId, startedAt };
+    vi.spyOn(Date, "now").mockReturnValue(new Date(startedAt).getTime() + 90_000);
+    const workspace = { metadata: { copyBack } };
+    render(<TaskChatThread {...props} linkedRuns={[savedRun]} currentExecutionWorkspace={workspace} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Saving the work…1m 30s");
+    render(<TaskChatThread {...props} linkedRuns={[savedRun]} currentExecutionWorkspace={{ metadata: { copyBack: { ...copyBack, state: "incomplete" } } }} />);
+    expect(container.textContent?.split(failure)).toHaveLength(2);
+    expect(container.textContent).not.toContain("The last whole copy is from");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+  });
+
+  it("leaves a run with no field unchanged and never lets an older pending copy replace a newer run", async () => {
+    render(<TaskChatThread {...props} linkedRuns={[savedRun]} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.textContent).not.toContain(failure);
+    const older = { ...savedRun, resultJson: { copyBack: receipt("pending") } };
+    const newer = { ...savedRun, runId: "new-run", status: "running", createdAt: "2026-11-28T10:01:00.000Z" };
+    render(<TaskChatThread {...props} linkedRuns={[older, newer]} onCancelRun={async () => {}} />);
+    expect(container.textContent).not.toContain("Saving the work…");
+  });
+});
+
 describe("TaskChatThread runtime transcript selection", () => {
   it.each(["queued", "running"])("retains the live log transport for a %s native run with event history", (status) => {
     nativeTranscriptState.hydratedRunIds = new Set(["native-run"]);
