@@ -652,45 +652,52 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))).toHaveLength(0);
   }, 30_000);
 
-  it.each(["single", "batch", "clamp", "no wake", "foreign wake"] as const)("orders the fresh-session marker against its first input: %s", async mode => {
+  it.each(["single", "batch", "clamp", "no wake", "foreign wake", "retry", "retry clamp"] as const)("orders the fresh-session marker against its first input: %s", async mode => {
     const { companyId, agentId } = CONTROL_PLANE_CONFORMANCE_OPEN.identity;
     const issueId = randomUUID(), fixtureContractId = randomUUID();
-    const runAt = new Date("2026-01-01T00:00:10.000Z"), wakeAt = new Date(runAt.getTime() - 1_000);
+    const retry = mode === "retry" || mode === "retry clamp";
+    const wakeAt = new Date("2026-01-01T00:00:09.000Z");
+    const firstAttemptAt = new Date(wakeAt.getTime() + 1_000);
+    const runAt = new Date(firstAttemptAt.getTime() + (retry ? 30 * 60_000 : 0));
     await db.insert(issues).values({ id: issueId, companyId, title: "Marker ordering", assigneeAgentId: agentId,
       conversationAgentId: agentId, conversationUserId: randomUUID(), conversationState: "active" });
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.id, contractId));
     await db.insert(completionContracts).values({ ...contract!, id: fixtureContractId, issueId });
     const priorRunId = randomUUID(), runId = randomUUID(), sharedSessionId = randomUUID();
-    const previousAt = new Date(mode === "clamp" ? wakeAt.getTime() : wakeAt.getTime() - 2_000);
+    const previousAt = new Date(retry ? (mode === "retry clamp" ? runAt.getTime() : firstAttemptAt.getTime()) + 500
+      : mode === "clamp" ? wakeAt.getTime() : wakeAt.getTime() - 2_000);
+    let wakeContext: Record<string, unknown> = {};
+    if (mode !== "no wake") {
+      const [wake] = await db.insert(issueComments).values({ companyId,
+        issueId: mode === "foreign wake" ? CONTROL_PLANE_CONFORMANCE_OPEN.identity.issueId : issueId,
+        body: "First new-session input", authorType: "user", authorUserId: "board", createdAt: wakeAt }).returning();
+      wakeContext = { wakeCommentId: wake!.id, wakeCommentIds: [wake!.id] };
+      if (mode === "batch") {
+        const [later] = await db.insert(issueComments).values({ companyId, issueId, body: "Later input",
+          authorType: "user", authorUserId: "board", createdAt: new Date(wakeAt.getTime() + 500) }).returning();
+        wakeContext = { wakeCommentId: later!.id, wakeCommentIds: [later!.id, wake!.id] };
+      }
+    }
     let markerRun!: typeof heartbeatRuns.$inferSelect;
     for (const [index, id] of [priorRunId, runId].entries()) {
       const sessionId = mode === "clamp" ? sharedSessionId : randomUUID(), runnerId = randomUUID();
       const identity = { companyId, agentId, issueId, runId: id, sessionId };
-      let context: Record<string, unknown> = { issueId, conversationSessionGeneration: 0 };
-      if (index === 1 && mode !== "no wake") {
-        const [wake] = await db.insert(issueComments).values({ companyId,
-          issueId: mode === "foreign wake" ? CONTROL_PLANE_CONFORMANCE_OPEN.identity.issueId : issueId,
-          body: "First new-session input", authorType: "user", authorUserId: "board", createdAt: wakeAt }).returning();
-        context.wakeCommentId = wake!.id;
-        if (mode === "batch") {
-          const [later] = await db.insert(issueComments).values({ companyId, issueId, body: "Later input",
-            authorType: "user", authorUserId: "board", createdAt: new Date(wakeAt.getTime() + 500) }).returning();
-          context = { ...context, wakeCommentId: later!.id, wakeCommentIds: [later!.id, wake!.id] };
-        }
-      }
+      const context = { issueId, conversationSessionGeneration: 0, ...(index === 1 || retry ? wakeContext : {}) };
       const [run] = await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", runtimeMode: "native",
         nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId,
         completionContractId: fixtureContractId, completionContractSha256: contractSha, contextSnapshot: context,
-        createdAt: index === 0 ? new Date(previousAt.getTime() - 1_000) : runAt }).returning();
+        createdAt: index === 0 ? (retry ? firstAttemptAt : new Date(previousAt.getTime() - 1_000)) : runAt }).returning();
       const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: fixtureContractId,
         completionContractSha256: contractSha, sourceInstanceId: runnerId, controlPlaneSourceInstanceId: "order-control" });
       await port.openRun({ identity, backendKind: "mock", sourceInstanceId: runnerId });
       await port.appendEvent({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceEventId: `${runnerId}:1`,
         sourceInstanceId: runnerId, sourceSeq: 1, sourceKind: "runner", runId: id, normalizedSessionId: sessionId,
         eventType: "session.started", priority: 0, emittedAt: runAt.toISOString(), payload: {} });
-      if (index === 0) await db.insert(issueComments).values({ companyId, issueId, body: "Previous session answer",
-        authorType: "agent", authorAgentId: agentId, createdByRunId: id, createdAt: previousAt });
-      else markerRun = run!;
+      if (index === 0) {
+        await db.insert(issueComments).values({ companyId, issueId, body: "Previous session answer",
+          authorType: "agent", authorAgentId: agentId, createdByRunId: id, createdAt: previousAt });
+        if (retry) await db.update(heartbeatRuns).set({ status: "failed", error: "provider failure" }).where(eq(heartbeatRuns.id, id));
+      } else markerRun = run!;
     }
     const thread = await issueService(db).listComments(issueId, { companyId, order: "asc" });
     const [storedMarker] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
@@ -700,7 +707,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(storedMarker).toMatchObject({ conversationSessionGeneration: 0, presentation: { kind: "system_notice" },
       metadata: { version: 1, sourceRunId: runId, sections: [] } });
     const expected = mode === "no wake" || mode === "foreign wake" ? markerRun.createdAt
-      : new Date(Math.max(previousAt.getTime() + 1, wakeAt.getTime() - 1));
+      : new Date(Math.max(previousAt.getTime() + 1, retry ? markerRun.createdAt.getTime() : wakeAt.getTime() - 1));
     expect(marker.createdAt).toEqual(expected);
     expect(thread.findIndex(comment => comment.body === "Previous session answer")).toBeLessThan(thread.indexOf(marker));
     if (mode === "single" || mode === "batch") {

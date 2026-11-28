@@ -560,6 +560,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
               .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1) : [];
             let markerAt = run.createdAt;
             if (wake) {
+              const [earlierAttempt] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, run.agentId),
+                  eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
+                  gt(heartbeatRuns.createdAt, wake.createdAt), lt(heartbeatRuns.createdAt, run.createdAt))).limit(1);
               const [previous] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
                 .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
                 .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
@@ -567,8 +571,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
                   eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
                   lt(heartbeatRuns.createdAt, run.createdAt)))
                 .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
+              // Retries/recovery start now, not beside the input an earlier attempt took.
               // Strict millisecond gaps avoid depending on the thread's UUID tie-breaker.
-              markerAt = new Date(Math.max(wake.createdAt.getTime() - 1,
+              markerAt = new Date(Math.max(earlierAttempt ? run.createdAt.getTime() : wake.createdAt.getTime() - 1,
                 previous ? previous.createdAt.getTime() + 1 : -Infinity));
             }
             const [comment] = await insertIssueComment(tx, {
