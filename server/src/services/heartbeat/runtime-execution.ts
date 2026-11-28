@@ -1,3 +1,4 @@
+import { publishNativeWorkspaceCopyBack, nativeCopyBackPredecessorSaved } from "../native-runtime/native-workspace-copy-back.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { resolveSessionContinuity, withPiOpenTurnDefault } from "../native-runtime/continued-session.js";
@@ -1030,6 +1031,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // rather than silently leaving dependents stranded behind a missing
     // finalize row.
     const completeWorkspace = async (ownership?: NativeWorkspaceFinalizationOwnership) => {
+      let copyBackPending = false;
       try {
         if (remoteWorkspaceAuthority && persistedExecutionWorkspace) {
           if (!ownership || !executionTarget) throw new Error("remote_workspace_ownership_required");
@@ -1051,7 +1053,22 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             eq(workspaceOperations.phase, "workspace_finalize"),
             eq(workspaceOperations.status, "succeeded"),
           )).limit(1);
-          if (exported.length) adapterFinalizeOutcome = "succeeded";
+          const captured = !exported.length && adapterResult.nativeFinalization && !hasWorkspaceRestoreFailure(adapterResult.resultJson)
+            ? await nativeWorkspaceSync.captureCopyBack?.() : null;
+          if (captured) {
+            await ownership?.assertHeld();
+            const reference = nativeWorkspaceSync.reference;
+            await publishNativeWorkspaceCopyBack(db, { companyId: run.companyId, runId: run.id,
+              workspaceId: reference.workspaceId, leaseId: reference.leaseId, providerLeaseId: reference.providerLeaseId,
+              predecessorRunId: captured.predecessorRunId, lastWholeCopyAt: captured.lastWholeCopyAt });
+            copyBackPending = true;
+          } else if (exported.length) adapterFinalizeOutcome = "succeeded";
+          else if (nativeWorkspaceSync.reference.predecessorRunId && !await nativeCopyBackPredecessorSaved(db, run.companyId,
+            { predecessorRunId: nativeWorkspaceSync.reference.predecessorRunId })) {
+            // Sparse support can disappear between turns. The full-export
+            // fallback stays synchronous, but may never overtake a frozen copy.
+            throw new NativeWorkspaceFinalizationBusyError();
+          }
           else await recordWorkspaceFinalize(hasWorkspaceRestoreFailure(adapterResult.resultJson) ? "failed" : "succeeded", undefined,
             async () => { await measureRunPhase("execution.workspace_finalize", () => restoreNativeWorkspaceBestEffort({
               db, runId: run.id, assertOwnership: ownership?.assertHeld,
@@ -1068,8 +1085,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               eq(heartbeatRuns.status, "running"),
             ),
           ), { companyId: run.companyId, runId: run.id });
-        const workspaceFinalizeStatus = hasWorkspaceRestoreFailure(adapterResult.resultJson) ? "failed" : "succeeded";
-        await recordWorkspaceFinalize(workspaceFinalizeStatus);
+        const workspaceFinalizeStatus = copyBackPending ? "pending" : hasWorkspaceRestoreFailure(adapterResult.resultJson) ? "failed" : "succeeded";
+        // A capture is not a saved host workspace. Dependencies still wait for
+        // the real durable workspace_finalize receipt from the copy worker.
+        if (workspaceFinalizeStatus !== "pending") await recordWorkspaceFinalize(workspaceFinalizeStatus);
         if (adapterResult.nativeFinalization) {
           adapterResult.nativeFinalization.workspaceFinalizeStatus =
             workspaceFinalizeStatus;
@@ -1083,7 +1102,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             await dispatchPendingNativeStatusWakeups({
               companyId: run.companyId,
             });
-            if (finalized.phase === "committed") {
+            if (finalized.phase === "committed" && !copyBackPending) {
               await nativeWorkspaceSync?.cleanup();
             }
           } catch (finalizeErr) {
@@ -1094,6 +1113,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           }
         }
       } catch (error) {
+        if (error instanceof NativeWorkspaceFinalizationBusyError) throw error;
         if (ownership) {
           await ownership.assertHeld();
           await recordWorkspaceFinalize("failed");

@@ -58,6 +58,7 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
+import { runHasCapturedCopyBack } from "./native-workspace-copy-back.js";
 import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
 import { dismissObsoleteNativePolicyReviews } from "./obsolete-policy-reviews.js";
 import {
@@ -651,6 +652,23 @@ async function reconcileNativeFinalizationsPass(
       .orderBy(desc(sql`${workspaceOperations.status} = 'succeeded'`), desc(workspaceOperations.createdAt))
       .limit(1)
       .then((entries) => entries[0] ?? null);
+    const detachedCopy = await runHasCapturedCopyBack(db, row.companyId, row.runId);
+    if (detachedCopy && (!barrier || barrier.status !== "succeeded")) {
+      // Capture publication transferred file recovery to the workspace queue.
+      // Result/session settlement never waits for its download or merge.
+      if (options.skipNativeResultCommit && row.coordinatorPhase !== "committed") continue;
+      if (row.coordinatorPhase !== "committed" && liveNativeFinalizationReserved(row.runId)) continue;
+      try {
+        results.push(await finalizeNativeRun({ db, runId: row.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+          preserveProviderAttempt: true, skipNativeResponsePresentation: options.skipNativeResponsePresentation,
+          skipNativeReviewResponse: options.skipNativeReviewResponse, skipCommittedRunProjection: options.skipNativeRunProjection,
+          skipExternalConversationSettlement: options.skipExternalConversationSettlement,
+          skipExternalAgentSettlement: options.skipExternalAgentSettlement, skipNativeRecoveryNotices: options.skipNativeRecoveryNotices }));
+      } catch (error) {
+        results.push(await recordNativeFinalizationFailure({ db, runId: row.runId, error, projectRunStatus: true }));
+      }
+      continue;
+    }
     if (!barrier || barrier.status !== "succeeded") {
       if (options.skipNativeWorkspaceFinalization) continue;
       const recoveryDecision = resolveNativeReconciliationStatus({

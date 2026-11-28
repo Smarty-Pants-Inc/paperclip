@@ -155,6 +155,14 @@ async function retentionBlocker(
   const reference = readNativeWorkspaceSyncReference(run.reference);
   if (run.reference == null || !reference) return null;
 
+  const [copyOwner] = await tx.execute<{ held: boolean }>(sql`select (
+    exists (select 1 from heartbeat_runs r where r.id = ${runId}
+      and r.runner_profile_json#>>'{nativeWorkspaceCopyBack,state}' in ('pending', 'incomplete'))
+    or exists (select 1 from execution_workspaces w where w.company_id = ${run.company_id}
+      and w.metadata#>>'{nativeWorkspaceCopyBackTail,runId}' = ${runId})
+  ) as held`);
+  if (copyOwner?.held) return "copy_back_baseline_owned";
+
   const [finalization] = (await tx.execute(sql`
     select phase, lease_owner, next_attempt_at, recovery_state
     from native_run_finalizations where run_id = ${runId}

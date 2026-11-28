@@ -1,3 +1,4 @@
+import { PaperclipControlPlanePort } from "../native-runtime/paperclip-control-plane-port.js";
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
 import { NativeControllerRecoveryWaitingError } from "../native-runtime/native-controller-recovery.js";
 
@@ -566,6 +567,67 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(revokeHeartbeatRunGatewayTokens).not.toHaveBeenCalled();
       expect(input.instructions.releaseInstructionCopy).toHaveBeenCalledOnce();
     } else expectCleanup(input);
+  });
+
+  it("commits the accepted provider result after frozen capture, with no inline download/merge or false saved receipt", async () => {
+    const { input } = await fixture(true);
+    const issue = input.task.issueRef!;
+    const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id } })
+      .where(eq(heartbeatRuns.id, input.run.id)).returning();
+    input.run = run;
+    const prepared = await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issue.id));
+    const completion = buildNativeCompletionContract(issue, { revision: contract.revision });
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: run.companyId, sourceIssueId: issue.id,
+      name: "Copy-boundary workspace", cwd: home, providerType: "local_fs", providerRef: home, mode: "isolated_workspace", strategyType: "directory" }).returning();
+    const [lease] = await db.insert(environmentLeases).values({ companyId: run.companyId, issueId: issue.id,
+      heartbeatRunId: run.id, executionWorkspaceId: workspace.id, provider: "fake", providerLeaseId: "immutable-boundary", status: "active" }).returning();
+    let captureStarted!: () => void, finishCapture!: () => void;
+    const started = new Promise<void>(resolve => { captureStarted = resolve; });
+    const finish = new Promise<void>(resolve => { finishCapture = resolve; });
+    const reference = { schema: "paperclip.native-workspace-sync/v3" as const, state: "prepared" as const,
+      descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,
+      workspaceId: workspace.id, leaseId: lease.id, providerLeaseId: lease.providerLeaseId!, remoteCwd: home,
+      resourceDisposition: null, copyBackCaptured: true as const };
+    input.workspace.nativeWorkspaceSync = { mode: "host_current", reference,
+      captureCopyBack: async () => {
+        captureStarted(); await finish;
+        // The adapter's immutable manifest is a transport boundary in this test.
+        // Its real filesystem capture/replay is covered in the copy-back suite.
+        await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)
+          || ${JSON.stringify({ nativeWorkspaceSync: reference })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+        return { predecessorRunId: null, lastWholeCopyAt: new Date().toISOString() };
+      }, restoreWorkspace: vi.fn(async () => { throw new Error("download must not be on the message path"); }), cleanup: vi.fn(async () => {}) };
+    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async () => {
+      const port = new PaperclipControlPlanePort(db, { companyId: run.companyId, issueId: issue.id, runId: run.id,
+        agentId: run.agentId, sessionId: prepared.normalizedSessionId, completionContractId: contract.id,
+        completionContractSha256: contract.canonicalSha256, sourceInstanceId: prepared.runnerInstanceId, controlPlaneSourceInstanceId: "capture-boundary" });
+      await port.openRun({ identity: { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId,
+        sessionId: prepared.normalizedSessionId }, backendKind: "mock", sourceInstanceId: prepared.runnerInstanceId });
+      const terminal = { schema: "paperclip.prp.terminal.v1" as const, turnTerminalState: "completed" as const,
+        runTerminalState: "succeeded" as const, reportedWorkDisposition: "done" as const };
+      await port.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } }, terminal });
+      return { exitCode: 0, signal: null, timedOut: false, nativeFinalization: {
+        schema: "paperclip.native-finalization.v1", runtimeMode: "native", runId: run.id, terminal,
+        companyId: run.companyId, issueId: issue.id, result: CONTROL_PLANE_CONFORMANCE_RESULT as unknown as Record<string, unknown>,
+        turnId: prepared.turnId, sourceInstanceId: prepared.runnerInstanceId, normalizedSessionId: prepared.normalizedSessionId,
+        providerSessionId: "provider-session", driverKind: "codex_app_server", driverVersion: "test", nativeEventCount: 0,
+        highestContiguousSourceSeq: 0, workspaceFinalizeStatus: "pending" } };
+    });
+    const execution = executeHeartbeatRuntime(db, input);
+    await started;
+    try {
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).not.toBe("committed");
+      expect(await finalizations()).toHaveLength(0);
+    } finally { finishCapture(); }
+    expect(await execution).toMatchObject({ dispatched: true, adapterResult: { nativeFinalization: { workspaceFinalizeStatus: "pending" } } });
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe("committed");
+    expect((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id)))[0].metadata?.copyBack).toMatchObject({ state: "pending", runId: run.id });
+    expect(await finalizations()).toHaveLength(0);
+    expect(input.workspace.nativeWorkspaceSync.restoreWorkspace).not.toHaveBeenCalled();
+    expect(input.workspace.nativeWorkspaceSync.cleanup).not.toHaveBeenCalled();
+    expectCleanup(input);
   });
 
   it("dispatches native execution with the selected session and persists its usage", async () => {

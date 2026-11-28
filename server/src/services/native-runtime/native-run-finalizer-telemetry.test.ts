@@ -235,6 +235,14 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
   });
 
+  it("never treats a pending copy as safe without its durable captured binding", async () => {
+    const fixture = await seedNativeRun(); await driveToCompleteResult(fixture);
+    await expect(finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "pending" }))
+      .rejects.toThrow("native_copy_back_capture_binding_missing");
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, fixture.runId))).toHaveLength(0);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)))[0].status).toBe("running");
+  });
+
   it("emits exactly one agent.task_run event when the native finalizer commits a terminal status", async () => {
     const fixture = await seedNativeRun();
     await driveToCompleteResult(fixture);

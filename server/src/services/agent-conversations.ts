@@ -768,7 +768,7 @@ export function conversationNativeDecision(input: {
   if (
     !input.conversation ||
     input.terminalState !== "succeeded" ||
-    input.workspaceFinalizeStatus !== "succeeded" ||
+    (input.workspaceFinalizeStatus !== "succeeded" && input.workspaceFinalizeStatus !== "pending") ||
     input.hasGovernanceGate ||
     input.decision.statusAction === "blocked" ||
     input.decision.effects.some(
