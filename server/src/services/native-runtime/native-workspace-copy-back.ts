@@ -58,7 +58,7 @@ export function readPublicNativeWorkspaceCopyBack(value: unknown) {
     ...(typeof v.reason === "string" && /^[a-z_]{1,80}$/.test(v.reason) ? { reason: v.reason } : {}) };
 }
 
-function publishCopyBackRefresh(companyId: string, issueId: string | null, copy: Pick<NativeWorkspaceCopyBack, "workspaceId" | "state">) {
+export function publishCopyBackRefresh(companyId: string, issueId: string | null, copy: Pick<NativeWorkspaceCopyBack, "workspaceId" | "state">) {
   if (issueId) publishLiveEvent({ companyId, type: "activity.logged", payload: {
     action: "issue.updated", entityType: "issue", entityId: issueId, actorType: "system", actorId: "workspace_copy_back",
     details: { executionWorkspaceId: copy.workspaceId, copyBackState: copy.state },
@@ -128,7 +128,6 @@ export async function pendingWorkspaceCopyBack(db: Db, companyId: string, worksp
   const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
     .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId))).limit(1);
   const summary = workspace?.metadata?.copyBack as { state?: string; runId?: string } | undefined;
-  if (summary?.state === "incomplete") throw new Error("native_workspace_copy_back_incomplete");
   if (!summary) return null;
   const tail = workspace?.metadata?.nativeWorkspaceCopyBackTail as { runId?: string; synchronous?: true } | undefined;
   if (!tail?.runId) throw new Error("native_workspace_copy_back_binding_missing");
@@ -143,7 +142,7 @@ export async function pendingWorkspaceCopyBack(db: Db, companyId: string, worksp
     return null;
   }
   const copy = readNativeWorkspaceCopyBack(run?.profile?.nativeWorkspaceCopyBack);
-  if (!run || !copy || copy.workspaceId !== workspaceId || copy.state === "incomplete") throw new Error("native_workspace_copy_back_binding_missing");
+  if (!run || !copy || copy.workspaceId !== workspaceId) throw new Error("native_workspace_copy_back_binding_missing");
   return { runId: run.id, copy, reference: run.profile?.nativeWorkspaceSync };
 }
 

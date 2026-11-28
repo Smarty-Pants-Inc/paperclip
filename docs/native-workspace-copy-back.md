@@ -91,6 +91,37 @@ for an applied-workspace receipt. Workspace metadata's
 `synchronous: true` marker means a verified full-export successor superseded the
 older captured baseline, not that a pending capture may be skipped.
 
+## Continuing after an incomplete copy
+
+An incomplete copy is not a permanent task gate. Before admitting the next
+native sandbox turn, the server probes only that copy's exact bound source, at
+most three calls of at most 18 seconds (54 seconds total provider-call budget).
+A reachable source takes the existing synchronous **full live export** road,
+against a fresh whole-host baseline, under every outstanding source copy's
+physical-owner fence. This repairs all earlier captured deltas on that
+allocation before normal admission. A durable local download is replayed first;
+a potentially partial failed merge is never mistaken for a whole host baseline.
+Actual filesystem/merge conflicts still fail closed rather than overwrite a
+person's competing edit.
+
+If the source cannot be reached, the next turn uses a replacement from the last
+whole host copy, with the existing verified harness backup/session. The old
+source stays physically pinned, even after the new turn succeeds: its files are
+a trace, not cleanup permission. The copy records `reason: "source_unreachable"`
+and the person receives this notice once:
+
+> Some files from the last turn are still on the previous sandbox and could not be copied yet.
+
+The selected next agent input also carries one server note with that warning,
+the last-whole-copy ISO time, and a direction to redo absent work. A durable
+assignment makes same-run retries idempotent; setup that never dispatches cannot
+consume the note. Fresh, plain-text continued, and JSON-delta inputs retain it.
+An early host snapshot prepared before repair is discarded, not uploaded after
+the repair. This continuation does not revise the earlier result or session.
+Missing source bindings, missing verified session backup, real merge errors, or
+an unverified live physical copy owner remain separate safety failures, not
+permission to discard source files.
+
 ## Safety boundaries and limitations
 
 - Non-sparse/full-export transports keep synchronous restore: their export reads
@@ -104,9 +135,8 @@ older captured baseline, not that a pending capture may be skipped.
   remains an acceptance measurement, not an inference from these local tests.
 - Host edits competing with copy-back are rejected, not silently overwritten.
   Three failed copy attempts produce incomplete and preserve recovery material.
-  An incomplete source with no durable transfer remains pinned, even indefinitely;
-  explicit recovery/retention policy for such a source is an operational follow-up,
-  not permission to discard its disk.
+  An unreachable incomplete source with no durable transfer remains pinned, even
+  indefinitely. Continuing the conversation is not permission to discard its disk.
 - Merge is atomic **per file**, not a whole-tree transaction. SIGKILL can leave a
   mixture of complete old/new files. It cannot publish afterApply/current before
   completion. Keep the immutable local checkpoint for replay; never label a

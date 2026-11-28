@@ -1038,7 +1038,15 @@ export async function prepareNativeWorkspaceSync(input: {
   let descriptor: NativeWorkspaceSyncDescriptor;
   let mode: WorkspaceInboundMode = "host_current";
   let reuseReason: StartupReuseReason = "created";
-  const priorCopyBack = existingReference ? null : await pendingWorkspaceCopyBack(input.db, input.companyId, input.workspaceId);
+  let priorCopyBack = existingReference ? null : await pendingWorkspaceCopyBack(input.db, input.companyId, input.workspaceId);
+  if (priorCopyBack?.copy.state === "incomplete") {
+    if (!await (await import("./native-workspace-copy-back-recovery.js")).nativeCopyBackRecoveryWasAdmitted(input.db, input.companyId, input.workspaceId, input.runId)) {
+      throw new Error("native_workspace_copy_back_recovery_notice_missing");
+    }
+    // The old physical source stays pinned; this run starts from the last
+    // whole host copy only after both human and selected agent input are told.
+    priorCopyBack = null;
+  }
   const seedPaths = durableSeedPaths(input.runId);
   await measureRunPhase("workspace_sync.descriptor_directory", () => ensureRunDirectory(input.runId));
 
@@ -1163,7 +1171,7 @@ export async function prepareNativeWorkspaceSync(input: {
       seedCacheDirectory,
       // An in-place realization or rebound source must not consume a host-copy
       // snapshot. The caller still owns cleanup of an unused early result.
-      workspaceSnapshot: workspaceSnapshot?.sourcePath === input.workspaceLocalDir
+      workspaceSnapshot: !input.lease.metadata?.nativeWorkspaceCopyBackRecovery && workspaceSnapshot?.sourcePath === input.workspaceLocalDir
         && target.workspaceRealization?.mode !== "in_place" ? workspaceSnapshot : undefined,
       workspaceGitIndexRefresh: input.workspaceGitIndexRefresh === true
         && acquisition === "created" && mode === "host_current"
@@ -1336,6 +1344,8 @@ export async function resumeNativeWorkspaceSync(input: {
   db: Db;
   runId: string;
   target: AdapterExecutionTarget;
+  /** File-only startup repair: export the reachable live source, not its lost capture. */
+  fullExport?: boolean;
   assertOwnership?: () => Promise<void>;
   onPhase?: RuntimeSpanRunner;
   onCheckpoint?: (metrics: WorkspaceCheckpointMetrics) => Promise<void>;
@@ -1366,6 +1376,11 @@ export async function resumeNativeWorkspaceSync(input: {
     throw new Error("workspace_sync_out_unrecoverable");
   }
   await input.assertOwnership?.();
+  if (input.fullExport) {
+    delete existing.descriptor.copyBackCapture;
+    delete existing.descriptor.predecessorRunId;
+    existing.descriptor.state = "prepared";
+  }
   if (
     existing.descriptor.state === "finalized" &&
     existing.descriptor.finalHostSha256
@@ -1403,10 +1418,20 @@ export async function resumeNativeWorkspaceSync(input: {
     onCheckpoint: input.onCheckpoint,
     workspaceLocalDir: existing.descriptor.binding.localCwd,
     mode: "adopt_remote",
-    baseline: existing.baseline,
-    gitSnapshot: existing.descriptor.gitSnapshot,
-    repositories: existing.descriptor.repositories,
+    // A full repair starts against the WHOLE host baseline, not a later
+    // captured END whose predecessor may itself never have reached the host.
+    ...(!input.fullExport ? { baseline: existing.baseline,
+      gitSnapshot: existing.descriptor.gitSnapshot, repositories: existing.descriptor.repositories } : {}),
   });
+  if (input.fullExport) {
+    const snapshot = runtime.workspaceSyncSnapshot;
+    if (!snapshot) throw new Error("native_workspace_sync_snapshot_missing");
+    await persistSnapshotManifests(input.runId, snapshot);
+    existing.descriptor.baseline = serializeDirectorySnapshot(snapshot.baseline);
+    existing.descriptor.baselineSha256 = directorySnapshotSha256(snapshot.baseline);
+    existing.descriptor.gitSnapshot = snapshot.gitSnapshot;
+    existing.descriptor.repositories = snapshot.repositories;
+  }
   await finalizePreparedRuntime({
     db: input.db,
     runId: input.runId,

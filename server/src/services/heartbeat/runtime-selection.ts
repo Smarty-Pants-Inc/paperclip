@@ -878,6 +878,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? await readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }) : null;
+      const workspaceRecoveryNote = await (await import("../native-runtime/native-workspace-copy-back-recovery.js"))
+        .claimNativeCopyBackRecoveryNote(db, agent.companyId, nativeExecutionWorkspaceId, run.id);
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               agentKeyId: agentIdentity?.keyId,
@@ -898,6 +900,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
+              workspaceRecoveryNote,
               wakePayload: context.paperclipWake,
               boundCommandBytes: agent.adapterType === "paperclip_runner",
               inputRevision: context.nativeInputRevision as NativeInputRevision | undefined,
