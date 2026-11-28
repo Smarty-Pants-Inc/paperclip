@@ -1,5 +1,6 @@
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { controllerWorkspaceSeedMetadata } from "./native-runtime/native-workspace-seed-candidate.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
@@ -2180,7 +2181,12 @@ function createSandboxEnvironmentDriver(
             })
           : null;
 
-        const pluginLeaseMetadata = {
+        const pluginLeaseMetadata = controllerWorkspaceSeedMetadata({
+          companyId: input.companyId, environmentId: input.environment.id, runId: input.heartbeatRunId,
+          provider: parsed.config.provider, providerLeaseId: acquiredLease.providerLeaseId,
+          outcome: providerLease ? "resumed" : reusableLease?.providerLeaseId ? "replacement" : "created",
+          effectiveConfig: workerConfig, immutableSnapshotId: pinnedSnapshotId, executionPath: "plugin",
+          metadata: {
           ...(input.agentId ? { agentId: input.agentId } : {}),
           driver: input.environment.driver,
           executionWorkspaceMode: input.executionWorkspaceMode,
@@ -2217,7 +2223,8 @@ function createSandboxEnvironmentDriver(
             : {}),
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
-        };
+          },
+        });
         const recordedLease = await environmentsSvc.acquireLease({
           creationOperationId: providerLease ? undefined : acquiredLease.metadata?.creationOperationId as string | undefined,
           companyId: input.companyId,
@@ -2418,7 +2425,13 @@ function createSandboxEnvironmentDriver(
           })
         : null;
 
-      const builtinLeaseMetadata = {
+      const builtinLeaseMetadata = controllerWorkspaceSeedMetadata({
+        companyId: input.companyId, environmentId: input.environment.id, runId: input.heartbeatRunId,
+        provider: parsed.config.provider, providerLeaseId: providerLease.providerLeaseId,
+        outcome: reusableLease && providerLease.providerLeaseId === reusableLease.providerLeaseId
+          ? "resumed" : reusableLease?.providerLeaseId ? "replacement" : "created",
+        effectiveConfig: parsed.config as Record<string, unknown>, immutableSnapshotId: pinnedSnapshotId, executionPath: "builtin",
+        metadata: {
         ...(input.agentId ? { agentId: input.agentId } : {}),
         driver: input.environment.driver,
         executionWorkspaceMode: input.executionWorkspaceMode,
@@ -2448,7 +2461,8 @@ function createSandboxEnvironmentDriver(
           : {}),
         ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
         ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
-      };
+        },
+      });
       return await environmentsSvc.acquireLease({
         creationOperationId: providerLease.metadata?.creationOperationId as string | undefined,
         companyId: input.companyId,
