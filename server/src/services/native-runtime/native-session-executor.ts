@@ -13171,6 +13171,8 @@ async function executePaperclipNativeSessionAttempt(
       await restoreWarmRunnerdController(input);
       let reason: string;
       let liveReattachmentStarted = false;
+      let reattachmentBackendConstructed = false;
+      let suspensionProven = false;
       let liveReattachmentFailure: unknown;
       try {
         // Losing the cached transport does not prove that the sandbox process
@@ -13186,10 +13188,11 @@ async function executePaperclipNativeSessionAttempt(
         } else {
           remoteWarmRecoveryPending = true;
           // Construction can claim authority before returning; a failed await
-          // cannot prove that no live Runner was touched. Never cold-start
-          // this conversation once that boundary has been crossed.
+          // cannot prove that no live Runner was touched. Only an explicit
+          // suspension proof before a backend exists permits checkpoint recovery.
           liveReattachmentStarted = true;
           const reattachmentBackend = await createExecutionBackend();
+          reattachmentBackendConstructed = true;
           let adopted = false;
           try {
             runnerdBackend = reattachmentBackend;
@@ -13203,13 +13206,17 @@ async function executePaperclipNativeSessionAttempt(
         }
       } catch (error) {
         const diagnostic = readRemoteRunnerRecoveryError(error);
+        suspensionProven = error instanceof RemoteWarmRunnerSuspendedError || diagnostic?.reason === "runner_suspended";
         reason = diagnostic ? `${diagnostic.stage}/${diagnostic.reason}`
           : error instanceof RemoteWarmRunnerSuspendedError ? "runner_suspended"
           : /warm_recovery_refused=([a-z_]+)/.exec(error instanceof Error ? error.message : "")?.[1] ?? "live_recovery_unproven";
         existingWarmSession = undefined;
         liveReattachmentFailure = error;
       }
-      if (!existingWarmSession && liveReattachmentStarted) {
+      // A settled suspension terminates the Runner, so a describe-only attempt
+      // may use today's checkpoint road. A constructed backend may already own
+      // live authority: its finally above disposes it, but it still must block.
+      if (!existingWarmSession && liveReattachmentStarted && (!suspensionProven || reattachmentBackendConstructed)) {
         logger.info({ runId: input.execution.binding.runId, outcome: "blocked", reason }, "warm owner closed: live re-attach");
         throw new ClosedWarmOwnerReattachmentError(liveReattachmentFailure);
       }
