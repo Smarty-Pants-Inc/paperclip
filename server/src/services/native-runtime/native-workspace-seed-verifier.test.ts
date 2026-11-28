@@ -71,6 +71,13 @@ describe.runIf(process.platform === "linux")("bounded real seed scanner", { time
   it("admits the exact actual tree and independently produced metadata reference", async () => {
     const f = await fixture(); expect(await f.verify()).toMatchObject({ verified: true, reason: "exact" });
   });
+  it("allows the authorized controller checkout below its own instance home", async () => {
+    const f = await fixture();
+    const local = path.join(f.root, ".paperclip", "instances", "default", "workspaces", "task");
+    await fs.mkdir(path.dirname(local), { recursive: true }); await fs.rename(f.local, local);
+    f.input.localRoot = local;
+    expect(await f.verify()).toMatchObject({ verified: true, reason: "exact" });
+  });
   it.each(["root-plus-managed", "container-managed"])("verifies the actual %s repository shape and its metadata modes", async shape => {
     const f = await fixture(), staging = path.join(f.root, "managed-copy"), repoPath = ".paperclip-repositories/child";
     await fs.cp(f.local, staging, { recursive: true });
@@ -128,6 +135,18 @@ describe.runIf(process.platform === "linux")("bounded real seed scanner", { time
     await fs.writeFile(full, `#!/bin/sh\ntouch '${path.join(f.root, "hook-executed")}'\n`); await fs.chmod(full, 0o755);
     expect(await f.verify()).toMatchObject({ verified: false });
     await expect(fs.stat(path.join(f.root, "hook-executed"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+  it.each([".env", ".codex/sessions/retained.jsonl", ".claude/settings.json", ".pi/agent/auth.json", ".config/gh/hosts.yml", "sessions/retained.jsonl", ".ssh/id_ed25519", ".aws/credentials", ".netrc", ".git-credentials"])("does not authorize protected %s even when selected in the baseline", async relative => {
+    const f = await fixture();
+    const entries = new Map(f.input.baseline.entries);
+    // No source file exists: refusal must be name-based, not a successful
+    // read/stat of the sensitive path or a content mismatch allowing upload.
+    entries.set(relative, { kind: "file", mode: 0o600, hash: sha("DUMMY") });
+    f.input.baseline = { ...f.input.baseline, entries };
+    let executions = 0;
+    f.input.target.runner = { execute: async input => { executions++; return runner.execute(input); } };
+    await expect(f.verify()).rejects.toThrow("native_workspace_seed_expectation_invalid");
+    expect(executions).toBe(0);
   });
   it.each(["root-link", "ancestor-link", "runtime-link", "scratch-link", "runtime-dir", "scratch-file", "git-link", "git-pointer", "hardlink", "fifo", "escaping-link"])("fails closed without traversing %s", async mutation => {
     const f = await fixture(); const outside = path.join(f.root, "outside"); await fs.mkdir(outside); const sentinel = path.join(outside, "sentinel"); await fs.writeFile(sentinel, "untouched");

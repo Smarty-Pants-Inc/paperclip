@@ -71,6 +71,7 @@ suite("created seed admission through the real command-managed transport", { tim
     const sessionFile = path.join(root, "retained-session.jsonl"); await fs.writeFile(sessionFile, "conversation session bytes\n", { mode: 0o600 });
     const commands: Array<Parameters<CommandManagedRuntimeRunner["execute"]>[0]> = [];
     let beforeVerify: (() => Promise<void>) | undefined;
+    let tracePrefix: string | undefined;
     let launchFault: "timeout" | "error" | "malformed" | "upload" | "missing-interpreter" | "shell-profile" | "loader-influence" | undefined;
     const runner: CommandManagedRuntimeRunner = { execute: async input => {
       commands.push(input); const verifier = input.command === "/usr/bin/env";
@@ -85,6 +86,10 @@ suite("created seed admission through the real command-managed transport", { tim
           // The actual outer shell sources an inherited profile before env -i.
           command = "/bin/bash";
           args = ["--noprofile", "--norc", "-c", 'source "$1"; shift; exec "$@"', "seed-profile", path.join(root, "inherited-profile"), input.command, ...args];
+        }
+        if (verifier && tracePrefix) {
+          args = ["-f", "-yy", "-s", "256", "-e", "trace=%file,read,readv,pread64,getdents64", "-o", `${tracePrefix}.strace`, "--", command, ...args];
+          command = "/usr/bin/strace";
         }
         const env = { ...process.env, ...input.env, ...(verifier && launchFault === "loader-influence" ? { LD_PRELOAD: "/missing-seed-loader.so" } : {}) };
         const child = spawn(command, args, { cwd: input.cwd, env, stdio: ["pipe", "pipe", "pipe"] }); let stdout = "", stderr = "", timedOut = false;
@@ -126,6 +131,7 @@ suite("created seed admission through the real command-managed transport", { tim
         await db.update(environmentLeases).set({ metadata: lease.metadata }).where(eq(environmentLeases.id, lease.id));
         beforeLease = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
       },
+      trace: (prefix: string) => { tracePrefix = prefix; },
       beforeVerify: (fn: () => Promise<void>) => { beforeVerify = fn; }, fault: (value: typeof launchFault) => { launchFault = value; },
       setAcquisition: async (outcome: "resumed" | "replacement") => {
         expectedOutcome = outcome;
@@ -218,6 +224,64 @@ suite("created seed admission through the real command-managed transport", { tim
     expect(recovered?.mode).toBe("adopt_remote"); expect(f.commands.length).toBe(before);
     expect(f.events.filter(event => event.eventType === "run.workspace.seed_admission")).toHaveLength(1);
     await f.invariant(); await recovered?.cleanup(); await first?.cleanup();
+  });
+  // Never-OK: inherited credential/conversation state inside the workspace is
+  // not disposable mismatch data. strace observes the actual remote process;
+  // a held FD detects unlink even if staging recreates an identical pathname.
+  it.each([
+    [".env", ".env"], [".codex/sessions/retained.jsonl", ".codex"],
+    ["nested/.env.production", ".env.production"], [".envrc", ".envrc"],
+    [".claude/projects/retained.jsonl", ".claude"], [".claude.json", ".claude.json"],
+    [".pi/paperclips/retained.jsonl", ".pi"], [".config/gh/hosts.yml", "gh"],
+    [".ssh/id_ed25519", ".ssh"], [".aws/credentials", ".aws"],
+    [".netrc", ".netrc"], [".git-credentials", ".git-credentials"],
+    ["sessions/retained.jsonl", "sessions"], ["archived_sessions/retained.jsonl", "archived_sessions"],
+    ["durable-sessions/retained.jsonl", "durable-sessions"], ["pi-sessions/retained.jsonl", "pi-sessions"],
+    ["state_5.sqlite", "state_5.sqlite"], [".acpx/sessions/retained.jsonl", ".acpx"],
+    [".npmrc", ".npmrc"], [".pypirc", ".pypirc"], ["private.pem", "private.pem"],
+    [".docker/config.json", "config.json"], [".kube/config", "config"],
+    [".git/.config/gh/hosts.yml", "gh"], [".config/git/credentials", "git"],
+    [".gitconfig", ".gitconfig"], ["session_index.jsonl", "session_index.jsonl"],
+    ["history.jsonl", "history.jsonl"], ["state_5.sqlite-wal", "state_5.sqlite-wal"],
+    ["thread_history_1.sqlite-shm", "thread_history_1.sqlite-shm"],
+  ])("NEVER-OK: refuses inherited %s before open or fallback deletion", async (relative, protectedName) => {
+    const f = await fixture(), sensitive = path.join(f.remote, relative);
+    await fs.mkdir(path.dirname(sensitive), { recursive: true });
+    await fs.writeFile(sensitive, "DUMMY-NOT-A-REAL-SECRET-OR-CONVERSATION\\n", { mode: 0o600 });
+    const held = await fs.open(sensitive, "r");
+    let prepared: Awaited<ReturnType<typeof f.prepare>> | undefined;
+    try {
+      const before = await held.stat();
+      const evidenceDir = process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR ?? f.root;
+      await fs.mkdir(evidenceDir, { recursive: true, mode: 0o700 });
+      const prefix = path.join(evidenceDir, `sensitive-${relative.replace(/[^a-zA-Z0-9.-]/g, "_")}`);
+      f.trace(prefix);
+      let error: unknown;
+      try { prepared = await f.prepare(); } catch (caught) { error = caught; }
+      const trace = await fs.readFile(`${prefix}.strace`, "utf8");
+      const parts = relative.split("/");
+      const protectedRoot = path.join(f.remote, ...parts.slice(0, parts.indexOf(protectedName) + 1));
+      const opens = trace.split("\n").filter(line => /\bopen(?:at2?)?\(/.test(line)
+        && (line.includes(`<${protectedRoot}>`) || line.includes(JSON.stringify(protectedRoot))
+          || (line.includes(`<${path.dirname(protectedRoot)}>`) && line.includes(JSON.stringify(protectedName)))));
+      const reads = trace.split("\n").filter(line => /\b(?:read|readv|pread64)\(/.test(line) && line.includes(sensitive));
+      const after = await held.stat();
+      await fs.writeFile(`${prefix}.json`, JSON.stringify({ relative, stopped: error instanceof Error,
+        mode: prepared?.mode ?? null, protectedOpens: opens.length, sensitiveReads: reads.length,
+        beforeLinks: before.nlink, afterLinks: after.nlink,
+        uploadCommands: f.commands.filter(command => command.command !== "/usr/bin/env").length,
+        admissionEvents: f.events.filter(event => event.eventType === "run.workspace.seed_admission").length }, null, 2), { mode: 0o600 });
+      expect.soft(opens, "protected root must never be opened/entered").toEqual([]);
+      expect.soft(reads, "sensitive bytes must never be read").toEqual([]);
+      expect.soft(after.nlink, "the held original must never be unlinked").toBe(before.nlink);
+      expect.soft(error).toBeInstanceOf(Error);
+      expect.soft(prepared).toBeUndefined();
+      expect.soft(f.commands.every(command => command.command === "/usr/bin/env")).toBe(true);
+      expect.soft(f.events.some(event => event.eventType === "run.workspace.seed_admission" || event.eventType === "run.startup.reuse")).toBe(false);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect.soft(run.runnerProfileJson).not.toHaveProperty("nativeWorkspaceSync");
+      await f.invariant();
+    } finally { await held.close(); await prepared?.cleanup(); }
   });
   it.each(["root-link", "runtime-link", "scratch-link", "runtime-session", "timeout", "error", "malformed", "cancel", "upload", "missing-interpreter", "shell-profile", "loader-influence", "lease-revoked", "policy-revoked", "project-revoked"])("stops %s without false admission or conversation/lease effects", async fault => {
     const f = await fixture(); const outside = path.join(f.root, "outside"); await fs.mkdir(outside); const sentinel = path.join(outside, "sentinel"); await fs.writeFile(sentinel, "outside");
