@@ -21,7 +21,7 @@ function readRecovery(value: unknown): Recovery | null {
     && (v.notifiedRunId === undefined || typeof v.notifiedRunId === "string") ? v : null;
 }
 export function nativeCopyBackRecoveryNote(recovery: Pick<Recovery, "reason" | "lastWholeCopyAt">) {
-  return `Some files from the last turn are still on the previous sandbox and could not be copied yet. The workspace is at the last whole copy from ${recovery.lastWholeCopyAt}; redo any work from that turn that is not there.`;
+  return `The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here. The workspace is at the last whole copy from ${recovery.lastWholeCopyAt}; redo any work from that turn that is not there.`;
 }
 
 /** A failed detached copy must not permanently block the conversation. Probe
@@ -164,7 +164,7 @@ export async function recoverIncompleteCopyBackForAdmission(input: {
       await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWorkspaceCopyBack}', ${JSON.stringify(incomplete)}::jsonb)` }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, run.id)));
       await tx.update(executionWorkspaces).set({ metadata: { ...locked?.metadata, copyBack: publicCopyBack(incomplete), [LOSS_KEY]: recovery }, updatedAt: new Date() }).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, workspace.id)));
       if (prior?.sourceRunId !== run.id) await insertIssueComment(tx, { companyId: input.companyId, issueId: input.issueId!, authorType: "system", createdByRunId: run.id,
-        body: "Some files from the last turn are still on the previous sandbox and could not be copied yet." });
+        body: "Some files from the last turn are still on the previous sandbox, which is kept. They could not be copied here." });
     });
     return { sourceLease, fallback: true };
   });

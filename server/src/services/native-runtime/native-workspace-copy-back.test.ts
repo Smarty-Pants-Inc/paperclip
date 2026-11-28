@@ -348,12 +348,12 @@ describe("workspace-owned copy-back after a settled turn", () => {
       expect(readNativeWorkspaceCopyBack(after.runnerProfileJson?.nativeWorkspaceCopyBack)).toMatchObject({ state: "incomplete", reason: "source_unreachable" });
       expect(await nativeCopyBackTransferPendingForLease(db, f.companyId, first.lease.id)).toBe(true);
       expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("active");
-      const note = "Some files from the last turn are still on the previous sandbox and could not be copied yet.";
+      const note = "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here.";
       expect(selected.split(note)).toHaveLength(2);
       expect(selected).toContain("The workspace is at the last whole copy from");
       expect(await claimNativeCopyBackRecoveryNote(db, f.companyId, f.workspaceId, next.runId)).toContain(note);
       const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
-      expect(comments.filter(comment => comment.body === note)).toHaveLength(1);
+      expect(comments.filter(comment => comment.body === "Some files from the last turn are still on the previous sandbox, which is kept. They could not be copied here.")).toHaveLength(1);
       expect((await attemptNativeWorkspaceFinalization({ db, runId: first.runId, environmentRuntime: runtime })).kind).toBe("inactive");
     }
   });
