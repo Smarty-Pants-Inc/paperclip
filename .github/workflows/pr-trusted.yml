@@ -1,8 +1,7 @@
 name: Trusted PR CI
 
-# Rollout is intentionally two-step: merge this reusable workflow first, then
-# replace pr.yml with an immutable-SHA caller so the active CI definition cannot
-# drift from this file.
+# The public fork calls this file locally so reviewed setup fixes execute.
+# Keep permissions read-only and do not inherit secrets from the PR caller.
 on:
   workflow_call:
 
@@ -595,14 +594,15 @@ jobs:
         uses: ./.github/actions/run-ci-task
         with:
           task: ${{ matrix.task }}
-          args: ${{ matrix.shard_count && format('["--shard-index","{0}","--shard-count","{1}"]', matrix.shard_index, matrix.shard_count) || '[]' }}
+          # An unselected 1/1 group runs whole; workspaces-b rejects shard flags.
+          args: ${{ (matrix.shard_count > 1 || matrix.selection) && format('["--shard-index","{0}","--shard-count","{1}"]', matrix.shard_index, matrix.shard_count) || '[]' }}
           partition: ${{ strategy.job-index || 0 }}
           force: ${{ needs.gate.outputs.profile_ci == 'true' || (needs.test_selection.outputs.plan || needs.gate.outputs.plan) == '' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).mode != 'enabled' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).forceReason != null }}
 
       - name: Run grouped general test suites
         if: hashFiles('turbo.json') == ''
         run: |
-          if [ -n "${{ matrix.shard_count }}" ]; then
+          if [ "${{ matrix.shard_count || 1 }}" -gt 1 ] || [ "${{ matrix.selection }}" = "true" ]; then
             pnpm test:run:general -- --group '${{ matrix.group }}' \
               --shard-index ${{ matrix.shard_index }} --shard-count ${{ matrix.shard_count }}
           else
@@ -1059,6 +1059,13 @@ jobs:
           args: '[]'
           partition: ${{ strategy.job-index || 0 }}
           force: ${{ needs.gate.outputs.profile_ci == 'true' || needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).mode != 'enabled' || fromJSON(needs.gate.outputs.plan).forceReason != null }}
+
+      - name: Prepare the native server release daemon
+        if: matrix.command == 'test:typescript:vitest --native-server'
+        # A cold release compile can exceed the integration test's hook deadline.
+        # Keep the same locked build, outside the timed hook; never mask failure.
+        working-directory: packages/paperclip-runner
+        run: cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd
 
       - name: Verify Paperclip Runner
         if: matrix.command != 'check:runner' || hashFiles('turbo.json') == ''
@@ -1742,6 +1749,10 @@ jobs:
         # directly for the headless e2e lane instead of downloading Playwright
         # browser bundles inside the 30 minute job budget.
         run: google-chrome --version
+
+      - name: Install Playwright video prerequisite
+        # System Chrome does not include Playwright's versioned FFmpeg asset.
+        run: pnpm exec playwright install ffmpeg
 
       - name: Generate Paperclip config
         run: |
