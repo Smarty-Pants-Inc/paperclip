@@ -20600,8 +20600,12 @@ describe("runnerd provider runtime wiring", () => {
       }
     });
 
-  it.each(["live", "new-boot", "new-start", "other-owner", "current-owner-changed", "identity-mismatch", "ready-no-process", "unsettled", "unsettled-checkpoint", "authentication-failed"] as const)(
+  // Keep reason: never allow a second writer on a retained provider conversation.
+  it.each(["live", "new-boot", "new-start", "other-owner", "current-owner-changed", "identity-mismatch", "ready-no-process", "unsettled", "unsettled-checkpoint", "authentication-failed",
+    "backend-created", "claim-failed", "rotation-failed", "detach-failed", "creation-failed", "before-claim", "cleanup-lease-failed"] as const)(
     "rechecks durable live admission after a cached warm transport closes: %s", async mode => {
+      const partialRecovery = ["backend-created", "claim-failed", "rotation-failed", "detach-failed", "creation-failed", "cleanup-lease-failed"].includes(mode);
+      const blocked = partialRecovery || ["new-boot", "new-start", "current-owner-changed", "identity-mismatch", "ready-no-process", "authentication-failed"].includes(mode);
       const actual = await vi.importActual<typeof import("../../vendor/paperclip-runner/index.js")>("../../vendor/paperclip-runner/index.js");
       const first = scopedNativeExecution(`closed-owner-live-${mode}`);
       first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
@@ -20618,7 +20622,8 @@ describe("runnerd provider runtime wiring", () => {
       const owner = { close: vi.fn(async () => undefined), detachControllerForRestart: vi.fn(async () => undefined),
         identity: () => snapshot.identity, snapshot: vi.fn(async () => snapshot),
         attachRun: vi.fn(async () => { throw new actual.NativeRunnerClosedBeforeAttachmentError(); }) };
-      const adopted = { ...owner, close: vi.fn(async () => undefined), attachRun: vi.fn(async () => undefined) };
+      const adoptedClose = vi.fn(async () => undefined);
+      const adopted = { ...owner, close: adoptedClose, attachRun: vi.fn(async () => undefined) };
       const result = { result: { summary: "completed" }, terminal: { runTerminalState: "succeeded" }, turnId: "provider-turn",
         normalizedSessionId: identity.normalizedSessionId, providerSessionId: snapshot.providerSessionId,
         driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
@@ -20678,28 +20683,52 @@ describe("runnerd provider runtime wiring", () => {
       } }) } as unknown as Db;
       const inspectActual = remoteWarmRecoveryRuntime.inspectRemoteWarmSessionRecovery;
       const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery")
-        .mockImplementation(request => inspectActual({ ...request, db: proofDb }));
+        .mockImplementation(request => {
+          if (mode === "before-claim") throw new Error("fixture_admission_failed_before_claim");
+          return inspectActual({ ...request, db: proofDb });
+        });
       const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
       const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
       const issueProjection = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: vi.fn(async () => null) } as never);
       const { logger } = await import("../../middleware/logger.js");
       const logged = vi.spyOn(logger, "info").mockImplementation(() => undefined);
       const originalBackend = state.createBackend.getMockImplementation()!;
+      const originalTransport = state.createTransport.getMockImplementation()!;
+      const liveRunner = { alive: true, writers: 1, identity: { ...identity }, claimed: false, rotated: false };
+      const detachRecovery = vi.fn(async () => {
+        if (mode === "detach-failed") throw new Error("fixture_controller_detach_failed");
+      });
+      state.createTransport.mockImplementation(() => ({ transport: {}, detachControllerForRestart: detachRecovery }));
+      const coldStart = vi.fn(() => { liveRunner.writers++; });
+      let backendsAtClosedAttachment = 0, recoveredReturned = false;
       const recoverSession = vi.fn(async (checkpoint: unknown) => {
         expect(checkpoint).toEqual(snapshot);
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
         const transport = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
         expect(transport.adoptExistingRunner?.pid).toBe(pid);
         expect(transport.prpIdentity).toEqual(identity);
+        if (mode === "backend-created") throw new Error("fixture_failed_after_backend_creation");
         await transport.prepareExternalRunnerState();
+        // Model transport claim/rotation acknowledgements being lost after the
+        // live owner accepted them. Controller detach must not undo or stop it.
+        if (["claim-failed", "rotation-failed", "detach-failed"].includes(mode)) {
+          liveRunner.claimed = true;
+          liveRunner.rotated = mode === "rotation-failed";
+          throw new Error(`fixture_failed_after_${liveRunner.rotated ? "identity_rotation" : "claim"}`);
+        }
         if (mode === "authentication-failed") throw new Error("fixture_prp_authentication_failed");
+        recoveredReturned = true;
         return { recovered: true, session: adopted };
       });
-      state.createBackend.mockImplementation(() => ({ kind: "test", recoverSession } as never));
+      state.createBackend.mockImplementation(() => {
+        if (backendsAtClosedAttachment && mode === "creation-failed") throw new Error("fixture_backend_creation_failed");
+        return { kind: "test", recoverSession } as never;
+      });
       state.execute.mockReset().mockImplementationOnce(async options => {
         await options.onCheckpoint?.(snapshot); await options.onSession?.(owner); return result;
       }).mockImplementationOnce(async options => {
         expect(options.existingSession).toBe(owner);
+        backendsAtClosedAttachment = state.createBackend.mock.calls.length;
         Object.assign(options.backend, { descriptor: () => ({ kind: "test", name: "closed transport" }) });
         return actual.executeNativeSession(options as never);
       }).mockImplementationOnce(async options => {
@@ -20711,6 +20740,12 @@ describe("runnerd provider runtime wiring", () => {
         }
         expect(options.existingSession).toBeUndefined();
         expect(options.persistedSession).toMatchObject({ providerSessionId: snapshot.providerSessionId });
+        if (partialRecovery) {
+          // A cold fallback is itself the forbidden launch admission. Do not
+          // let a second suspended-state check accidentally hide this bug.
+          coldStart();
+          return result;
+        }
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
         const transport = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
         expect(transport.adoptExistingRunner).toBeUndefined();
@@ -20723,16 +20758,39 @@ describe("runnerd provider runtime wiring", () => {
             sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "same-box" } } as never });
         if (mode === "unsettled") await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
           ...durableControlPlaneState(identity), commands: [{ status: "pending" }], committedEvents: [{ eventType: "run.terminal", envelope: identity }] }));
-        const db = leaseDb(next), select = db.select.bind(db);
-        db.select = ((fields?: Record<string, unknown>) => fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
-          ? priorNativeRunDb(first).select(fields as never) : select(fields as never)) as Db["select"];
+        const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+        const db = leaseDb(next, {}, {}, updates), select = db.select.bind(db);
+        db.select = ((fields?: Record<string, unknown>) => {
+          if (mode === "cleanup-lease-failed" && recoveredReturned && fields?.provider === environmentLeases.provider) {
+            throw new Error("fixture_cleanup_lease_read_failed_after_recovery");
+          }
+          return fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+            ? priorNativeRunDb(first).select(fields as never) : select(fields as never);
+        }) as Db["select"];
         const following = executePaperclipNativeSession({ db, execution: next, runnerInstanceId: identity.runnerInstanceId, leaseOwner,
           useRunnerd: true, runnerIngressAuthorized: true, runnerExecutionTarget: { ...target,
             sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } } as never });
         if (mode === "live") await expect(following).resolves.toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
-        else await expect(following).rejects.toThrow("resumed_not_suspended");
+        else if (blocked) {
+          const failure = await following.then(() => null, error => error);
+          expect(coldStart).not.toHaveBeenCalled();
+          expect(state.execute).toHaveBeenCalledTimes(2);
+          expect(state.createBackend.mock.calls.length - backendsAtClosedAttachment).toBeLessThanOrEqual(1);
+          expect(failure).toMatchObject({ name: "ClosedWarmOwnerReattachmentError", code: "runner_harness_state_mismatch",
+            message: expect.stringContaining("resumed_not_suspended") });
+          expect(updates.filter(update => update.table === nativeRunFinalizations).map(update => update.values))
+            .toContainEqual(expect.objectContaining({ phase: "terminal_failure", recoveryState: "blocked", nextAttemptAt: null }));
+        } else {
+          await expect(following).rejects.toThrow("resumed_not_suspended");
+          expect(state.execute).toHaveBeenCalledTimes(3);
+          expect(state.createBackend.mock.calls.length - backendsAtClosedAttachment).toBe(1);
+        }
         expect(inspected).toHaveBeenCalledOnce();
-        expect(recoverSession).toHaveBeenCalledTimes(mode === "live" || mode === "authentication-failed" ? 1 : 0);
+        expect(recoverSession).toHaveBeenCalledTimes(mode === "live" || mode === "authentication-failed" || partialRecovery && mode !== "creation-failed" ? 1 : 0);
+        expect(detachRecovery).toHaveBeenCalledTimes(mode === "authentication-failed" || partialRecovery && mode !== "creation-failed" ? 1 : 0);
+        expect(liveRunner).toEqual({ alive: true, writers: 1, identity,
+          claimed: ["claim-failed", "rotation-failed", "detach-failed"].includes(mode), rotated: mode === "rotation-failed" });
+        expect(adoptedClose).not.toHaveBeenCalled();
         expect(adopted.attachRun).toHaveBeenCalledTimes(mode === "live" ? 1 : 0);
         expect(owner.detachControllerForRestart).toHaveBeenCalledOnce();
         expect(owner.close).not.toHaveBeenCalled();
@@ -20743,15 +20801,16 @@ describe("runnerd provider runtime wiring", () => {
           : mode === "unsettled" ? "journal_unsettled" : mode === "unsettled-checkpoint" ? "checkpoint_unsettled"
           : mode === "current-owner-changed" ? "current_owner_changed" : "live_recovery_unproven";
         expect(execute.mock.calls.some(([request]) => request.args[2] === "paperclip-runner-recovery-check"))
-          .toBe(["live", "new-boot", "new-start", "ready-no-process", "authentication-failed"].includes(mode));
+          .toBe(["live", "new-boot", "new-start", "ready-no-process", "authentication-failed"].includes(mode) || partialRecovery);
         expect(logged.mock.calls.filter(([, message]) => message === "warm owner closed: live re-attach")).toEqual([
-          [expect.objectContaining({ runId: next.binding.runId, outcome: mode === "live" ? "reattached" : "fallback", reason }),
+          [expect.objectContaining({ runId: next.binding.runId, outcome: mode === "live" ? "reattached" : blocked ? "blocked" : "fallback", reason }),
             "warm owner closed: live re-attach"],
         ]);
       } finally {
         await closeIdleWarmNativeSessionsForRestart();
         inspected.mockRestore(); projection.mockRestore(); restore.mockRestore(); issueProjection.mockRestore(); logged.mockRestore();
         state.createBackend.mockReset().mockImplementation(originalBackend);
+        state.createTransport.mockReset().mockImplementation(originalTransport);
       }
     });
 
