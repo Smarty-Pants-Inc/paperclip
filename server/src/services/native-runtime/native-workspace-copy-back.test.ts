@@ -14,6 +14,7 @@ import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/e
 import { assertSyncOperationsConfined, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { environmentService } from "../environments.js";
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { environmentRuntimeService, type EnvironmentRuntimeService } from "../environment-runtime.js";
 import * as targets from "../environment-execution-target.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
@@ -264,6 +265,27 @@ describe("workspace-owned copy-back after a settled turn", () => {
     expect(incomplete!.lastWholeCopyAt).toBe(saved!.lastWholeCopyAt);
     expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("whole predecessor\n");
     expect((await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))[0].body).toContain(saved!.lastWholeCopyAt!);
+  });
+
+  it.each(["saved", "incomplete"] as const)("publishes one live issue refresh after the %s transition commits, none on replay", async state => {
+    const f = await fixture(), first = await f.turn();
+    const events: Array<{ payload: Record<string, unknown> }> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.companyId, event => { if (event.type === "activity.logged") events.push(event); });
+    try {
+      await f.capture(first);
+      expect(events).toHaveLength(1);
+      expect(events[0].payload).toMatchObject({ action: "issue.updated", entityType: "issue", entityId: f.issueId,
+        details: { executionWorkspaceId: f.workspaceId, copyBackState: "pending" } });
+      events.length = 0;
+      const failure = state === "incomplete" ? { reason: "workspace_copy_failed", permanent: true } : undefined;
+      await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId, failure);
+      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+      expect((workspace.metadata?.copyBack as { state: string }).state).toBe(state);
+      expect(events).toHaveLength(1);
+      expect(events[0].payload).toMatchObject({ action: "issue.updated", entityId: f.issueId, details: { copyBackState: state } });
+      await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId, failure);
+      expect(events).toHaveLength(1);
+    } finally { unsubscribe(); }
   });
 
   it("retention cannot remove a pending checkpoint or the last captured baseline of an idle conversation", async () => {

@@ -317,7 +317,9 @@ describe("issue goal context routes", () => {
     expect(mockGoalService.getDefaultCompanyGoal).not.toHaveBeenCalled();
   });
 
-  it("keeps GET /issues/:id project and workspace embeds compact for fast detail loads", async () => {
+  it.each([null, "pending", "saved", "incomplete"] as const)("keeps GET /issues/:id embeds compact, exposing only bounded copyBack (%s)", async (state) => {
+    const copyBack = state ? { state, runId: "copy-run", startedAt: "2026-11-28T19:00:00.000Z",
+      lastWholeCopyAt: "2026-11-28T18:00:00.000Z", ...(state === "incomplete" ? { reason: "workspace_copy_failed" } : {}) } : null;
     const workspaceId = "55555555-5555-4555-8555-555555555555";
     const runtimeServiceBase = {
       companyId: "company-1",
@@ -432,7 +434,8 @@ describe("issue goal context routes", () => {
         desiredState: null,
         serviceStates: null,
       },
-      metadata: { huge: "execution workspace metadata should not be embedded" },
+      metadata: { huge: "execution workspace metadata should not be embedded",
+        ...(copyBack ? { copyBack: { ...copyBack, providerLeaseId: "private-allocation", stderr: "private-error" } } : {}) },
       runtimeServices: [
         { ...runtimeServiceBase, id: "service-running", status: "running" },
         { ...runtimeServiceBase, id: "service-stopped", status: "stopped" },
@@ -449,7 +452,7 @@ describe("issue goal context routes", () => {
     expect(res.body.project.workspaces[0]).not.toHaveProperty("runtimeServices");
     expect(res.body.project.primaryWorkspace).not.toHaveProperty("metadata");
     expect(res.body.project.primaryWorkspace).not.toHaveProperty("runtimeServices");
-    expect(res.body.currentExecutionWorkspace.metadata).toBeNull();
+    expect(res.body.currentExecutionWorkspace.metadata).toEqual(copyBack ? { copyBack } : null);
     expect(res.body.currentExecutionWorkspace.runtimeServices).toHaveLength(1);
     expect(res.body.currentExecutionWorkspace.runtimeServices[0]).toMatchObject({
       id: "service-running",

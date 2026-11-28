@@ -5,6 +5,7 @@ import { notifyNativeResultCommit } from "../native-result-commit-notifications.
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
+import { publishLiveEvent } from "../live-events.js";
 
 export interface NativeWorkspaceCopyBack {
   schema: "paperclip.native-workspace-copy-back.v1";
@@ -42,6 +43,28 @@ export function publicCopyBack(copy: NativeWorkspaceCopyBack) {
     ...(copy.reason ? { reason: copy.reason } : {}) };
 }
 
+/** The compact task route exposes this whitelist, never arbitrary workspace metadata. */
+export function readPublicNativeWorkspaceCopyBack(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  const date = (value: unknown): value is string => typeof value === "string" && value.length <= 40 && Number.isFinite(Date.parse(value));
+  if (!["pending", "saved", "incomplete"].includes(String(v.state)) || typeof v.runId !== "string"
+    || !v.runId.length || v.runId.length > 128 || !date(v.startedAt)
+    || (v.finishedAt !== undefined && !date(v.finishedAt))
+    || (v.lastWholeCopyAt !== undefined && !date(v.lastWholeCopyAt))) return null;
+  return { state: v.state as NativeWorkspaceCopyBack["state"], runId: v.runId, startedAt: v.startedAt,
+    ...(date(v.finishedAt) ? { finishedAt: v.finishedAt } : {}),
+    ...(date(v.lastWholeCopyAt) ? { lastWholeCopyAt: v.lastWholeCopyAt } : {}),
+    ...(typeof v.reason === "string" && /^[a-z_]{1,80}$/.test(v.reason) ? { reason: v.reason } : {}) };
+}
+
+function publishCopyBackRefresh(companyId: string, issueId: string | null, copy: Pick<NativeWorkspaceCopyBack, "workspaceId" | "state">) {
+  if (issueId) publishLiveEvent({ companyId, type: "activity.logged", payload: {
+    action: "issue.updated", entityType: "issue", entityId: issueId, actorType: "system", actorId: "workspace_copy_back",
+    details: { executionWorkspaceId: copy.workspaceId, copyBackState: copy.state },
+  } });
+}
+
 /** Capture is a workspace handoff, NOT a successful workspace_finalize receipt.
  * These checks bind the durable capture to its original run and allocation. */
 export function capturedCopyBackCondition() {
@@ -67,10 +90,11 @@ export async function publishNativeWorkspaceCopyBack(db: Db, input: {
   companyId: string; runId: string; workspaceId: string; leaseId: string; providerLeaseId: string;
   predecessorRunId: string | null; lastWholeCopyAt: string;
 }) {
-  return db.transaction(async tx => {
+  let changed = false, issueId: string | null = null;
+  const published = await db.transaction(async tx => {
     const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
       .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).for("update");
-    const [run] = await tx.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    const [run] = await tx.select({ profile: heartbeatRuns.runnerProfileJson, issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
     const reference = run?.profile?.nativeWorkspaceSync as Record<string, unknown> | undefined;
     if (!workspace || reference?.copyBackCaptured !== true || reference.workspaceId !== input.workspaceId
@@ -92,8 +116,11 @@ export async function publishNativeWorkspaceCopyBack(db: Db, input: {
     await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, copyBack: publicCopyBack(copy),
       nativeWorkspaceCopyBackTail: { runId: input.runId } }, updatedAt: new Date() })
       .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId)));
+    changed = true; issueId = run.issueId;
     return copy;
   });
+  if (changed) publishCopyBackRefresh(input.companyId, issueId, published);
+  return published;
 }
 
 /** The latest frozen END, even if its transfer won the race with next admission. */
@@ -125,8 +152,9 @@ export async function pendingWorkspaceCopyBack(db: Db, companyId: string, worksp
 export async function settleSynchronousWorkspaceCopyBack(db: Db, input: {
   companyId: string; runId: string; workspaceId: string; predecessorRunId: string; startedAt: string;
 }) {
+  let changed = false, issueId: string | null = null;
   await db.transaction(async tx => {
-    const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+    const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata, issueId: executionWorkspaces.sourceIssueId }).from(executionWorkspaces)
       .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).for("update");
     const tail = workspace?.metadata?.nativeWorkspaceCopyBackTail as { runId?: string; synchronous?: true } | undefined;
     if (tail?.runId === input.runId && tail.synchronous) return;
@@ -136,7 +164,9 @@ export async function settleSynchronousWorkspaceCopyBack(db: Db, input: {
       copyBack: { state: "saved", runId: input.runId, startedAt: input.startedAt, finishedAt: now, lastWholeCopyAt: now },
       nativeWorkspaceCopyBackTail: { runId: input.runId, synchronous: true } }, updatedAt: new Date() })
       .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId)));
+    changed = true; issueId = workspace.issueId;
   });
+  if (changed) publishCopyBackRefresh(input.companyId, issueId, { workspaceId: input.workspaceId, state: "saved" });
 }
 
 export async function markNativeWorkspaceCopyBackTransferred(db: Db, companyId: string, runId: string) {
@@ -200,7 +230,8 @@ export async function nativeCopyBackPredecessorSaved(db: Db, companyId: string, 
 }
 
 export async function settleNativeWorkspaceCopyBack(db: Db, companyId: string, runId: string, failure?: { reason: string; permanent?: boolean }) {
-  return db.transaction(async tx => {
+  let changed = false, issueId: string | null = null;
+  const settled = await db.transaction(async tx => {
     // Same lock order as capture publication: workspace before run.
     const [binding] = await tx.select({ profile: heartbeatRuns.runnerProfileJson, issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -240,6 +271,9 @@ export async function settleNativeWorkspaceCopyBack(db: Db, companyId: string, r
       await insertIssueComment(tx, { companyId, issueId: binding.issueId, authorType: "system", createdByRunId: runId,
         body: `Some files from the last turn could not be saved. Last whole copy: ${copy.lastWholeCopyAt ?? "no whole copy has been recorded"}.` });
     }
+    changed = copy.state !== current.state; issueId = binding?.issueId ?? null;
     return copy;
   });
+  if (changed && settled) publishCopyBackRefresh(companyId, issueId, settled);
+  return settled;
 }

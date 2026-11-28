@@ -64,6 +64,11 @@ The page should read **`executionWorkspace.metadata.copyBack`**:
 }
 ```
 
+The compact task-detail workspace projection exposes only this bounded copyBack
+object, not the rest of the workspace metadata or arbitrary copyBack fields.
+Publication and state transitions emit the existing issue-update live event after
+the transaction commits; replay of an already-settled fact emits no duplicate.
+
 Pending is not saved. An older successful copy can advance lastWholeCopyAt while
 leaving the newer pending fact visible. A successor failure uses the newest saved
 predecessor time, not the time remembered when that successor was captured.
