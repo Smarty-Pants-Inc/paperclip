@@ -11623,10 +11623,11 @@ async function executePaperclipNativeSessionAttempt(
       } finally { cachedReleasedOwner.busy = wasBusy; }
     } else requireReleasedWarmScope(input, proof, identity);
   }
-  if (input.useRunnerd && canRecoverWarmOwner && !input.backend &&
-      input.runnerExecutionTarget?.kind === "remote" &&
-      input.execution.session.lifecyclePolicy.mode === "warm" &&
-      !idleWarmNativeSessionOwnerRunId(input)) {
+  const admitRemoteWarmSession = async (): Promise<RemoteWarmSessionRecovery | undefined> => {
+    if (!input.useRunnerd || !canRecoverWarmOwner || input.backend ||
+        input.runnerExecutionTarget?.kind !== "remote" ||
+        input.execution.session.lifecyclePolicy.mode !== "warm" ||
+        idleWarmNativeSessionOwnerRunId(input)) return;
     const root = scopedRunnerdStateRoot(input.execution);
     const identity = readRunnerdDurableIdentity(root);
     const taskTarget = input.runnerExecutionTarget;
@@ -11688,7 +11689,9 @@ async function executePaperclipNativeSessionAttempt(
         }
       }
     }
-  }
+    return remoteWarmRecovery;
+  };
+  remoteWarmRecovery = await admitRemoteWarmSession();
   if (input.useRunnerd) {
     retainedTransition = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
       db: input.db,
@@ -13079,7 +13082,8 @@ async function executePaperclipNativeSessionAttempt(
         runnerdBackend = await createExecutionBackend();
       }
     }
-    if (remoteWarmRecovery) {
+    const recoverRemoteWarmSession = async () => {
+      if (!remoteWarmRecovery) return;
       const recovery = remoteWarmRecovery;
       if (executionContext) await executionContext.wait(() => recovery.revalidate(leaseOwner));
       else await recovery.revalidate(leaseOwner);
@@ -13124,7 +13128,8 @@ async function executePaperclipNativeSessionAttempt(
           toolTrace,
         });
       }
-    }
+    };
+    await recoverRemoteWarmSession();
     const readRemoteCleanupLease = async () => input.runnerExecutionTarget?.kind === "remote" &&
         input.runnerExecutionTarget.transport === "sandbox" && input.runnerExecutionTarget.leaseId
       ? await input.db.select({ provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId })
@@ -13154,9 +13159,40 @@ async function executePaperclipNativeSessionAttempt(
       pluginTaskDescription = undefined;
       await finishStartupContextForFallback();
       await restoreWarmRunnerdController(input);
-      persistedWarmSession = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, "remote");
-      if (!persistedWarmSession) throw new Error("native_runner_checkpoint_missing_after_closed_owner");
-      runnerdBackend = await createExecutionBackend();
+      let reason: string;
+      try {
+        // Losing the cached transport does not prove that the sandbox process
+        // died. Re-enter the ordinary durable admission and authenticated
+        // recovery road before asking the suspended-only cold path to prepare.
+        remoteWarmRecovery = await admitRemoteWarmSession();
+        if (!remoteWarmRecovery) {
+          reason = "live_warm_admission_unavailable";
+        } else if (remoteWarmRecovery.identity.runId !== dead.runId) {
+          reason = "cached_owner_identity_unproven";
+        } else if (!remoteWarmRecovery.reuseProcess) {
+          reason = "process_configuration_changed";
+        } else {
+          remoteWarmRecoveryPending = true;
+          runnerdBackend = await createExecutionBackend();
+          await recoverRemoteWarmSession();
+          reason = "verified_live_runner";
+        }
+      } catch (error) {
+        const diagnostic = readRemoteRunnerRecoveryError(error);
+        reason = diagnostic ? `${diagnostic.stage}/${diagnostic.reason}`
+          : error instanceof RemoteWarmRunnerSuspendedError ? "runner_suspended"
+          : /warm_recovery_refused=([a-z_]+)/.exec(error instanceof Error ? error.message : "")?.[1] ?? "live_recovery_unproven";
+        existingWarmSession = undefined;
+      }
+      logger.info({ runId: input.execution.binding.runId, outcome: existingWarmSession ? "reattached" : "fallback", reason },
+        "warm owner closed: live re-attach");
+      if (!existingWarmSession) {
+        remoteWarmRecovery = undefined;
+        remoteWarmRecoveryPending = false;
+        persistedWarmSession = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, "remote");
+        if (!persistedWarmSession) throw new Error("native_runner_checkpoint_missing_after_closed_owner");
+        runnerdBackend = await createExecutionBackend();
+      }
       remoteCleanupLease = await readRemoteCleanupLease();
       return true;
     };
