@@ -2,7 +2,7 @@ import type { WorkspaceCopyBackCapture } from "@paperclipai/adapter-utils/worksp
 import { pendingWorkspaceCopyBack, markNativeWorkspaceCopyBackTransferred, nativeCopyBackPredecessorSaved,
   settleSynchronousWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
-import { resolveNativeWorkspaceSeedCandidate, readNativeWorkspaceSeedSource, SEED_SOURCE_KEY } from "./native-workspace-seed-candidate.js";
+import { resolveNativeWorkspaceSeedCandidate, readNativeWorkspaceSeedSource, nativeWorkspaceSeedRegistryAvailable, SEED_SOURCE_KEY } from "./native-workspace-seed-candidate.js";
 import { verifyNativeWorkspaceSeed } from "./native-workspace-seed-verifier.js";
 import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-migration.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
@@ -1052,6 +1052,7 @@ export async function prepareNativeWorkspaceSync(input: {
     }
     if (failures.length) throw failures[0];
   })();
+  let seedAttempted = false;
   let seedDecision: { verified: boolean; reason: string; controlBytes: number } | undefined;
   let descriptor: NativeWorkspaceSyncDescriptor;
   let mode: WorkspaceInboundMode = "host_current";
@@ -1174,11 +1175,14 @@ export async function prepareNativeWorkspaceSync(input: {
       hasPriorStamp: priorStamp !== null,
     });
     const seedCandidate = acquisition === "created" && !input.restartRecovery && !input.sameRunRecovery
+      && readNativeWorkspaceSeedSource(input.lease.metadata?.[SEED_SOURCE_KEY])
+      && await nativeWorkspaceSeedRegistryAvailable(nativeWorkspaceSyncStateRoot())
       ? await measureRunPhase("workspace_sync.seed_candidate", () => resolveNativeWorkspaceSeedCandidate({
           db: input.db, stateRoot: nativeWorkspaceSyncStateRoot(), companyId: input.companyId,
           workspaceId: input.workspaceId, runId: input.runId, target, lease: input.lease,
         })) : null;
     if (seedCandidate) {
+      seedAttempted = true;
       if (run.companyId !== input.companyId) throw new Error("native_workspace_sync_company_mismatch");
       mode = "adopt_remote";
     }
@@ -1401,18 +1405,26 @@ export async function prepareNativeWorkspaceSync(input: {
       await restorePromise;
     },
     cleanup: async () => {
-      try { await cleanupRuntimeSnapshots(); }
-      finally {
-        // Captures are durable predecessor baselines, including after their merge.
-        if (!descriptor.copyBackCapture) await cleanupNativeWorkspaceSync(input.runId);
+      if (seedAttempted) {
+        try { await cleanupRuntimeSnapshots(); }
+        finally { if (!descriptor.copyBackCapture) await cleanupNativeWorkspaceSync(input.runId); }
+        return;
       }
+      // Preserve the ordinary copy-back owner's cleanup/error ordering exactly.
+      await preparedRuntime.cleanupWorkspaceSnapshot?.();
+      // Captures are durable predecessor baselines, including after their merge.
+      if (!descriptor.copyBackCapture) await cleanupNativeWorkspaceSync(input.runId);
     },
   };
   } catch (error) {
-    // All owners must settle even when one disposer fails. Preserve the setup
-    // failure, not an incidental secondary cleanup diagnostic.
-    await cleanupRuntimeSnapshots().catch(() => undefined);
-    if (!existingReference) await cleanupNativeWorkspaceSync(input.runId).catch(() => undefined);
+    if (seedAttempted) {
+      // Only seed admission owns the joined multi-runtime settlement contract.
+      await cleanupRuntimeSnapshots().catch(() => undefined);
+      if (!existingReference) await cleanupNativeWorkspaceSync(input.runId).catch(() => undefined);
+    } else {
+      await runtime?.cleanupWorkspaceSnapshot?.();
+      if (!existingReference) await cleanupNativeWorkspaceSync(input.runId);
+    }
     throw error;
   }
 }

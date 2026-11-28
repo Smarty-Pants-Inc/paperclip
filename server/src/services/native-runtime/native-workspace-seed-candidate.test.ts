@@ -5,17 +5,24 @@ import path from "node:path";
 import os from "node:os";
 import { controllerWorkspaceSeedMetadata, readNativeWorkspaceSeedSource, readTrustedProjectSeeds, SEED_REGISTRY_NAME, SEED_SOURCE_KEY, seedRepositoryIdentityMatches } from "./native-workspace-seed-candidate.js";
 
-const binding = { companyId: "company", environmentId: "environment", runId: "run", provider: "fake", providerLeaseId: "allocation", executionPath: "builtin" as const };
+const binding = { seedFeatureAvailable: true, companyId: "company", environmentId: "environment", runId: "run", provider: "fake", providerLeaseId: "allocation", executionPath: "builtin" as const };
 const config = { provider: "fake", image: `example/seed@sha256:${"a".repeat(64)}`, reuseLease: false, organizationId: "account" };
 
 describe("controller seed source authority", () => {
+  it("OFF strips forgery before touching effective configuration", () => {
+    const config = new Proxy({}, { get: () => { throw new Error("config inspected while OFF"); }, ownKeys: () => { throw new Error("config hashed while OFF"); } });
+    const metadata = { [SEED_SOURCE_KEY]: "DUMMY-forged", retained: "unchanged" };
+    expect(controllerWorkspaceSeedMetadata({ ...binding, seedFeatureAvailable: false, metadata, outcome: "created", effectiveConfig: config, immutableSnapshotId: null })).toEqual({ retained: "unchanged" });
+    expect(metadata[SEED_SOURCE_KEY]).toBe("DUMMY-forged");
+  });
   it("overwrites a forged provider receipt from exact effective immutable config", () => {
     const metadata = { [SEED_SOURCE_KEY]: { providerLeaseId: "foreign" }, sandboxLeaseAcquisition: { outcome: "created" } };
     const before = JSON.stringify(metadata);
     const next = controllerWorkspaceSeedMetadata({ ...binding, metadata, outcome: "created", effectiveConfig: config, immutableSnapshotId: null });
     expect(JSON.stringify(metadata)).toBe(before);
     expect(next.sandboxLeaseAcquisition).toEqual({ outcome: "created" });
-    expect(readNativeWorkspaceSeedSource(next[SEED_SOURCE_KEY])).toMatchObject({ ...binding, source: { kind: "oci", id: config.image }, accountConfigSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    const { seedFeatureAvailable: _availability, ...receiptBinding } = binding;
+    expect(readNativeWorkspaceSeedSource(next[SEED_SOURCE_KEY])).toMatchObject({ ...receiptBinding, source: { kind: "oci", id: config.image }, accountConfigSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
   });
   it.each(["resumed", "replacement"] as const)("removes provider authority from %s without editing predecessor", outcome => {
     const predecessor = { [SEED_SOURCE_KEY]: { forged: true }, sessionId: "session" };

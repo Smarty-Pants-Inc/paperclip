@@ -44,7 +44,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { resolveEnvironmentDriverConfigForRuntime } from "../services/environment-config.ts";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
-import { SEED_SOURCE_KEY, readNativeWorkspaceSeedSource } from "../services/native-runtime/native-workspace-seed-candidate.js";
+import { SEED_SOURCE_KEY, SEED_REGISTRY_NAME, readNativeWorkspaceSeedSource } from "../services/native-runtime/native-workspace-seed-candidate.js";
+import * as seedCandidateModule from "../services/native-runtime/native-workspace-seed-candidate.js";
+import { nativeWorkspaceSyncStateRoot } from "../services/native-runtime/native-workspace-sync.js";
 import { verifyNativeWorkspaceSeed } from "../services/native-runtime/native-workspace-seed-verifier.js";
 import {
   SANDBOX_CAPABILITY_KEYS,
@@ -2082,9 +2084,63 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     }
   });
 
+  async function seedRegistry(state: "absent" | "empty" | "enabled") {
+    const root = await mkdtemp(path.join(os.tmpdir(), "seed-constructor-")); fixtureRoots.push(root);
+    vi.stubEnv("PAPERCLIP_HOME", root); vi.stubEnv("PAPERCLIP_INSTANCE_ID", "constructor");
+    if (state === "absent") return;
+    const entry = { publicationId: "DUMMY-audit", companyId: "company", projectId: "project", environmentId: "environment", provider: "fake",
+      accountConfigSha256: "a".repeat(64), source: { kind: "oci", id: `seed@sha256:${"a".repeat(64)}` }, remoteRoot: "/workspace", cleanContract: "paperclip.project-seed-clean/v2",
+      launch: { contract: "paperclip.seed-launch/v1", qualificationId: "DUMMY-launch", executePath: "plugin", normalizationEvidence: "DUMMY-normalization", timeoutEvidence: "DUMMY-timeout", launcherMs: 20000, commandMs: 20000, stdinMs: 0, rpcMs: 50000, cleanupMs: 0, settlementMs: 0, interpreterAndStdlib: true, shellProfilesAndLoader: true, privateStdinAndCleanup: true, normalReturnMeansExited: true, exclusiveThroughStartup: true, noStartupWriters: true },
+      repositories: [{ path: "", headCommit: "a".repeat(40), branchName: "task", originUrl: null, gitSha256: "b".repeat(64) }] };
+    await mkdir(nativeWorkspaceSyncStateRoot(), { recursive: true, mode: 0o700 });
+    await writeFile(path.join(nativeWorkspaceSyncStateRoot(), SEED_REGISTRY_NAME), stableStringify({ version: 1, entries: state === "enabled" ? [entry] : [] }), { mode: 0o600 });
+  }
+
+  // Keep reason: OFF must not persist new authority or inspect/hash effective
+  // account configuration; forgery must still be removed at both real owners.
+  it.each([["plugin", "absent"], ["plugin", "empty"], ["builtin", "absent"], ["builtin", "empty"]] as const)("registry OFF: real %s constructor with %s registry does not hash or persist a receipt", async (driver, state) => {
+    await seedRegistry(state);
+    const provider = driver === "plugin" ? "fake-plugin" : "fake";
+    const { companyId, environment, runId } = await seedEnvironment({ driver: "sandbox", config: { provider, image: `seed@sha256:${"a".repeat(64)}`, reuseLease: false } });
+    let configReads = 0, configEnumerations = 0;
+    const original = seedCandidateModule.controllerWorkspaceSeedMetadata;
+    const inspect = vi.spyOn(seedCandidateModule, "controllerWorkspaceSeedMetadata").mockImplementation(input => original({ ...input,
+      effectiveConfig: new Proxy(input.effectiveConfig, {
+        get: (config, key) => { configReads++; return Reflect.get(config, key); },
+        ownKeys: config => { configEnumerations++; return Reflect.ownKeys(config); },
+      }) }));
+    const forged = { [SEED_SOURCE_KEY]: { companyId: "DUMMY-foreign", providerLeaseId: "forged" } };
+    let service = runtime;
+    let builtin: ReturnType<typeof vi.spyOn> | undefined;
+    if (driver === "plugin") {
+      const pluginId = randomUUID(); await insertSandboxProviderPlugin(pluginId);
+      const worker = createFreshPluginLeaseWorker(pluginId);
+      vi.mocked(worker.call).mockImplementation(async (_id, method) => {
+        if (method !== "environmentAcquireLease") throw new Error(`Unexpected ${method}`);
+        return { providerLeaseId: "DUMMY-off-allocation", metadata: { provider, ...forged } };
+      });
+      service = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    } else {
+      const acquire = sandboxProviderRuntime.acquireSandboxProviderLease;
+      builtin = vi.spyOn(sandboxProviderRuntime, "acquireSandboxProviderLease").mockImplementation(async input => {
+        const acquired = await acquire(input); return { ...acquired, metadata: { ...acquired.metadata, ...forged } };
+      });
+    }
+    try {
+      const acquired = await service.acquireRunLease({ companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null });
+      expect.soft(configEnumerations, "canonical config hash must not be computed").toBe(0);
+      expect.soft(configReads, "OFF returns before config inspection").toBe(0);
+      expect.soft(acquired.lease.metadata).not.toHaveProperty(SEED_SOURCE_KEY);
+      expect.soft((await environmentService(db).getLeaseById(acquired.lease.id))?.metadata).not.toHaveProperty(SEED_SOURCE_KEY);
+      expect.soft(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "created" });
+      expect(forged[SEED_SOURCE_KEY].providerLeaseId).toBe("forged");
+    } finally { inspect.mockRestore(); builtin?.mockRestore(); }
+  });
+
   // Keep reason: never-OK provider metadata cannot mint controller authority at
   // either real acquisition constructor; these exercise persisted DB rows.
   it.each(["plugin", "builtin"] as const)("owns the seed receipt after the %s provider spread and preserves unrelated state", async driver => {
+    await seedRegistry("enabled");
     const provider = driver === "plugin" ? "fake-plugin" : "fake";
     const image = `seed@sha256:${"a".repeat(64)}`;
     const { companyId, environment, runId } = await seedEnvironment({ driver: "sandbox", config: { provider, image, reuseLease: false } });
@@ -2128,6 +2184,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
   });
 
   it.each([["plugin", "resumed"], ["plugin", "replacement"], ["builtin", "resumed"], ["builtin", "replacement"]] as const)("strips provider seed forgery on real %s %s without erasing the predecessor receipt", async (kind, outcome) => {
+      await seedRegistry("enabled");
       const seeded = await seedReusablePluginSandboxLease("codex_local");
       await db.delete(environmentLeases).where(eq(environmentLeases.id, seeded.reusableLease.id));
       const config = { provider: kind === "builtin" ? "fake" : "fake-plugin", image: `registry/project@sha256:${"a".repeat(64)}`, ...(kind === "plugin" ? { timeoutMs: 1234 } : {}), reuseLease: true };
