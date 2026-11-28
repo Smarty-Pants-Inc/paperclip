@@ -68,7 +68,8 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
-import { commentsToTaskChatItems } from "@/components/task-chat/task-chat-adapter";
+import { commentsToTaskChatItems, formatTaskChatTimestamp } from "@/components/task-chat/task-chat-adapter";
+import { readCopyBack } from "@/lib/copy-back";
 import {
   taskChatStatusRelevance,
   withoutHistoricalRunStatus,
@@ -568,6 +569,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  currentExecutionWorkspace?: Pick<import("@paperclipai/shared").ExecutionWorkspace, "metadata"> | null;
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
@@ -1287,6 +1289,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return status && isTerminalRunStatus(status) ? { ...run, status } : run;
     });
   }, [linkedRuns, liveRuns, activeRun, linkedRunMetaById, terminalStatuses]);
+
+  const copyBackByRunId = useMemo(() => {
+    const liveById = new Map([...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])].map(run => [run.id, run]));
+    return new Map(runs.flatMap(run => {
+      const copyBack = readCopyBack(linkedRunMetaById.get(run.id) ?? liveById.get(run.id) ?? run, props.currentExecutionWorkspace);
+      return copyBack ? [[run.id, copyBack] as const] : [];
+    }));
+  }, [runs, linkedRunMetaById, liveRuns, activeRun, props.currentExecutionWorkspace]);
+  const newestCopyBackRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
+    !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
+  const latestCopyBack = newestCopyBackRun ? copyBackByRunId.get(newestCopyBackRun.id) : undefined;
+  const pendingCopyBack = latestCopyBack?.state === "pending" ? latestCopyBack : null;
 
   const requestCommentByRun = useMemo(() => {
     const byRun = new Map((linkedRuns ?? []).map(run => { const request = run as typeof run & { wakeCommentId?: string; contextCommentId?: string };
@@ -2346,6 +2360,30 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (runId) sourceRunByItemId.set(item.id, runId);
     }
     const entriesWithFailures = [...orderedEntries];
+    // The durable system notice owns this message when present. Never mistake
+    // a person's quoted warning (or another run's notice) for that receipt.
+    const incompleteCopies = [...copyBackByRunId.values()].filter(copy => copy.state === "incomplete")
+      .sort((a, b) => toMs(a.startedAt) - toMs(b.startedAt));
+    const copyNoticeRunIds = new Set<string>();
+    let precedingCopy = -1;
+    for (const comment of incompleteCopies.length ? projectedComments : []) {
+      if (comment.deletedAt || (comment.authorType !== "system" && comment.presentation?.kind !== "system_notice") ||
+        !comment.body.trimStart().startsWith("Some files from the last turn could not be saved.")) continue;
+      while (precedingCopy + 1 < incompleteCopies.length &&
+        toMs(incompleteCopies[precedingCopy + 1].startedAt) <= toMs(comment.createdAt)) precedingCopy++;
+      // Older system notices may lack run provenance; their chronological
+      // position identifies the preceding copy, never an unrelated later run.
+      const runId = replyRunId(comment) ?? incompleteCopies[precedingCopy]?.runId;
+      if (runId) copyNoticeRunIds.add(runId);
+    }
+    for (const [runId, copyBack] of copyBackByRunId) {
+      if (copyBack.state !== "incomplete" || copyNoticeRunIds.has(runId)) continue;
+      const time = formatTaskChatTimestamp(copyBack.lastWholeCopyAt);
+      const id = `${runId}:copy-back-incomplete`;
+      entriesWithFailures.push({ id, ms: toMs(copyBack.finishedAt ?? copyBack.startedAt), order: 4,
+        item: { id, kind: "marker", variant: "interrupted", tone: "neutral", runId, retryable: false,
+          label: `Some files from the last turn could not be saved.${time ? ` The last whole copy is from ${time}.` : ""}` } });
+    }
     for (const question of pendingQuestions.questions) {
       const id = `pending-question:${question.subject.id}`;
       entriesWithFailures.push({ id, ms: toMs(question.createdAt), order: 4, item: { id, kind: "pending_question", question } });
@@ -3245,6 +3283,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [
     orderedEntries,
     coveredAttemptIds,
+    copyBackByRunId,
     failureNoticeIds,
     isUserStop,
     coordinatorEnabled,
@@ -3666,7 +3705,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       })
     : [], [statusLineRun, transcriptByRun, statusLineTurn, statusLineStartedAt]);
   const statusLineFreshTurn = statusLineTurn.newTurn && statusLineItems.length === 0;
-  const statusLine = statusLineRun ? <TaskChatStatusLine
+  const statusLine = pendingCopyBack ? <TaskChatStatusLine
+    clockKey={`copy-back:${pendingCopyBack.runId}:${pendingCopyBack.startedAt}`}
+    startedAtMs={toMs(pendingCopyBack.startedAt)}
+    state={{ label: "Saving the work…", working: true }}
+  /> : statusLineRun ? <TaskChatStatusLine
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
     startedAtMs={statusLineStartedAt}
     state={taskChatLineState({
