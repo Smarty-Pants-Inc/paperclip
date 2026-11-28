@@ -644,6 +644,21 @@ describe("native serialized-command budget", () => {
     expect(input.continuationPrompt).not.toContain("History was cut");
     expect(decideNativeContinuation({ ...args, ...extra, hasSession: true, previousRunId: "previous" }).promptOnly).toBe(sessionContinuity === "continuous");
   });
+  it.each(["fresh", "continuous", "paperclip", "fallback"] as const)("delivers a server workspace-recovery note once in the selected %s input without rotating the session", mode => {
+    const c = shape(3, 100);
+    c.trigger.reason = "issue_commented"; c.originCommentIds = [c.messages.at(-1)!.id];
+    c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
+    const note = "Some files from the last turn are still on the previous sandbox and could not be copied yet. The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
+    const { input } = prepare(c, { workspaceRecoveryNote: note, resumedSession: mode !== "fresh", sessionContinuity: mode === "continuous" ? "continuous" : "paperclip",
+      previousTurn: mode !== "fresh" ? { runId: "previous", task: args.issue } : null,
+      wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } });
+    if (mode === "fallback") input.continuationPrompt = null;
+    const selected = JSON.stringify(mode === "fresh" ? buildNativeModelEnvelope(input) : buildNativeModelEnvelope(input, { resumedSession: true }));
+    expect(selected.split(note)).toHaveLength(2);
+    expect(input.session.normalizedSessionId).toBe("session");
+    if (mode === "paperclip") expect(JSON.parse(input.continuationPrompt!).systemNotes).toEqual([note]);
+  });
+
   it("budgets a failed-resume full bootstrap only when that fallback is selected", () => {
     // Read-operation results may still be shortened; old-generation messages may not.
     const c = shape(31, 100, 1);

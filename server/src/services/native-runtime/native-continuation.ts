@@ -17,6 +17,8 @@ export function buildNativeContinuationPrompt(input: {
   caseContext?: CaseExecutionContext | null;
   workflowCase?: ReturnType<typeof projectCaseContinuation>;
   previousGitHubReviewConfigurationKeys?: readonly string[];
+  /** Trusted server note, projected into the selected delta exactly once. */
+  systemNote?: string | null;
 }): string | null {
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   if (input.promptOnly && wake) {
@@ -25,10 +27,11 @@ export function buildNativeContinuationPrompt(input: {
       // The failed run's own history is already present, but person messages
       // arriving since its coverage cursor have not been read by that turn.
       const unseen = wake.executionContinuation?.resumeDelta?.messages.filter(message => message.authorType === "user") ?? [];
-      return [retryPrompt, ...unseen.map(message => message.body)].join("\n\n");
+      return [input.systemNote ? `System note: ${input.systemNote}` : null, retryPrompt, ...unseen.map(message => message.body)].filter(Boolean).join("\n\n");
     }
     const messages = [...(wake.executionContinuation?.messages ?? wake.executionContinuation?.resumeDelta?.messages ?? []), ...wake.comments];
-    return wake.commentIds.map(id => wake.comments.find(comment => comment.id === id)?.fullBody ?? messages.find(message => message.id === id)!.body).join("\n\n");
+    return [input.systemNote ? `System note: ${input.systemNote}` : null,
+      ...wake.commentIds.map(id => wake.comments.find(comment => comment.id === id)?.fullBody ?? messages.find(message => message.id === id)!.body)].filter(Boolean).join("\n\n");
   }
   const continuation = wake?.executionContinuation;
   const delta = continuation?.resumeDelta;
@@ -83,6 +86,7 @@ export function buildNativeContinuationPrompt(input: {
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
   const events = {
+    ...(input.systemNote ? { systemNotes: [input.systemNote] } : {}),
     ...(wake.githubReviewConfigurations.some((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key))
       ? { reviewConfigurations: wake.githubReviewConfigurations.filter((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key)) }
       : {}),
@@ -109,6 +113,6 @@ export function buildNativeContinuationPrompt(input: {
     "You are continuing the same conversation. The previous task turn ended without an accepted completion report. Do NOT repeat commands, scripts, or other work already done in this task, or re-answer consumed messages. If the work is complete, file your result against the current contract now. Otherwise finish only what remains, then file your result.",
     ...(events.messages.length || Object.keys(events).length > 1 ? [JSON.stringify(events)] : []),
   ].join("\n\n");
-  if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
+  if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase && !input.systemNote) return null;
   return JSON.stringify(events);
 }

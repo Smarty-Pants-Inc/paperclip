@@ -2830,13 +2830,14 @@ function createSandboxEnvironmentDriver(
     },
 
     async resumeRunLease(input) {
+      const resumeDeadline = input.timeoutMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + Math.max(1, input.timeoutMs);
       const pluginId = readString(input.lease.metadata?.pluginId);
       const providerKey = readString(input.lease.metadata?.provider);
       if (input.lease.metadata?.sandboxProviderPlugin && pluginWorkerManager && pluginId && providerKey
         && !pluginWorkerManager.isRunning(pluginId)) {
         const plugin = await resolvePluginSandboxProviderDriverById({ db, pluginId, driverKey: providerKey });
         if (plugin && (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin))) {
-          const deadline = Date.now() + Math.max(0, pluginWorkerResumeWaitMs);
+          const deadline = Math.min(resumeDeadline, Date.now() + Math.max(0, pluginWorkerResumeWaitMs));
           while (!pluginWorkerManager.isRunning(pluginId) && Date.now() < deadline) await delay(Math.max(1, pluginWorkerReadyPollMs));
           if (!pluginWorkerManager.isRunning(pluginId)) throw new PluginWorkerUnavailableError({ pluginId, workerStatus: pluginWorkerManager.getWorker(pluginId)?.status ?? null,
             message: `Sandbox provider "${providerKey}" is installed via plugin "${plugin.plugin.pluginKey}", but its worker is not running.` });
@@ -2865,7 +2866,7 @@ function createSandboxEnvironmentDriver(
         leaseStatus: input.lease.status,
         lastRun: await resumeLeaseLastRun(db, input.lease),
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
-      }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
+      }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, Math.max(1, resumeDeadline - Date.now())));
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
         if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
@@ -4244,7 +4245,16 @@ export function environmentRuntimeService(
         persistedExecutionWorkspace: input.persistedExecutionWorkspace,
       });
       const driver = requireDriver(input.environment);
-      const lease = await driver.acquireRunLease({
+      const copyBackRecovery = input.adapterType === "paperclip_runner" && input.purpose !== "login"
+        ? await (await import("./native-runtime/native-workspace-copy-back-recovery.js")).recoverIncompleteCopyBackForAdmission({
+          db, runtime: this, companyId: input.companyId, workspaceId: leaseContext.executionWorkspaceId,
+          issueId: input.issueId, runId: input.heartbeatRunId, agentId: input.agentId ?? null, environment: input.environment,
+        }) : null;
+      if (copyBackRecovery?.fallback && !await verifyRecoverableNativeHarnessBackup({ db, companyId: input.companyId,
+        stamp: copyBackRecovery.sourceLease.metadata?.nativeHarnessBackup, providerLeaseId: copyBackRecovery.sourceLease.providerLeaseId! })) {
+        throw new RunnerHarnessBackupUnavailableError(copyBackRecovery.sourceLease.providerLeaseId!);
+      }
+      let lease = await driver.acquireRunLease({
         companyId: input.companyId,
         environment: input.environment,
         configuredEnvironment: input.configuredEnvironment,
@@ -4280,6 +4290,13 @@ export function environmentRuntimeService(
         throw error;
       });
 
+      if (copyBackRecovery) lease = (await environmentsSvc.updateLeaseMetadata(lease.id, {
+        ...lease.metadata, nativeWorkspaceCopyBackRecovery: { sourceLeaseId: copyBackRecovery.sourceLease.id, fallback: copyBackRecovery.fallback },
+        ...(copyBackRecovery.fallback ? {
+          nativeHarnessBackup: copyBackRecovery.sourceLease.metadata?.nativeHarnessBackup,
+          sandboxLeaseAcquisition: { outcome: "replacement", reason: "resume_failed" },
+        } : {}),
+      }))!;
       if (input.heartbeatRunId) {
         const [cancelled] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, input.heartbeatRunId), eq(heartbeatRuns.companyId, input.companyId),

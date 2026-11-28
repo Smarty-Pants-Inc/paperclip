@@ -119,7 +119,11 @@ export async function attemptNativeWorkspaceFinalization(input: {
   if (!admission || admission.resultId !== bound.resultId) {
     throw new Error("native_workspace_finalization_binding_missing");
   }
-  const copyBack = readNativeWorkspaceCopyBack(record(bound.runnerProfileJson).nativeWorkspaceCopyBack);
+  // Admission may have waited behind a file-only recovery. Re-read under
+  // the physical owner fence instead of acting on the outer stale snapshot.
+  const [currentRun] = await input.db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, bound.companyId), eq(heartbeatRuns.id, input.runId)));
+  const copyBack = readNativeWorkspaceCopyBack(currentRun?.profile?.nativeWorkspaceCopyBack);
   const syncReference = readNativeWorkspaceSyncReference(record(bound.runnerProfileJson).nativeWorkspaceSync);
   if (!copyBack && syncReference?.predecessorRunId) {
     try {

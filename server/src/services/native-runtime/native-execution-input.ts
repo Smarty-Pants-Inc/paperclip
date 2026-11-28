@@ -65,6 +65,8 @@ export interface BuildNativeExecutionInput {
   };
   taskPrompt: string;
   initialCommunicationGuidance?: string | null;
+  /** Server-owned workspace warning, never sourced from task/wake data. */
+  workspaceRecoveryNote?: string | null;
   /** Bounded, redacted background restored only after a fresh provider bootstrap. */
   freshSessionHandoff?: string | null;
   /**
@@ -266,6 +268,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     const { taskContextNote, wakePrompt } = promptSections(payload);
     return caseProjectionBootstrapPrefix(input.caseContext) + [
     wakePrompt,
+    input.workspaceRecoveryNote ? `System note: ${input.workspaceRecoveryNote}` : "",
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
     "Use Paperclip's request_human_input for durable task questions.",
@@ -306,6 +309,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     wakePayload, promptOnly: continuationDecision.promptOnly, previousRunId: input.previousTurn.runId,
     previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
     allowExternalChat: true, issue: input.issue, caseContext: input.caseContext, workflowCase,
+    systemNote: input.workspaceRecoveryNote,
   }) : null;
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
