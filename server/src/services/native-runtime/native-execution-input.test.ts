@@ -648,7 +648,7 @@ describe("native serialized-command budget", () => {
     const c = shape(3, 100);
     c.trigger.reason = "issue_commented"; c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const note = "Some files from the last turn are still on the previous sandbox and could not be copied yet. The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
+    const note = "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here. The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
     const { input } = prepare(c, { workspaceRecoveryNote: note, resumedSession: mode !== "fresh", sessionContinuity: mode === "continuous" ? "continuous" : "paperclip",
       previousTurn: mode !== "fresh" ? { runId: "previous", task: args.issue } : null,
       wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } });

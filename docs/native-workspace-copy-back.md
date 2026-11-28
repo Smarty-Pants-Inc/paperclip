@@ -120,10 +120,13 @@ source stays physically pinned, even after the new turn succeeds: its files are
 a trace, not cleanup permission. The copy records `reason: "source_unreachable"`
 and the person receives this notice once:
 
-> Some files from the last turn are still on the previous sandbox and could not be copied yet.
+> Some files from the last turn are still on the previous sandbox, which is kept. They could not be copied here.
 
-The selected next agent input also carries one server note with that warning,
-the last-whole-copy ISO time, and a direction to redo absent work. A durable
+The selected next agent input also carries one server note:
+
+> The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here. The workspace is at the last whole copy from <ISO time>; redo any work from that turn that is not there.
+
+There is no promise of a later automatic copy. A durable
 assignment makes same-run retries idempotent; setup that never dispatches cannot
 consume the note. Fresh, plain-text continued, and JSON-delta inputs retain it.
 An early host snapshot prepared before repair is discarded, not uploaded after
