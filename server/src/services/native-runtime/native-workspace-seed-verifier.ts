@@ -5,6 +5,7 @@ import type { DirectorySnapshot } from "@paperclipai/adapter-utils/workspace-res
 import type { GitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { seedRepositoryIdentityMatches, type NativeWorkspaceSeedCandidate } from "./native-workspace-seed-candidate.js";
+import { NATIVE_WORKSPACE_SEED_PATH_POLICY, nativeWorkspaceSeedPathDisqualified } from "./native-workspace-seed-path-policy.js";
 
 export const SEED_SCAN_LIMITS = Object.freeze({ entries: 250000, bytes: 1024 ** 3, fileBytes: 512 * 1024 ** 2, depth: 128, recordBytes: 65536, recordsBytes: 32 * 1024 ** 2, inputBytes: 8 * 1024 ** 2, seconds: 15 });
 export type SeedTreeRecord = [relative: string, kind: "dir" | "file" | "symlink", mode: string, value: string];
@@ -51,12 +52,14 @@ export async function nativeWorkspaceSeedExpectedTree(localRoot: string, baselin
     if (size > SEED_SCAN_LIMITS.recordBytes || records.length >= SEED_SCAN_LIMITS.entries || (bytes += size) > SEED_SCAN_LIMITS.recordsBytes) throw new Error("native_workspace_seed_expectation_limit");
     records.push(record);
   };
+  // The authorized controller checkout can live below the instance's own
+  // .paperclip home. Classify inherited/selected entries, not host ancestors.
   const root = await openDirectory(path.resolve(localRoot));
   try {
     const before = await root.stat();
     add(["", "dir", String(before.mode & 0o7777), ""]);
     for (const [relative, entry] of baseline.entries) {
-      if (!safeRelative(relative) || relative.split("/").length > SEED_SCAN_LIMITS.depth || relative.split("/").some(part => part === ".paperclip-runtime" || part.startsWith(".paperclip-upload-"))) throw new Error("native_workspace_seed_expectation_invalid");
+      if (!safeRelative(relative) || relative.split("/").length > SEED_SCAN_LIMITS.depth || nativeWorkspaceSeedPathDisqualified(relative)) throw new Error("native_workspace_seed_expectation_invalid");
       if (entry.kind === "dir") {
         // Walk from the held descriptor, never through the root path.
         let directory = await fs.open(`/proc/self/fd/${root.fd}`, constants.O_RDONLY | constants.O_DIRECTORY);
@@ -83,7 +86,15 @@ export async function nativeWorkspaceSeedExpectedTree(localRoot: string, baselin
 /** Trusted controller program; never imports or executes repository code/Git.
  * Qualification covers the outer shell/profile/loader/RPC chain as well. */
 export const NATIVE_WORKSPACE_SEED_VERIFIER = String.raw`
-import os, sys, stat, json, hashlib, time, signal, resource
+import os, sys, stat, json, hashlib, time, signal, resource, re
+P = json.loads(${JSON.stringify(JSON.stringify(NATIVE_WORKSPACE_SEED_PATH_POLICY))})
+def disqualified(relative):
+    parts = relative.lower().split('/')
+    return any(part in P['names'] or any(part.startswith(prefix) for prefix in P['prefixes'])
+        or any(part.endswith(suffix) for suffix in P['suffixes'])
+        or any(re.search(pattern, part) for pattern in P['patterns'])
+        or any(i > 0 and parts[i-1] == parent and part == child for parent, child in P['pairs'])
+        for i, part in enumerate(parts))
 V = 'paperclip.seed-tree/v2'
 C = {'entries':250000,'bytes':1073741824,'fileBytes':536870912,'depth':128,'recordBytes':65536,'recordsBytes':33554432,'inputBytes':8388608,'seconds':15}
 class Refuse(Exception):
@@ -124,7 +135,7 @@ def digest(records):
             b = encoded(field)
             h.update(str(len(b)).encode() + b':' + b)
     return h.hexdigest()
-def scan(fd, relative, records, metadata, depth):
+def scan(fd, relative, records, metadata, depth, workspace_relative=''):
     global read_bytes
     check()
     if depth > limits['depth']: refuse('limit')
@@ -136,9 +147,10 @@ def scan(fd, relative, records, metadata, depth):
             name = child.name
             encoded(name)
             if count >= limits['entries']: refuse('limit')
-            # No inherited runtime/sessions or preserved scratch is controller-owned.
-            # Never descend into or read them, even to "repair" a seed.
-            if name == '.paperclip-runtime' or name.startswith('.paperclip-upload-'): refuse('unsafe')
+            # Check names before stat/open/readlink/descent, including inside
+            # registered Git metadata. No expectation or digest can waive this.
+            workspace_rel = workspace_relative + '/' + name if workspace_relative else name
+            if disqualified(workspace_rel): refuse('unsafe')
             rel = relative + '/' + name if relative else name
             encoded(rel)
             if depth + 1 > limits['depth']: refuse('limit')
@@ -149,8 +161,8 @@ def scan(fd, relative, records, metadata, depth):
                     if sig(s) != sig(os.fstat(child_fd)): refuse('changed')
                     full = rel if not metadata else None
                     if full in git_roots:
-                        scan(child_fd, '', git_records[git_roots[full]], True, depth+1)
-                    else: scan(child_fd, rel, records, metadata, depth+1)
+                        scan(child_fd, '', git_records[git_roots[full]], True, depth+1, workspace_rel)
+                    else: scan(child_fd, rel, records, metadata, depth+1, workspace_rel)
                     if sig(s) != sig(os.fstat(child_fd)): refuse('changed')
                 finally: os.close(child_fd)
             elif stat.S_ISREG(s.st_mode):
@@ -203,11 +215,13 @@ try:
     signal.setitimer(signal.ITIMER_REAL, limits['seconds'])
     root = policy['root']
     if not isinstance(root,str) or root == '/' or not root.startswith('/') or os.path.normpath(root) != root or '\x00' in root: refuse('unsafe')
+    if disqualified(root): refuse('unsafe')
     repos = policy['repositories']
     if not isinstance(repos,list) or len(repos) < 1 or len(repos) > 256 or len(set(repos)) != len(repos): refuse('unsafe')
     git_roots = {}
     for i, repo in enumerate(repos):
         if not isinstance(repo,str) or (repo and (repo.startswith('/') or any(x in ('','..','.') for x in repo.split('/')))): refuse('unsafe')
+        if disqualified(repo): refuse('unsafe')
         git_roots[(repo+'/' if repo else '') + '.git'] = i
     git_records = [[] for repo in repos]
     fd = os.open('/', os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)

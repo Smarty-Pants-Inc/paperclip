@@ -7,6 +7,7 @@ import { executionWorkspaces, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { GitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
+import { nativeWorkspaceSeedPathDisqualified } from "./native-workspace-seed-path-policy.js";
 
 export const SEED_SOURCE_KEY = "nativeWorkspaceSeedSource";
 export const SEED_REGISTRY_NAME = "trusted-project-seeds-v1.json";
@@ -23,13 +24,13 @@ const relativePath = z.string().max(65536).refine(value => value === "" || (
   && value.split("/").every(part => part !== "" && part !== "." && part !== "..")
 ));
 export const seedRepositorySchema = z.object({
-  path: relativePath, headCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  path: relativePath.refine(value => !nativeWorkspaceSeedPathDisqualified(value)), headCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
   branchName: text.nullable(), originUrl: text.nullable(), gitSha256: digest,
 }).strict();
 const entrySchema = z.object({
   publicationId: text, companyId: text, projectId: text, environmentId: text, provider: text,
   accountConfigSha256: digest, source: sourceSchema,
-  remoteRoot: text.refine(value => value !== "/" && value.startsWith("/") && !value.includes("\0") && !value.includes("\\") && path.posix.normalize(value) === value && !value.endsWith("/")),
+  remoteRoot: text.refine(value => value !== "/" && value.startsWith("/") && !value.includes("\0") && !value.includes("\\") && path.posix.normalize(value) === value && !value.endsWith("/") && !nativeWorkspaceSeedPathDisqualified(value)),
   cleanContract: z.literal("paperclip.project-seed-clean/v2"),
   // Operator qualification, never a provider-returned capability. Neither
   // -I/-S nor bypassSession proves outer shell/loader/RPC safety; this command

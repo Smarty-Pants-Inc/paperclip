@@ -72,6 +72,13 @@ describe.runIf(process.platform === "linux")("operator-only seed registry", () =
     const f = await fixture(); expect(await readTrustedProjectSeeds(f.root)).toEqual([f.entry]);
     await fs.rm(f.file); expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
   });
+  it.each([".codex", ".claude", ".pi", ".config/gh", ".ssh", ".aws", "sessions", "nested/.env.production"])("cannot publish protected repository/root expectations at %s", async relative => {
+    const f = await fixture();
+    f.entry.repositories[0].path = relative; await f.publish();
+    expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
+    f.entry.repositories[0].path = ""; f.entry.remoteRoot = `/workspace/${relative}`; await f.publish();
+    expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
+  });
   it.each(["file-link", "parent-link", "hardlink", "file-mode", "directory-mode", "oversized", "duplicate-entry", "duplicate-key", "unknown-field", "bad-root", "bad-repo", "mutable", "unqualified-interpreter", "unqualified-shell", "unqualified-stdin", "unqualified-settlement", "startup-writer"])("rejects %s policy instead of granting seed authority", async fault => {
     const f = await fixture();
     if (fault === "file-link") { const target = f.file + ".target"; await fs.rename(f.file, target); await fs.symlink(target, f.file); }
