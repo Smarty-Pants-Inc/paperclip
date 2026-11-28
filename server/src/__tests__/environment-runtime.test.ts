@@ -4315,7 +4315,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
 
   it.each([
     [{ providerLeaseId: null, metadata: { expired: true } }, "RetainedSandboxAbsentError"],
-    [{ providerLeaseId: null, metadata: { expired: true, workspaceSentinel: { result: "mismatch" } } }, "RetainedSandboxAbsentError"],
+    [{ providerLeaseId: null, metadata: { expired: true, workspaceSentinel: { result: "mismatch" } } }, "Error"],
     [{ providerLeaseId: "another-sandbox", metadata: {} }, "Error"],
     [{ providerLeaseId: null, metadata: {} }, "Error"],
   ] as const)("names only a provider-confirmed missing sandbox as absent on exact resume (%j)", async (reply, name) => {
@@ -4332,6 +4332,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const error = await runtime.resumeRunLease({ environment: seeded.environment, lease }).catch(caught => caught);
     expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe(name);
+    if (name === "RetainedSandboxAbsentError") expect(error.providerReply).toEqual(reply);
     expect(call).toHaveBeenCalledOnce();
   });
 
@@ -4397,13 +4398,16 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
   it("caps the exact resume call at the caller's remaining budget", async () => {
     const seeded = await seedReusablePluginSandboxLease("paperclip_runner", { timeoutMs: 300_000 });
     const lease = (await environmentService(db).getLeaseById(seeded.reusableLease.id))!;
-    const call = vi.fn(async () => ({ providerLeaseId: lease.providerLeaseId, metadata: { remoteCwd: "/workspace" } }));
+    const call = vi.fn(async (_id: string, _method: string, _params: unknown, _timeoutMs: number) => ({ providerLeaseId: lease.providerLeaseId, metadata: { remoteCwd: "/workspace" } }));
     const workerManager = { isRunning: () => true, call,
       getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
     } as unknown as PluginWorkerManager;
     await environmentRuntimeService(db, { pluginWorkerManager: workerManager })
       .resumeRunLease({ environment: seeded.environment, lease, timeoutMs: 4_321 });
-    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentResumeLease", expect.anything(), 4_321);
+    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentResumeLease", expect.anything(), expect.any(Number));
+    // Worker readiness / binding reads spend part of this same deadline.
+    expect(call.mock.calls[0]![3]).toBeGreaterThan(0);
+    expect(call.mock.calls[0]![3]).toBeLessThanOrEqual(4_321);
   });
 
   it("forwards an explicit export directory to the selected generic plugin", async () => {

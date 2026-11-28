@@ -4,7 +4,7 @@
  * acquires a replacement; callers decide what confirmed absence permits.
  */
 export class RetainedSandboxAbsentError extends Error {
-  constructor() {
+  constructor(readonly providerReply?: unknown) {
     super("The provider confirmed the retained sandbox no longer exists. No replacement was acquired.");
     this.name = "RetainedSandboxAbsentError";
   }
@@ -15,5 +15,8 @@ export function resumeReplyConfirmsAbsence(reply: unknown): boolean {
   if (!reply || typeof reply !== "object") return false;
   const value = reply as { providerLeaseId?: unknown; metadata?: unknown };
   const metadata = value.metadata && typeof value.metadata === "object" ? value.metadata as Record<string, unknown> : {};
-  return (value.providerLeaseId === null || value.providerLeaseId === undefined) && metadata.expired === true;
+  const sentinel = metadata.workspaceSentinel && typeof metadata.workspaceSentinel === "object"
+    ? metadata.workspaceSentinel as { result?: unknown } : null;
+  return (value.providerLeaseId === null || value.providerLeaseId === undefined) && metadata.expired === true
+    && (!sentinel || sentinel.result === "matched");
 }

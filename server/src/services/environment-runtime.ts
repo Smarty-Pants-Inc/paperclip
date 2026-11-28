@@ -1928,6 +1928,7 @@ function createSandboxEnvironmentDriver(
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
+        let goneCopyBackReplacement = false;
         let replacementReason:
           | "not_found"
           | "expired"
@@ -2036,6 +2037,16 @@ function createSandboxEnvironmentDriver(
                 ? await recordSnapshotRestoredResume(reusableLease, resumed)
                 : null;
             if (!providerLease) {
+              if (reusableLease.capturedCopyBackContinuation) {
+                if (input.adapterType !== "paperclip_runner" || !await verifyRecoverableNativeHarnessBackup({
+                  db, companyId: input.companyId, stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId,
+                })) throw new RunnerHarnessBackupUnavailableError(reusableLease.providerLeaseId);
+                goneCopyBackReplacement = await (await import("./native-runtime/native-workspace-copy-back-gone.js")).abandonProviderConfirmedGoneCopyBack({
+                  db, companyId: input.companyId, workspaceId: input.executionWorkspaceId, issueId: input.issueId,
+                  leaseId: reusableLease.id, runId: input.heartbeatRunId, reply: resumed,
+                });
+                if (!goneCopyBackReplacement) throw new Error("native_workspace_copy_back_source_must_be_retained");
+              }
               const sentinel = isRecord(resumed.metadata?.workspaceSentinel)
                 ? resumed.metadata.workspaceSentinel
                 : null;
@@ -2046,6 +2057,12 @@ function createSandboxEnvironmentDriver(
                   : "expired";
             }
           } catch (error) {
+            // A pending captured source may only be abandoned by the guarded
+            // normalized reply above. A timeout, 5xx, unknown or switch-OFF
+            // response must not fall through a generic replacement policy.
+            if (reusableLease.capturedCopyBackContinuation && !goneCopyBackReplacement) throw new ReusableSandboxResumeError({
+              provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId, cause: error,
+            });
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({
@@ -2062,7 +2079,7 @@ function createSandboxEnvironmentDriver(
             }
             replacementReason = "resume_failed";
           }
-          if (!providerLease && replacementReason !== "resume_failed") {
+          if (!providerLease && replacementReason !== "resume_failed" && !goneCopyBackReplacement) {
             if (
               input.adapterType === "paperclip_runner" &&
               !await verifyRecoverableNativeHarnessBackup({ db, companyId: reusableLease.companyId,
@@ -2190,6 +2207,9 @@ function createSandboxEnvironmentDriver(
           ...(reusableLease?.metadata?.nativeHarnessBackup
             ? { nativeHarnessBackup: reusableLease.metadata.nativeHarnessBackup }
             : {}),
+          ...(goneCopyBackReplacement && reusableLease ? {
+            nativeWorkspaceCopyBackRecovery: { sourceLeaseId: reusableLease.id, fallback: true },
+          } : {}),
           ...(providerLease && reusableLease?.metadata?.nativeWorkspaceSync
             ? {
                 nativeWorkspaceSync: reusableLease.metadata.nativeWorkspaceSync,
@@ -2868,7 +2888,7 @@ function createSandboxEnvironmentDriver(
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, Math.max(1, resumeDeadline - Date.now())));
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
-        if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
+        if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError(resumed);
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
       }
       return await recordSnapshotRestoredResume(input.lease, resumed);
@@ -4294,7 +4314,7 @@ export function environmentRuntimeService(
         ...lease.metadata, nativeWorkspaceCopyBackRecovery: { sourceLeaseId: copyBackRecovery.sourceLease.id, fallback: copyBackRecovery.fallback },
         ...(copyBackRecovery.fallback ? {
           nativeHarnessBackup: copyBackRecovery.sourceLease.metadata?.nativeHarnessBackup,
-          sandboxLeaseAcquisition: { outcome: "replacement", reason: "resume_failed" },
+          sandboxLeaseAcquisition: { outcome: "replacement", reason: copyBackRecovery.sourceGone ? "not_found" : "resume_failed" },
         } : {}),
       }))!;
       if (input.heartbeatRunId) {

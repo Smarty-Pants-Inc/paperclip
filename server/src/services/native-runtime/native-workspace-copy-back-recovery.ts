@@ -8,20 +8,25 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
-import { publicCopyBack, publishCopyBackRefresh, readNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
-import { resumeNativeWorkspaceSync } from "./native-workspace-sync.js";
+import { publicCopyBack, publishCopyBackRefresh, readNativeWorkspaceCopyBack, settleSynchronousWorkspaceCopyBack } from "./native-workspace-copy-back.js";
+import { readNativeWorkspaceSyncReference, resumeNativeWorkspaceSync } from "./native-workspace-sync.js";
+import { RetainedSandboxAbsentError } from "../retained-sandbox-absent-error.js";
+import { recordProviderConfirmedGoneCopyBack } from "./native-workspace-copy-back-gone.js";
 
 const LOSS_KEY = "nativeWorkspaceCopyBackRecovery";
-interface Recovery { sourceRunId: string; lastWholeCopyAt: string; reason: "source_unreachable"; notifiedRunId?: string }
+interface Recovery { sourceRunId: string; lastWholeCopyAt: string; reason: "source_unreachable" | "source_sandbox_gone"; notifiedRunId?: string }
 function readRecovery(value: unknown): Recovery | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Recovery;
-  return typeof v.sourceRunId === "string" && v.reason === "source_unreachable"
+  return typeof v.sourceRunId === "string" && ["source_unreachable", "source_sandbox_gone"].includes(v.reason)
     && typeof v.lastWholeCopyAt === "string" && Number.isFinite(Date.parse(v.lastWholeCopyAt))
     && (v.notifiedRunId === undefined || typeof v.notifiedRunId === "string") ? v : null;
 }
 export function nativeCopyBackRecoveryNote(recovery: Pick<Recovery, "reason" | "lastWholeCopyAt">) {
-  return `The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here. The workspace is at the last whole copy from ${recovery.lastWholeCopyAt}; redo any work from that turn that is not there.`;
+  const warning = recovery.reason === "source_sandbox_gone"
+    ? "The files from your last turn were not saved: the sandbox they were on is gone."
+    : "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here.";
+  return `${warning} The workspace is at the last whole copy from ${recovery.lastWholeCopyAt}; redo any work from that turn that is not there.`;
 }
 
 /** A failed detached copy must not permanently block the conversation. Probe
@@ -30,7 +35,7 @@ export function nativeCopyBackRecoveryNote(recovery: Pick<Recovery, "reason" | "
 export async function recoverIncompleteCopyBackForAdmission(input: {
   db: Db; runtime: EnvironmentRuntimeService; companyId: string; workspaceId: string | null;
   issueId: string | null; runId: string | null; agentId: string | null; environment: Environment;
-}): Promise<{ sourceLease: EnvironmentLease; fallback: boolean } | null> {
+}): Promise<{ sourceLease: EnvironmentLease; fallback: boolean; sourceGone?: true } | null> {
   if (!input.workspaceId || !input.issueId || !input.runId || !input.agentId || input.environment.driver !== "sandbox") return null;
   const [workspace] = await input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId)));
   const summary = workspace?.metadata?.copyBack as { runId?: string; state?: string; lastWholeCopyAt?: string } | undefined;
@@ -74,6 +79,9 @@ export async function recoverIncompleteCopyBackForAdmission(input: {
     }
     if (currentCopy?.state === "saved") return { sourceLease, fallback: false };
     if (!currentCopy || currentCopy.state !== "incomplete") throw new Error("native_workspace_copy_back_recovery_binding_changed");
+    // A prior guarded decision is durable; disabling the switch forbids NEW
+    // gone decisions, not resurrection of an already-proven absent allocation.
+    if (currentCopy.reason === "source_sandbox_gone" && currentCopy.sourceGoneAt) return { sourceLease, fallback: true, sourceGone: true };
     // A failed merge can leave a per-file mixture on the host. Its durable
     // download must be replayed before that tree can be used as a WHOLE base;
     // provider unreachability is irrelevant once these bytes are local.
@@ -120,7 +128,13 @@ export async function recoverIncompleteCopyBackForAdmission(input: {
           timeoutMs: Math.min(18_000, Math.max(1, deadline - Date.now())) });
         reachable = resumed?.providerLeaseId === sourceLease.providerLeaseId;
         if (reachable) break;
-      } catch { /* An unknown answer is not proof of loss. Keep the physical pin. */ }
+      } catch (error) {
+        if (error instanceof RetainedSandboxAbsentError && await recordProviderConfirmedGoneCopyBack({
+          db: input.db, companyId: input.companyId, workspaceId: workspace.id, issueId: input.issueId!, runId: input.runId!,
+          leaseId: sourceLease.id, reply: error.providerReply, sourceIds: sources.map(source => source.id), ownership,
+        })) return { sourceLease, fallback: true, sourceGone: true };
+        // An unknown answer is not proof of loss. Keep the physical pin.
+      }
     }
     if (reachable) {
       const target = await resolveEnvironmentExecutionTarget({ db: input.db, companyId: input.companyId, adapterType: "paperclip_runner",
@@ -168,6 +182,40 @@ export async function recoverIncompleteCopyBackForAdmission(input: {
     });
     return { sourceLease, fallback: true };
   });
+}
+
+/** A warned replacement may complete via ordinary synchronous export rather
+ * than sparse capture. Advance only that new WHOLE workspace tail; the old run
+ * remains incomplete and an unreachable source remains pinned. Otherwise the
+ * next message would repair/re-export the obsolete source over newer work. */
+export async function settleSynchronousCopyBackRecovery(db: Db, input: {
+  companyId: string; workspaceId: string; runId: string; startedAt: string;
+}) {
+  const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).limit(1);
+  const recovery = readRecovery(workspace?.metadata?.[LOSS_KEY]);
+  const summary = workspace?.metadata?.copyBack as { state?: string; runId?: string } | undefined;
+  if (!recovery || summary?.state !== "incomplete" || summary.runId !== recovery.sourceRunId || recovery.sourceRunId === input.runId) return false;
+  if (!await nativeCopyBackRecoveryWasAdmitted(db, input.companyId, input.workspaceId, input.runId)) return false;
+  const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  const reference = readNativeWorkspaceSyncReference(run?.profile?.nativeWorkspaceSync);
+  if (!reference || reference.state !== "finalized" || reference.copyBackCaptured || reference.workspaceId !== input.workspaceId || !reference.finalHostSha256) {
+    throw new Error("native_workspace_copy_back_recovery_sync_not_finalized");
+  }
+  const lease = await environmentService(db).getLeaseById(reference.leaseId);
+  const marker = lease?.metadata?.nativeWorkspaceCopyBackRecovery as { sourceLeaseId?: string; fallback?: boolean } | undefined;
+  const [source] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, recovery.sourceRunId))).limit(1);
+  const sourceCopy = readNativeWorkspaceCopyBack(source?.profile?.nativeWorkspaceCopyBack);
+  // A finalized older run must not consume a NEWER loss fact on replay. Bind
+  // this actual replacement to precisely the source it was admitted from.
+  if (!sourceCopy || sourceCopy.state !== "incomplete" || sourceCopy.runId !== recovery.sourceRunId || sourceCopy.workspaceId !== input.workspaceId
+    || marker?.fallback !== true || marker.sourceLeaseId !== sourceCopy.leaseId
+    || lease?.companyId !== input.companyId || lease.executionWorkspaceId !== input.workspaceId
+    || lease.heartbeatRunId !== input.runId || lease.providerLeaseId !== reference.providerLeaseId) return false;
+  await settleSynchronousWorkspaceCopyBack(db, { ...input, predecessorRunId: recovery.sourceRunId });
+  return true;
 }
 
 /** Assign the system note to the first successor which can actually dispatch.
