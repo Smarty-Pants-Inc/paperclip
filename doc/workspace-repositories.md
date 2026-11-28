@@ -70,6 +70,166 @@ Staging preserves relative symlink targets in secondary repositories, including 
 
 If a repository is detached or its source configuration changes, its previous task copy is retained under `.paperclip-runtime/detached-repositories/` and excluded from future sandbox transfers. Referenced projects continue to use the separate read-only multi-project workspace behavior.
 
+### Verified project seeds on new sandbox allocations
+
+A newly **created** allocation may skip repository archive upload only after
+fresh, bounded verification of its actual contents. This is separate from the
+host generation cache and retained-allocation warm stamps. Acquisition remains
+literally `created`; only workspace telemetry can say `reused/verified_reuse`.
+Per-run durable recovery archives, descriptors, finalization and export remain
+on the ordinary path. A seed hit does not remove host packing or persistence.
+
+The feature is absent by default. An authorized operator snapshot publisher may
+publish the private server policy file
+`<instance root>/native-workspace-sync/trusted-project-seeds-v1.json` after an
+independent clean-publication and whole-launch-chain audit. No project/env/task
+metadata, remote marker or provider Boolean grants this authority. There is no
+API or automatic writer for the policy. Treat control of the server UID as
+control of this authority; this is not a defense against a malicious operator or
+provider that violates its qualified allocation contract.
+
+The registry is canonical JSON (keys sorted recursively, compact encoding;
+trailing newline allowed), version 1 with an `entries` array. Maximum size is
+1 MiB, at most 128 entries, no duplicate publication IDs or ambiguous bindings.
+The policy directory and regular unshared file must belong to the server UID
+and exclude group/other access (normally 0700 and 0600). Linux controllers read
+it through descriptor-relative no-follow opens and reject linked ancestry,
+changed reads and invalid UTF-8/schema. Other controller platforms currently
+receive no candidate; their normal synchronization is unchanged.
+
+Each entry has these fields (unknown fields invalidate the policy):
+
+- `publicationId`: the publisher's independently retained clean audit receipt.
+- `companyId`, `projectId`, `environmentId`, `provider`: exact authorization scope.
+- `accountConfigSha256`: opaque SHA-256 of the controller's canonical effective
+  acquire configuration, including account routing, never a returned provider
+  account label. For a plugin this is the exact worker config (including any
+  effective warm/reconnect settings); for a builtin it is the resolved config.
+  Publishers must independently qualify which account/organization that config
+  actually addresses. The hash is a binding, not independent account discovery.
+  Never put credentials themselves in the policy.
+- `source: { kind: "snapshot" | "oci", id }`: existing company-qualified immutable
+  snapshot ID or a complete `image@sha256:<64 lowercase hex>` identity. Mutable
+  tags/names and conflicting boot selectors cannot authorize reuse.
+- `remoteRoot`: exact normalized absolute allocation workspace, not `/`.
+- `cleanContract: "paperclip.project-seed-clean/v2"`.
+- `launch`: `contract: "paperclip.seed-launch/v1"`, `qualificationId`,
+  `executePath` (`plugin` at this revision), `normalizationEvidence`,
+  `timeoutEvidence`, and explicit budgets: `launcherMs: 20000`,
+  `commandMs: 20000` (the same shared provider envelope, not additive),
+  `stdinMs: 0`, `rpcMs: 50000`, `cleanupMs: 0`, `settlementMs: 0`. All six
+  qualifications must be literally true: `interpreterAndStdlib`, `shellProfilesAndLoader`,
+  `privateStdinAndCleanup`, `normalReturnMeansExited`, `exclusiveThroughStartup`,
+  `noStartupWriters`. These are operator attestations backed by audit evidence,
+  not self-certifying capability switches.
+- `repositories`: 1–256 exact root/managed repositories. Each records `path`
+  (empty for workspace root), `headCommit`, `branchName` (null for detached),
+  `originUrl` (sanitized reference, or null), and `gitSha256`.
+
+The clean publication must contain no inherited credentials, sessions, runtime
+state or boot/task writers. Every repository has a normal internal `.git`
+directory, a self-contained valid object graph and sanitized exact identity;
+no active hooks, credential config, includes, external object stores/worktree
+pointers, private refs or linked/hardlinked metadata. The publisher must audit
+these semantic properties and co-publish its metadata digest from those same
+bytes. Runtime verification never executes Git or hooks from the seed: it
+freshly hashes **all actual** metadata bytes/paths/types/modes against that
+reference, then binds the reference's commit/origin/branch/layout to today's
+captured controller snapshot. Equivalent repacks can conservatively miss.
+
+Both acquisition drivers reserve `nativeWorkspaceSeedSource` in the **new**
+lease's metadata, after provider spreads, from the exact effective immutable
+source/config and company/environment/run/allocation. Non-created,
+mutable/ambiguous-boot or unbound allocations omit it; provider-forged values
+are removed, not adopted. Admission
+also requires the company-scoped current execution-workspace's project, active
+new lease, matching allocation/root/run and no prior descriptor or recovery.
+In-place realization and plugin-task execution do not use this optimization.
+Builtin sandbox drivers currently refuse direct execution, so they are always
+unsupported/no-candidate for admission even if an operator publishes a builtin
+entry. Their creation metadata still strips forged source receipts at the same
+controller boundary. No new provider execute API is introduced. Every qualified
+plugin path needs real execute-normalization and timeout evidence; unsupported
+or undocumented paths remain on today's upload.
+Old leases without the new receipt use their existing behavior; old descriptors
+and sessions need no migration or reset. The registry alone is not an allocation
+receipt, and a receipt alone is not project/clean-content authorization.
+
+**Closed inventory and modes.** Authorized contents are exactly the selected
+controller baseline plus the registered `.git` trees and workspace root. Ignore,
+heavy-directory and staging exclusions remain archive/baseline policy; they
+never hide actual paths in admission. The scanner enumerates all actual paths,
+including ignored/pruned trees. Extra ignored files or hidden repositories miss.
+Inherited `.paperclip-runtime` and `.paperclip-upload-*` names are disqualifying
+without entering/reading them: the ordinary wipe preserves those names and cannot
+reconcile unknown owners. No session is inspected, deleted or adopted to pass.
+Seed-only local expectations add the missing directory/root permission bits
+(mask `07777`) with no-follow source ancestry and stability checks, without
+changing recovery baseline schemas. Regular files compare the same mode mask;
+symlinks compare exact targets and are never followed. Git digests include the
+`.git` root and all descendant directory/file modes. Canonical digest v2 is
+SHA-256 over `paperclip.seed-tree/v2`, then UTF-8 bytewise path-ordered records;
+each of path/type/decimal-mode/value is framed as `<UTF-8 byte length>:<bytes>`.
+Directory value is empty, file value is the content SHA-256, link mode is `0`
+and value is its exact target. Root path is empty.
+
+**Launch and limits.** The complete outer launch chain must be qualified,
+including login shell/profiles, loader environment, image-owned interpreter and
+stdlib, no startup writers and trustworthy normal-return settlement. Existing
+providers can source profiles before invoking a command: `bypassSession` and
+Python `-I -S` do not bypass them. The verifier invokes `/usr/bin/env -i
+/usr/bin/python3 -I -S -c <trusted-controller-program> <policy>`, cwd `/`, outside
+the persistent session. The non-secret policy (nonce, root, repository paths,
+bounds) is a single argument capped at 64 KiB. **No stdin is supplied:** the
+one-shot provider's separate stdin upload/cleanup path is not entered. The
+`privateStdinAndCleanup` qualification must cover this argv-only launch having
+no hidden unsafe input scratch. Missing/unsupported qualifications mean no
+candidate, not weaker isolation.
+
+A scan has its own 15-second alarm/cooperative deadline, 250,000 total entries,
+1 GiB bytes read, 512 MiB/file, depth 128, 64 KiB/record, 32 MiB accumulated
+record data, 512 MiB interpreter address-space and 16 CPU seconds. Limits precede
+unbounded enumeration/sorting/buffering; no sampled/truncated success. The
+provider command request is 20 seconds, including its shell/profile launcher;
+that is the launch ceiling too, not a separate additive allowance. Stdin and
+input-scratch cleanup budgets are zero because neither operation is requested.
+The actual plugin execute normalizer adds 30 seconds for a 50-second RPC budget.
+For example the inspected one-shot provider adds a 5-second execute liveness
+margin inside that RPC. Normal-return settlement needs no additional operation
+(0 ms), but only a provider whose normal return means exited can qualify. Timeout
+settlement has **no supported bound/stop/join contract** and is refused, not
+followed by upload. There is no hard 15-second end-to-end wall guarantee. DB/config
+lookup and local durable preparation are separate existing work, not part of the
+scan promise. The qualified provider must supply evidence for the outer launch
+and RPC behavior; timeout/disconnect never implies that it killed the command. No raw paths/configs/errors/file bytes
+are returned in proof or decision telemetry.
+
+**Three outcomes, before agent startup.** An exact complete proof keeps
+`adopt_remote`, creates normal durable recovery state and emits `seed verified,
+upload skipped` with zero repository-archive files/bytes. `controlBytes` reports
+policy-JSON bytes separately; it is not a total-network-byte counter and excludes
+the embedded program and RPC framing.
+A complete, exited, ancestry-safe content/identity mismatch uses today's Git
+wipe/stage from verified durable archives and the **same captured** baseline/Git
+snapshot; if those archives fail verification, the normal rebuild uses that same
+capture. Only completed staging emits `verify failed: content|identity, uploaded`.
+The fallback preserves existing archive/mode semantics; it does not introduce a
+second sync implementation. Unsafe/unproved root or scratch ancestry, inherited
+runtime state, races, special/shared files, incomplete scan, abnormal/malformed
+proof, timeout/disconnect or lost ownership **stop setup without upload or
+admission**. No provisional descriptor or success event is published. Exclusive
+ownership and no writers must remain valid through startup handoff; stat checks
+are not an adversarial lock.
+
+Existing timing spans remain. Additive spans are `workspace_sync.seed_candidate`,
+`workspace_sync.seed_remote_verify`, `workspace_sync.seed_admission`; the bounded
+local run-log decision is `run.workspace.seed_admission`. Tracing can be off.
+A host-cache hit or a snapshot display label is never proof of zero transfer.
+Exact root, current commit **and branch/detached state** are required; there is
+no branch rebinding to manufacture a hit. Operators must obtain independent
+exact-patch review and real daily-project/allocation/conversation evidence before
+enabling an entry. Local regression fixtures alone are not that acceptance.
+
 ### Isolated repository object cache
 
 Fresh task-private GitHub HTTPS sources use a pristine upstream object cache at

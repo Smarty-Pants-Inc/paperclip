@@ -2,6 +2,8 @@ import type { WorkspaceCopyBackCapture } from "@paperclipai/adapter-utils/worksp
 import { pendingWorkspaceCopyBack, markNativeWorkspaceCopyBackTransferred, nativeCopyBackPredecessorSaved,
   settleSynchronousWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
+import { resolveNativeWorkspaceSeedCandidate, readNativeWorkspaceSeedSource, SEED_SOURCE_KEY } from "./native-workspace-seed-candidate.js";
+import { verifyNativeWorkspaceSeed } from "./native-workspace-seed-verifier.js";
 import { hasMigratedLegacyWorkspaceSource } from "../legacy-workspace-recovery-migration.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
@@ -1039,6 +1041,18 @@ export async function prepareNativeWorkspaceSync(input: {
   );
 
   let runtime: PreparedAdapterExecutionTargetRuntime | undefined;
+  // Repreparation shares baseline/Git manifests. Keep the original owner alive
+  // until all consumers finish, then settle each runtime's private cleanup once.
+  const seedRuntimeOwners: PreparedAdapterExecutionTargetRuntime[] = [];
+  let cleanupSnapshotsPromise: Promise<void> | undefined;
+  const cleanupRuntimeSnapshots = () => cleanupSnapshotsPromise ??= (async () => {
+    const failures: unknown[] = [];
+    for (const owner of new Set([runtime, ...seedRuntimeOwners])) {
+      try { await owner?.cleanupWorkspaceSnapshot?.(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw failures[0];
+  })();
+  let seedDecision: { verified: boolean; reason: string; controlBytes: number } | undefined;
   let descriptor: NativeWorkspaceSyncDescriptor;
   let mode: WorkspaceInboundMode = "host_current";
   let reuseReason: StartupReuseReason = "created";
@@ -1159,6 +1173,15 @@ export async function prepareNativeWorkspaceSync(input: {
       acquisition,
       hasPriorStamp: priorStamp !== null,
     });
+    const seedCandidate = acquisition === "created" && !input.restartRecovery && !input.sameRunRecovery
+      ? await measureRunPhase("workspace_sync.seed_candidate", () => resolveNativeWorkspaceSeedCandidate({
+          db: input.db, stateRoot: nativeWorkspaceSyncStateRoot(), companyId: input.companyId,
+          workspaceId: input.workspaceId, runId: input.runId, target, lease: input.lease,
+        })) : null;
+    if (seedCandidate) {
+      if (run.companyId !== input.companyId) throw new Error("native_workspace_sync_company_mismatch");
+      mode = "adopt_remote";
+    }
     const seedCacheCompanyDirectory = path.join(resolvePaperclipInstanceRoot(), STATE_ROOT_NAME, "generations", requireSafeSegment(input.companyId, "company_id"));
     const seedCacheDirectory = path.join(seedCacheCompanyDirectory, "shared-v1");
     // Join the host-only work at its original consumer, never before realize or
@@ -1193,6 +1216,64 @@ export async function prepareNativeWorkspaceSync(input: {
     let gitArchiveSha256 = currentSnapshot.gitSnapshot || currentSnapshot.repositories?.length
       ? await sha256File(seedPaths.gitArchivePath)
       : null;
+    if (seedCandidate) {
+      await measureRunPhase("workspace_sync.seed_admission", async () => {
+        const expectedSeedSource = JSON.stringify(readNativeWorkspaceSeedSource(input.lease.metadata?.[SEED_SOURCE_KEY]));
+        const decision = await measureRunPhase("workspace_sync.seed_remote_verify", () => verifyNativeWorkspaceSeed({
+          target, candidate: seedCandidate, localRoot: input.workspaceLocalDir,
+          baseline: currentSnapshot.baseline, gitSnapshot: currentSnapshot.gitSnapshot,
+          repositories: currentSnapshot.repositories,
+        }));
+        // A cancelled/released/rebound allocation may never authorize admission
+        // or a second writer. This does not transition or edit any lease.
+        const assertSeedOwnership = async () => {
+          const owned = await input.db.select({ status: environmentLeases.status, heartbeatRunId: environmentLeases.heartbeatRunId,
+            companyId: environmentLeases.companyId, environmentId: environmentLeases.environmentId,
+            workspaceId: environmentLeases.executionWorkspaceId, provider: environmentLeases.provider,
+            metadata: environmentLeases.metadata, providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+            .where(eq(environmentLeases.id, input.lease.id)).limit(1).then(rows => rows[0]);
+          const activeRun = await input.db.select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, input.runId)).limit(1).then(rows => rows[0]);
+          if (!owned || owned.status !== "active" || owned.companyId !== input.companyId || owned.environmentId !== input.lease.environmentId
+            || owned.workspaceId !== input.workspaceId || owned.provider !== input.lease.provider || owned.heartbeatRunId !== input.runId || owned.providerLeaseId !== providerLeaseId
+            || JSON.stringify(readNativeWorkspaceSeedSource(owned.metadata?.[SEED_SOURCE_KEY])) !== expectedSeedSource
+            || !activeRun || activeRun.companyId !== input.companyId || !["queued", "running"].includes(activeRun.status)) throw new Error("native_workspace_seed_ownership_lost");
+        };
+        await assertSeedOwnership();
+        const currentCandidate = await resolveNativeWorkspaceSeedCandidate({ db: input.db, stateRoot: nativeWorkspaceSyncStateRoot(),
+          companyId: input.companyId, workspaceId: input.workspaceId, runId: input.runId, target, lease: input.lease });
+        if (JSON.stringify(currentCandidate) !== JSON.stringify(seedCandidate)) throw new Error("native_workspace_seed_authority_changed");
+        if (decision.verified) {
+          mode = "adopt_remote";
+          reuseReason = "verified_reuse";
+        } else {
+          // Only a complete, settled, ancestry-safe scan reaches this branch.
+          // An unsafe/unknown/timeout proof throws above: no upload is attempted.
+          let preparedSeed: WorkspaceDurableSeedPaths | undefined;
+          try {
+            preparedSeed = await measureRunPhase("workspace_sync.durable_seed_verify", () => verifiedDurableSeed({ runId: input.runId,
+              seed: { workspaceArchiveSha256, gitArchiveSha256 }, gitSnapshot: currentSnapshot.gitSnapshot,
+              repositories: currentSnapshot.repositories }));
+          } catch (error) {
+            if (!(error instanceof Error) || error.message !== "workspace_sync_out_unrecoverable") throw error;
+          }
+          seedRuntimeOwners.push(runtime!);
+          runtime = await prepareRuntime({ runId: input.runId, target, workspaceLocalDir: input.workspaceLocalDir,
+            mode: preparedSeed ? "durable_seed" : "host_current", seedCacheCompanyDirectory, seedCacheDirectory,
+            baseline: currentSnapshot.baseline, gitSnapshot: currentSnapshot.gitSnapshot, repositories: currentSnapshot.repositories,
+            onPhase: input.onPhase, onCheckpoint: input.onCheckpoint, durableSeed: preparedSeed ?? seedPaths });
+          if (!preparedSeed) {
+            workspaceArchiveSha256 = await sha256File(seedPaths.workspaceArchivePath);
+            gitArchiveSha256 = currentSnapshot.gitSnapshot || currentSnapshot.repositories?.length
+              ? await sha256File(seedPaths.gitArchivePath) : null;
+          }
+          mode = "host_current";
+          reuseReason = "workspace_changed";
+        }
+        await assertSeedOwnership();
+        seedDecision = decision;
+      });
+    }
     if (acquisition === "resumed" && priorStamp) {
       const currentHostSha256 = directorySnapshotSha256(
         currentSnapshot.baseline,
@@ -1270,6 +1351,15 @@ export async function prepareNativeWorkspaceSync(input: {
     state: mode === "adopt_remote" ? "reused" : "fresh",
     reason: reuseReason,
   });
+  if (seedDecision) {
+    try {
+      await input.onEvent?.({ eventType: "run.workspace.seed_admission", stream: "system", level: "info",
+        message: seedDecision.verified ? "seed verified, upload skipped" : `verify failed: ${seedDecision.reason}, uploaded`,
+        payload: { schema: "paperclip.seed-admission/v1", decision: seedDecision.verified ? "verified" : "uploaded",
+          reason: seedDecision.reason, controlBytes: seedDecision.controlBytes,
+          ...(seedDecision.verified ? { workspaceArchiveFiles: 0, workspaceArchiveBytes: 0 } : {}) } });
+    } catch { /* Diagnostic sinks cannot change admission or settlement. */ }
+  }
   let restorePromise: Promise<void> | null = null;
   return {
     mode,
@@ -1311,14 +1401,19 @@ export async function prepareNativeWorkspaceSync(input: {
       }
       await restorePromise;
     },
-    cleanup: async () => { await preparedRuntime.cleanupWorkspaceSnapshot?.();
-      // Captures are durable predecessor baselines, including after their merge.
-      if (!descriptor.copyBackCapture) await cleanupNativeWorkspaceSync(input.runId);
+    cleanup: async () => {
+      try { await cleanupRuntimeSnapshots(); }
+      finally {
+        // Captures are durable predecessor baselines, including after their merge.
+        if (!descriptor.copyBackCapture) await cleanupNativeWorkspaceSync(input.runId);
+      }
     },
   };
   } catch (error) {
-    await runtime?.cleanupWorkspaceSnapshot?.();
-    if (!existingReference) await cleanupNativeWorkspaceSync(input.runId);
+    // All owners must settle even when one disposer fails. Preserve the setup
+    // failure, not an incidental secondary cleanup diagnostic.
+    await cleanupRuntimeSnapshots().catch(() => undefined);
+    if (!existingReference) await cleanupNativeWorkspaceSync(input.runId).catch(() => undefined);
     throw error;
   }
 }

@@ -87,6 +87,7 @@ export type ExecutionPhase =
   | "workspace_sync.run_read" | "workspace_sync.descriptor_directory" | "workspace_sync.descriptor_read"
   | "workspace_sync.prepare_host_current" | "workspace_sync.prepare_durable_seed" | "workspace_sync.prepare_adopt_remote"
   | "workspace_sync.archive_hash" | "workspace_sync.warm_stamp" | "workspace_sync.durable_seed_verify"
+  | "workspace_sync.seed_candidate" | "workspace_sync.seed_remote_verify" | "workspace_sync.seed_admission"
   | "workspace_sync.manifests_persist" | "workspace_sync.descriptor_write" | "workspace_sync.reference_write"
   | "workspace_sync.source_root" | "workspace_sync.repositories" | "workspace_sync.ignore_rules"
   | "workspace_sync.seed_generation" | "workspace_sync.seed_lookup" | "workspace_sync.seed_publish"

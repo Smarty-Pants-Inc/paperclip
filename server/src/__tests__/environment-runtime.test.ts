@@ -43,6 +43,9 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveEnvironmentDriverConfigForRuntime } from "../services/environment-config.ts";
+import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
+import { SEED_SOURCE_KEY, readNativeWorkspaceSeedSource } from "../services/native-runtime/native-workspace-seed-candidate.js";
+import { verifyNativeWorkspaceSeed } from "../services/native-runtime/native-workspace-seed-verifier.js";
 import {
   SANDBOX_CAPABILITY_KEYS,
   classifyEnvironmentCapabilities,
@@ -2077,6 +2080,120 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       expect(released[0]?.lease.status).toBe("released");
     } finally {
     }
+  });
+
+  // Keep reason: never-OK provider metadata cannot mint controller authority at
+  // either real acquisition constructor; these exercise persisted DB rows.
+  it.each(["plugin", "builtin"] as const)("owns the seed receipt after the %s provider spread and preserves unrelated state", async driver => {
+    const provider = driver === "plugin" ? "fake-plugin" : "fake";
+    const image = `seed@sha256:${"a".repeat(64)}`;
+    const { companyId, environment, runId } = await seedEnvironment({ driver: "sandbox", config: { provider, image, reuseLease: false } });
+    await db.update(heartbeatRuns).set({ sessionIdBefore: "session", sessionIdAfter: "session", runnerProfileJson: { conversationId: "conversation" } }).where(eq(heartbeatRuns.id, runId));
+    const [unrelated] = await db.insert(environmentLeases).values({ companyId, environmentId: environment.id,
+      provider, providerLeaseId: "unrelated", status: "released", leasePolicy: "ephemeral", metadata: { [SEED_SOURCE_KEY]: "predecessor-authority", sessionId: "keep" } }).returning();
+    const beforeRun = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const returned = { [SEED_SOURCE_KEY]: { companyId: "foreign", providerLeaseId: "forged" }, sandboxLeaseAcquisition: { outcome: "resumed" } };
+    const beforeReturned = JSON.stringify(returned);
+    let sentConfig: Record<string, unknown> | undefined;
+    let service = runtime;
+    let restore: (() => void) | undefined;
+    if (driver === "plugin") {
+      const pluginId = randomUUID(); await insertSandboxProviderPlugin(pluginId);
+      const worker = createFreshPluginLeaseWorker(pluginId);
+      vi.mocked(worker.call).mockImplementation(async (_id, method, params: any) => {
+        if (method !== "environmentAcquireLease") throw new Error(`Unexpected ${method}`);
+        sentConfig = params.config; return { providerLeaseId: "fresh-plugin-seed", metadata: { provider, remoteCwd: "/workspace", ...returned } };
+      });
+      service = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    } else {
+      const original = sandboxProviderRuntime.acquireSandboxProviderLease;
+      const spy = vi.spyOn(sandboxProviderRuntime, "acquireSandboxProviderLease").mockImplementation(async input => {
+        sentConfig = input.config as Record<string, unknown>;
+        const acquired = await original(input); return { ...acquired, metadata: { ...acquired.metadata, ...returned } };
+      }); restore = () => spy.mockRestore();
+    }
+    try {
+      const acquired = await service.acquireRunLease({ companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null });
+      const source = readNativeWorkspaceSeedSource(acquired.lease.metadata?.[SEED_SOURCE_KEY]);
+      expect(source).toMatchObject({ companyId, environmentId: environment.id, runId, provider, providerLeaseId: acquired.lease.providerLeaseId, source: { kind: "oci", id: image } });
+      expect(source?.accountConfigSha256).toBe(createHash("sha256").update(stableStringify(sentConfig)).digest("hex"));
+      expect(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "created" });
+      const target = await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner", environment, leaseId: acquired.lease.id, leaseMetadata: acquired.lease.metadata, lease: acquired.lease, environmentRuntime: service });
+      expect(target?.kind === "remote" && target.transport === "sandbox" && target.sandboxLeaseAcquisition?.outcome).toBe("created");
+      expect((await environmentService(db).getLeaseById(acquired.lease.id))?.metadata?.[SEED_SOURCE_KEY]).toEqual(source);
+      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.id, unrelated.id))).toEqual([unrelated]);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual(beforeRun);
+      expect(JSON.stringify(returned)).toBe(beforeReturned);
+    } finally { restore?.(); }
+  });
+
+  it.each([["plugin", "resumed"], ["plugin", "replacement"], ["builtin", "resumed"], ["builtin", "replacement"]] as const)("strips provider seed forgery on real %s %s without erasing the predecessor receipt", async (kind, outcome) => {
+      const seeded = await seedReusablePluginSandboxLease("codex_local");
+      await db.delete(environmentLeases).where(eq(environmentLeases.id, seeded.reusableLease.id));
+      const config = { provider: kind === "builtin" ? "fake" : "fake-plugin", image: `registry/project@sha256:${"a".repeat(64)}`, ...(kind === "plugin" ? { timeoutMs: 1234 } : {}), reuseLease: true };
+      seeded.environment.config = config;
+      await db.update(environments).set({ config }).where(eq(environments.id, seeded.environment.id));
+      const forged = { companyId: "foreign", providerLeaseId: "forged" };
+      const providerMetadata = { ...config, [SEED_SOURCE_KEY]: forged };
+      let acquisitions = 0;
+      const acquire = async () => ({ providerLeaseId: `allocation-${++acquisitions}`, metadata: providerMetadata });
+      const resume = async () => outcome === "resumed" ? { providerLeaseId: "allocation-1", metadata: providerMetadata } : null;
+      const worker = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+        call: vi.fn(async (_id: string, method: string) => {
+          if (method === "environmentAcquireLease") return acquire();
+          if (method === "environmentResumeLease") return await resume() ?? { providerLeaseId: null, metadata: {} };
+          if (method === "environmentDestroyLease") return undefined;
+          throw new Error(`unexpected ${method}`);
+        }),
+      } as unknown as PluginWorkerManager;
+      const provider = sandboxProviderRuntime.requireSandboxProvider("fake");
+      const reusableDescriptor = Object.getOwnPropertyDescriptor(provider, "supportsReusableLeases")!;
+      try {
+        if (kind === "builtin") {
+          Object.defineProperty(provider, "supportsReusableLeases", { ...reusableDescriptor, value: true });
+          vi.spyOn(provider, "acquireLease").mockImplementation(acquire);
+          vi.spyOn(provider, "resumeLease").mockImplementation(resume);
+        }
+        const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+        const input = { companyId: seeded.companyId, environment: seeded.environment, issueId: null, agentId: seeded.agentId,
+          adapterType: "codex_local", persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" as const } };
+        const first = await runtime.acquireRunLease({ ...input, heartbeatRunId: seeded.runId });
+        const originalReceipt = readNativeWorkspaceSeedSource(first.lease.metadata?.[SEED_SOURCE_KEY]);
+        expect(originalReceipt?.executionPath).toBe(kind);
+        await runtime.releaseRunLeases(seeded.runId, "released", undefined, "keep_running");
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, seeded.runId));
+        const nextRunId = randomUUID(); await insertRunningManualRun(nextRunId, seeded.companyId, seeded.agentId);
+        const next = await runtime.acquireRunLease({ ...input, heartbeatRunId: nextRunId });
+        expect(next.lease.id).not.toBe(first.lease.id);
+        expect((next.lease.metadata?.sandboxLeaseAcquisition as Record<string, unknown>).outcome).toBe(outcome);
+        expect(next.lease.metadata).not.toHaveProperty(SEED_SOURCE_KEY);
+        expect((await environmentService(db).getLeaseById(first.lease.id))?.metadata?.[SEED_SOURCE_KEY]).toEqual(originalReceipt);
+        expect(providerMetadata[SEED_SOURCE_KEY]).toBe(forged);
+      } finally {
+        if (kind === "builtin") { Object.defineProperty(provider, "supportsReusableLeases", reusableDescriptor); vi.restoreAllMocks(); }
+      }
+  });
+
+  it("refuses the real adapter's normalized unconfirmed provider timeout before any staging", async () => {
+    const { companyId, environment, runId, pluginId } = await seedFakePluginSandbox();
+    const worker = createFreshPluginLeaseWorker(pluginId);
+    vi.mocked(worker.call).mockImplementation(async (_id, method) => {
+      if (method === "environmentAcquireLease") return { providerLeaseId: "unsettled", metadata: { provider: "fake-plugin", remoteCwd: "/workspace" } };
+      if (method === "environmentExecute") return { exitCode: null, timedOut: true, stdout: "partial-proof", stderr: "", metadata: { commandExitConfirmed: false, timeoutScope: "provider_exec_request" } };
+      throw new Error(`Unexpected ${method}`);
+    });
+    const service = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    const acquired = await service.acquireRunLease({ companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null });
+    const target = await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner", environment, leaseId: acquired.lease.id, leaseMetadata: acquired.lease.metadata, lease: acquired.lease, environmentRuntime: service });
+    if (target?.kind !== "remote" || target.transport !== "sandbox") throw new Error("Expected sandbox target");
+    const root = await mkdtemp(path.join(os.tmpdir(), "seed-unsettled-adapter-")); fixtureRoots.push(root);
+    await expect(verifyNativeWorkspaceSeed({ target, localRoot: root, baseline: { entries: new Map(), exclude: [] }, gitSnapshot: null,
+      candidate: { remoteRoot: "/workspace", repositories: [{ path: "", gitSha256: "a".repeat(64) }] } as never })).rejects.toThrow("native_workspace_seed_execution_unproved");
+    const methods = vi.mocked(worker.call).mock.calls.map(call => call[1]);
+    expect(methods).not.toContain("environmentSyncIn"); expect(methods).not.toContain("environmentReleaseLease"); expect(methods).not.toContain("environmentDestroyLease");
+    expect((await environmentService(db).getLeaseById(acquired.lease.id))?.status).toBe("active");
   });
 
   it("acquires and releases a fake sandbox run lease through the runtime seam", async () => {
