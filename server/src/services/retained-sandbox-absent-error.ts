@@ -1,10 +1,12 @@
+import type { PluginEnvironmentResumeLeaseResult } from "@paperclipai/plugin-sdk";
+
 /**
- * The provider confirmed that a retained sandbox no longer exists: its resume
- * reply named no provider lease and marked the lease expired. Resume never
- * acquires a replacement; callers decide what confirmed absence permits.
+ * The provider's resume reply named no lease and marked it expired. Resume never
+ * acquires a replacement. Copy-back loss requires a separate explicit absence
+ * proof; this legacy expired reply alone never authorizes discarding its files.
  */
 export class RetainedSandboxAbsentError extends Error {
-  constructor(readonly providerReply?: unknown) {
+  constructor(readonly providerReply?: PluginEnvironmentResumeLeaseResult) {
     super("The provider confirmed the retained sandbox no longer exists. No replacement was acquired.");
     this.name = "RetainedSandboxAbsentError";
   }
