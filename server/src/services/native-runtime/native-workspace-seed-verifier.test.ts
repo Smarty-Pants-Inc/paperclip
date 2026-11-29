@@ -96,18 +96,49 @@ describe.runIf(process.platform === "linux")("bounded real seed scanner", { time
       { path: repoPath, headCommit: child.headCommit, branchName: child.branchName, originUrl: null, gitSha256: await reference(path.join(f.local, repoPath, ".git")) },
     ];
     const input = { ...f.input, baseline, gitSnapshot: shape === "root-plus-managed" ? { ...f.input.gitSnapshot, repositories } : null, repositories };
-    if (container === ".paperclip-repositories") {
-      // Literal .paperclip* includes managed checkout names too. Keep the
-      // original layout trigger, but it cannot be a seed-admission exception.
-      let executions = 0;
-      input.target.runner = { execute: async command => { executions++; return runner.execute(command); } };
-      await expect(verifyNativeWorkspaceSeed(input)).rejects.toThrow("native_workspace_seed_expectation_invalid");
-      expect(executions).toBe(0);
-      return;
-    }
     expect(await verifyNativeWorkspaceSeed(input)).toMatchObject({ verified: true });
     await fs.chmod(path.join(f.remote, repoPath, ".git"), 0o700);
     expect(await verifyNativeWorkspaceSeed(input)).toMatchObject({ verified: false, reason: "content" });
+  });
+  it.each([
+    ".paperclip-repositories/../x", ".paperclip-repositories/a.b",
+    ".paperclip-repositories/x/y", ".paperclip-repositories/雪",
+    ".paperclip-repositories", ".paperclip-repositoriesX/child", ".paperclip-repositories/child\n",
+  ])("refuses malformed managed repository declaration %s before workspace access", async relative => {
+    const f = await fixture(), tracePath = path.join(f.root, "declaration.strace");
+    const held = await fs.open(path.join(f.remote, "dir", "雪\nfile"), "r");
+    try {
+      const before = await held.stat();
+      f.input.candidate.repositories[0].path = relative;
+      f.input.target.runner = { execute: input => runner.execute({ ...input, command: "/usr/bin/strace",
+        args: ["-f", "-yy", "-s", "256", "-e", "trace=%file,read,getdents64", "-o", tracePath, "--", input.command, ...(input.args ?? [])] }) };
+      await expect(f.verify()).rejects.toThrow("native_workspace_seed_verification_unproved");
+      const trace = await fs.readFile(tracePath, "utf8");
+      // The exec argv contains the root as control data; no filesystem syscall
+      // may touch it when the repository declaration itself is invalid.
+      const accesses = trace.split("\n").filter(line => !/\bexecve\(/.test(line) && line.includes(f.remote));
+      const after = await held.stat();
+      const evidence = process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR;
+      if (evidence) {
+        await fs.mkdir(evidence, { recursive: true, mode: 0o700 });
+        const prefix = path.join(evidence, `declaration-${relative.replace(/[^a-zA-Z0-9.-]/g, "_")}`);
+        await fs.copyFile(tracePath, `${prefix}.strace`);
+        await fs.writeFile(`${prefix}.json`, JSON.stringify({ relative, accesses, beforeLinks: before.nlink, afterLinks: after.nlink }, null, 2), { mode: 0o600 });
+      }
+      expect(accesses).toEqual([]); expect(after.nlink).toBe(before.nlink);
+    } finally { await held.close(); }
+  });
+  it.each(["container-file", "container-link", "child-file", "child-link"])("does not turn a managed directory exception into a %s waiver", async shape => {
+    const f = await fixture(), container = path.join(f.remote, ".paperclip-repositories");
+    const relative = shape.startsWith("child") ? ".paperclip-repositories/project_Name-123" : ".paperclip-repositories";
+    if (shape.startsWith("child")) await fs.mkdir(container);
+    if (shape.endsWith("file")) await fs.writeFile(path.join(f.remote, relative), "DUMMY");
+    else await fs.symlink("dir", path.join(f.remote, relative));
+    await expect(f.verify()).rejects.toThrow("native_workspace_seed_verification_unproved");
+    const entries = new Map(f.input.baseline.entries);
+    entries.set(relative, { kind: "file", mode: 0o600, hash: sha("DUMMY") });
+    f.input.baseline = { ...f.input.baseline, entries };
+    await expect(f.verify()).rejects.toThrow("native_workspace_seed_expectation_invalid");
   });
   it("canonical framing includes root, mode, newline and Unicode without locale sorting", () => {
     const rows = [["雪\nx", "file", "420", "abc"], ["", "dir", "493", ""], ["a:1", "symlink", "0", "雪"]] as const;

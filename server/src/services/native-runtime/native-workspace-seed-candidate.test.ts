@@ -80,12 +80,23 @@ describe.runIf(process.platform === "linux")("operator-only seed registry", () =
     await fs.rm(f.file); expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
   });
   it.each([".codex", ".claude", ".pi", ".config/gh", ".ssh", ".aws", "sessions", "nested/.env.production",
-    ".paperclip-native-config-before", ".paperclip.json", ".paperclipfoo", "sub/.paperclip-x", ".paperclipXconfig", ".paperclip-repositories/child",
+    ".paperclip-native-config-before", ".paperclip.json", ".paperclipfoo", "sub/.paperclip-x", ".paperclipXconfig", ".paperclip-repositoriesX/child",
+    ".paperclip-repositories/../x", ".paperclip-repositories/a.b", ".paperclip-repositories/x/y", ".paperclip-repositories/雪",
+    ".paperclip-repositories", ".paperclip-repositories/child\n",
+    ".paperclip-repositories/child/.env", ".paperclip-repositories/child/.paperclip-x",
+    "nested/.paperclip-repositories/child", ".PAPERCLIP-repositories/child",
   ])("cannot publish protected repository/root expectations at %s", async relative => {
     const f = await fixture();
     f.entry.repositories[0].path = relative; await f.publish();
     expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
     f.entry.repositories[0].path = ""; f.entry.remoteRoot = `/workspace/${relative}`; await f.publish();
+    expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
+  });
+  it.each(["child", "project_Name-123", `task-repo-${"a".repeat(24)}`])("publishes the stock managed repository child %s but never a protected remote root", async child => {
+    const f = await fixture();
+    f.entry.repositories[0].path = `.paperclip-repositories/${child}`; await f.publish();
+    expect(await readTrustedProjectSeeds(f.root)).toEqual([f.entry]);
+    f.entry.repositories[0].path = ""; f.entry.remoteRoot = `/workspace/.paperclip-repositories/${child}`; await f.publish();
     expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
   });
   it.each(["file-link", "parent-link", "hardlink", "file-mode", "directory-mode", "oversized", "duplicate-entry", "duplicate-key", "unknown-field", "bad-root", "bad-repo", "mutable", "unqualified-interpreter", "unqualified-shell", "unqualified-stdin", "unqualified-settlement", "startup-writer"])("rejects %s policy instead of granting seed authority", async fault => {

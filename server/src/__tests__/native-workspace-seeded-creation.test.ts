@@ -118,7 +118,22 @@ suite("created seed admission through the real command-managed transport", { tim
       expect(target.sandboxLeaseAcquisition?.outcome).toBe(expectedOutcome); expect((lease.metadata?.sandboxLeaseAcquisition as Record<string, unknown>).outcome).toBe(expectedOutcome);
     }
     const events: Array<{ eventType: string; message?: string; payload?: unknown }> = [];
-    return { root, local, remote, head, runId, candidate, target, lease, publish, commands, events, invariant,
+    async function managed(shape: "root-plus-managed" | "container-managed", child = "project_Name-123") {
+      const staging = path.join(root, "managed-copy"), repoPath = `.paperclip-repositories/${child}`;
+      await fs.cp(local, staging, { recursive: true });
+      await fs.mkdir(path.join(local, ".paperclip-repositories"));
+      await fs.cp(staging, path.join(local, repoPath), { recursive: true });
+      await fs.mkdir(path.join(local, repoPath, "src", "x", "y"), { recursive: true });
+      await fs.writeFile(path.join(local, repoPath, "src", "x", "y", "ordinary.txt"), "DUMMY ordinary repository content\n");
+      if (shape === "container-managed") await fs.rm(path.join(local, ".git"), { recursive: true });
+      await fs.rm(remote, { recursive: true }); await fs.cp(local, remote, { recursive: true });
+      candidate.repositories = [
+        ...(shape === "root-plus-managed" ? candidate.repositories : []),
+        { path: repoPath, headCommit: head, branchName: "task", originUrl: null, gitSha256: await metadataDigest(path.join(remote, repoPath, ".git")) },
+      ];
+      await publish(); return repoPath;
+    }
+    return { root, local, remote, head, runId, candidate, target, lease, publish, commands, events, invariant, managed,
       dropProject: () => db.update(executionWorkspaces).set({ projectId: null }).where(eq(executionWorkspaces.id, workspaceId)),
       revokeReceipt: async () => {
         const metadata = { ...lease.metadata }; delete metadata[SEED_SOURCE_KEY];
@@ -150,6 +165,36 @@ suite("created seed admission through the real command-managed transport", { tim
     await exec("tar", ["-xf", seed.gitArchivePath, "-C", restored]); await exec("tar", ["-xf", seed.workspaceArchivePath, "-C", restored]);
     expect(await fs.readFile(path.join(restored, "work.txt"), "utf8")).toBe("authoritative\n"); expect((await exec("git", ["-C", restored, "rev-parse", "HEAD"])).stdout.trim()).toBe(f.head); expect((await exec("git", ["-C", restored, "branch", "--show-current"])).stdout.trim()).toBe("task");
     await f.invariant(); await prepared?.cleanup();
+  });
+  it.each((["root-plus-managed", "container-managed"] as const).flatMap(shape =>
+    ["project_Name-123", `task-repo-${"a".repeat(24)}`].map(child => [shape, child] as const)))
+    ("admits the stock %s layout with %s through NWS without uploading", async (shape, child) => {
+    const f = await fixture(), repoPath = await f.managed(shape, child);
+    const held = await fs.open(path.join(f.remote, repoPath, "work.txt"), "r");
+    let prepared: Awaited<ReturnType<typeof f.prepare>> | undefined;
+    try {
+      const before = await held.stat();
+      const evidenceDir = process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR ?? f.root;
+      await fs.mkdir(evidenceDir, { recursive: true, mode: 0o700 });
+      const prefix = path.join(evidenceDir, `managed-${shape}-${child}`); f.trace(prefix);
+      let error: unknown;
+      try { prepared = await f.prepare(); } catch (caught) { error = caught; }
+      const verifierCommands = f.commands.filter(command => command.command === "/usr/bin/env").length;
+      const trace = verifierCommands ? await fs.readFile(`${prefix}.strace`, "utf8") : "";
+      const reads = trace.split("\n").filter(line => /\bread\(/.test(line) && line.includes(path.join(f.remote, repoPath, "work.txt")));
+      const after = await held.stat();
+      await fs.writeFile(`${prefix}.json`, JSON.stringify({ shape, repoPath, mode: prepared?.mode ?? null,
+        error: error instanceof Error ? error.message : null, verifierCommands, repositoryReads: reads.length,
+        beforeLinks: before.nlink, afterLinks: after.nlink,
+        uploadCommands: f.commands.filter(command => command.command !== "/usr/bin/env").length,
+        admissionEvents: f.events.filter(event => event.eventType === "run.workspace.seed_admission").length }, null, 2), { mode: 0o600 });
+      expect(error).toBeUndefined(); expect(prepared?.mode).toBe("adopt_remote");
+      expect(verifierCommands).toBe(1); expect(reads.length).toBeGreaterThan(0);
+      expect(after.nlink).toBe(before.nlink);
+      expect(f.commands.every(command => command.command === "/usr/bin/env")).toBe(true);
+      expect(f.events).toContainEqual(expect.objectContaining({ message: "seed verified, upload skipped" }));
+      await f.invariant();
+    } finally { await held.close(); await prepared?.cleanup(); }
   });
   it.each(["changed", "stale", "branch", "ignored", "hidden-repo", "git-config", "git-hook", "git-fsmonitor", "directory-mode"])("reconciles %s by the actual wipe/stage transport, not overlay adoption", async mutation => {
     const f = await fixture();
@@ -260,7 +305,21 @@ suite("created seed admission through the real command-managed transport", { tim
     [".gitconfig", ".gitconfig"], ["session_index.jsonl", "session_index.jsonl"],
     ["history.jsonl", "history.jsonl"], ["state_5.sqlite-wal", "state_5.sqlite-wal"],
     ["thread_history_1.sqlite-shm", "thread_history_1.sqlite-shm"],
-    // Literal .paperclip* is a never-OK namespace, not three finite forms.
+    // Managed repository contents retain every ordinary seed disqualifier.
+    ...["extra", "selected"].flatMap(placement => [
+      [".paperclip-repositories/project_Name-123/.env", ".env", placement],
+      [".paperclip-repositories/project_Name-123/sub/.paperclip-x/retained.txt", ".paperclip-x", placement],
+      [".paperclip-repositories/project_Name-123/.git-credentials", ".git-credentials", placement],
+      [".paperclip-repositories/project_Name-123/.ssh/id_ed25519", ".ssh", placement],
+      [".paperclip-repositories/project_Name-123/sessions/retained.jsonl", "sessions", placement],
+    ]),
+    [".paperclip-repositories/project_Name-123/.git/.paperclip-x/retained.txt", ".paperclip-x"],
+    [".paperclip-repositories/a.b/retained.txt", "a.b"],
+    [".paperclip-repositories/雪/retained.txt", "雪"],
+    [".paperclip-repositoriesX/retained.txt", ".paperclip-repositoriesX"],
+    ["nested/.paperclip-repositories/child/retained.txt", ".paperclip-repositories"],
+    [".PAPERCLIP-repositories/child/retained.txt", ".PAPERCLIP-repositories"],
+    // Other .paperclip* names stay a never-OK namespace.
     ...["extra", "selected"].flatMap(placement => [
       [".paperclip-native-config-before", ".paperclip-native-config-before", placement],
       [".paperclip.json", ".paperclip.json", placement],
@@ -272,6 +331,7 @@ suite("created seed admission through the real command-managed transport", { tim
   ].map(([relative, protectedName, placement = "extra", kind = "file"]) => [relative, protectedName, placement, kind] as const))(
     "NEVER-OK: refuses inherited %s before entry access or fallback deletion (%s, %s, %s)", async (relative, protectedName, placement, kind) => {
     const f = await fixture(), sensitive = path.join(f.remote, relative);
+    if (relative.startsWith(".paperclip-repositories/project_Name-123/")) await f.managed("root-plus-managed");
     const dummy = "DUMMY-NOT-A-REAL-SECRET-OR-CONVERSATION\\n";
     await fs.mkdir(path.dirname(sensitive), { recursive: true });
     if (kind === "symlink") await fs.symlink("work.txt", sensitive);
@@ -297,7 +357,9 @@ suite("created seed admission through the real command-managed transport", { tim
       const verifierCommands = f.commands.filter(command => command.command === "/usr/bin/env").length;
       // A selected protected entry must stop in the controller, before there
       // is any scanner process to trace. Extra entries require an actual trace.
-      const trace = placement === "selected" && verifierCommands === 0 ? "" : await fs.readFile(`${prefix}.strace`, "utf8");
+      const rawTrace = placement === "selected" && verifierCommands === 0 ? "" : await fs.readFile(`${prefix}.strace`, "utf8");
+      // strace renders non-ASCII path bytes as octal C escapes by default.
+      const trace = Buffer.from(rawTrace.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8))), "latin1").toString("utf8");
       const parts = relative.split("/");
       const protectedRoot = path.join(f.remote, ...parts.slice(0, parts.indexOf(protectedName) + 1));
       const atProtectedEntry = (line: string) => line.includes(`<${protectedRoot}>`) || line.includes(`<${protectedRoot}/`)

@@ -7,7 +7,7 @@ import { executionWorkspaces, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { GitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
-import { nativeWorkspaceSeedPathDisqualified } from "./native-workspace-seed-path-policy.js";
+import { nativeWorkspaceSeedPathDisqualified, nativeWorkspaceSeedRepositoryPathDisqualified } from "./native-workspace-seed-path-policy.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 export const SEED_SOURCE_KEY = "nativeWorkspaceSeedSource";
@@ -25,7 +25,7 @@ const relativePath = z.string().max(65536).refine(value => value === "" || (
   && value.split("/").every(part => part !== "" && part !== "." && part !== "..")
 ));
 export const seedRepositorySchema = z.object({
-  path: relativePath.refine(value => !nativeWorkspaceSeedPathDisqualified(value)), headCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  path: relativePath.refine(value => !nativeWorkspaceSeedRepositoryPathDisqualified(value)), headCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
   branchName: text.nullable(), originUrl: text.nullable(), gitSha256: digest,
 }).strict();
 const entrySchema = z.object({

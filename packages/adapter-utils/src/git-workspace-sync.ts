@@ -24,6 +24,12 @@ export interface GitWorkspaceSnapshot {
 }
 
 export const PROJECT_REPOSITORIES_DIR = ".paperclip-repositories";
+/** Stock managed checkout road: one ASCII-named child, for task and project repos. */
+export const PROJECT_REPOSITORY_PATH_PATTERN = /^\.paperclip-repositories\/[a-zA-Z0-9_-]+$/;
+export function isProjectRepositoryPath(relative: string): boolean {
+  // JS's $ also matches before a final newline. A checkout path must match whole.
+  return PROJECT_REPOSITORY_PATH_PATTERN.exec(relative)?.[0] === relative;
+}
 export const PROJECT_REPOSITORY_STAGING_PATTERN = /^[a-zA-Z0-9_-]+\.clone-[a-zA-Z0-9_-]+$/;
 
 export interface ExpensiveWorkspaceGitInput {
@@ -198,8 +204,8 @@ export async function readManagedWorkspaceRepositories(localDir: string, options
         if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Invalid project repositories directory");
         for await (const entry of await fs.opendir(root)) {
           if (entry.isDirectory() && PROJECT_REPOSITORY_STAGING_PATTERN.test(entry.name)) continue;
-          if (!entry.isDirectory() || !/^[a-zA-Z0-9_-]+$/.test(entry.name)) throw new Error("Invalid project repository directory");
           const relative = `${PROJECT_REPOSITORIES_DIR}/${entry.name}`;
+          if (!entry.isDirectory() || !isProjectRepositoryPath(relative)) throw new Error("Invalid project repository directory");
           const snapshot = await readGitWorkspaceSnapshot(path.join(localDir, relative), false, options);
           if (!snapshot) throw new Error(`Project repository is not a Git checkout: ${relative}`);
           repositories.push({ path: relative, snapshot });

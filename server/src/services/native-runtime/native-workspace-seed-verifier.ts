@@ -59,7 +59,7 @@ export async function nativeWorkspaceSeedExpectedTree(localRoot: string, baselin
     const before = await root.stat();
     add(["", "dir", String(before.mode & 0o7777), ""]);
     for (const [relative, entry] of baseline.entries) {
-      if (!safeRelative(relative) || relative.split("/").length > SEED_SCAN_LIMITS.depth || nativeWorkspaceSeedPathDisqualified(relative)) throw new Error("native_workspace_seed_expectation_invalid");
+      if (!safeRelative(relative) || relative.split("/").length > SEED_SCAN_LIMITS.depth || nativeWorkspaceSeedPathDisqualified(relative, entry.kind)) throw new Error("native_workspace_seed_expectation_invalid");
       if (entry.kind === "dir") {
         // Walk from the held descriptor, never through the root path.
         let directory = await fs.open(`/proc/self/fd/${root.fd}`, constants.O_RDONLY | constants.O_DIRECTORY);
@@ -88,12 +88,15 @@ export async function nativeWorkspaceSeedExpectedTree(localRoot: string, baselin
 export const NATIVE_WORKSPACE_SEED_VERIFIER = String.raw`
 import os, sys, stat, json, hashlib, time, signal, resource, re
 P = json.loads(${JSON.stringify(JSON.stringify(NATIVE_WORKSPACE_SEED_PATH_POLICY))})
+def managed_directory(relative):
+    return relative == P['managedRepositories']['directory'] or re.fullmatch(P['managedRepositories']['pathPattern'], relative) is not None
 def disqualified(relative):
-    parts = relative.lower().split('/')
-    return any(part in P['names'] or any(part.startswith(prefix) for prefix in P['prefixes'])
+    raw, parts = relative.split('/'), relative.lower().split('/')
+    managed = raw[0] == P['managedRepositories']['directory'] and (len(raw) == 1 or managed_directory('/'.join(raw[:2])))
+    return any(not (managed and i == 0) and (part in P['names'] or any(part.startswith(prefix) for prefix in P['prefixes'])
         or any(part.endswith(suffix) for suffix in P['suffixes'])
         or any(re.search(pattern, part) for pattern in P['patterns'])
-        or any(i > 0 and parts[i-1] == parent and part == child for parent, child in P['pairs'])
+        or any(i > 0 and parts[i-1] == parent and part == child for parent, child in P['pairs']))
         for i, part in enumerate(parts))
 V = 'paperclip.seed-tree/v2'
 C = {'entries':250000,'bytes':1073741824,'fileBytes':536870912,'depth':128,'recordBytes':65536,'recordsBytes':33554432,'inputBytes':8388608,'seconds':15}
@@ -155,6 +158,7 @@ def scan(fd, relative, records, metadata, depth, workspace_relative=''):
             encoded(rel)
             if depth + 1 > limits['depth']: refuse('limit')
             s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if managed_directory(workspace_rel) and not stat.S_ISDIR(s.st_mode): refuse('unsafe')
             if stat.S_ISDIR(s.st_mode):
                 child_fd = os.open(name, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW, dir_fd=fd)
                 try:
@@ -222,6 +226,8 @@ try:
     for i, repo in enumerate(repos):
         if not isinstance(repo,str) or (repo and (repo.startswith('/') or any(x in ('','..','.') for x in repo.split('/')))): refuse('unsafe')
         if disqualified(repo): refuse('unsafe')
+        container = P['managedRepositories']['directory']
+        if (repo == container or repo.startswith(container + '/')) and re.fullmatch(P['managedRepositories']['pathPattern'], repo) is None: refuse('unsafe')
         git_roots[(repo+'/' if repo else '') + '.git'] = i
     git_records = [[] for repo in repos]
     fd = os.open('/', os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
