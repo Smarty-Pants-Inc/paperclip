@@ -4054,7 +4054,8 @@ describe("native harness persistence profiles", () => {
     const [runner] = resolveNativeHarnessPersistenceProfile(execution).directories;
     const home = `pi-sessions/${createHash("sha256").update("session").digest("hex")}/pi-home`;
     expect(runner).toEqual({ name: "runner", location: "runner", excludeEntries: [
-      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`] });
+      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`],
+      requiredEntries: [`pi-sessions/${createHash("sha256").update("session").digest("hex")}/session.jsonl`] });
     for (const kept of [`${home}/agent/sessions/2026-11-27.jsonl`, `${home}/agent/models.json`, "pi-sessions/x/session.jsonl", `${home}/data/pi`, `${home}/.npm/_logs/2026-11-27-debug-0.log`])
       expect(runner!.excludeEntries.some(excluded => kept === excluded || kept.startsWith(`${excluded}/`))).toBe(false);
   });
@@ -25489,6 +25490,331 @@ describe("runnerd provider runtime wiring", () => {
     for (const key of Object.keys(paths)) expect(environment[key]).toBeUndefined();
     expect(configuredEnvironment(environment)).toEqual({ TASK_FLAG: "kept", PAPERCLIP_CONFIGURED_ENV_KEYS: '["TASK_FLAG"]' });
     expect(runnerEnvironment).toMatchObject(paths);
+  });
+
+  // BUGS-64: actual capture/publication/restore, with the existing recording remote boundary.
+  async function bug64Harness(current: NativeExecutionInput, db?: Db, leaseId = "bug64-lease") {
+    const leaseRow = { id: leaseId, providerLeaseId: "bug64-allocation",
+      companyId: current.binding.companyId, heartbeatRunId: current.binding.runId, metadata: {} };
+    db ??= leaseDb(current, {}, {}, [], {}, "running", [], [leaseRow]);
+    const runnerInstanceId = "bug64-runner", remoteCwd = join(isolatedStateDirectory, "bug64-remote");
+    const sessionHash = createHash("sha256").update(current.session.normalizedSessionId!).digest("hex");
+    const remoteRunner = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions", sessionHash, "runner");
+    const conversation = join(remoteRunner, "pi-sessions", sessionHash, "session.jsonl");
+    const logs: string[] = [], spans: AdapterRuntimeEvent[] = [];
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue(null);
+    vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRegistration").mockReturnValue(async () => undefined);
+    onTestFinished(() => { vi.restoreAllMocks(); });
+    const pack = join(isolatedStateDirectory, "bug64-pack"), sha = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+    await mkdir(join(pack, "dist/cli"), { recursive: true }); await mkdir(join(pack, "node_modules/node/bin"), { recursive: true });
+    await mkdir(join(pack, "pi-runtime")); await mkdir(join(pack, "pi-resources"));
+    await writeFile(join(pack, "dist/cli/pi-app-server-proxy.cjs"), "proxy\n");
+    await writeFile(join(pack, "node_modules/node/bin/node"), "node\n"); await writeFile(join(pack, "pnpm-lock.yaml"), "lock\n");
+    await writeFile(join(pack, "pi-runtime/cli.js"), "pi\n"); await writeFile(join(pack, "pi-resources/resources.json"), "{}\n");
+    const payload = { compatibility: { pi_rpc: (PROVIDER_PACK_COMPATIBILITY as Record<string, unknown>).pi_rpc },
+      pins: { nodeMinimum: "24.11.0" }, target: { platform: "linux", architecture: "x64" }, runnerSourceRevision: "1".repeat(40),
+      distDigest: sha256DirectoryTree(join(pack, "dist")), artifacts: {
+        nodeCommand: { path: "node_modules/node/bin/node", sha256: sha("node\n") }, productionLock: { path: "pnpm-lock.yaml", sha256: sha("lock\n") } },
+      pi_rpc: { version: "1.7.0", runtime: { path: "pi-runtime", sha256: sha256DirectoryTree(join(pack, "pi-runtime")) },
+        resources: { path: "pi-resources", sha256: sha256DirectoryTree(join(pack, "pi-resources")) } } };
+    await writeFile(join(pack, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", digest: `sha256:${nativeSha256(payload)}`, payload }));
+    const artifact = join(pack, "runnerd"); await writeFile(artifact, "runner fixture\n");
+    const execute = async (command: { command: string; args?: string[]; stdin?: string }) => {
+      if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner",
+        binaryContractVersion: 2, durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"] }) };
+      if (command.command !== "sh" && command.command !== "node") return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      const result = spawnSync(command.command, command.args ?? [], { input: command.stdin, encoding: "utf8" });
+      return { exitCode: result.status ?? 1, timedOut: false, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+    const copy = async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+      for (const operation of operations) for (const file of operation.files) {
+        await mkdir(dirname(file.targetPath), { recursive: true }); await cp(file.sourcePath, file.targetPath, { recursive: true });
+      }
+    };
+    const target = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd, environmentId: "bug64-environment", leaseId,
+      providerKey: "daytona", reusableLeaseConfigured: true, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "bug64-allocation" },
+      effectiveCapabilities: { runnerWebSocketIngress: true }, runner: { execute, syncIn: copy, syncOut: copy },
+      getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+        secretHeaders: [], generation: "1", refresh: vi.fn(), close: vi.fn(async () => undefined) }) };
+    const backendInput = { db, execution: current, runnerInstanceId, runnerIngressAuthorized: true,
+      runnerRemoteBinaryPath: artifact, runnerRemoteProviderPackPath: pack, runnerExecutionTarget: target as never,
+      onLog: async (_stream: string, text: string) => { logs.push(text); },
+      trace: createNativeRunTrace({ runId: current.binding.runId, onEvent: async event => { spans.push(event); } }) };
+    const backend = await createRunnerdBackend(backendInput);
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+      prepareExternalRunnerState: () => Promise<void>;
+      controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]> };
+    await mkdir(dirname(conversation), { recursive: true, mode: 0o700 });
+    const identity = { runnerInstanceId, environmentLeaseId: target.leaseId, runId: current.binding.runId,
+      normalizedSessionId: current.session.normalizedSessionId!, turnId: "bug64-turn", itemId: "bug64-item" };
+    await writeFile(join(remoteRunner, "runner-state.json"), JSON.stringify(durableRunnerState(identity, "suspended")), { mode: 0o600 });
+    const provider = { schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId: "bug64-pi-session",
+      providerSessionId: null, activeProviderTurnId: null, ambiguousTurnStartPending: false,
+      completedTurnAuthoritative: false, completedProviderTurnId: null as string | null, config: { provider: "pi_rpc", driver: "pi_rpc" } };
+    const writeProvider = () => writeFile(join(remoteRunner, "codex-provider-state.json"), JSON.stringify(provider), { mode: 0o600 });
+    await writeProvider();
+    const controller = new DurablePrpControlPlane({ stateDirectory: join(options.stateDirectory!, "control-plane"),
+      identity: options.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
+      expectedRunnerVersion: "bug64-fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+    const registration = await options.controlPlaneRegistration(controller);
+    onTestFinished(async () => { await registration.release(); await controller.stop(); });
+    return { ...backendInput, backend, target, leaseRow, provider, writeProvider, options, registration, remoteRunner, conversation, sessionHash,
+      currentRoot: join(options.stateDirectory!, "failover-backups/current"), logs, spans };
+  }
+
+  async function bug64Restore(harness: Awaited<ReturnType<typeof bug64Harness>>) {
+    await harness.registration.release();
+    // Simulate the next acquisition in the recording provider; all restore, copy, and identity checks run for real.
+    await rename(harness.target.remoteCwd, join(isolatedStateDirectory, "retired-remote"));
+    harness.target.sandboxLeaseAcquisition.outcome = "replacement";
+    harness.target.sandboxLeaseAcquisition.providerLeaseId = "bug64-replacement";
+    harness.leaseRow.providerLeaseId = "bug64-replacement";
+    await harness.options.prepareExternalRunnerState();
+    return createHash("sha256").update(await readFile(harness.conversation)).digest("hex");
+  }
+
+  function bug64Report(cell: string, value: unknown) {
+    const bytes = JSON.stringify(value) + "\n";
+    process.stdout.write(`BUGS64_CELL${cell} ${bytes}`);
+    if (process.env.BUG64_EVIDENCE_DIR) writeFileSync(join(process.env.BUG64_EVIDENCE_DIR, `${process.env.BUG64_PHASE}-cell${cell}.json`), bytes);
+  }
+
+  function bug64Execution(name: string): NativeExecutionInput {
+    return { ...execution, binding: { ...execution.binding, runId: `bug64-${name}` },
+      provider: { kind: "pi_rpc", model: "openai/gpt-5.1", sessionContinuity: "paperclip" },
+      workspace: { ...execution.workspace, cwd: "/workspace" },
+      session: { ...execution.session, normalizedSessionId: `bug64-${name}`, driverKind: "pi_rpc" } };
+  }
+
+  it.skipIf(!process.env.PAPERCLIP_TEST_PI_RPC_DRIVER || !process.env.PAPERCLIP_TEST_PI_RPC_FIXTURE)(
+    "BUGS-64 (1): our real driver opens and closes Pi before its first prompt, and the sessionless first save succeeds", async () => {
+      const harness = await bug64Harness(bug64Execution("fresh"));
+      const { PiRpcDriver } = await import(/* @vite-ignore */ pathToFileURL(process.env.PAPERCLIP_TEST_PI_RPC_DRIVER!).href);
+      const home = join(isolatedStateDirectory, "bug64-home"); await mkdir(home);
+      const driver = new PiRpcDriver({ provider: harness.execution.provider, runtimeDirectory: harness.remoteRunner,
+        launchBinding: { command: process.execPath, cliEntry: process.env.PAPERCLIP_TEST_PI_RPC_FIXTURE!, inheritedFds: [], version: "1.7.0", verify() {} },
+        resources: {}, runnerInstanceId: harness.runnerInstanceId,
+        // Deliberately no inherited credentials. This non-credential only makes the local model catalog selectable; no prompt or network request is made.
+        environment: { PATH: process.env.PATH, HOME: home, TMPDIR: tmpdir(), OPENAI_API_KEY: "test-only-not-a-credential" } });
+      const session = await driver.openSession({ runId: harness.execution.binding.runId, normalizedSessionId: harness.execution.session.normalizedSessionId!,
+        workingDirectory: harness.target.remoteCwd });
+      try { harness.provider.threadId = session.ids().driverSessionId; await harness.writeProvider(); }
+      finally { await session.close(); }
+      await expect(access(harness.conversation)).rejects.toMatchObject({ code: "ENOENT" });
+      await harness.registration.checkpoint!("settled");
+      expect(await verifyNativeHarnessBackupStreamed({ root: harness.options.stateDirectory!, execution: harness.execution,
+        runnerInstanceId: harness.runnerInstanceId })).not.toBeNull();
+      bug64Report("1", { driver: process.env.PAPERCLIP_TEST_PI_RPC_DRIVER, pi: "1.7.0", firstPrompt: false, sessionFile: false, saved: true });
+    }, 60_000);
+
+  it("BUGS-64 (2,5): a renamed pending conversation cannot replace current or previous, and the next restore keeps its sha", async () => {
+    const harness = await bug64Harness(bug64Execution("prior"));
+    const text = '{"type":"session","id":"bug64-pi-session","cwd":"/workspace"}\n{"type":"message","id":"kept","message":{"role":"user","content":"test conversation"}}\n';
+    await writeFile(harness.conversation, text, { mode: 0o600 });
+    await harness.registration.checkpoint!("settled");
+    const previousRoot = join(dirname(harness.currentRoot), "previous"); await cp(harness.currentRoot, previousRoot, { recursive: true });
+    const before = sha256DirectoryTree(harness.currentRoot), previousBefore = sha256DirectoryTree(previousRoot);
+    if (process.env.BUG64_EVIDENCE_DIR) await cp(harness.currentRoot, join(process.env.BUG64_EVIDENCE_DIR, `${process.env.BUG64_PHASE}-cell2-current-before`), { recursive: true });
+    const kept = join(harness.currentRoot, "runner/pi-sessions", harness.sessionHash, "session.jsonl");
+    const conversationSha = createHash("sha256").update(await readFile(kept)).digest("hex");
+    const custody = join(isolatedStateDirectory, "renamed-pending-session.jsonl");
+    const ordinaryCopy = harness.target.runner.syncOut;
+    harness.target.runner.syncOut = async operations => {
+      await ordinaryCopy(operations);
+      for (const operation of operations) for (const file of operation.files) {
+        const pendingConversation = join(file.targetPath, "pi-sessions", harness.sessionHash, "session.jsonl");
+        if (existsSync(pendingConversation)) await rename(pendingConversation, custody);
+      }
+    };
+    let refusal: unknown;
+    try { await harness.registration.checkpoint!("settled"); } catch (error) { refusal = error; }
+    const after = sha256DirectoryTree(harness.currentRoot);
+    if (process.env.BUG64_EVIDENCE_DIR) {
+      await cp(harness.currentRoot, join(process.env.BUG64_EVIDENCE_DIR, `${process.env.BUG64_PHASE}-cell2-current-after`), { recursive: true });
+      await cp(custody, join(process.env.BUG64_EVIDENCE_DIR, `${process.env.BUG64_PHASE}-cell2-renamed-session.jsonl`));
+    }
+    bug64Report("2", { before, after, previousBefore, previousAfter: existsSync(previousRoot) ? sha256DirectoryTree(previousRoot) : null,
+      conversationSha, refusal: refusal instanceof Error ? refusal.message : null });
+    expect(refusal).toBeInstanceOf(Error);
+    expect((refusal as Error).message).toBe("runner_harness_state_mismatch: checkpoint_required_entry_missing");
+    expect(isTransientRemoteCheckpointReadFailure(refusal)).toBe(false);
+    expect(after).toBe(before); expect(sha256DirectoryTree(previousRoot)).toBe(previousBefore);
+    expect(await readFile(custody, "utf8")).toBe(text); expect(await readFile(harness.conversation, "utf8")).toBe(text);
+    expect(harness.logs.join("")).toContain("checkpoint_required_entry_missing");
+    expect(JSON.stringify(harness.spans)).toContain("checkpoint_required_entry_missing");
+    // The builder independently reads the published generation, even with no completed-turn evidence.
+    const pending = join(isolatedStateDirectory, "builder-pending"); await cp(harness.remoteRunner, join(pending, "runner"), { recursive: true });
+    await rename(join(pending, "runner/pi-sessions", harness.sessionHash, "session.jsonl"), join(isolatedStateDirectory, "builder-custody.jsonl"));
+    await expect(buildNativeHarnessBackupManifestStreamed({ backupRoot: pending, currentBackupRoot: harness.currentRoot,
+      execution: harness.execution, runnerInstanceId: harness.runnerInstanceId, sourceProviderLeaseId: "bug64-allocation",
+      providerSessionIdentity: { providerSessionId: harness.provider.threadId } })).rejects.toThrow("checkpoint_required_entry_missing");
+    const restoredSha = await bug64Restore(harness);
+    expect(restoredSha).toBe(conversationSha);
+    bug64Report("5", { conversationSha, restoredSha, refusal: "checkpoint_required_entry_missing" });
+  });
+
+  it.each(["missing", "empty"] as const)("BUGS-64 (3): a completed first turn with a %s conversation fails visibly without retry", async missing => {
+    const pg = await startRecoveryPostgres("bug64-first-save-"), db = createDb(pg.connectionString);
+    try {
+      const [company] = await db.insert(companies).values({ name: "BUGS-64 test" }).returning();
+      const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Pi test", adapterType: "paperclip_runner" }).returning();
+      const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Test conversation", status: "in_progress", assigneeAgentId: agent.id }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, nativeIssueId: issue.id, status: "running", runtimeMode: "native" }).returning();
+      await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issue.id));
+      await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: company.id, issueId: issue.id, phase: "observed" });
+      const current = bug64Execution(`completed-${missing}`);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId: company.id, mode: "shared", strategyType: "project", name: "BUGS-64 workspace" }).returning();
+      const [lease] = await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: run.id,
+        executionWorkspaceId: workspace.id, providerLeaseId: "bug64-allocation", metadata: {} }).returning();
+      current.binding = { ...current.binding, companyId: company.id, agentId: agent.id, issueId: issue.id, runId: run.id, executionWorkspaceId: workspace.id };
+      current.session = { ...current.session, normalizedSessionId: randomUUID() };
+      await db.update(heartbeatRuns).set({ nativeSessionId: current.session.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+      const harness = await bug64Harness(current, db, lease.id);
+      harness.provider.completedTurnAuthoritative = true; harness.provider.completedProviderTurnId = "completed-pi-turn"; await harness.writeProvider();
+      if (missing === "empty") await writeFile(harness.conversation, "", { mode: 0o600 });
+      state.execute.mockReset().mockImplementationOnce(async () => {
+        await harness.registration.checkpoint!("settled");
+        throw new Error("BUGS64_base_accepted_sessionless_save");
+      });
+      let refusal: unknown;
+      try { await executePaperclipNativeSession({ db, execution: current, backend: harness.backend, runnerInstanceId: harness.runnerInstanceId }); }
+      catch (error) { refusal = error; }
+      const [savedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+      if (process.env.BUG64_EVIDENCE_DIR && existsSync(harness.currentRoot)) await cp(harness.currentRoot,
+        join(process.env.BUG64_EVIDENCE_DIR, `${process.env.BUG64_PHASE}-cell3-${missing}-current`), { recursive: true });
+      bug64Report(`3-${missing}`, { missing, published: existsSync(harness.currentRoot), error: refusal instanceof Error ? refusal.message : null,
+        provider: { completedTurnAuthoritative: harness.provider.completedTurnAuthoritative, completedProviderTurnId: harness.provider.completedProviderTurnId },
+        run: { id: run.id, status: savedRun.status, errorCode: savedRun.errorCode, error: savedRun.error },
+        coordinator: { phase: coordinator.phase, failureCode: coordinator.failureCode, nextAttemptAt: coordinator.nextAttemptAt } });
+      expect(refusal).toBeInstanceOf(Error); expect((refusal as Error).message).toContain("checkpoint_required_entry_missing");
+      expect(savedRun).toMatchObject({ status: "failed", errorCode: "checkpoint_required_entry_missing" });
+      expect(savedRun.error).toContain("checkpoint_required_entry_missing");
+      expect(isTransientRemoteCheckpointReadFailure(refusal)).toBe(false);
+      expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "checkpoint_required_entry_missing", nextAttemptAt: null });
+      expect(continuationCauseIsSystemOwned({ status: "failed", errorCode: savedRun.errorCode, runnerProfileJson: savedRun.runnerProfileJson })).toBe(false);
+      expect(existsSync(harness.currentRoot)).toBe(false);
+      // The standalone streamed builder enforces the same completed-turn condition, not only the capture caller.
+      const pending = join(isolatedStateDirectory, "builder-pending"); await cp(harness.remoteRunner, join(pending, "runner"), { recursive: true });
+      await expect(buildNativeHarnessBackupManifestStreamed({ backupRoot: pending, execution: current,
+        runnerInstanceId: harness.runnerInstanceId, sourceProviderLeaseId: "bug64-allocation",
+        providerSessionIdentity: { providerSessionId: harness.provider.threadId } })).rejects.toThrow("checkpoint_required_entry_missing");
+    } finally { await db.$client.end({ timeout: 2 }); await pg.cleanup(); }
+  }, 120_000);
+
+  it("BUGS-64 (6): git clean leaves only the 0555 instruction bundle; fresh runner state cannot replace the old conversation", async () => {
+    const pg = await startRecoveryPostgres("bug64-runtime-wipe-"), db = createDb(pg.connectionString);
+    try {
+      const [company] = await db.insert(companies).values({ name: "BUGS-64 wipe test" }).returning();
+      const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Pi wipe test", adapterType: "paperclip_runner" }).returning();
+      const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Test runtime wipe", status: "in_progress", assigneeAgentId: agent.id }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, nativeIssueId: issue.id, status: "running", runtimeMode: "native" }).returning();
+      await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issue.id));
+      await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: company.id, issueId: issue.id, phase: "observed" });
+      const current = bug64Execution("runtime-wipe");
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId: company.id, mode: "shared", strategyType: "project", name: "BUGS-64 wipe workspace" }).returning();
+      const [lease] = await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: run.id,
+        executionWorkspaceId: workspace.id, providerLeaseId: "bug64-allocation", metadata: {} }).returning();
+      current.binding = { ...current.binding, companyId: company.id, agentId: agent.id, issueId: issue.id, runId: run.id, executionWorkspaceId: workspace.id };
+      current.session = { ...current.session, normalizedSessionId: randomUUID() };
+      await db.update(heartbeatRuns).set({ nativeSessionId: current.session.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+      const harness = await bug64Harness(current, db, lease.id), originalSessionId = harness.provider.threadId;
+      const text = '{"type":"session","id":"bug64-pi-session"}\n{"type":"message","id":"before-runtime-wipe"}\n';
+      await writeFile(harness.conversation, text, { mode: 0o600 });
+      harness.provider.completedTurnAuthoritative = true; harness.provider.completedProviderTurnId = "pre-wipe-completed-turn";
+      await harness.writeProvider(); await harness.registration.checkpoint!("settled");
+      const previousRoot = join(dirname(harness.currentRoot), "previous"); await cp(harness.currentRoot, previousRoot, { recursive: true });
+      const before = sha256DirectoryTree(harness.currentRoot), previousBefore = sha256DirectoryTree(previousRoot);
+      const conversationSha = createHash("sha256").update(text).digest("hex");
+      // Keep the entire test runtime in custody before exercising the actual destructive command.
+      const runtime = join(harness.target.remoteCwd, ".paperclip-runtime"), custody = join(isolatedStateDirectory, "runtime-custody");
+      await cp(runtime, custody, { recursive: true });
+      const instructions = join(dirname(harness.remoteRunner), "filesystem/context/instructions/AGENTS.md");
+      await mkdir(dirname(instructions), { recursive: true }); await writeFile(instructions, "Test-only immutable instruction bundle.\n");
+      const protectedPaths = [instructions, dirname(instructions), dirname(dirname(instructions)), dirname(dirname(dirname(instructions)))];
+      for (const path of protectedPaths) await chmod(path, 0o555);
+      let clean: ReturnType<typeof spawnSync>, remaining: string[] = [];
+      try {
+        expect(spawnSync("git", ["init", "-q", harness.target.remoteCwd]).status).toBe(0);
+        clean = spawnSync("git", ["-C", harness.target.remoteCwd, "clean", "-fdx", "--", ".paperclip-runtime"], { encoding: "utf8" });
+        const visit = async (path: string): Promise<void> => {
+          for (const entry of await readdir(path, { withFileTypes: true })) {
+            const child = join(path, entry.name);
+            if (entry.isDirectory()) await visit(child); else remaining.push(relative(runtime, child));
+          }
+        };
+        await visit(runtime);
+        expect(remaining).toEqual([`paperclip-runner/sessions/${harness.sessionHash}/filesystem/context/instructions/AGENTS.md`]);
+        expect((await lstat(instructions)).mode & 0o777).toBe(0o555);
+        expect(existsSync(harness.remoteRunner)).toBe(false);
+      } finally { for (const path of protectedPaths) await chmod(path, 0o755); }
+      await mkdir(harness.remoteRunner, { recursive: true });
+      await writeFile(join(harness.remoteRunner, "runner-state.json"), JSON.stringify(durableRunnerState({
+        runnerInstanceId: harness.runnerInstanceId, environmentLeaseId: lease.id, runId: run.id,
+        normalizedSessionId: current.session.normalizedSessionId!, turnId: "restarted-turn", itemId: "restarted-item" }, "suspended")));
+      const freshProvider = { ...harness.provider, completedTurnAuthoritative: false, completedProviderTurnId: null };
+      await writeFile(join(harness.remoteRunner, "codex-provider-state.json"), JSON.stringify(freshProvider));
+      state.execute.mockReset().mockImplementationOnce(async () => {
+        await harness.registration.checkpoint!("settled"); throw new Error("BUGS64_base_accepted_wiped_runtime");
+      });
+      let refusal: unknown;
+      try { await executePaperclipNativeSession({ db, execution: current, backend: harness.backend, runnerInstanceId: harness.runnerInstanceId }); }
+      catch (error) { refusal = error; }
+      const [savedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+      const after = sha256DirectoryTree(harness.currentRoot), previousAfter = existsSync(previousRoot) ? sha256DirectoryTree(previousRoot) : null;
+      bug64Report("6", { cleanExitCode: clean!.status, cleanOutput: `${clean!.stdout}${clean!.stderr}`, remaining,
+        freshProvider, before, after, previousBefore, previousAfter, conversationSha,
+        run: { id: run.id, status: savedRun.status, errorCode: savedRun.errorCode, error: savedRun.error },
+        coordinator: { phase: coordinator.phase, failureCode: coordinator.failureCode, nextAttemptAt: coordinator.nextAttemptAt } });
+      expect((refusal as Error).message).toContain("checkpoint_required_entry_missing");
+      expect(after).toBe(before); expect(previousAfter).toBe(previousBefore);
+      expect(savedRun).toMatchObject({ status: "failed", errorCode: "checkpoint_required_entry_missing" });
+      expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "checkpoint_required_entry_missing", nextAttemptAt: null });
+      expect(continuationCauseIsSystemOwned({ status: "failed", errorCode: savedRun.errorCode, runnerProfileJson: savedRun.runnerProfileJson })).toBe(false);
+      expect(isTransientRemoteCheckpointReadFailure(refusal)).toBe(false);
+      expect(harness.logs.join("")).toContain("checkpoint_required_entry_missing"); expect(JSON.stringify(harness.spans)).toContain("checkpoint_required_entry_missing");
+      expect(await readFile(join(custody, "paperclip-runner/sessions", harness.sessionHash, "runner/pi-sessions", harness.sessionHash, "session.jsonl"), "utf8")).toBe(text);
+      await db.update(environmentLeases).set({ providerLeaseId: "bug64-replacement" }).where(eq(environmentLeases.id, lease.id));
+      const restoredSha = await bug64Restore(harness);
+      const restoredProvider = JSON.parse(await readFile(join(harness.remoteRunner, "codex-provider-state.json"), "utf8"));
+      expect(restoredSha).toBe(conversationSha); expect(restoredProvider.threadId).toBe(originalSessionId);
+      bug64Report("6-restore", { originalSessionId, restoredSessionId: restoredProvider.threadId, conversationSha, restoredSha });
+    } finally { await db.$client.end({ timeout: 2 }); await pg.cleanup(); }
+  }, 120_000);
+
+  it("BUGS-64 (5 control): an existing capture refusal leaves the next restore working on both base and patch", async () => {
+    const harness = await bug64Harness(bug64Execution("restore-control"));
+    await writeFile(harness.conversation, '{"type":"session","id":"bug64-pi-session"}\n{"type":"message","id":"restore-control"}\n', { mode: 0o600 });
+    await harness.registration.checkpoint!("settled");
+    const conversationSha = createHash("sha256").update(await readFile(harness.conversation)).digest("hex");
+    const before = sha256DirectoryTree(harness.currentRoot);
+    const ordinaryCopy = harness.target.runner.syncOut;
+    harness.target.runner.syncOut = async operations => {
+      if (operations.some(operation => operation.files.some(file => file.targetPath.endsWith("/runner")))) throw new Error("runner_remote_checkpoint_failed");
+      await ordinaryCopy(operations);
+    };
+    await expect(harness.registration.checkpoint!("settled")).rejects.toThrow("runner_remote_checkpoint_failed");
+    expect(sha256DirectoryTree(harness.currentRoot)).toBe(before);
+    const restoredSha = await bug64Restore(harness);
+    expect(restoredSha).toBe(conversationSha);
+    bug64Report("5-control", { conversationSha, restoredSha, refusal: "runner_remote_checkpoint_failed" });
+  });
+
+  it("BUGS-64 (4): an ordinary save retains the exact base manifest bytes", async () => {
+    const harness = await bug64Harness(bug64Execution("ordinary"));
+    await writeFile(harness.conversation, '{"type":"session","id":"bug64-pi-session"}\n{"type":"message","id":"ordinary"}\n', { mode: 0o600 });
+    harness.provider.completedTurnAuthoritative = true; harness.provider.completedProviderTurnId = "ordinary-completed-turn"; await harness.writeProvider();
+    const clock = vi.spyOn(Date.prototype, "toISOString").mockReturnValue("2026-01-01T00:00:00.000Z");
+    try { await harness.registration.checkpoint!("settled"); } finally { clock.mockRestore(); }
+    const manifest = await readFile(join(harness.currentRoot, "manifest.json"), "utf8");
+    if (process.env.BUG64_EVIDENCE_DIR) {
+      await writeFile(join(process.env.BUG64_EVIDENCE_DIR, `${process.env.BUG64_PHASE}-ordinary-manifest.json`), manifest);
+      if (process.env.BUG64_PHASE === "after") expect(manifest).toBe(await readFile(join(process.env.BUG64_EVIDENCE_DIR, "before-ordinary-manifest.json"), "utf8"));
+    }
+    bug64Report("4", { manifestSha: createHash("sha256").update(manifest).digest("hex") });
   });
 
   // Keep reason: real-driver guard for stamp merges and the concurrent-successor fence; no copied stamp SQL.

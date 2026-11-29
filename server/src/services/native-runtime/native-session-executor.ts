@@ -28,6 +28,7 @@ import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { readNativeHarnessBackupSource } from "./native-harness-backup-source.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -8236,6 +8237,8 @@ export interface NativeHarnessPersistenceDirectory {
   name: "runner" | "codex-home" | "opencode" | "acpx";
   location: "runner" | "filesystem";
   excludeEntries: readonly string[];
+  /** Nonempty checkpoint files once a prior published copy or a completed provider turn requires them. */
+  requiredEntries?: readonly string[];
 }
 
 export interface NativeHarnessPersistenceProfile {
@@ -8321,7 +8324,11 @@ export function resolveNativeHarnessPersistenceProfile(
       { name: "runner", location: "runner", excludeEntries: execution.provider.kind === "pi_rpc"
         ? PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES.map(entry =>
           `pi-sessions/${createHash("sha256").update(nativeSessionKey(execution)).digest("hex")}/pi-home/${entry}`)
-        : [] },
+        : [],
+        ...(execution.provider.kind === "pi_rpc" ? { requiredEntries: [
+          `pi-sessions/${createHash("sha256").update(nativeSessionKey(execution)).digest("hex")}/session.jsonl`,
+        ] } : {}),
+      },
       ...(providerDirectory ? [providerDirectory] : []),
     ],
   };
@@ -8843,7 +8850,44 @@ type NativeHarnessBackupManifestInput = {
   providerSessionIdentity: unknown;
   sourceProviderLeaseId: string;
   completedAt?: string;
+  /** The published generation being replaced, read with the existing backup source reader. */
+  currentBackupRoot?: string;
+  /** The provider state inspected before capture; copying must not erase its completed-turn evidence. */
+  providerState?: unknown;
 };
+
+async function assertNativeHarnessCheckpointRequiredEntries(input: Pick<NativeHarnessBackupManifestInput,
+  "backupRoot" | "execution" | "currentBackupRoot" | "providerState">): Promise<void> {
+  const missing: Array<{ directory: string; entry: string }> = [];
+  for (const directory of resolveNativeHarnessPersistenceProfile(input.execution).directories) {
+    for (const entry of directory.requiredEntries ?? []) {
+      const stat = await lstat(resolve(input.backupRoot, directory.name, entry)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+        throw error;
+      });
+      if (!stat?.isFile() || stat.size === 0) missing.push({ directory: directory.name, entry });
+    }
+  }
+  // Ordinary copies take no new manifest/state reads and keep precisely the same manifest bytes.
+  if (missing.length === 0) return;
+  const provider = record(input.providerState ?? JSON.parse(await readFile(
+    resolve(input.backupRoot, "runner", runnerProviderStateFilename(input.execution)), "utf8",
+  ).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return "null"; throw error; })));
+  const completedTurn = provider.schema === CODEX_PROVIDER_STATE_SCHEMA
+    && record(provider.config).provider === input.execution.provider.kind
+    && provider.completedTurnAuthoritative === true
+    && typeof provider.completedProviderTurnId === "string" && provider.completedProviderTurnId.trim().length > 0;
+  const current = !completedTurn && input.currentBackupRoot ? await readNativeHarnessBackupSource(input.currentBackupRoot) : null;
+  const sameSession = current?.manifest.schema === "paperclip.native-harness-backup.v1"
+    && current.manifest.normalizedSessionId === nativeSessionKey(input.execution);
+  for (const { directory, entry } of missing) {
+    if (completedTurn || (sameSession && existsSync(resolve(input.currentBackupRoot!, directory, entry)))) {
+      throw Object.assign(new Error("runner_harness_state_mismatch: checkpoint_required_entry_missing"), {
+        failureCheck: "checkpoint_required_entry_missing",
+      });
+    }
+  }
+}
 
 export function buildNativeHarnessBackupManifest(input: NativeHarnessBackupManifestInput): NativeHarnessBackupManifest {
   if (!providerSessionIdentityIsPresent(input.providerSessionIdentity)) {
@@ -8865,6 +8909,7 @@ export async function buildNativeHarnessBackupManifestStreamed(
   if (!providerSessionIdentityIsPresent(input.providerSessionIdentity)) {
     throw new Error("runner_harness_state_mismatch: backup_provider_identity_missing");
   }
+  await assertNativeHarnessCheckpointRequiredEntries(input);
   const profile = resolveNativeHarnessPersistenceProfile(input.execution);
   const directories: NativeHarnessBackupManifest["directories"] = [];
   for (const directory of profile.directories) {
@@ -9360,6 +9405,7 @@ export function nativeSessionFailureDisposition(
     // the next run starts on a fresh one instead.
     sourceFailureCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
     sourceFailureCode === NATIVE_PI_NEWEST_COPY_UNREACHABLE ||
+    sourceFailureCode === "checkpoint_required_entry_missing" ||
     sourceFailureCode === "runner_task_admission_rejected" ||
     sourceFailureCode === "runner_ingress_access_rejected" ||
     sourceFailureCode === "native_provider_runtime_missing" ||
@@ -9578,6 +9624,7 @@ function classifyNativeSessionFailure(
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
   | typeof NATIVE_PI_NEWEST_COPY_UNREACHABLE
+  | "checkpoint_required_entry_missing"
   | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING
   | "native_provider_approval_required"
   | "native_provider_usage_limit"
@@ -9616,6 +9663,7 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
   | "native_session_interrupted" {
   if (error instanceof NativePiRecoveryRefused) return error.code;
+  if (error instanceof Error && error.message.includes("runner_harness_state_mismatch: checkpoint_required_entry_missing")) return "checkpoint_required_entry_missing";
   if (error instanceof Error && error.message.includes(`${NATIVE_PI_NEWEST_COPY_UNREACHABLE}:`)) return NATIVE_PI_NEWEST_COPY_UNREACHABLE;
   if (error instanceof NativeTurnPromptExceedsCommandBoundError) return error.code;
   if (error instanceof Error && error.message.startsWith(`${NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND}:`)) return NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
@@ -18867,6 +18915,7 @@ async function createRunnerdBackendWithinSessionClaim(
     providerSessionIdentity: Record<string, unknown> | null;
     incompleteReason: "unavailable" | "not_suspended" | "provider_unopened" | null;
     notSuspendedRunId?: string | null;
+    providerState?: Record<string, unknown>;
   }> => {
     if (!remoteCommandRunner || !remoteStateDirectory) {
       return {
@@ -19009,6 +19058,7 @@ async function createRunnerdBackendWithinSessionClaim(
       complete: true,
       runnerState,
       providerSessionIdentity,
+      providerState,
       incompleteReason: null,
     };
   };
@@ -19719,10 +19769,14 @@ async function createRunnerdBackendWithinSessionClaim(
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
                 }
-                return verified.providerSessionIdentity;
+                await assertNativeHarnessCheckpointRequiredEntries({
+                  backupRoot: pendingRoot, currentBackupRoot: resolve(backupRoot, "current"),
+                  execution: input.execution, providerState: verified.providerState,
+                });
+                return { providerSessionIdentity: verified.providerSessionIdentity, providerState: verified.providerState };
               };
               try {
-                const providerSessionIdentity = await retryTransientRemoteCheckpointRead(
+                const { providerSessionIdentity, providerState } = await retryTransientRemoteCheckpointRead(
                   captureSettledState,
                   (attempt, attempts) => input.onLog?.(
                     "stderr",
@@ -19731,9 +19785,11 @@ async function createRunnerdBackendWithinSessionClaim(
                 );
                 const manifest = await buildNativeHarnessBackupManifestStreamed({
                   backupRoot: pendingRoot,
+                  currentBackupRoot: resolve(backupRoot, "current"),
                   execution: input.execution,
                   runnerInstanceId: input.runnerInstanceId,
                   providerSessionIdentity,
+                  providerState,
                   sourceProviderLeaseId:
                     sandboxLeaseAcquisition?.providerLeaseId ??
                     remoteTarget?.leaseId ??
