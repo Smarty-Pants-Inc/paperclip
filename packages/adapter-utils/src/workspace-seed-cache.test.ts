@@ -26,6 +26,44 @@ async function fixture() {
 }
 const generation = (index: number) => index.toString(16).padStart(64, "0");
 
+it.each([false, true])("never exposes unchecked or partially published cache bytes (verification: %s)", async verified => {
+  const f = await fixture();
+  const entered = deferred<void>(), release = deferred<boolean>();
+  const pending = deferred<void>(), commit = deferred<void>();
+  const rename = fs.rename.bind(fs);
+  vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    if (path.basename(String(from)).startsWith(".pending-") && String(to) === path.join(f.workspace, generation(1))) {
+      pending.resolve();
+      await commit.promise;
+    }
+    return rename(from, to);
+  });
+  const publishing = publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, {
+    verify: () => { entered.resolve(); return release.promise; },
+  });
+  try {
+    await entered.promise;
+    expect(await readWorkspaceSeedGeneration(f.workspace, generation(1))).toBeNull();
+    release.resolve(verified);
+    const outcome = await Promise.race([pending.promise.then(() => "pending"), publishing.then(() => "settled")]);
+    expect(outcome).toBe(verified ? "pending" : "settled");
+    // Even a complete pending archive/receipt is invisible until atomic rename.
+    expect(await readWorkspaceSeedGeneration(f.workspace, generation(1))).toBeNull();
+  } finally {
+    release.resolve(verified);
+    commit.resolve();
+    await publishing;
+  }
+  expect(await publishing).toBe(verified);
+  const cached = await readWorkspaceSeedGeneration(f.workspace, generation(1));
+  if (verified) {
+    expect(cached).not.toBeNull();
+    expect(await fs.readFile(cached!.workspaceArchivePath, "utf8")).toBe("run recovery bytes");
+    await fs.writeFile(cached!.workspaceArchivePath, "corrupt after publication");
+    expect(await readWorkspaceSeedGeneration(f.workspace, generation(1))).toBeNull();
+  } else expect(cached).toBeNull();
+});
+
 it("does not wait for a cache-only Git archive flush", async () => {
   const f = await fixture();
   const recovery = path.join(f.root, "recovery-git.tar"), cacheOnly = path.join(f.root, "cache-git.tar");
