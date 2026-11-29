@@ -124,6 +124,38 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+// Only the stored previous-run reader below may retire these provider fields.
+// An earlier build of this fork wrote them on Pi providers before the Pi
+// execution contract (672b133e) existed; today's contract refuses them.
+const STORED_NATIVE_EXECUTION_RETIRED_PROVIDER_FIELDS = [
+  {
+    key: "profile",
+    providerKind: "pi_rpc",
+    writerBuild: "builds before 672b133e (the Pi execution contract)",
+    safeToDrop: "Pi's execution contract does not consume profile; Pi checkpoint identity and all rebind compatibility checks remain authoritative.",
+  },
+] as const;
+
+export type StoredNativeExecutionInputRefusal = {
+  code: "stored_native_execution_input_invalid";
+  previousRunId: string;
+};
+
+/** Read-only migration of a previous run's snapshot, never new-launch input. */
+function parseStoredNativeExecutionInputForRebind(value: unknown): NativeExecutionInput {
+  const stored = record(value);
+  const provider = record(stored.provider);
+  const retiredFields = STORED_NATIVE_EXECUTION_RETIRED_PROVIDER_FIELDS.filter(
+    (field) => provider.kind === field.providerKind && Object.hasOwn(provider, field.key),
+  );
+  if (retiredFields.length === 0) return parseNativeExecutionInput(value);
+  const migratedProvider = { ...provider };
+  for (const field of retiredFields) delete migratedProvider[field.key];
+  // Unknown keys everywhere else, invalid values and provider/driver mismatch
+  // still fail the ordinary strict parser. Never rewrite the source snapshot.
+  return parseNativeExecutionInput({ ...stored, provider: migratedProvider });
+}
+
 export function isNativeSessionId(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -624,6 +656,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  onStoredInputRefused?: (reason: StoredNativeExecutionInputRefusal) => void;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -664,6 +697,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        onStoredInputRefused: input.onStoredInputRefused,
       })
     : null;
   if (checkpoint)
@@ -725,6 +759,8 @@ export function rebindNativeSessionCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  /** Invalid stored input only; no raw payload/error text or change to fallback. */
+  onStoredInputRefused?: (reason: StoredNativeExecutionInputRefusal) => void;
 }): PersistedNativeSession | null {
   if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
   // The source is still the progress barrier. Its provider session cannot be
@@ -766,10 +802,14 @@ export function rebindNativeSessionCheckpoint(input: {
 
   let previousExecution: NativeExecutionInput;
   try {
-    previousExecution = parseNativeExecutionInput(
+    previousExecution = parseStoredNativeExecutionInputForRebind(
       previousProfile.nativeExecutionInput,
     );
   } catch {
+    input.onStoredInputRefused?.({
+      code: "stored_native_execution_input_invalid",
+      previousRunId: input.previousRun.id,
+    });
     return null;
   }
   const localContinuousPi = current.provider.kind === "pi_rpc" &&
