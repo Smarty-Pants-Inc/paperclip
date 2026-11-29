@@ -9,6 +9,8 @@ import { resumeWorkspaceFinalizationSchema } from "@paperclipai/shared";
 import { conflict } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { currentNativeWorkspaceRecoveryResult } from "./native-workspace-recovery-binding.js";
+import { capturedNativeWorkspaceRecoveryResult } from "./native-workspace-copy-back-recovery-binding.js";
+import { nativeSha256 } from "./canonical.js";
 import { copybackOwnerOnAnotherHost, proveCopybackOwnerGone } from "./native-workspace-owner-stop-proof.js";
 import { readWorkspaceRecovery } from "../workspace-recovery-receipt.js";
 import { updateSystemRecovery } from "../system-recovery.js";
@@ -65,13 +67,15 @@ export async function resumeNativeWorkspaceAfterOwnerStop(input: {
       || action.cause !== "native_workspace_finalization_owner_unverified" || action.ownerType !== "board"
       || action.kind !== "active_run_watchdog" || !["active", "escalated"].includes(action.status)
       || (coordinator.leaseOwner && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt.getTime() > Date.now()))) throw changed();
-    const result = await currentNativeWorkspaceRecoveryResult(tx as unknown as Db, {
-      companyId: input.companyId, issue, run, coordinator,
-    });
+    const binding = { companyId: input.companyId, issue, run, coordinator };
+    const captured = await capturedNativeWorkspaceRecoveryResult(tx as unknown as Db, binding);
+    const result = captured ?? await currentNativeWorkspaceRecoveryResult(tx as unknown as Db, binding);
     if (!result) throw changed();
     const prior = record(run.runnerProfileJson?.[OWNER_KEY]);
     const recordedOwner = record(action.evidence?.owner);
     const stop = record(action.evidence?.workspaceOwnerStop);
+    if (captured && action.fingerprint !== nativeSha256({ runId: run.id,
+      owner: run.runnerProfileJson?.[OWNER_KEY] ?? stop.owner })) throw changed();
     const receipt = { runId: run.id, resultId: result.id, status: "queued" as const };
     if (run.runnerProfileJson?.[OWNER_KEY] == null && record(stop.owner).token === input.ownerToken
       && stop.resultId === result.id) return { receipt, publication: null };

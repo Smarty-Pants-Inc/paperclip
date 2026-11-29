@@ -7,6 +7,7 @@ import { resolveEnvironmentExecutionTarget } from "../environment-execution-targ
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
+import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { publicCopyBack, publishCopyBackRefresh, readNativeWorkspaceCopyBack, settleSynchronousWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { readNativeWorkspaceSyncReference, resumeNativeWorkspaceSync } from "./native-workspace-sync.js";
@@ -104,6 +105,7 @@ export async function recoverIncompleteCopyBackForAdmission(input: {
       await input.db.transaction(async tx => {
         const [locked] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, workspace.id))).for("update");
         await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWorkspaceCopyBack}', ${JSON.stringify(saved)}::jsonb)` }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, checkpoint.runId)));
+        await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, runId: checkpoint.runId });
         const summary = locked?.metadata?.copyBack as Record<string, unknown> | undefined;
         await tx.update(executionWorkspaces).set({ metadata: { ...locked?.metadata, copyBack: checkpoint.runId === run.id ? publicCopyBack(saved) : { ...summary, lastWholeCopyAt: now } } }).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, workspace.id)));
       });
@@ -155,6 +157,7 @@ export async function recoverIncompleteCopyBackForAdmission(input: {
             const recovered = { ...priorCopy, state: "saved" as const, finishedAt: now, lastWholeCopyAt: now, transferredAt: now };
             delete recovered.reason; delete recovered.nextAttemptAt;
             await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWorkspaceCopyBack}', ${JSON.stringify(recovered)}::jsonb)` }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, source.id)));
+            await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, runId: source.id });
           }
           const recovered = { ...currentCopy, state: "saved" as const, finishedAt: now, lastWholeCopyAt: now };
           delete recovered.reason; delete recovered.nextAttemptAt;

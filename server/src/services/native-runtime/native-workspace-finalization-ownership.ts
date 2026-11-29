@@ -1,4 +1,4 @@
-import { readNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
+import { capturedNativeWorkspaceRecoveryResult } from "./native-workspace-copy-back-recovery-binding.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization, releaseNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
@@ -163,7 +163,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         const rawPrior = run.profile?.[OWNER_KEY];
         const prior = readOwner(rawPrior);
         let automaticResultId: string | undefined;
-        const currentRecoveryResult = async (db: Db) => {
+        const currentRecoveryResult = async (db: Db, allowSaved = false) => {
           if (!run.issueId) return null;
           // Use the arbiter's lock order and release row locks before copyback I/O.
           const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
@@ -192,11 +192,11 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           }
           // The immutable checkpoint remains owned by its original workspace
           // even if a successor turn now owns the issue execution lock.
-          const copy = readNativeWorkspaceCopyBack(currentRun?.runnerProfileJson?.nativeWorkspaceCopyBack);
-          if (copy?.state === "pending" && copy.runId === input.runId && coordinator?.resultId
-            && currentRun?.runnerProfileJson?.nativeWorkspaceSync
-            && (currentRun.runnerProfileJson.nativeWorkspaceSync as Record<string, unknown>).copyBackCaptured === true) {
-            return { id: coordinator.resultId };
+          if (coordinator && issue && currentRun) {
+            const captured = await capturedNativeWorkspaceRecoveryResult(db, {
+              companyId: input.companyId, coordinator, issue, run: currentRun,
+            }, allowSaved);
+            if (captured) return captured;
           }
           return coordinator && issue && currentRun ? currentNativeWorkspaceRecoveryResult(db, {
             companyId: input.companyId, coordinator, issue, run: currentRun,
@@ -341,7 +341,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
               const [current] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(owned).limit(1);
               if (!current) throw new Error("owner_replaced");
               if (automaticResultId) {
-                const result = await input.db.transaction(tx => currentRecoveryResult(tx as unknown as Db));
+                const result = await input.db.transaction(tx => currentRecoveryResult(tx as unknown as Db, true));
                 if (result?.id !== automaticResultId) throw new Error("task_replaced");
               }
             } catch (cause) {

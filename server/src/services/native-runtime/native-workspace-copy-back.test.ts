@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 const command = promisify(execFile);
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { agents, companies, completionContracts, createDb, environments, environmentLeases, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, plugins, workspaceOperations, type Db } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, plugins, workspaceOperations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { workspaceCopyBackScratchBase } from "@paperclipai/adapter-utils/workspace-copy-back";
@@ -28,8 +30,16 @@ import { attemptNativeWorkspaceFinalization } from "./native-workspace-finalizer
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 import * as harnessBackups from "./native-harness-backup-storage.js";
-import { claimNativeCopyBackRecoveryNote } from "./native-workspace-copy-back-recovery.js";
+import { claimNativeCopyBackRecoveryNote, recoverIncompleteCopyBackForAdmission } from "./native-workspace-copy-back-recovery.js";
+import * as recoveryNoticeNotifications from "../native-recovery-notice-notifications.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { nativeRecoveryNoticeWork } from "./native-recovery-notice-work.js";
+import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
+import { resumeNativeWorkspaceAfterOwnerStop } from "./native-workspace-owner-recovery.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { capturedCopyBackLeaseMayContinue, markNativeWorkspaceCopyBackTransferred, nativeCopyBackTransferPendingForLease,
@@ -128,12 +138,20 @@ describe("workspace-owned copy-back after a settled turn", () => {
     };
     runner.syncIn = operations => transfer(operations); runner.syncOut = operations => transfer(operations, true);
     let revision = 0;
-    async function turn(previousLeaseId?: string, admission: EnvironmentRuntimeService | undefined = plugin ? runtime : undefined) {
-      const runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID();
+    async function turn(previousLeaseId?: string, admission: EnvironmentRuntimeService | undefined = plugin ? runtime : undefined,
+      deferredResult = false) {
+      const runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), sourceInstanceId = randomUUID();
       await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: ++revision, schemaVersion: "paperclip.completion-contract.v1",
         policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
-        contractJson: {}, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, completionContractId: contractId, runtimeMode: "native", status: admission ? "running" : "succeeded", finishedAt: admission ? null : new Date(), sessionIdBefore: sessionId, sessionIdAfter: sessionId });
+        contractJson: deferredResult ? { revision: "standalone-v1", objective: "Finish",
+          criteria: [{ id: "objective", requirement: "Complete the task" }] } : {},
+        canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId,
+        completionContractId: contractId, completionContractSha256: contractId, nativeSessionId: runId,
+        runnerInstanceId: sourceInstanceId, contextSnapshot: { issueId }, runtimeMode: "native",
+        status: admission || deferredResult ? "running" : "succeeded", finishedAt: admission || deferredResult ? null : new Date(),
+        sessionIdBefore: sessionId, sessionIdAfter: sessionId });
+      if (deferredResult) await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
       const lease = admission ? (await admission.acquireRunLease({ companyId, environment: environment as never, issueId, agentId, adapterType: "paperclip_runner",
         heartbeatRunId: runId, persistedExecutionWorkspace: { id: workspaceId, mode: "isolated_workspace" } })).lease
         : await service.acquireLease({ companyId, environmentId: environment.id, executionWorkspaceId: workspaceId, issueId,
@@ -152,11 +170,17 @@ describe("workspace-owned copy-back after a settled turn", () => {
       const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", leaseId: lease.id, providerKey, remoteCwd: typeof lease.metadata?.remoteCwd === "string" ? lease.metadata.remoteCwd : box,
         runner, timeoutMs: 30_000, sandboxLeaseAcquisition: { outcome: lease.providerLeaseId !== providerLeaseId ? "replacement" : previousLeaseId ? "resumed" : "created", providerLeaseId: lease.providerLeaseId! } };
       const prepared = (await prepareNativeWorkspaceSync({ db, runId, companyId, workspaceId, workspaceLocalDir: host, target, lease }))!;
-      await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
-        serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
-      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed", resultId });
+      if (!deferredResult) {
+        await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+          serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed", resultId });
+      }
       if (admission) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-      return { runId, lease, prepared, target, execution };
+      const acceptResult = async () => new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId,
+        sessionId: runId, completionContractId: contractId, completionContractSha256: contractId, sourceInstanceId,
+        controlPlaneSourceInstanceId: "bug42-copy-test" }).completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT,
+          terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, callerResultId: `${runId}:result` });
+      return { runId, lease, prepared, target, execution, acceptResult };
     }
     async function capture(t: Awaited<ReturnType<typeof turn>>) {
       const checkpoint = await t.prepared.captureCopyBack!(); expect(checkpoint).not.toBeNull();
@@ -164,6 +188,231 @@ describe("workspace-owned copy-back after a settled turn", () => {
     }
     return { companyId, agentId, issueId, workspaceId, host, box, providerLeaseId, runner, turn, capture, service, environment, sessionId, provider, calls, runtime };
   }
+
+  // catch: https://github.com/Smarty-Pants-Inc/paperclip/commit/b99da72ee43c2de9e6ad0dc9300ea21eab302bda
+  // Local PostgreSQL + real frozen files and SIGKILL; not the aws5 live acceptance.
+  async function interruptedCapturedCopy(legacyOwner = true) {
+    const f = await fixture(), first = await f.turn(undefined, undefined, true);
+    for (let index = 0; index < 35; index++) await fs.writeFile(path.join(f.box, `saved-${index}`), `turn one ${index}\n`);
+    await f.capture(first);
+    const inputPath = path.join(home, `${first.runId}.json`);
+    await fs.writeFile(inputPath, JSON.stringify({ connectionString: database.connectionString, companyId: f.companyId,
+      runId: first.runId, leaseId: first.lease.id, providerKey: first.target.providerKey,
+      remoteCwd: f.box, providerLeaseId: f.providerLeaseId }), { mode: 0o600 });
+    const child = spawn(process.execPath, ["--import", fileURLToPath(new URL("../../../node_modules/tsx/dist/loader.mjs", import.meta.url)),
+      fileURLToPath(new URL("./native-workspace-copy-back-killed-owner.fixture.ts", import.meta.url)), inputPath],
+      { stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let output = "", errors = "";
+    child.stdout!.on("data", chunk => { output += String(chunk); });
+    child.stderr!.on("data", chunk => { errors += String(chunk); });
+    const closed = once(child, "close");
+    try {
+      await vi.waitFor(() => {
+        if (child.exitCode !== null) throw new Error(`copy controller exited ${child.exitCode}: ${errors}`);
+        expect(output).toContain("BUG42_COPY_IN_PROGRESS");
+      }, { timeout: 30_000 });
+    } finally { child.kill("SIGKILL"); await closed; await fs.rm(inputPath); }
+    const [killed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId));
+    const stamped = killed.runnerProfileJson!.nativeWorkspaceFinalizationOwner as Record<string, unknown>;
+    expect(stamped.pid).toBe(child.pid);
+    // A historical receipt without a child-group stamp cannot be released just
+    // because this test observed its parent die. It needs the board attestation.
+    expect(stamped.processGroupId).toBe(child.pid);
+    const { processGroupId: _legacyGroup, ...historicalOwner } = stamped;
+    const owner = legacyOwner ? historicalOwner : stamped;
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...killed.runnerProfileJson,
+      nativeWorkspaceFinalizationOwner: owner } }).where(eq(heartbeatRuns.id, first.runId));
+    await first.acceptResult();
+    const work = nativeWorkspaceFinalizationWork(db, { environmentRuntime: {} as EnvironmentRuntimeService,
+      onWorkspaceSettled: async () => {} });
+    vi.spyOn(targets, "resolveEnvironmentExecutionTarget").mockResolvedValue(first.target);
+    const [entry] = await work.load({ companyId: f.companyId, runId: first.runId });
+    expect(entry).toBeDefined();
+    const hold = async () => issueRecoveryActionService(db).getActiveForIssue(f.companyId, f.issueId);
+    const confirm = async (overrides: Partial<Parameters<typeof resumeNativeWorkspaceAfterOwnerStop>[0]> = {}) => {
+      const action = await hold(); expect(action).not.toBeNull();
+      return resumeNativeWorkspaceAfterOwnerStop({ db, companyId: f.companyId, issueId: f.issueId,
+        runId: first.runId, actionId: action!.id, ownerToken: String(owner.token), controllerAndCopybackStopped: true,
+        actorId: "operator", stopEvidence: `SIGKILL and joined close of the exact copy controller ${child.pid}; all its copy commands had joined before the interrupted staging copy.`, ...overrides });
+    };
+    const saved = async (alreadySaved = false) => {
+      if (!alreadySaved) expect((await attemptNativeWorkspaceFinalization({ db, runId: first.runId,
+        environmentRuntime: {} as EnvironmentRuntimeService })).kind).toBe("completed");
+      for (let index = 0; index < 35; index++) expect(await fs.readFile(path.join(f.host, `saved-${index}`), "utf8")).toBe(`turn one ${index}\n`);
+    };
+    return { f, first, owner, work, entry, hold, confirm, saved };
+  }
+
+  it.each(["finalizer", "notice worker"] as const)("BUG42 keeps the killed copy's owner action open through %s until SAVED", async caller => {
+    const row = await interruptedCapturedCopy();
+    if (caller === "notice worker") await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending",
+      projectRunStatus: true, skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+    await row.work.check(row.entry);
+    const held = await row.hold(); expect(held).toMatchObject({ status: "active", evidence: { workspaceOwnerRecovery: { state: "operator_required" } } });
+    if (caller === "finalizer") await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending",
+      projectRunStatus: true, skipNativeReviewResponse: true });
+    else {
+      const notices = nativeRecoveryNoticeWork(db);
+      const [entry] = await notices.load({ companyId: row.f.companyId, runId: row.first.runId });
+      expect(entry).toBeDefined(); await notices.check(entry);
+    }
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held!.id));
+    expect(action.status).toBe("active"); expect(action.resolvedAt).toBeNull();
+    // The already-committed branch is a second production caller too.
+    await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+      skipNativeReviewResponse: true });
+    expect((await row.hold())!.id).toBe(held!.id);
+    expect(await fs.readdir(row.f.host)).toEqual(["file"]);
+    await row.confirm(); await row.saved();
+    const notices = nativeRecoveryNoticeWork(db);
+    const [entry] = await notices.load({ companyId: row.f.companyId, runId: row.first.runId });
+    expect(entry).toBeDefined(); await notices.check(entry);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held!.id)))[0])
+      .toMatchObject({ status: "resolved", outcome: "restored" });
+  }, 60_000);
+
+  it("BUG42 rechecks a pending captured owner at +30s without spending a copy attempt or loosening proof", async () => {
+    const row = await interruptedCapturedCopy();
+    await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+      skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+    const before = Date.now(), next = await row.work.check(row.entry), after = Date.now();
+    expect(next).not.toBeNull();
+    expect(next!.dueAt).toBeGreaterThanOrEqual(before + 30_000); expect(next!.dueAt).toBeLessThanOrEqual(after + 30_000);
+    for (let recheck = 0; recheck < 3; recheck++) expect(await row.work.check(next!)).not.toBeNull();
+    const held = await row.hold(); expect(held!.attemptCount).toBe(1);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.first.runId));
+    expect(run.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toEqual(row.owner);
+    expect(run.runnerProfileJson?.nativeWorkspaceCopyBack).toMatchObject({ state: "pending", attempt: 0 });
+    expect(await fs.readdir(row.f.host)).toEqual(["file"]);
+  }, 60_000);
+
+  it("BUG42 admits the completed capture's board proof after a successor owns the issue, then saves the 35 files", async () => {
+    const row = await interruptedCapturedCopy();
+    await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+      skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+    await row.work.check(row.entry);
+    const successor = await row.f.turn(row.first.lease.id);
+    await db.update(issues).set({ executionRunId: successor.runId }).where(eq(issues.id, row.f.issueId));
+    await fs.writeFile(path.join(row.f.box, "saved-0"), "turn two\n"); await row.f.capture(successor);
+    await fs.writeFile(path.join(row.f.host, "file"), "person's unrelated edit\n");
+    const outside = path.join(path.dirname(row.f.host), "outside"); await fs.writeFile(outside, "untouched\n");
+    vi.mocked(targets.resolveEnvironmentExecutionTarget).mockImplementation(async input =>
+      input.leaseId === row.first.lease.id ? row.first.target : successor.target);
+    expect((await attemptNativeWorkspaceFinalization({ db, runId: successor.runId,
+      environmentRuntime: {} as EnvironmentRuntimeService })).kind).toBe("retry");
+    await expect(row.confirm()).resolves.toMatchObject({ runId: row.first.runId, status: "queued" });
+    await expect(row.confirm()).resolves.toMatchObject({ runId: row.first.runId, status: "queued" });
+    await row.saved(); // Frozen turn one, never the turn-two live box bytes.
+    expect(await fs.readFile(path.join(row.f.host, "file"), "utf8")).toBe("person's unrelated edit\n");
+    expect((await attemptNativeWorkspaceFinalization({ db, runId: successor.runId,
+      environmentRuntime: {} as EnvironmentRuntimeService })).kind).toBe("completed");
+    expect(await fs.readFile(path.join(row.f.host, "saved-0"), "utf8")).toBe("turn two\n");
+    expect(await fs.readFile(outside, "utf8")).toBe("untouched\n");
+    expect((await db.select().from(issues).where(eq(issues.id, row.f.issueId)))[0].executionRunId).toBe(successor.runId);
+  }, 60_000);
+
+  it("BUG42 rediscovers a prematurely resolved hold without rewriting its history", async () => {
+    const row = await interruptedCapturedCopy();
+    await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+      skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+    await row.work.check(row.entry);
+    const original = await row.hold();
+    // Reproduce the already-shipped bad transition through the untouched pin,
+    // not a direct action-state rewrite. Production consumers now guard it.
+    await resolveCommittedNativeRecoveryNotices(db, { companyId: row.f.companyId, issueId: row.f.issueId, runId: row.first.runId });
+    const [history] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, original!.id));
+    expect(history.status).toBe("resolved");
+    const restarted = nativeWorkspaceFinalizationWork(db, { environmentRuntime: {} as EnvironmentRuntimeService,
+      onWorkspaceSettled: async () => {} });
+    const [entry] = await restarted.load({ companyId: row.f.companyId, runId: row.first.runId });
+    expect(await restarted.check(entry)).not.toBeNull();
+    const repaired = await row.hold();
+    expect(repaired).toMatchObject({ status: "active", fingerprint: original!.fingerprint, attemptCount: 1 });
+    expect(repaired!.id).not.toBe(original!.id);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, original!.id)))[0]).toEqual(history);
+    await row.confirm(); await row.saved();
+    const notices = nativeRecoveryNoticeWork(db), [notice] = await notices.load({ companyId: row.f.companyId, runId: row.first.runId });
+    await notices.check(notice);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, repaired!.id)))[0].status).toBe("resolved");
+  }, 60_000);
+
+  it("BUG42 automatically saves after both the killed controller and its stamped child group are proved stopped", async () => {
+    const row = await interruptedCapturedCopy(false);
+    await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+      skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+    expect(await row.work.check(row.entry)).toBeNull();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.first.runId));
+    expect(run.runnerProfileJson?.nativeWorkspaceCopyBack).toMatchObject({ state: "saved", attempt: 0 });
+    expect(run.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toBeUndefined();
+    await row.saved(true);
+  }, 60_000);
+
+  it.each(["local replay", "reachable export"] as const)("BUG42 settles and wakes the hold after real incomplete-copy recovery by %s without inventing an operation receipt", async route => {
+    const row = await interruptedCapturedCopy();
+    await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+      skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+    await row.work.check(row.entry);
+    const held = await row.hold(); await row.confirm();
+    if (route === "local replay") {
+      await expect(resumeNativeWorkspaceSync({ db, runId: row.first.runId, target: row.first.target, assertOwnership: async () => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.first.runId));
+        if (readNativeWorkspaceCopyBack(run.runnerProfileJson?.nativeWorkspaceCopyBack)?.transferredAt) throw new Error("held after durable transfer, before merge");
+      } })).rejects.toThrow("held after durable transfer");
+    }
+    // Exercise the existing failure-settlement seam; no saved fact is seeded.
+    await settleNativeWorkspaceCopyBack(db, row.f.companyId, row.first.runId, { reason: "workspace_copy_failed", permanent: true });
+    const notices = nativeRecoveryNoticeWork(db), scope = { companyId: row.f.companyId, runId: row.first.runId };
+    const [pending] = await notices.load(scope); await notices.check(pending);
+    expect((await row.hold())!.id).toBe(held!.id);
+    const wake = vi.spyOn(recoveryNoticeNotifications, "notifyNativeRecoveryNotices");
+    const resumed = vi.fn(async () => row.first.lease);
+    await expect(recoverIncompleteCopyBackForAdmission({ db, runtime: { resumeRunLease: resumed } as unknown as EnvironmentRuntimeService,
+      companyId: row.f.companyId, workspaceId: row.f.workspaceId, issueId: row.f.issueId, runId: randomUUID(),
+      agentId: row.f.agentId, environment: row.f.environment as never })).resolves.toMatchObject({ fallback: route === "local replay" });
+    expect(resumed).toHaveBeenCalledTimes(route === "local replay" ? 0 : 1);
+    await row.saved(true);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.first.runId));
+    expect(run.runnerProfileJson?.nativeWorkspaceCopyBack).toMatchObject({ state: "saved" });
+    expect(await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, row.first.runId),
+      eq(workspaceOperations.status, "succeeded")))).toEqual([]);
+    // Even SAVED does not authorize settlement with a mismatched allocation.
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...run.runnerProfileJson,
+      nativeWorkspaceCopyBack: { ...(run.runnerProfileJson!.nativeWorkspaceCopyBack as Record<string, unknown>), providerLeaseId: randomUUID() } } })
+      .where(eq(heartbeatRuns.id, row.first.runId));
+    const [mismatched] = await notices.load(scope); await notices.check(mismatched);
+    expect((await row.hold())!.id).toBe(held!.id);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: run.runnerProfileJson }).where(eq(heartbeatRuns.id, row.first.runId));
+    const [savedNotice] = await notices.load(scope); await notices.check(savedNotice);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held!.id)))[0])
+      .toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(wake).toHaveBeenCalledWith(expect.anything(), scope);
+  }, 60_000);
+
+  it.each(["token", "fingerprint", "workspace", "source lease", "provider allocation", "accepted result", "company"] as const)(
+    "BUG42 rejects changed %s at the completed-capture board door without writing files or clearing the owner", async change => {
+      const row = await interruptedCapturedCopy();
+      await finalizeNativeRun({ db, runId: row.first.runId, workspaceFinalizeStatus: "pending", projectRunStatus: true,
+        skipNativeReviewResponse: true, skipNativeRecoveryNotices: true });
+      await row.work.check(row.entry);
+      const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.first.runId));
+      const profile = before.runnerProfileJson!;
+      if (change === "fingerprint") await db.update(heartbeatRuns).set({ runnerProfileJson: { ...profile,
+        nativeWorkspaceFinalizationOwner: { ...row.owner, processGroupId: 999999 } } }).where(eq(heartbeatRuns.id, before.id));
+      if (change === "workspace" || change === "source lease" || change === "provider allocation") {
+        const key = change === "workspace" ? "workspaceId" : change === "source lease" ? "leaseId" : "providerLeaseId";
+        const copy = { ...(profile.nativeWorkspaceCopyBack as Record<string, unknown>), [key]: randomUUID() };
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, nativeWorkspaceCopyBack: copy } }).where(eq(heartbeatRuns.id, before.id));
+      }
+      if (change === "accepted result") {
+        const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, before.id));
+        await db.update(nativeRunResults).set({ schemaStatus: "rejected" }).where(eq(nativeRunResults.id, coordinator.resultId!));
+      }
+      const [fenced] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, before.id));
+      await expect(row.confirm(change === "token" ? { ownerToken: randomUUID() } : change === "company" ? { companyId: randomUUID() } : {})).rejects.toThrow();
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, before.id)))[0]).toEqual(fenced);
+      expect((await row.hold())!.status).toBe("active");
+      expect(await fs.readdir(row.f.host)).toEqual(["file"]);
+    }, 60_000);
 
   it.each(["saved", "incomplete"] as const)("keeps the frozen checkpoint counts on the source run after %s and the next capture", async state => {
     const f = await fixture(), first = await f.turn();

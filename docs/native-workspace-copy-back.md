@@ -61,6 +61,40 @@ exclude lines are preserved. Symlinked exclude paths and already tracked runtime
 files fail closed rather than being followed or silently changed. Frozen export
 refs are removed after bundle capture; the external bundle owns its objects.
 
+## Interrupted captured-copy ownership (BUGS-42)
+
+A committed result is not a completed file obligation. The captured-copy
+consumers retain `native_workspace_finalization_owner_unverified` actions until
+that run's bound copy is **saved** by real fenced file work. Ordinary
+finalization and the existing incomplete-copy replay/full-export recovery all
+publish this authoritative saved fact; a full export can save older copies
+without a workspace-operation receipt for each. The existing result-commit
+notice resolver is unchanged; both the finalizer and notice worker call it
+through this captured-copy guard. Every saved path wakes notice work.
+
+For a captured pending copy only, `owner_unverified` stays scheduled at a
+30-second ownership recheck. Each check still uses the existing parent and
+child/platform stop proof, physical advisory lock and exact-owner CAS. An
+ownership wait spends neither a copy attempt nor another recovery-action
+attempt. Synchronous unprovable-owner holds retain their board-only behavior.
+Startup discovery also finds a pending copy whose old action was prematurely
+resolved: normal acquisition republishes an active hold for its unchanged
+owner, preserving the resolved action as history, or copies only after full
+stop proof. It never rewrites a copy to saved or clears arbitrary owner JSON.
+
+The existing board stop-confirmation door also admits a completed captured run
+when its immutable accepted result, completion contract, workspace and original
+source lease/allocation still match. A successor may own the issue execution
+lock; that does not transfer the older frozen copy's identity. The action must
+still be active/escalated and board-owned, its owner fingerprint and token must
+match, the physical copy fence must be free, and an observable live controller
+still contradicts the attestation. The confirmation records the operator's
+controller-and-copy-children stop evidence and queues the ordinary worker; it
+does not copy files, rerun the provider or change the settled result/session.
+The existing predecessor, frozen-capture, confinement and merge-conflict guards
+remain in force. The required real daily-work acceptance for this follow-up is
+row B B1 on aws5; local integration tests are not that acceptance.
+
 ## Fact for the page
 
 The page should read **`executionWorkspace.metadata.copyBack`**:

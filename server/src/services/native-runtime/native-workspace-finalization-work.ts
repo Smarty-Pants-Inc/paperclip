@@ -1,4 +1,4 @@
-import { readNativeWorkspaceCopyBack, settleNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
+import { capturedCopyBackCondition, readNativeWorkspaceCopyBack, settleNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { and, asc, eq, gt, ne, notExists, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -27,6 +27,7 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
       updatedAt: nativeRunFinalizations.updatedAt, profile: heartbeatRuns.runnerProfileJson,
+      boundCapture: capturedCopyBackCondition(),
     }).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
@@ -86,7 +87,13 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     if (outcome.kind === "retry") return { ...due, dueAt: outcome.retryAt.getTime() };
     if (outcome.kind === "waiting") {
       // A pending stop proof rechecks on its own; the board action stays visible meanwhile.
-      if (outcome.reason === "busy" || outcome.reason === "platform_stop_pending" || outcome.reason === "local_stop_pending") {
+      // Captured copies outlive result commit and may have a prematurely resolved
+      // historical hold. Rediscover through the normal owner proof/CAS path;
+      // never reopen or clear a receipt merely because its parent disappeared.
+      const copy = readNativeWorkspaceCopyBack(row.profile?.nativeWorkspaceCopyBack);
+      const captured = copy?.state === "pending" && copy.runId === current.id && row.boundCapture === true;
+      if (outcome.reason === "busy" || outcome.reason === "platform_stop_pending" || outcome.reason === "local_stop_pending"
+        || (outcome.reason === "owner_unverified" && captured)) {
         return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
       }
       // This run is revisited only after a restart or a release notification.

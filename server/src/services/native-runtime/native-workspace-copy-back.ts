@@ -3,6 +3,7 @@ import type { WorkspaceCopyBackCounts } from "@paperclipai/adapter-utils/workspa
 import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
+import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -263,6 +264,7 @@ export async function settleNativeWorkspaceCopyBack(db: Db, companyId: string, r
         ...(!terminal ? { nextAttemptAt: new Date(Date.now() + 30_000).toISOString() } : {}) }) };
     if (!failure) { delete copy.reason; delete copy.nextAttemptAt; }
     await notifyNativeWorkspaceFinalization(tx, { companyId });
+    if (!failure) await notifyNativeRecoveryNotices(tx, { companyId, runId });
     await notifyNativeEnvironmentSettlement(tx, { companyId });
     await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWorkspaceCopyBack}', ${JSON.stringify(copy)}::jsonb)` })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));

@@ -3,11 +3,12 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeRecoveryNoticeScope } from "../native-recovery-notice-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
-import { pendingNativeRecoveryNotices, resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
+import { pendingNativeRecoveryNotices } from "./native-recovery-notices.js";
+import { resolveCapturedNativeRecoveryNotices } from "./native-workspace-copy-back-notices.js";
 
 type Entry = { id: string; companyId: string; issueId: string; dueAt: number };
 
-export function nativeRecoveryNoticeWork(db: Db, resolve = resolveCommittedNativeRecoveryNotices) {
+export function nativeRecoveryNoticeWork(db: Db, resolve = resolveCapturedNativeRecoveryNotices) {
   async function load(scope?: NativeRecoveryNoticeScope, signal?: AbortSignal, canRun = () => true): Promise<Entry[]> {
     const entries: Entry[] = [];
     let after: string | undefined;
