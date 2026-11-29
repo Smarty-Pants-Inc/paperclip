@@ -24,7 +24,9 @@ concurrency:
 
 jobs:
   gate:
-    uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+    # Route with this fork's own planner so the plan matches this fork's lane
+    # scripts (upstream's master planner emits lane flags they do not accept).
+    uses: ./.github/workflows/ci-routing.yml
 
   test_selection:
     name: Select Vitest files
