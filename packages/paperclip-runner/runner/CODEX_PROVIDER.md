@@ -38,6 +38,13 @@ runnerd resumes that exact thread and reconciles the active turn from
 that reconciliation proves whether it is still running, so cancellation and a
 later turn cannot diverge from Codex's native state.
 
+The sidecar retains its previous 16 MiB state envelope plus a separate 962,580-byte
+allowance for result-delivery acknowledgements and completion ordering. The latter
+is bounded by 4,096 entries with 160-byte ASCII call IDs and u64 sequence numbers;
+it does not consume the existing 8 MiB encoded-receipt/result reserve. Old-format
+state without this ledger remains readable, including calls already admitted
+before an upgrade. Loading and saving use the same enlarged file-size bound.
+
 PRP journals every command before the provider effect. Exact command replay
 returns the durable result without invoking Codex again. A crash in the effect
 window remains indeterminate and is not retried. Codex JSON-RPC notifications

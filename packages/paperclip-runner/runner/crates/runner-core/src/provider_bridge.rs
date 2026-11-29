@@ -30,6 +30,17 @@ pub(crate) const MAX_PENDING_CALLS: usize = 4_096;
 // cannot replay an old call ID after crossing a turn boundary. At the bound,
 // the backend must reap the idle process before it rotates this ledger.
 const MAX_DURABLE_CALL_RECEIPTS: usize = 4_096;
+const MAX_STABLE_TOOL_ID_BYTES: usize = 160;
+// The provider-state envelope must leave the old receipt/result reserve intact,
+// including for pending calls admitted by an older release. Bound the additional
+// JSON field separately: IDs are unescaped ASCII, each entry has at most a true
+// acknowledgement and a 20-digit u64 sequence, and the entry count is bounded
+// together with pending calls. One extra comma makes this a conservative bound.
+pub(crate) const MAX_RESULT_DELIVERY_BYTES: u64 = (b",\"resultDelivery\":{}".len()
+    + MAX_DURABLE_CALL_RECEIPTS
+        * (MAX_STABLE_TOOL_ID_BYTES
+            + b"\"\":{\"deliveryAcknowledged\":true,\"completionSequence\":18446744073709551615},"
+                .len())) as u64;
 pub(crate) const MAX_COMPLETION_SUMMARY_CHARS: usize = 12_000;
 const MAX_SETTLED_CALL_IDS: usize = 65_536;
 // Retain the legacy serialized filter shape for recovery compatibility. New
@@ -102,7 +113,8 @@ struct CompletedToolCall {
 // Keep delivery/order metadata separate from the encoded result-receipt byte
 // budget. Adding it to each old receipt/reserve would make a previously full
 // but valid pending-call state fail recovery. This ledger has its own strict
-// entry bound and may reference only retained completed/settled results.
+// entry bound and may reference only retained completed/settled results. The
+// provider-state envelope includes MAX_RESULT_DELIVERY_BYTES for this ledger.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct ToolResultDelivery {
@@ -1852,7 +1864,7 @@ fn validate_stable_id(value: &str, label: &str) -> Result<(), ProviderBridgeErro
     let rest = chars.all(|character| {
         character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | ':')
     });
-    if first && rest && value.len() <= 160 {
+    if first && rest && value.len() <= MAX_STABLE_TOOL_ID_BYTES {
         Ok(())
     } else {
         Err(ProviderBridgeError::invalid(format!("{label} is invalid")))
@@ -1893,6 +1905,32 @@ fn json_size(value: &impl Serialize, label: &str) -> Result<usize, ProviderBridg
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Keep reason: N1 -- new metadata must not consume an admitted result's
+    // previous-release state envelope. Check the bound against actual serde JSON.
+    #[test]
+    fn delivery_ledger_allowance_covers_its_maximum_encoded_size() {
+        let mut bridge = ProviderToolBridge::default();
+        for index in 0..MAX_DURABLE_CALL_RECEIPTS {
+            let call_id = format!("{index:04}-{}", "x".repeat(MAX_STABLE_TOOL_ID_BYTES - 5));
+            validate_stable_id(&call_id, "test delivery call id").unwrap();
+            bridge.result_delivery.insert(
+                call_id,
+                ToolResultDelivery {
+                    delivery_acknowledged: true,
+                    completion_sequence: u64::MAX,
+                },
+            );
+        }
+        let mut encoded = serde_json::to_value(&bridge).unwrap();
+        let with_ledger = serde_json::to_vec(&encoded).unwrap().len();
+        encoded.as_object_mut().unwrap().remove("resultDelivery");
+        let without_ledger = serde_json::to_vec(&encoded).unwrap().len();
+        assert_eq!(
+            (with_ledger - without_ledger) as u64,
+            MAX_RESULT_DELIVERY_BYTES - 1
+        );
+    }
 
     fn completion_bridge() -> ProviderToolBridge {
         let operation = AuthorizedTool {
