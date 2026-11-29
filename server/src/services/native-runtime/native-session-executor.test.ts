@@ -26907,6 +26907,7 @@ describe("runnerd provider runtime wiring", () => {
     // which reuse never selects. The next run got a created lease and its
     // automatic retry failed backup_without_reusable_lease overnight.
     ["a settled restore hold retained the stopped source", "stopped", "matching", false, true, "settled_hold"],
+    ["a settled restore hold still has a pending copy-back transfer", "stopped", "matching", false, false, "settled_hold", true],
     ["a settled restore hold names another backup", "stopped", "foreign", false, false, "settled_hold"],
     ["a restore hold has no stop-and-retain receipt", "stopped", "matching", false, false, "unconfirmed_hold"],
     // Regression: the previous run succeeded and left its warm
@@ -26924,7 +26925,7 @@ describe("runnerd provider runtime wiring", () => {
     // run left without any harness state. It takes the backup under the same proof.
     ["a resumed lease never held the session and the warm source is idle", "none", "matching", false, true, "resumed_idle_warm"],
     ["a resumed lease lost the state the backup came from", "none", "matching", false, false, "resumed_own_source"],
-  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "resumed_idle_warm" | "resumed_own_source") => {
+  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "resumed_idle_warm" | "resumed_own_source", copyBackPending = false) => {
     const restoreHold = hold === "settled_hold" || hold === "unconfirmed_hold";
     const idleWarm = !!hold && !restoreHold;
     const resumed = hold === "resumed_idle_warm" || hold === "resumed_own_source";
@@ -26967,15 +26968,23 @@ describe("runnerd provider runtime wiring", () => {
     });
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const db = leaseDb(current, {}, {}, updates), ordinarySelect = db.select.bind(db);
+    // Only the counter-cell has an untransferred copy bound to the source allocation.
+    const copyBackRuns = copyBackPending ? [{ id: "source-run", runnerProfileJson: { nativeWorkspaceCopyBack: {
+      schema: "paperclip.native-workspace-copy-back.v1", state: "pending", runId: "source-run",
+      workspaceId: current.binding.executionWorkspaceId, leaseId: "source-lease", providerLeaseId: "prior-sandbox",
+      predecessorRunId: null, startedAt: completedAt, attempt: 0,
+    } } }] : [];
     db.select = ((fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
       const sourceRunQuery = Boolean(table === heartbeatRuns && fields && "sourceRunStatus" in fields);
-      if (table !== executionWorkspaces && table !== environmentLeases && table !== heartbeatRunEvents && !sourceRunQuery)
+      const copyBackQuery = Boolean(table === heartbeatRuns && fields?.id === heartbeatRuns.id && Object.keys(fields).length === 1);
+      if (table !== executionWorkspaces && table !== environmentLeases && table !== heartbeatRunEvents && !sourceRunQuery && !copyBackQuery)
         return ordinarySelect(fields as never).from(table as never);
       const manifest = backupDirectory.root ? readFileSync(join(backupDirectory.root, "manifest.json")) : "";
       const sha = `sha256:${createHash("sha256").update(stampKind === "matching" ? manifest : "other").digest("hex")}`;
       // No unsaved remote writer is bound to the held allocation, unless the
       // previous run's workspace export is still observed on the warm sandbox.
-      const rows = sourceRunQuery ? [{ sourceRunStatus: hold === "idle_warm_run_active" ? "running" : "succeeded" }]
+      const rows = copyBackQuery ? copyBackRuns.map(run => ({ id: run.id }))
+        : sourceRunQuery ? [{ sourceRunStatus: hold === "idle_warm_run_active" ? "running" : "succeeded" }]
         : fields?.run ? (hold === "idle_warm_export_pending" ? [{ lease: sourceLease(sha),
           run: { id: "source-run", runtimeMode: "native", observedRemoteWorkspace: true, reference: null }, workspace: null }] : [])
         : table === executionWorkspaces ? []
