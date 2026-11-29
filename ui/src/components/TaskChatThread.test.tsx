@@ -1877,6 +1877,90 @@ describe("answer footer end-state ownership", () => {
   });
 });
 
+describe("sent message before run creation", () => {
+  it("starts the next send before its optimistic comment replaces the previous request", async () => {
+    const sentAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(sentAt);
+    const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>().mockResolvedValue(undefined);
+    const old = { id: "old-send", companyId: "company", issueId: "issue", authorType: "user" as const,
+      authorAgentId: null, authorUserId: "board", body: "Previous request.", consumedByRunId: "old-run", presentation: null, metadata: null,
+      createdAt: new Date(sentAt - 60_000), updatedAt: new Date(sentAt - 60_000) };
+    render(<TaskChatThread comments={[old]} onAdd={onAdd} issueStatus="in_progress" conversationMode
+      issueAssigneeAgentId="agent" agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])}
+      linkedRuns={[{ runId: "old-run", agentId: "agent", status: "succeeded", createdAt: old.createdAt, startedAt: old.createdAt }]} />);
+    await act(async () => editorCallbacks.change("Next request."));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+    expect(onAdd).toHaveBeenCalledOnce();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting0s");
+  });
+
+  it.each([true, false])("uses the saved send clock only while a runless message is pending (%s)", async pending => {
+    const sentAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(sentAt + 7_000);
+    const comment = { id: "pending-send", companyId: "company", issueId: "issue", authorType: "user" as const,
+      authorAgentId: null, authorUserId: "board", body: "Review the release notes.", presentation: null, metadata: null,
+      clientStatus: pending ? "pending" as const : undefined, createdAt: new Date(sentAt), updatedAt: new Date(sentAt) };
+    render(<TaskChatThread comments={[comment]} onAdd={async () => {}} issueStatus="in_progress"
+      issueAssigneeAgentId="agent" agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
+    await settleThreadLayout();
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent ?? null).toBe(pending ? "Starting7s" : null);
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+  });
+
+  it.each([false, true])("shows Starting with the addressed avatar, but no runless header (reassigned=%s)", async reassigned => {
+    let acknowledge!: () => void;
+    const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>(resolve => { acknowledge = resolve; }));
+    const sentAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(sentAt);
+    const recipient = reassigned ? "next-agent" : "agent";
+    const agentMap = new Map(["agent", "next-agent"].map(id => [id, {
+      id, name: id === "agent" ? "Worker" : "Next worker", adapterType: "paperclip_runner",
+    } as Agent]));
+    const props: ComponentProps<typeof TaskChatThread> = { issueId: "issue", comments: [], onAdd,
+      issueStatus: "in_progress", conversationMode: !reassigned, currentUserId: "board", issueAssigneeAgentId: "agent", agentMap,
+      currentAssigneeValue: "agent:agent", enableReassign: reassigned,
+      reassignOptions: [{ id: "agent:agent", label: "Worker" }, { id: "agent:next-agent", label: "Next worker" }],
+      onCancelRun: async () => {} };
+    render(<TaskChatThread {...props} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    if (reassigned) {
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
+      await act(async () => document.querySelector('[data-assignee-identity="agent:next-agent"]')!.closest("button")!.click());
+    }
+    await act(async () => editorCallbacks.change("Review the release notes."));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent).toBe("Starting0s");
+    const avatar = line?.querySelector('[data-testid="task-chat-status-avatar"]');
+    expect(avatar?.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe(agentMap.get(recipient)?.name);
+    expect(avatar?.querySelector("img")).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    const saved = { id: "saved-send", companyId: "company", issueId: "issue", authorType: "user" as const,
+      authorAgentId: null, authorUserId: "board", body: "Review the release notes.", presentation: null, metadata: null,
+      clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(sentAt), updatedAt: new Date(sentAt) };
+    vi.spyOn(Date, "now").mockReturnValue(sentAt + 4_000);
+    render(<TaskChatThread {...props} comments={[saved]} issueAssigneeAgentId={recipient} currentAssigneeValue={`agent:${recipient}`} />);
+    await act(async () => acknowledge());
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+    expect(line?.textContent).toBe("Starting4s");
+    expect(line?.querySelector('[data-testid="task-chat-status-avatar"]')).toBe(avatar);
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    if (reassigned) {
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
+      await act(async () => document.querySelector('[data-assignee-identity="agent:agent"]')!.closest("button")!.click());
+      expect(line?.querySelector('[data-testid="task-chat-status-avatar"]')).toBe(avatar);
+    }
+    const run = { ...nativeRunningRun(), agentId: recipient, agentName: agentMap.get(recipient)!.name,
+      createdAt: new Date(sentAt + 2_000).toISOString(), startedAt: new Date(sentAt + 2_000).toISOString() };
+    render(<TaskChatThread {...props} comments={[{ ...saved, consumedByRunId: run.id }]} activeRun={run} />);
+    await settleThreadLayout();
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting4s");
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+  });
+});
+
 describe("one dock status through the current-run lifecycle", () => {
   const run = nativeRunningRun();
   const sentAt = Date.parse(run.createdAt) - 2_000;
