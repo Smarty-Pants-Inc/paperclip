@@ -373,7 +373,7 @@ export function TaskChatRunnerTurn({
           />
         </div>
       ) : null}
-      {terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped}
+      {terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
         state={answerEndState({ duration: formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs), failed: terminalStatusFailed(status), personStopped,
           waitingLabel: awaitingContinuation ? waitSummary : null })}
         at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs ?? Date.now()}
