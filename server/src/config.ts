@@ -33,6 +33,7 @@ import {
   resolveHomeAwarePath,
 } from "./home-paths.js";
 import { loadStorageConfig, type StorageConfig } from "./storage/config.js";
+import { transcriptCopyPolicy } from "./services/native-runtime/transcript-copy-policy.js";
 
 if (!isCloudManagedInstance()) {
   const PAPERCLIP_ENV_FILE_PATH = resolvePaperclipEnvPath();
@@ -152,6 +153,7 @@ function runTailscaleAddressCommand(): string | undefined {
 }
 
 export function loadConfig(override?: PaperclipConfig | null): Config {
+  transcriptCopyPolicy(); // Validate operator no-copy supersets once, loudly, at boot.
   const configFile = override === undefined ? readConfigFile({ includeProvenance: true })
     : override ? { config: override, explicitStorageS3Bucket: true } : null;
   const fileConfig = configFile?.config ?? null;

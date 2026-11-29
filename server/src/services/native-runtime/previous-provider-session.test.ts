@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, writeFile, rm, mkdir } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, assets, chatActions, chatConversations, chatEndpoints, chatExternalPrincipals, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { buildNativeHarnessBackupManifest, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeSessionHandoff, createNativeSessionHandoffLoader, renderNativeSessionHandoff } from "./native-session-handoff.js";
@@ -59,8 +60,8 @@ function session(extra = "tool result", repetitions = 1, providerId = "provider-
   return Buffer.from(entries.map(e => JSON.stringify(e)).join("\n") + "\n");
 }
 let directory: string;
-beforeAll(async () => { directory = await mkdtemp(join(tmpdir(), "previous-session-")); });
-afterAll(async () => { await rm(directory, { recursive: true, force: true }); });
+beforeAll(async () => { directory = await mkdtemp(join(tmpdir(), "previous-session-")); vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(directory, "runner-state")); });
+afterAll(async () => { vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
 async function fixture(bytes = session()) {
   const path = join(directory, `${randomUUID()}.jsonl`);
   await writeFile(path, bytes, { mode: 0o400 });
@@ -132,11 +133,12 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(agents).values({ id: agentId, companyId, name: "Writer", role: "general", adapterType: "paperclip_runner" });
   }, 120_000);
   afterAll(async () => { await database?.cleanup(); });
-  async function row(chat = false) {
+  async function row(chat = false, captureInitial = true) {
     const api = await load();
-    const issueId = randomUUID(), oldRunId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), person = `person-${randomUUID()}`;
+    const issueId = randomUUID(), oldRunId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), person = `person-${randomUUID()}`;
     await db.insert(issues).values({ id: issueId, companyId, title: "Finish draft", assigneeAgentId: agentId, status: "in_progress",
       ...(chat ? { conversationAgentId: agentId, conversationUserId: person, conversationState: "active", responsibleUserId: person, conversationSessionGeneration: 2 } : {}) });
+    const savedProviderId = `fixture-saved-provider-${runId}`;
     const execution = buildNativeExecutionInput({ companyId, agentId, runId: oldRunId, normalizedSessionId: sessionId, provider: "pi_rpc",
       issue: { id: issueId, identifier: "PST-1", title: "Finish draft", description: null, workMode: "standard" }, taskPrompt: "Finish draft",
       workspace: { id: randomUUID(), cwd: directory, repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
@@ -144,15 +146,29 @@ const support = await getEmbeddedPostgresTestSupport();
         revision: "1", objective: "Finish draft", criteria: [{ id: "objective", requirement: "Finish draft" }],
       } } });
     await db.insert(heartbeatRuns).values({ id: oldRunId, companyId, agentId, runtimeMode: "native", status: "failed", nativeIssueId: issueId,
-      nativeSessionId: sessionId, runnerInstanceId: randomUUID(), responsibleUserId: chat ? person : null,
+      nativeSessionId: sessionId, runnerInstanceId, sessionIdAfter: savedProviderId, responsibleUserId: chat ? person : null,
       createdAt: new Date("2026-11-28T22:00:00Z"), finishedAt: new Date(stamp),
       contextSnapshot: { issueId, executionPolicy: { trustPreset: "standard" }, ...(chat ? { conversationSessionGeneration: 2 } : {}) }, runnerProfileJson: { nativeExecutionInput: execution } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, status: "running", responsibleUserId: chat ? person : null });
-    const descriptor = await api.capturePreviousProviderSession({ db, companyId, issueId, agentId, currentRunId: runId, before: new Date(), preferredRunId: oldRunId });
-    expect(descriptor).toMatchObject({ sourceRunId: oldRunId, normalizedSessionId: sessionId });
+    // The legacy carrier/renderer controls below inject a trusted reader. Give
+    // capture a real verified generation first; production pin-byte equality is
+    // exercised separately by previous-provider-session-pin + real heartbeat.
+    const backup = join(scopedRunnerdStateRoot(execution), "failover-backups", "current");
+    const savedPath = join(backup, "runner", "pi-sessions", hash(sessionId), "session.jsonl");
+    await mkdir(dirname(savedPath), { recursive: true, mode: 0o700 });
+    await writeFile(savedPath, session("tool result", 1, savedProviderId), { mode: 0o600 });
+    const manifest = buildNativeHarnessBackupManifest({ backupRoot: backup, execution, runnerInstanceId,
+      providerSessionIdentity: { providerSessionId: savedProviderId }, sourceProviderLeaseId: "fixture", completedAt: stamp });
+    await writeFile(join(backup, "manifest.json"), JSON.stringify(manifest), { mode: 0o600 });
+    const descriptor = captureInitial ? await api.capturePreviousProviderSession({ db, companyId, issueId, agentId, currentRunId: runId, before: new Date(), preferredRunId: oldRunId }) : null;
+    if (captureInitial) {
+      expect(descriptor).toMatchObject({ sourceRunId: oldRunId, normalizedSessionId: sessionId });
+      const [pinnedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(pinnedRun.runnerProfileJson?.previousProviderSessionPin, "base fixture must establish a real first pin before later mutations").toMatchObject({ status: "pinned" });
+    }
     const path = await fixture();
     const storage = createStorageService(createLocalDiskStorageProvider(join(directory, "storage")));
-    return { api, descriptor: descriptor!, issueId, oldRunId, runId, sessionId, execution, path, storage };
+    return { api, descriptor: descriptor!, issueId, oldRunId, runId, sessionId, savedProviderId, execution, path, storage };
   }
   async function recordFreshFirstInput(r: Awaited<ReturnType<typeof row>>, loader: FreshSessionHandoffLoader, reader: PreviousSessionReader,
     preparation: Pick<Parameters<typeof executeNativeSession>[0], "prepareWakeAttachmentPrompt" | "getFirstTurnQueuedInput"> = {}, lostProvider = false) {
@@ -1127,7 +1143,9 @@ const support = await getEmbeddedPostgresTestSupport();
   // with NO Agent Chat conversationSessionGeneration in either wake snapshot.
   it.each(["proven", "missing_lineage", "generation_during_attachments", "principal_during_queued"])(
     "N1 captures connected-chat predecessor with %s lineage, inline or named unavailable", async shape => {
-      const r = await row();
+      // Admission lineage must exist BEFORE first capture. Re-entry no longer
+      // replaces an already captured task descriptor with a new chat scope.
+      const r = await row(false, false);
       const applicationId = randomUUID(), connectionId = randomUUID(), endpointId = randomUUID(), conversationId = randomUUID(), principalId = randomUUID();
       await db.insert(toolApplications).values({ id: applicationId, companyId, name: `channel-${r.runId}`, type: "chat" });
       await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Channel", uid: r.runId, transport: "chat_sdk", connectionPurpose: "channel" });
@@ -1254,41 +1272,29 @@ const support = await getEmbeddedPostgresTestSupport();
     const r = await row();
     const modulePath = "./native-session-executor.ts";
     const api = await import(/* @vite-ignore */ modulePath) as typeof import("./native-session-executor.js");
-    const previousStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
-    process.env.PAPERCLIP_RUNNER_STATE_DIR = join(directory, `state-${randomUUID()}`);
-    try {
-      const root = api.scopedRunnerdStateRoot(r.execution), backup = join(root, "failover-backups", "current");
-      const provider = join(backup, "runner", "pi-sessions", hash(r.sessionId));
-      await mkdir(provider, { recursive: true });
-      const path = join(provider, "session.jsonl"), bytes = session();
-      await writeFile(path, bytes, { mode: 0o600 });
-      const manifest = api.buildNativeHarnessBackupManifest({ backupRoot: backup, execution: r.execution,
-        runnerInstanceId: r.descriptor.runnerInstanceId!, sourceProviderLeaseId: "old-sandbox", completedAt: stamp,
-        providerSessionIdentity: { providerSessionId: "provider-old", providerBackendSessionId: "backend-old", providerSessionIdentity: null } });
-      await writeFile(join(backup, "manifest.json"), JSON.stringify(manifest));
-      // A8: a kept normalized id can now point to a replacement provider file.
-      // Real files, not a transport mock: that live file must not be handed as old.
-      const live = join(root, "runner", "pi-sessions", hash(r.sessionId));
-      await mkdir(live, { recursive: true });
-      await writeFile(join(live, "session.jsonl"), session("NEW_PROVIDER_FILE_NOT_THE_PREDECESSOR"), { mode: 0o400 });
-      await mkdir(join(root, "control-plane"), { recursive: true });
-      await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ identity: {
-        runnerInstanceId: r.descriptor.runnerInstanceId, normalizedSessionId: r.sessionId,
-      } }));
-      const found = await api.readPreviousProviderSessionSource({ db, source: r.descriptor, execution: r.execution });
-      expect(found?.source).toBe("verified_harness_save");
-      expect(found?.provenance).toMatchObject({ scopeDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-        manifest: { normalizedSessionId: r.sessionId, providerSessionIdentity: { providerSessionId: "provider-old" } } });
-      expect(found?.bytes).toEqual(bytes);
-      expect(found?.bytes.toString()).not.toContain("NEW_PROVIDER_FILE_NOT_THE_PREDECESSOR");
-      expect(hash(await readFile(path))).toBe(hash(bytes));
-      await writeFile(path, session("corrupted"));
-      expect(await api.readPreviousProviderSessionSource({ db, source: r.descriptor, execution: r.execution })).toBeNull();
-      expect(await readFile(path)).toEqual(session("corrupted"));
-    } finally {
-      if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
-      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
-    }
+    // row() published and pinned this exact generation at first capture.
+    const root = api.scopedRunnerdStateRoot(r.execution), backup = join(root, "failover-backups", "current");
+    const path = join(backup, "runner", "pi-sessions", hash(r.sessionId), "session.jsonl"), bytes = session("tool result", 1, r.savedProviderId);
+    // A8: a kept normalized id can now point to a replacement provider file.
+    // Real files, not a transport mock: that live file must not be handed as old.
+    const live = join(root, "runner", "pi-sessions", hash(r.sessionId));
+    await mkdir(live, { recursive: true });
+    await writeFile(join(live, "session.jsonl"), session("NEW_PROVIDER_FILE_NOT_THE_PREDECESSOR"), { mode: 0o400 });
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ identity: {
+      runnerInstanceId: r.descriptor.runnerInstanceId, normalizedSessionId: r.sessionId,
+    } }));
+    const currentExecution = { ...r.execution, binding: { ...r.execution.binding, runId: r.runId } };
+    const found = await api.readPreviousProviderSessionSource({ db, source: r.descriptor, execution: currentExecution });
+    expect(found?.source).toBe("verified_harness_save");
+    expect(found?.provenance).toMatchObject({ scopeDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      manifest: { normalizedSessionId: r.sessionId, providerSessionIdentity: { providerSessionId: r.savedProviderId } } });
+    expect(found?.bytes).toEqual(bytes);
+    expect(found?.bytes.toString()).not.toContain("NEW_PROVIDER_FILE_NOT_THE_PREDECESSOR");
+    expect(hash(await readFile(path))).toBe(hash(bytes));
+    await writeFile(path, session("corrupted"));
+    expect(await api.readPreviousProviderSessionSource({ db, source: r.descriptor, execution: currentExecution })).toBeNull();
+    expect(await readFile(path)).toEqual(session("corrupted"));
   });
   it("refuses encrypted registry AND output-secret hits from an older contributing run", async () => {
     const r = await row();

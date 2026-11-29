@@ -188,6 +188,32 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(readDurableNativeHarnessBackup({ ...f, backupRoot: snapshot })).rejects.toThrow("native_harness_storage_snapshot_directory_not_empty");
     expect(await readFile(join(f.root, "manifest.json"))).toEqual(before);
   });
+  // Keep reason: N3 exact durable-object identity; mutable current is never a fallback.
+  it("reads an exact superseded hand-over object after the next durable publication", async () => {
+    const f = await fixture("pi");
+    await persistNativeHarnessBackup(f);
+    const [original] = await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest), eq(nativeHarnessBackups.status, "current")));
+    const nextRoot = join(f.home, "next-pending");
+    await fs.cp(f.root, nextRoot, { recursive: true });
+    await chmod(join(nextRoot, "pi", "sessions"), 0o700);
+    const newer = { ...f.identity, providerSessionId: "NEWER_OBJECT_MUST_NOT_SUBSTITUTE" };
+    await writeFile(join(nextRoot, "pi", "sessions", "history.json"), JSON.stringify(newer));
+    const manifest = JSON.parse(await readFile(join(nextRoot, "manifest.json"), "utf8"));
+    await writeFile(join(nextRoot, "manifest.json"), JSON.stringify({ ...manifest, providerSessionId: newer.providerSessionId }));
+    await persistNativeHarnessBackup({ ...f, root: nextRoot });
+    const modulePath = "./native-harness-backup-storage.ts";
+    const { readDurableNativeHarnessBackup } = await import(/* @vite-ignore */ modulePath) as typeof import("./native-harness-backup-storage.js");
+    const snapshot = join(environment.current.runtimeRoot, `exact-pin-${randomUUID()}`); ownedHomes.push(snapshot);
+    await removeNativeHarnessBackup(f.home); // only authenticated object identity survives
+    const exact = { backupId: original.id, manifestSha256: original.manifestSha256 };
+    expect(await readDurableNativeHarnessBackup({ ...f, backupRoot: snapshot, exact })).toBe(true);
+    expect(JSON.parse(await readFile(join(snapshot, "current", "pi", "sessions", "history.json"), "utf8"))).toEqual(f.identity);
+    const [current] = await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest), eq(nativeHarnessBackups.status, "current")));
+    expect(current.id).not.toBe(original.id);
+    const missing = join(environment.current.runtimeRoot, `missing-pin-${randomUUID()}`); ownedHomes.push(missing);
+    expect(await readDurableNativeHarnessBackup({ ...f, backupRoot: missing, exact: { ...exact, manifestSha256: `sha256:${"0".repeat(64)}` } })).toBe(false);
+    expect(await fs.readdir(missing)).toEqual([]);
+  });
   async function artifactFixture(artifactVersion = randomUUID()) {
     const f = await fixture("opencode");
     const sourceRoot = join(f.home, "qualified-provider-pack");

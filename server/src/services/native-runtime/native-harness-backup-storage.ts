@@ -420,6 +420,7 @@ export async function restoreDurableNativeHarnessBackup(input: {
 export async function readDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number;
+  exact?: { backupId: string; manifestSha256: string };
 }): Promise<boolean> {
   const { mkdir, readdir } = await import("node:fs/promises");
   await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
@@ -430,8 +431,14 @@ export async function readDurableNativeHarnessBackup(input: {
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; snapshotOnly?: boolean;
+  exact?: { backupId: string; manifestSha256: string };
 }): Promise<boolean> {
-  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
+  // Exact object reads remain company/scope bound and authenticated with the
+  // original encrypted reference. Never silently substitute the current row.
+  if (input.exact && !input.snapshotOnly) fail("exact_read_requires_private_snapshot");
+  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), input.exact ? and(
+    eq(nativeHarnessBackups.id, input.exact.backupId), eq(nativeHarnessBackups.manifestSha256, input.exact.manifestSha256),
+    inArray(nativeHarnessBackups.status, ["current", "superseded"])) : eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
   const ref = reference(row);
   const wrapped = JSON.parse(createLocalEncryptedCipher("read").decrypt(ref.material));
