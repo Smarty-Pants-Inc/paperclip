@@ -894,7 +894,8 @@ it("does not let an older interruption hide a different live run's responder", (
       agentId: "agent", agentName: "Current worker" }}
     interruption={{ intentId: "old-intent", responsibility: "system", state: "failed", nextRetryAt: null,
       canRetry: true, userAction: null, sourceRunIds: ["previous-run"], observedRunId: "previous-run" }} />);
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')?.textContent).toBe("Current worker");
+  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+  expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
 });
 
 it("shows activity during admission and clears it when the saved follow-up enters backoff", async () => {
@@ -1049,6 +1050,23 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
   await act(async () => { send!.click(); });
   expect(onAdd).toHaveBeenCalledTimes(1);
+  if (surface === "task") {
+    // The prior response stays mounted; submission adds no empty agent header.
+    const priorIdentity = container.querySelector('[data-testid="task-chat-agent-identity"]');
+    expect(priorIdentity?.textContent).toBe("Worker");
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    const saved = { ...prior, id: "saved-message", authorType: "user" as const, authorAgentId: null, authorUserId: "board",
+      body: "Please check again.", clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(serverTime), updatedAt: new Date(serverTime) };
+    render(<Component {...props} comments={[prior, saved]} />);
+    await act(async () => { acknowledge(); });
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(priorIdentity);
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    render(<Component {...props} comments={[prior, saved]} linkedRuns={[{
+      runId: "new-run", agentId: "agent", status: "succeeded", createdAt: new Date(serverTime + 1), startedAt: new Date(serverTime + 1),
+    }]} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    return;
+  }
   const identity = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
   const responder = identity[identity.length - 1];
   const avatar = responder?.querySelector("img");
@@ -1801,6 +1819,67 @@ function nativePlanRun(id: string): NonNullable<ComponentProps<typeof TaskChatTh
 function renderThread(props: ComponentProps<typeof TaskChatThread>) {
   render(<TaskChatThread {...props} />);
 }
+
+describe("one dock status through the current-run lifecycle", () => {
+  const run = nativeRunningRun();
+  const sentAt = Date.parse(run.createdAt) - 2_000;
+  const send = { id: "first-send", companyId: "company", issueId: "issue", authorType: "user" as const,
+    authorUserId: "board", authorAgentId: null, body: "Review the release notes.", consumedByRunId: run.id,
+    presentation: null, metadata: null, createdAt: new Date(sentAt), updatedAt: new Date(sentAt) };
+  const reason = { kind: "thinking", ts: new Date(sentAt + 3_000).toISOString(), text: "Checking the release notes before answering.", delta: true };
+  const tool = { kind: "tool_call", ts: new Date(sentAt + 4_000).toISOString(), name: "Bash", toolUseId: "command", input: { command: "git status --short" } };
+  const answer = { kind: "assistant", ts: new Date(sentAt + 6_000).toISOString(), channel: "final", text: "The release is ready for review.", delta: true };
+  const props: ComponentProps<typeof TaskChatThread> = { issueId: "issue", companyId: "company", conversationMode: true,
+    issueStatus: "in_progress", currentUserId: "board", comments: [send], activeRun: run,
+    onAdd: async () => {}, onCancelRun: async () => {} };
+
+  it.each([
+    { phase: "preparing", entries: [], label: "Starting", header: false },
+    { phase: "thinking", entries: [reason], label: "Thinking", header: true },
+    { phase: "tool", entries: [tool], label: "Running a command", header: true },
+    { phase: "writing", entries: [answer], label: "Writing the answer", header: true },
+  ])("uses one status line and a content-gated header during $phase", async ({ entries, label, header }) => {
+    vi.spyOn(Date, "now").mockReturnValue(sentAt + 9_000);
+    nativeTranscriptState.transcriptByRun.set(run.id, entries);
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent).toBe(`${label}9s`);
+    expect(container.textContent?.split(label)).toHaveLength(2);
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
+    expect(Boolean(container.querySelector('[data-testid="task-chat-runner-identity-row"]'))).toBe(header);
+    expect(container.querySelectorAll('.task-chat-status-shimmer')).toHaveLength(1);
+  });
+
+  it("keeps the send clock and dock node across steps and an accepted steer, then removes it on finish", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(sentAt + 9_000);
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    for (const [index, entries] of [[reason], [tool], [answer]].entries()) {
+      nativeTranscriptState.transcriptByRun.set(run.id, entries);
+      vi.spyOn(Date, "now").mockReturnValue(sentAt + 10_000 + index * 10_000);
+      render(<TaskChatThread {...props} />);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+      expect(line?.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe(`${10 + index * 10}s`);
+    }
+    const steer = { ...send, id: "steer", consumedByRunId: null, steeredIntoRunId: run.id,
+      body: "Also check the changelog.", createdAt: new Date(sentAt + 35_000) };
+    vi.spyOn(Date, "now").mockReturnValue(sentAt + 40_000);
+    nativeTranscriptState.transcriptByRun.set(run.id, [tool]);
+    render(<TaskChatThread {...props} comments={[send, steer]} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+    expect(line?.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe("40s");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    render(<TaskChatThread {...props} activeRun={null} issueStatus="done" linkedRuns={[{ ...run, runId: run.id, status: "succeeded", finishedAt: new Date(sentAt + 45_000) }]} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+  });
+
+});
 
 describe("TaskChatThread draft pass-through", () => {
   it.each(["original", "changed"])("groups PAP-2525 native image uploads with %s receipt wording", async (wording) => {
@@ -5469,7 +5548,8 @@ describe("TaskChatThread runtime transcript selection", () => {
 
       expect(
         container.querySelector('[data-testid="task-chat-live-run-pill"]'),
-      ).not.toBeNull();
+      ).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
       expect(
         container.querySelector('[data-testid="task-chat-phase-interstitial"]')
           ?.textContent,

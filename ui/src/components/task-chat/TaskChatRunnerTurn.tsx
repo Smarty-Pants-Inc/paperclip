@@ -10,6 +10,7 @@ import { Fragment, useRef, type ReactNode } from "react";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { useTaskChatStatusLine } from "./TaskChatStatusLine";
+import { taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { cn } from "@/lib/utils";
 import type {
   TaskChatItem,
@@ -97,6 +98,7 @@ function RunnerTurnStatus({
   const shimmer = useTaskChatShimmer("working");
   const terminal = isTerminalRunStatus(status);
   const clockRunId = useTaskChatStatusLine();
+  const currentRunId = useTaskChatSessionRun();
   const clockInDock = !terminal && !!runId && clockRunId === runId;
   useSecondTick(!terminal && !clockInDock && startedAtMs != null);
   const elapsedMs =
@@ -114,6 +116,7 @@ function RunnerTurnStatus({
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
 
+  if (currentRunId && currentRunId === runId && !failed) return null;
   return (
     <span
       className={cn("min-w-0 truncate text-sm font-normal", working && shimmer ? "shimmer-text shimmer-text-muted" : "text-muted-foreground")}
@@ -130,13 +133,16 @@ function RunnerTurnStatus({
 
 function RunnerCurrentActivityTail({ status, waitingLabel }: { status: string; waitingLabel?: string | null }) {
   const shimmer = useTaskChatShimmer("working");
-  if (isTerminalRunStatus(status)) return null;
+  const dockRunId = useTaskChatSessionRun();
+  if (dockRunId || isTerminalRunStatus(status)) return null;
   return <div className="mt-2 flex min-h-8 min-w-0 items-center gap-2 px-1 py-1 text-xs text-muted-foreground" data-testid="task-chat-current-activity" data-turn-position="tail">
     <span className={cn(!waitingLabel && shimmer && "shimmer-text shimmer-text-muted")} aria-live="polite" data-testid="task-chat-current-activity-label">{waitingLabel ?? "Working"}</span>
   </div>;
 }
 
 interface RunnerHeaderProps {
+  /** The identity is not a placeholder for work that has not produced content. */
+  hasContent?: boolean;
   personStopped?: boolean;
   runId?: string | null;
   agentName?: string | null;
@@ -172,9 +178,12 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 /** One identity stays mounted while admission discovers the run's renderer. */
 export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderProps & { statusContent?: ReactNode }) {
   const waitingToStart = useRunnerWaitingToStart(props);
+  const dockRunId = useTaskChatSessionRun();
+  const dockOwnsStatus = Boolean(dockRunId && !terminalStatusFailed(props.status) && (!props.runId || dockRunId === props.runId || dockRunId === "pending"));
+  if (dockOwnsStatus && !props.hasContent) return null;
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
+    {dockOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
       continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} working={props.working === true} personStopped={props.personStopped} />}
   </div>;
 }
@@ -368,7 +377,7 @@ export function TaskChatRunnerTurn({
       data-phase={status === "queued" ? "startup" : undefined}
     >
       <TaskChatPlacedGroup
-        header={header ?? (showHeader ? <TaskChatRunnerHeader runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
+        header={header ?? (showHeader ? <TaskChatRunnerHeader hasContent={taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim())} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
           status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
           finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null)}
         identity={<TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} />}
