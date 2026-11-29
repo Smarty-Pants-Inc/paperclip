@@ -15,6 +15,7 @@ import { resolvePaperclipRunnerTransport } from "@paperclipai/adapter-utils/runn
 import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
 import { resolvePaperclipRunnerNativeProviderInput } from "./provider-profile.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
+import { devPiLauncherPath } from "./dev-pi-launcher.js";
 
 
 const PROBE_TRANSPORT_ENV_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"];
@@ -215,7 +216,7 @@ async function probeRemoteNativePi(context: AdapterEnvironmentTestContext, model
   const receipt = await probeRemoteNativeCodex({ context, model, environment, timeoutMs, sourceCodexHome: "", piLaunch: {
     providerNodeCommand: posix.join(prepared.root, payload.artifacts.nodeCommand.path),
     providerNodeCommandSha256: payload.artifacts.nodeCommand.sha256,
-    piProxyPath: posix.join(prepared.root, "dist/cli/pi-rpc-command.sh"),
+    piProxyPath: devPiLauncherPath() ?? posix.join(prepared.root, "dist/cli/pi-rpc-command.sh"),
     piResourcesDirectory: posix.join(prepared.root, "pi-resources"),
     piRpcThinkingLevel: provider.piRpcThinkingLevel,
   } });

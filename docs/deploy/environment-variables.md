@@ -26,6 +26,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH` | (unset) | Optional host-local path to a Codex executable built for the remote target OS and architecture. For remote Codex-backed runners, Paperclip stages and verifies this executable beside `paperclip-runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC` | (unset) | Optional pinned npm package spec (for example, `@openai/codex@0.170.0`) installed inside each fresh remote lease when its Codex harness is not baked into the sandbox image. Mutually exclusive with `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH`; Paperclip verifies the installed executable before starting `runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
+| `PAPERCLIP_DEV_PI_LAUNCHER_PATH` | (unset; empty also disables) | **Development/TEST only.** Absolute path to a separate Pi RPC launcher **on the sandbox** (for example `/home/user/dev-pi/pi-rpc-command.sh`). Read once per launcher selection from the server process environment only, never agent/company/environment configuration. For remote `pi_rpc` execution and setup readiness it replaces only `piProxyPath`; the sealed provider pack is still selected, admitted and verified, and supplies Node, Pi runtime, resources and bridge. Other providers are unchanged. A relative path is rejected; a missing/non-executable guest path fails at spawn without pack-launcher fallback. Selection logs `dev_pi_launcher: true` (with run id for execution). Never enable on a production server. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
@@ -80,6 +81,31 @@ The Daytona environment editor's **Configure image** action can create this
 image without a separate container registry: install the executables in its
 setup sandbox, finish setup, and Paperclip captures and promotes the resulting
 Daytona snapshot for future leases.
+
+### Development Pi launcher
+
+This is an explicit unsealed driver-development road, not an exemption from
+provider-pack verification. Push only compiled driver output and a launcher to a
+separate, user-owned sandbox directory. The launcher must keep Node and Pi's CLI
+in the admitted sealed pack, and resources/bridge paths must remain pack-owned.
+Do not edit a sealed pack in place or reuse its manifest for modified bytes.
+The driver package's `scripts/dev-push.sh` builds and stages that separate tree;
+the Boat CLI owns its login and transfer.
+
+Set the variable in the TEST server's own process environment and restart that
+server to load the operator configuration. It applies to every applicable Pi RPC
+launch on that server, not just one agent or environment. The dev path must exist
+in each selected sandbox. The server never checks this guest path on its own
+filesystem. Selection logging is not evidence that a changed driver executed;
+check the driver's build marker and successful real run.
+
+An already-held provider process is not hot-reloaded: normal reattachment keeps
+its original code. Finish/retire it through the runtime owner's supported
+lifecycle before a fresh provider launch consumes new bytes. Do not push during
+startup (file replacement is not an atomic multi-file deployment). To return to
+normal, unset the setting in the server process and retire the dev process; the
+next fresh launch uses the original pack-owned command with unchanged admission.
+No new snapshot is needed when the admitted pack's runtime is already suitable.
 
 ### Hiding settings surfaces
 
