@@ -1,6 +1,11 @@
 import { normalizePaperclipWakePayload } from "@paperclipai/adapter-utils/server-utils";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 
+/** Only this run's exact current refusal, never a suffix family or a historical chain. */
+export function hasRetainedSandboxBindingRefusal(run: { error?: string | null; resultJson?: unknown } | undefined) {
+  return currentRunFailureText(run)?.trim() === "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+}
+
 /**
  * A failed run whose own session can never be resumed: a person's Retry of it starts fresh.
  * A lost resume state has its own error code; the retained-binding refusal is a plain server
@@ -8,7 +13,7 @@ import { currentRunFailureText } from "./native-exact-resume-failure.js";
  */
 export function sessionCannotContinue(run: { error?: string | null; errorCode?: string | null; resultJson?: unknown } | undefined) {
   return run?.errorCode === "native_provider_state_incompatible"
-    || currentRunFailureText(run)?.trim() === "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+    || hasRetainedSandboxBindingRefusal(run);
 }
 
 /** Only the failed run's current refusal, never an earlier failure in a chained error. */

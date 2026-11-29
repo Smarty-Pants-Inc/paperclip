@@ -1,8 +1,9 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, agents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
-import { resolveSessionContinuity } from "./continued-session.js";
+import { hasRetainedSandboxBindingRefusal, resolveSessionContinuity } from "./continued-session.js";
+import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { queuedInteractionId, unansweredResolvedInteractionIds } from "../queued-interaction-response.js";
 
 type Scope = { companyId: string; issueId: string; runId: string; agentId?: string };
@@ -158,6 +159,41 @@ export async function answeredContinuousHeldRun(db: Db, scope: Scope): Promise<b
     eq(issueQuestionResponseDeliveries.companyId, scope.companyId), eq(issueQuestionResponseDeliveries.issueId, scope.issueId),
     inArray(issueQuestionResponseDeliveries.status, ["pending", "delivering"]))).limit(1);
   return !response && [...pending].every(id => answered.has(id));
+}
+
+/** Our continuous-Pi chat retention deliberately ignores forceFreshSession.
+ * Do not authorize that same strategy after its current retained-binding refusal.
+ * This only gates automatic recovery; a person's Retry/comment uses normal admission.
+ * No provider I/O or evidence inferred from chained historical error text. */
+export async function retainedChatSessionRecoveryBlocked(db: Pick<Db, "select">, scope: Scope): Promise<boolean> {
+  const [row] = await db.select({ run: heartbeatRuns, config: agents.adapterConfig, adapterType: agents.adapterType,
+    overrides: issues.assigneeAdapterOverrides }).from(heartbeatRuns)
+    .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
+    .innerJoin(issues, and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId),
+      eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
+    .where(and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId),
+      or(eq(heartbeatRuns.nativeIssueId, scope.issueId), eq(heartbeatRuns.issueId, scope.issueId)),
+      scope.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined));
+  if (!row || row.run.status !== "failed" || row.run.runtimeMode !== "native" || !hasRetainedSandboxBindingRefusal(row.run)) return false;
+  const config = { ...row.config, ...parseObject(parseObject(row.overrides).adapterConfig) };
+  if (config.provider !== "pi_rpc" || resolveSessionContinuity(config.provider, config.sessionContinuity) !== "continuous" ||
+      !await isChatTask(db, scope.companyId, scope.issueId)) return false;
+  const sessionId = row.run.nativeSessionId ?? row.run.sessionIdBefore;
+  if (!sessionId) return false;
+  const [session] = await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, scope.companyId), eq(agentTaskSessions.agentId, row.run.agentId),
+    eq(agentTaskSessions.adapterType, row.adapterType), eq(agentTaskSessions.taskKey, scope.issueId),
+    sql`coalesce(${agentTaskSessions.sessionParamsJson}->>'sessionId', ${agentTaskSessions.sessionDisplayId}) = ${sessionId}`,
+  )).limit(1);
+  if (!session) return false;
+  // A later turn/reset belongs to its own intent. Never let an older action
+  // impose a terminal decision on that newer work.
+  const [newer] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, row.run.agentId),
+    or(eq(heartbeatRuns.nativeIssueId, scope.issueId), eq(heartbeatRuns.issueId, scope.issueId)),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${row.run.createdAt.toISOString()}::timestamptz, ${row.run.id}::uuid)`,
+  )).limit(1);
+  return !newer;
 }
 
 export async function reconcileContinuousSessionInput(db: Db, scope: Scope) {
