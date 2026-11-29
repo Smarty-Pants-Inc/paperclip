@@ -9,7 +9,7 @@ export interface NativePiSettledReceipt {
   turnId: string;
   sessionBytes: number;
   sessionSha256: string;
-  lastEntryId: string;
+  lastEntryId?: string;
   lastEntryType: string;
   at: string;
 }
@@ -31,7 +31,7 @@ export type NativePiSettledRefusal = "receipt_invalid" | "receipt_identity_misma
   | "session_hash_mismatch" | "session_entry_mismatch" | "session_identity_mismatch" | "unsafe_file"
   | "evidence_changed" | "settled_state_unavailable" | "process_unknown";
 export class NativePiSettledRefused extends Error {
-  constructor(readonly reason: NativePiSettledRefusal) { super(`native_pi_settled_refused:${reason}`); }
+  constructor(readonly reason: NativePiSettledRefusal, readonly diskTailBytes?: number) { super(`native_pi_settled_refused:${reason}`); }
 }
 const REASONS = new Set<NativePiSettledRefusal>(["receipt_invalid", "receipt_identity_mismatch", "session_size_mismatch",
   "session_hash_mismatch", "session_entry_mismatch", "session_identity_mismatch", "unsafe_file", "evidence_changed",
@@ -42,10 +42,11 @@ const REASONS = new Set<NativePiSettledRefusal>(["receipt_invalid", "receipt_ide
  * Reads use opened no-follow descriptors and verify metadata again, not a second path-based stream. */
 export const NATIVE_PI_SETTLED_HELPERS = String.raw`
 const fs = require("node:fs"), p = require("node:path"), crypto = require("node:crypto");
-function refuse(reason) { const error = new Error(reason); error.refusal = reason; throw error; }
+function refuse(reason, diskTailBytes) { const error = new Error(reason); error.refusal = reason;
+  if (Number.isSafeInteger(diskTailBytes) && diskTailBytes > 0) error.diskTailBytes = diskTailBytes;
+  throw error; }
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
 const id = value => typeof value === "string" && value.length > 0 && value.length <= 512 && !value.includes("\0");
-const digest = value => typeof value === "string" && /^(?:sha256:)?[a-f0-9]{64}$/.test(value);
 const sha = bytes => "sha256:" + crypto.createHash("sha256").update(bytes).digest("hex");
 function safeDirectory(path, privateMode = true) {
   if (!p.isAbsolute(path) || p.normalize(path) !== path) refuse("unsafe_file");
@@ -81,12 +82,14 @@ function readSmall(path, max = 8192) {
 function parseReceipt(bytes, expected) {
   let value; try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { refuse("receipt_invalid"); }
   const keys = ["schema", "piSessionId", "runnerInstanceId", "runId", "turnId", "sessionBytes", "sessionSha256", "lastEntryId", "lastEntryType", "at"];
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== keys.length
-    || !keys.every(key => Object.hasOwn(value, key)) || value.schema !== "paperclip.pi-settled.v1"
-    || !["piSessionId", "runnerInstanceId", "runId", "turnId", "lastEntryId", "lastEntryType"].every(key => id(value[key]))
-    || !Number.isSafeInteger(value.sessionBytes) || value.sessionBytes <= 0 || !digest(value.sessionSha256)
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))
+    || !keys.filter(key => key !== "lastEntryId").every(key => Object.hasOwn(value, key)) || value.schema !== "paperclip.pi-settled.v1"
+    || !["piSessionId", "runnerInstanceId", "runId", "turnId", "lastEntryType"].every(key => id(value[key]))
+    || (Object.hasOwn(value, "lastEntryId") && !id(value.lastEntryId))
+    || !Number.isSafeInteger(value.sessionBytes) || value.sessionBytes <= 0 || typeof value.sessionSha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sessionSha256)
     || typeof value.at !== "string" || value.at.length > 128 || !Number.isFinite(Date.parse(value.at))) refuse("receipt_invalid");
-  if (["piSessionId", "runnerInstanceId", "runId", "turnId"].some(key => !id(expected[key]) || value[key] !== expected[key])) refuse("receipt_identity_mismatch");
+  if (["piSessionId", "runnerInstanceId", "runId", "turnId"].some(key => !id(expected[key]))
+    || ["piSessionId", "runnerInstanceId"].some(key => value[key] !== expected[key])) refuse("receipt_identity_mismatch");
   return value;
 }
 async function inspectPiSettled(runnerDirectory, expected) {
@@ -105,13 +108,16 @@ async function inspectPiSettled(runnerDirectory, expected) {
   try {
     const before = fileStat(fd);
     // Exact equality: a longer file with the same prefix is a newer turn, never a recoverable prefix.
-    if (before.size !== receipt.sessionBytes) refuse("session_size_mismatch");
+    if (before.size !== receipt.sessionBytes) refuse("session_size_mismatch", before.size - receipt.sessionBytes);
+    if (receipt.runId !== expected.runId || receipt.turnId !== expected.turnId) refuse("receipt_identity_mismatch");
+    // The producer permits an absent ID. Road (a) does not: latest safety steer requires this binding.
+    if (!id(receipt.lastEntryId)) refuse("session_entry_mismatch");
     const hasher = crypto.createHash("sha256"), decoder = new TextDecoder("utf-8", { fatal: true });
     let pending = "", count = 0, total = 0, last;
     function line(text) {
       if (!text || Buffer.byteLength(text, "utf8") > 67108864) refuse("session_entry_mismatch");
       let entry; try { entry = record(JSON.parse(text)); } catch { refuse("session_entry_mismatch"); }
-      if (!id(entry.id) || !id(entry.type)) refuse("session_entry_mismatch");
+      if (!id(entry.type) || (Object.hasOwn(entry, "id") && !id(entry.id))) refuse("session_entry_mismatch");
       if (!count) {
         if (entry.type !== "session" || entry.id !== receipt.piSessionId || entry.cwd !== expected.remoteCwd) refuse("session_identity_mismatch");
       } else if (entry.type === "session") refuse("session_identity_mismatch");
@@ -142,7 +148,7 @@ export const NATIVE_PI_SETTLED_INSPECT_SCRIPT = NATIVE_PI_SETTLED_HELPERS + Stri
   const input = JSON.parse(fs.readFileSync(0, "utf8"));
   const proof = await inspectPiSettled(input.runnerDirectory, input.expected);
   process.stdout.write(JSON.stringify({ state: "verified", proof }));
-})().catch(error => { process.stdout.write(JSON.stringify({ state: "refused", reason: error.refusal || "settled_state_unavailable" })); });
+})().catch(error => { process.stdout.write(JSON.stringify({ state: "refused", reason: error.refusal || "settled_state_unavailable", diskTailBytes: error.diskTailBytes })); });
 `;
 
 export async function inspectNativePiSettled(input: {
@@ -157,11 +163,12 @@ export async function inspectNativePiSettled(input: {
       bypassSession: true, timeoutMs: 60_000, commandTimeoutMs: 60_000 });
   } catch { throw new NativePiSettledRefused("process_unknown"); }
   if (output.exitCode !== 0 || output.timedOut) throw new NativePiSettledRefused("process_unknown");
-  let result: { state?: string; proof?: NativePiSettledProof; reason?: NativePiSettledRefusal };
+  let result: { state?: string; proof?: NativePiSettledProof; reason?: NativePiSettledRefusal; diskTailBytes?: number };
   try { result = JSON.parse(output.stdout); } catch { throw new NativePiSettledRefused("settled_state_unavailable"); }
   if (result.state !== "verified" || !result.proof || !/^sha256:[a-f0-9]{64}$/.test(result.proof.receiptSha256)
     || !/^sha256:[a-f0-9]{64}$/.test(result.proof.identitySha256) || !/^sha256:[a-f0-9]{64}$/.test(result.proof.sessionSha256)) {
-    throw new NativePiSettledRefused(REASONS.has(result.reason!) ? result.reason! : "settled_state_unavailable");
+    throw new NativePiSettledRefused(REASONS.has(result.reason!) ? result.reason! : "settled_state_unavailable",
+      Number.isSafeInteger(result.diskTailBytes) && result.diskTailBytes! > 0 ? result.diskTailBytes : undefined);
   }
   return result.proof;
 }

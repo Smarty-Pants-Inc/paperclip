@@ -71,6 +71,8 @@ export type {
   ReplayControlPlaneEventsInput,
   RunnerExecutionDriver,
   RunnerReleaseResumeOutcome,
+  SettledOwnDiskCut,
+  SettledOwnDiskProjection,
   RunnerLaunchPreparer,
   DurableRecoveryIdentity,
   DurablePrpCheckpoint,
