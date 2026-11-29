@@ -27,6 +27,7 @@ import { secretService } from "../secrets.js";
 import * as redaction from "../run-secret-redaction.js";
 import * as saves from "./previous-provider-session-save.js";
 import * as backupStorage from "./native-harness-backup-storage.js";
+import * as executor from "./native-session-executor.js";
 
 vi.mock("node:fs/promises", async importOriginal => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
@@ -73,12 +74,12 @@ describe("pinned save required cells", () => {
       contextSnapshot: { issueId, conversationSessionGeneration: 1, executionPolicy: { trustPreset: "standard" } }, runnerProfileJson: { nativeExecutionInput: execution } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, responsibleUserId: person, status: "running" });
     const root = scopedRunnerdStateRoot(execution), relative = join("runner", "pi-sessions", hash(normalized), "session.jsonl"), original = transcript(providerId, input.marker);
-    async function save(text: string, namedProvider = providerId, pendingName = `pending-${randomUUID()}`) {
+    async function save(text: string, namedProvider = providerId, pendingName = `pending-${randomUUID()}`, completedAt = savedAt) {
       const pending = join(root, "failover-backups", pendingName);
       await mkdir(dirname(join(pending, relative)), { recursive: true, mode: 0o700 });
       await writeFile(join(pending, relative), transcript(namedProvider, text), { mode: 0o600 });
       const manifest = buildNativeHarnessBackupManifest({ backupRoot: pending, execution, runnerInstanceId,
-        providerSessionIdentity: { providerSessionId: namedProvider }, sourceProviderLeaseId: "pin-fixture", completedAt: savedAt });
+        providerSessionIdentity: { providerSessionId: namedProvider }, sourceProviderLeaseId: "pin-fixture", completedAt });
       if (input.ownWorkPin) manifest.settledTurn = { runId, providerSessionId: namedProvider, turnId: "impossible-own-turn", leafId: "a", completedAt: savedAt } as never;
       await writeFile(join(pending, "manifest.json"), JSON.stringify(manifest), { mode: 0o600 });
       await publishNativeHarnessBackup({ db, companyId, scopeDigest: hash(normalized), backupRoot: join(root, "failover-backups"), pendingRoot: pending });
@@ -165,13 +166,13 @@ describe("pinned save required cells", () => {
     const r = await row(input);
     expect(await r.read()).toBeNull();
     const pin = (await r.stored()).runnerProfileJson?.previousProviderSessionPin as Record<string, unknown>;
-    expect(pin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" });
+    expect(pin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_has_not_allowed_handover" });
     expect(pin.sha256).toBeUndefined(); expect(pin.location).toBeUndefined();
     expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(1);
-    expect(await r.packet()).toContain("previous_session_owner_forbids_copies");
+    expect(await r.packet()).toContain("previous_session_owner_has_not_allowed_handover");
     const fullPacket = await createNativeSessionHandoffLoader({ db, companyId: r.companyId, issueId: r.issueId, agentId: r.agentId, before: new Date(),
       previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "person_retry" } })(48_000, r.read);
-    expect(fullPacket).toContain("previous_session_owner_forbids_copies");
+    expect(fullPacket).toContain("previous_session_owner_has_not_allowed_handover");
     expect(fullPacket).not.toContain("PINNED_OLD_UNRESOLVED");
     expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
   });
@@ -196,9 +197,9 @@ describe("pinned save required cells", () => {
     await db.update(agents).set({ adapterConfig: { env: { LANGFUSE_TRACING_ENABLED: value } } }).where(eq(agents.id, r.agentId));
     const source = (await r.capture())!;
     expect(await r.read(source)).toBeNull();
-    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" });
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_has_not_allowed_handover" });
     expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(1);
-    expect(await r.packet(source)).toContain("previous_session_owner_forbids_copies");
+    expect(await r.packet(source)).toContain("previous_session_owner_has_not_allowed_handover");
     expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
   });
   it.each(["false", "true"])("r3 persistence road stores plain %s with the intended policy", async value => {
@@ -208,8 +209,22 @@ describe("pinned save required cells", () => {
     await db.update(agents).set({ adapterConfig }).where(eq(agents.id, r.agentId));
     const source = (await r.capture())!;
     expect(Boolean(await r.read(source))).toBe(value === "true");
-    expect(await r.packet(source)).toContain(value === "true" ? "PINNED_OLD_UNRESOLVED" : "previous_session_owner_forbids_copies");
+    expect(await r.packet(source)).toContain(value === "true" ? "PINNED_OLD_UNRESOLVED" : "previous_session_owner_has_not_allowed_handover");
   });
+  it.each((["raw", "normalized", "normalized-plain"] as const).flatMap(form =>
+    ["False", " FALSE ", "true", "0", "off"].map(value => ({ form, value, forbidden: value === "False" || value === " FALSE " }))))(
+    "privacy predicate B $form '$value' preserves pin and carrier policy", async ({ form, value, forbidden }) => {
+      const r = await row({ deferCapture: true });
+      const config = { env: { LANGFUSE_TRACING_ENABLED: form === "normalized-plain" ? { type: "plain", value } : value } };
+      const adapterConfig = form === "raw" ? config : await secretService(db).normalizeAdapterConfigForPersistence(r.companyId, config);
+      if (form !== "raw") expect(adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value } });
+      await db.update(agents).set({ adapterConfig }).where(eq(agents.id, r.agentId));
+      const source = (await r.capture())!;
+      expect(Boolean(await r.read(source))).toBe(!forbidden);
+      expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(forbidden ? 1 : 2);
+      expect(await r.packet(source)).toContain(forbidden ? "previous_session_owner_has_not_allowed_handover" : "PINNED_OLD_UNRESOLVED");
+      expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+    });
   it.each(["secret-scan", "upload"] as const)("r3 ordinary carrier late no-copies during %s leaves no attachment or stored file", async when => {
     const r = await row({ chat: false });
     const forbid = async () => {
@@ -234,7 +249,7 @@ describe("pinned save required cells", () => {
     expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
     if (when === "secret-scan") expect(uploads).not.toHaveBeenCalled();
     if (objectKey) expect((await r.storage.headObject(r.companyId, objectKey)).exists).toBe(false);
-    expect(packet).toContain("previous_session_owner_forbids_copies");
+    expect(packet).toContain("previous_session_owner_has_not_allowed_handover");
     expect(packet).not.toContain("task_attachment");
     expect(packet).not.toContain("PINNED_OLD_UNRESOLVED");
   });
@@ -292,8 +307,43 @@ describe("pinned save required cells", () => {
     expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
     expect(JSON.stringify(warnings.mock.calls)).not.toContain("injected");
   });
-  it("r4 changed save after link leaves no orphan and records unavailable", async () => {
+  it("r5 concurrent registration deletes only the losing attempt's distinct upload", async () => {
+    const r = await row({ chat: false }), put = r.storage.putFile.bind(r.storage);
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const uploads: { objectKey: string; bytes: Buffer }[] = [];
+    let release: () => void;
+    const bothUploaded = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(r.storage, "putFile").mockImplementation(async input => {
+      const stored = await put(input);
+      uploads.push({ objectKey: stored.objectKey, bytes: Buffer.from(input.body as Buffer) });
+      if (uploads.length === 2) release();
+      await bothUploaded;
+      return stored;
+    });
+    const deletes = vi.spyOn(r.storage, "deleteObject");
+    const packets = await Promise.all([r.packet(), r.packet()]);
+    expect(uploads).toHaveLength(2);
+    expect(new Set(uploads.map(upload => upload.objectKey)).size).toBe(2);
+    const attachments = await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId));
+    expect(attachments).toHaveLength(1);
+    const [asset] = await db.select().from(assets).where(eq(assets.id, attachments[0]!.assetId));
+    const winner = uploads.find(upload => upload.objectKey === asset!.objectKey)!;
+    const loser = uploads.find(upload => upload.objectKey !== asset!.objectKey)!;
+    expect(winner).toBeDefined(); expect(loser).toBeDefined();
+    for (const packet of packets) expect(packet).toContain(attachments[0]!.id);
+    expect((await r.storage.headObject(r.companyId, loser.objectKey)).exists).toBe(false);
+    expect((await r.storage.headObject(r.companyId, winner.objectKey)).exists).toBe(true);
+    const object = await r.storage.getObject(r.companyId, winner.objectKey), chunks: Buffer[] = [];
+    for await (const chunk of object.stream) chunks.push(Buffer.from(chunk));
+    expect(Buffer.concat(chunks)).toEqual(winner.bytes);
+    expect(asset!.sha256).toBe(hash(winner.bytes));
+    expect(deletes.mock.calls).toEqual([[r.companyId, loser.objectKey]]);
+    expect(warnings).not.toHaveBeenCalled();
+  });
+  // STEER 2026-11-29 17:50Z supersedes r4's unconditional abandoned-link deletion.
+  it("r5 changed save after link retains its last name and records unavailable", async () => {
     const r = await row({ deferCapture: true }), link = fs.link;
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
     let destination: string | undefined;
     vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
       await link(source, target); destination = String(target);
@@ -301,11 +351,130 @@ describe("pinned save required cells", () => {
     });
     const source = (await r.capture())!;
     expect(destination).toBeDefined();
-    await expect(stat(destination!)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(destination!)).toEqual(r.original);
+    expect((await stat(destination!)).nlink).toBe(1);
     expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_verified_save_unavailable" });
     expect(await r.read(source)).toBeNull();
     expect(await r.packet(source)).toContain("No previous transcript was supplied");
     expect(await r.packet(source)).not.toContain("NEW_SAVE_AFTER_LINK");
+    await r.capture();
+    expect(warnings.mock.calls).toEqual([[{ key: destination, issueId: r.issueId, runId: r.runId, sha256: hash(r.original) },
+      "Previous-conversation pin retained for collection: changed save has no verified keeper"]]);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
+  });
+  it("r5 two publications after linking retain and log the only saved bytes once", async () => {
+    const r = await row({ deferCapture: true }), link = fs.link;
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    let destination: string | undefined;
+    vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
+      await link(source, target); destination = String(target);
+      await r.save("NEXT_GENERATION"); await r.save("LATEST_GENERATION");
+    });
+    const source = (await r.capture())!;
+    expect(await readFile(destination!)).toEqual(r.original);
+    expect((await stat(destination!)).nlink).toBe(1);
+    expect(await readFile(join(r.root, "failover-backups", "current", r.relative), "utf8")).toContain("LATEST_GENERATION");
+    await expect(stat(join(r.root, "failover-backups", "previous"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
+    await r.capture();
+    expect(warnings.mock.calls).toEqual([[{ key: destination, issueId: r.issueId, runId: r.runId, sha256: hash(r.original) },
+      "Previous-conversation pin retained for collection: changed save has no verified keeper"]]);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
+  });
+  it.each(["current", "previous"] as const)("r6 same sha in published %s retains the abandoned pin for collection", async generation => {
+    const r = await row({ deferCapture: true }), link = fs.link;
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    let destination: string | undefined;
+    vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
+      await link(source, target); destination = String(target);
+      if (generation === "current") {
+        await r.save("PINNED_OLD_UNRESOLVED", r.providerId, `pending-${randomUUID()}`, "2026-11-28T23:00:01.000Z");
+      } else {
+        // A published previous generation can survive an interrupted publication.
+        const manifest = await readFile(join(r.root, "failover-backups", "current", "manifest.json"));
+        await r.save("NEW_CURRENT");
+        const previous = join(r.root, "failover-backups", "previous");
+        await mkdir(dirname(join(previous, r.relative)), { recursive: true, mode: 0o700 });
+        await writeFile(join(previous, r.relative), r.original, { mode: 0o600 });
+        await writeFile(join(previous, "manifest.json"), manifest, { mode: 0o600 });
+      }
+    });
+    const source = (await r.capture())!;
+    expect(await readFile(destination!)).toEqual(r.original);
+    expect(hash(await readFile(join(r.root, "failover-backups", generation, r.relative)))).toBe(hash(r.original));
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_verified_save_unavailable" });
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
+    await r.capture();
+    expect(warnings.mock.calls).toEqual([[{ key: destination, issueId: r.issueId, runId: r.runId, sha256: hash(r.original) },
+      "Previous-conversation pin retained for collection: changed save keeper verified but not held"]]);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
+  });
+  // Keep reason: never-OK trace loss when a verified keeper is not held.
+  it("r6 publication after keeper verification keeps the pin and warns exactly once", async () => {
+    const r = await row({ deferCapture: true }), link = fs.link, verify = executor.verifyNativeHarnessBackupStreamed;
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    let destination: string | undefined, verifications = 0, verifiedSha: string | undefined;
+    vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
+      await link(source, target); destination = String(target);
+      await r.save("PINNED_OLD_UNRESOLVED", r.providerId, `pending-${randomUUID()}`, "2026-11-28T23:00:01.000Z");
+    });
+    vi.spyOn(executor, "verifyNativeHarnessBackupStreamed").mockImplementation(async input => {
+      const verified = await verify(input);
+      // Initial selection, changed-generation recheck, then sameBytes keeper.
+      // Return the REAL verified result, but publish away its unheld tree first.
+      if (input.root === r.root && ++verifications === 3) {
+        expect(verified).not.toBeNull();
+        verifiedSha = hash(await readFile(join(verified!.root, r.relative)));
+        expect(verifiedSha).toBe(hash(r.original));
+        await r.save("PUBLICATION_AFTER_KEEPER_VERIFIED");
+      }
+      return verified;
+    });
+    const source = (await r.capture())!;
+    expect(verifiedSha).toBe(hash(r.original));
+    expect(await readFile(join(r.root, "failover-backups", "current", r.relative), "utf8")).toContain("PUBLICATION_AFTER_KEEPER_VERIFIED");
+    await expect(stat(join(r.root, "failover-backups", "previous"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(destination!)).toEqual(r.original);
+    expect((await stat(destination!)).nlink).toBe(1);
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_verified_save_unavailable" });
+    await r.capture();
+    expect(warnings.mock.calls).toEqual([[{ key: destination, issueId: r.issueId, runId: r.runId, sha256: hash(r.original) },
+      "Previous-conversation pin retained for collection: changed save keeper verified but not held"]]);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
+  });
+  it.each([true, false])("r6 durable keeper exact-byte match %s retains the pin and names verification", async matching => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "51".repeat(32));
+    const r = await row({ deferCapture: true }), link = fs.link, bootId = randomUUID(), leaseOwner = randomUUID();
+    await db.insert(nativeRunFinalizations).values({ companyId: r.companyId, issueId: r.issueId, runId: r.oldRunId,
+      phase: "running", controllerBootId: bootId, controllerGeneration: 1, leaseOwner, leaseExpiresAt: new Date(Date.now() + 120_000) });
+    await db.update(issues).set({ executionRunId: r.oldRunId }).where(eq(issues.id, r.issueId));
+    if (!matching) await r.save("DIFFERENT_DURABLE_BYTES");
+    await backupStorage.persistNativeHarnessBackup({ db, storage: r.storage, scopeDigest: hash(nativeSessionScopeKey(r.execution)),
+      root: join(r.root, "failover-backups", "current"),
+      owner: { companyId: r.companyId, issueId: r.issueId, runId: r.oldRunId, authorityRunId: r.oldRunId, bootId, generation: 1, leaseOwner } });
+    if (!matching) await r.save("PINNED_OLD_UNRESOLVED");
+    vi.spyOn(backupStorage, "durableNativeHarnessStorage").mockReturnValue(r.storage);
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    let destination: string | undefined;
+    vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
+      await link(source, target); destination = String(target);
+      await r.save("NEXT_GENERATION"); await r.save("LATEST_GENERATION");
+    });
+    const source = (await r.capture())!;
+    expect(await readFile(destination!)).toEqual(r.original);
+    expect((await stat(destination!)).nlink).toBe(1);
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable" });
+    await r.capture();
+    expect(warnings.mock.calls).toEqual([[{ key: destination, issueId: r.issueId, runId: r.runId, sha256: hash(r.original) }, matching
+      ? "Previous-conversation pin retained for collection: changed save keeper verified but not held"
+      : "Previous-conversation pin retained for collection: changed save has no verified keeper"]]);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
   });
   it("r3 inline carrier late no-copies during secret scan delivers no bytes, said", async () => {
     const r = await row();
@@ -319,7 +488,7 @@ describe("pinned save required cells", () => {
       } };
     });
     const packet = await r.packet();
-    expect(packet).toContain("previous_session_owner_forbids_copies");
+    expect(packet).toContain("previous_session_owner_has_not_allowed_handover");
     expect(packet).not.toContain("PINNED_OLD_UNRESOLVED");
     expect(packet).not.toContain('"kind":"inline"');
   });
@@ -332,9 +501,9 @@ describe("pinned save required cells", () => {
       return saved;
     });
     const source = (await r.capture())!;
-    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" });
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_has_not_allowed_handover" });
     expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(1);
-    expect(await r.packet(source)).toContain("previous_session_owner_forbids_copies");
+    expect(await r.packet(source)).toContain("previous_session_owner_has_not_allowed_handover");
     expect(await r.read(source)).toBeNull();
   });
   it("r3 sha mismatch immediately after link unlinks the new link (#21698)", async () => {

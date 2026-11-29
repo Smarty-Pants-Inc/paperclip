@@ -95,7 +95,7 @@ export async function capturePinnedPreviousProviderSession(input: {
     // a scoped pending receipt and the immutable first source, not a new capture.
     await savePin(input.db, input.companyId, input.currentRunId, captureId, pin);
     try {
-      if (!await transcriptCopiesAllowed(input.db, source)) pin = { ...pin, status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" };
+      if (!await transcriptCopiesAllowed(input.db, source)) pin = { ...pin, status: "unavailable", refusalCode: "previous_session_owner_has_not_allowed_handover" };
       else if (source.unavailableReason) pin = { ...pin, status: "unavailable", refusalCode: source.unavailableReason };
       else {
         const { pinPreviousProviderSessionSave } = await import("./previous-provider-session-save.js");
@@ -119,7 +119,7 @@ async function savePin(db: Db, companyId: string, runId: string, captureId: stri
   return db.transaction(async tx => {
     if (pin.status === "pinned" && (!pin.descriptor || !await transcriptCopiesAllowed(tx as unknown as Db, pin.descriptor, true))) {
       pin = { schema: pin.schema, captureId: pin.captureId, capturedAt: pin.capturedAt, descriptor: pin.descriptor,
-        status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" };
+        status: "unavailable", refusalCode: "previous_session_owner_has_not_allowed_handover" };
     }
     await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
       '{previousProviderSessionPin}', ${JSON.stringify(serializePin(pin))}::jsonb)` }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),

@@ -57,10 +57,10 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
         // and was already denied by the copy-policy reader. Keep its static
         // reason when the final receipt also denies copies; never retain any
         // of the optional packet's content/ids after authority is lost.
-        const noCopies = previous.startsWith("The previous session could not be read (previous_session_owner_forbids_copies;");
+        const noCopies = previous.startsWith("The previous session could not be read (previous_session_owner_has_not_allowed_handover;");
         previous = null;
         notice = noCopies
-          ? "NOTICE: previous_session_owner_forbids_copies. No previous transcript was supplied."
+          ? "NOTICE: previous_session_owner_has_not_allowed_handover. No previous transcript was supplied."
           : "NOTICE: previous_session_history_authority_lost. Optional previous-provider history omitted.";
       }
     }

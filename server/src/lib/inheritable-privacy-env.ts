@@ -9,3 +9,5 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 export const plainValue = (value: unknown): unknown =>
   typeof value === "string" ? value : asRecord(value)?.type === "plain" ? asRecord(value)?.value : undefined;
+
+export function isPrivacyFalse(value: unknown): boolean { const v = plainValue(value); return typeof v === 'string' && v.trim().toLowerCase() === 'false'; }

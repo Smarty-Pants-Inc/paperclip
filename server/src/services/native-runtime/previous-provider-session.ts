@@ -517,7 +517,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
   let saveLabel = "", newerCommentIds: string[] = [], newerCommentsOmitted = false;
   try {
     const copiesAllowed = await transcriptCopiesAllowed(db, source);
-    if (!copiesAllowed) refusal = "previous_session_owner_forbids_copies";
+    if (!copiesAllowed) refusal = "previous_session_owner_has_not_allowed_handover";
     const found = !copiesAllowed || source.unavailableReason ? null : await input.reader?.(source);
     if (found) {
       const scope = await authorized(db, source, handoff.runId);
@@ -592,7 +592,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
         if (scope.privateChat) {
           await db.transaction(async tx => {
             if (!await transcriptCopiesAllowed(tx as unknown as Db, source, true)) {
-              refusal = "previous_session_owner_forbids_copies";
+              refusal = "previous_session_owner_has_not_allowed_handover";
               return;
             }
             carrier = "the inline previous-conversation transcript below";
@@ -609,7 +609,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
           const storage = handoff.storage ?? getStorageService();
           // Do not make an avoidable upload after a denial. A change DURING the
           // upload is checked under the authoritative row locks at registration.
-          if (!await transcriptCopiesAllowed(db, source)) refusal = "previous_session_owner_forbids_copies";
+          if (!await transcriptCopiesAllowed(db, source)) refusal = "previous_session_owner_has_not_allowed_handover";
           else {
             const stored = existing ? null : await storage.putFile({ companyId: source.companyId, namespace: `issues/${source.issueId}`,
               originalFilename: filename, contentType: "text/plain", body: Buffer.from(text) });
@@ -632,18 +632,19 @@ export async function buildPreviousProviderSessionHandoff(input: {
               returnedNothing = attachment === null;
               if (!attachment) {
                 if (!policyDenied) return null;
-                refusal = "previous_session_owner_forbids_copies";
+                refusal = "previous_session_owner_has_not_allowed_handover";
               } else {
                 carrier = `previous-conversation task attachment ${attachment.id} (asset ${attachment.assetId})`;
                 entry.carrier = { kind: "task_attachment", attachmentId: attachment.id, assetId: attachment.assetId, receipt,
                   read: { operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId: attachment.assetId }, responseText: { offsetBytes: 0, limitBytes: 24576 } } };
               }
             } finally {
-              // Only an explicit empty return permits deletion. A rejected
-              // promise is not a rollback receipt; even a re-read can miss a
-              // possible commit. Keep uncertain objects for the collector.
+              // An explicit empty return or a different returned carrier
+              // proves this attempt's distinct upload was not registered.
+              // A rejected promise is not a rollback receipt; keep uncertain
+              // objects for the collector, without a re-read-then-delete.
               if (stored && registeredKey !== stored.objectKey) {
-                if (returnedNothing) await storage.deleteObject(source.companyId, stored.objectKey);
+                if (returnedNothing || registeredKey !== undefined) await storage.deleteObject(source.companyId, stored.objectKey);
                 else logger.warn({ objectKey: stored.objectKey, issueId: source.issueId, runId: handoff.runId },
                   "Previous-conversation upload retained for collection: registration did not return an explicit empty result");
               }
@@ -660,7 +661,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
   if (!(await authorized(db, source, handoff.runId))) return null;
   const refuseCopies = () => {
     inline = ""; carrier = "the unavailable previous-conversation transcript";
-    refusal = "previous_session_owner_forbids_copies";
+    refusal = "previous_session_owner_has_not_allowed_handover";
     const { carrier: _carrier, ...metadata } = entry;
     entry = { ...metadata, availability: "unavailable", refusalCode: refusal };
   };

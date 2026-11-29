@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { agents, issues, type Db } from "@paperclipai/db";
-import { plainValue } from "../../lib/inheritable-privacy-env.js";
+import { isPrivacyFalse, plainValue } from "../../lib/inheritable-privacy-env.js";
 
 type CopyPolicy = { userIds: ReadonlySet<string> };
 let bootPolicy: CopyPolicy | undefined;
@@ -32,7 +32,7 @@ export function ownerForbidsTranscriptCopies(agent: { companyId: string; adapter
   if (env != null && (typeof env !== "object" || Array.isArray(env))) return true;
   const flag = env && (env as Record<string, unknown>).LANGFUSE_TRACING_ENABLED;
   const value = plainValue(flag);
-  return flag !== undefined && (typeof value !== "string" || value.trim().toLowerCase() === "false") ||
+  return flag !== undefined && (typeof value !== "string" || isPrivacyFalse(flag)) ||
     Boolean(agent.responsibleUserId && policy.userIds.has(agent.responsibleUserId));
 }
 // In a copy-creating transaction, hold both authoritative rows FOR SHARE until

@@ -10,6 +10,7 @@ import { readPreviousPiSessionFile, renderPreviousPiSession } from "./previous-p
 import { readPreviousSessionPin, type PreviousSessionPin } from "./previous-provider-session-pin.js";
 import type { PreviousProviderSession, PreviousSessionReader } from "./previous-provider-session.js";
 import { transcriptCopiesAllowed } from "./transcript-copy-policy.js";
+import { logger } from "../../middleware/logger.js";
 
 const hash = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 function bound(source: PreviousProviderSession) {
@@ -82,11 +83,45 @@ export async function pinPreviousProviderSessionSave(input: { db: Db; source: Pr
       });
       if (!linked) return null;
     }
-    const stable = durable ? null : await inspect(root);
+    const stable = durable ? null : await inspect(root).catch(() => null);
     // Local candidates are re-verified as an exact generation, not substituted.
     // Durable reads use a private immutable tree already authenticated by id.
     if (!durable && (!stable || stable.root !== backup.root || JSON.stringify(stable.manifest) !== JSON.stringify(backup.manifest))) {
-      await unlink(previousSessionPinPath(source, runId, sha256));
+      const destination = previousSessionPinPath(source, runId, sha256);
+      const sameBytes = (candidateRoot: string) => verifyNativeHarnessBackupStreamed({
+        root: candidateRoot, execution: source.execution!, runnerInstanceId: source.runnerInstanceId!,
+        accept: async candidate => {
+          if (!await accept(candidate)) return false;
+          try { return hash(await readPreviousPiSessionFile(join(candidate.root, relativeFile(source)))) === sha256; }
+          catch { return false; }
+        },
+      });
+      let keeper = false;
+      try {
+        // Enumerate both published generations, not just the first matching P.
+        keeper = Boolean(await sameBytes(root));
+        if (!keeper) {
+          const storage = durableNativeHarnessStorage();
+          if (storage) {
+            const candidates = await db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, source.companyId),
+              eq(nativeHarnessBackups.scopeDigest, scopeDigest), inArray(nativeHarnessBackups.status, ["current", "superseded"])))
+              .orderBy(desc(nativeHarnessBackups.createdAt)).limit(16);
+            for (const row of candidates) {
+              const attempt = join(scratch, `keeper-${row.id}`);
+              if (await readDurableNativeHarnessBackup({ db, storage, companyId: source.companyId, scopeDigest,
+                backupRoot: join(attempt, "failover-backups"), exact: { backupId: row.id, manifestSha256: row.manifestSha256 },
+                downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }) && await sameBytes(attempt)) {
+                keeper = true; break;
+              }
+            }
+          }
+        }
+      } catch { /* An unreadable/unknown keeper remains unverified for the warning. */ }
+      // A verified keeper is not held: another publication can remove it.
+      // Keep the pin regardless; verification only distinguishes the warning.
+      logger.warn({ key: destination, issueId: source.issueId, runId, sha256 }, keeper
+        ? "Previous-conversation pin retained for collection: changed save keeper verified but not held"
+        : "Previous-conversation pin retained for collection: changed save has no verified keeper");
       return null;
     }
     return { sha256, byteSize: bytes.length, savedAt: backup.manifest.completedAt, turns: rendered.turns, providerSessionId: source.providerSessionId,
