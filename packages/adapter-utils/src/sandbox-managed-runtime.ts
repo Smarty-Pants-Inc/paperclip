@@ -1821,7 +1821,8 @@ export async function prepareSandboxManagedRuntime(input: {
             }
           };
           if (!stageWorkspace) {
-            await publishSeed();
+            // Adoption retains its per-run recovery archives above, but does not
+            // wait for optional shared-cache publication before the run starts.
             return;
           }
 
