@@ -79,6 +79,7 @@ import { recordExecutionWait } from "../execution-wait.js";
 import {
   getNativeReviewAssignment,
   readNativeReviewAssignmentContext,
+  recordNativeReviewWakeRefusal,
 } from "../native-runtime/native-review-participant.js";
 import { claimQueuedNativeReviewRun } from "../native-runtime/native-review-dispatch.js";
 import { nativeCleanupHoldsAdmission } from "../native-runtime/native-cleanup-admission-hold.js";
@@ -5609,6 +5610,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 isNull(agentWakeupRequests.runId),
               ),
             );
+          if (recoveredStatus === "skipped" && !existingDispatch.runId) {
+            await recordNativeReviewWakeRefusal(tx, { wake: candidate, issueId,
+              reason: existingDispatch.error ?? existingDispatch.reason ?? "Native review admission was refused" });
+          }
         });
         recovered += 1;
         continue;
@@ -5717,6 +5722,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 updatedAt: new Date(),
               })
               .where(eq(agentWakeupRequests.id, candidate.id));
+            await recordNativeReviewWakeRefusal(tx, { wake: candidate, issueId,
+              reason: "Native completion review binding is no longer valid" });
           });
           recovered += 1;
           continue;
@@ -5793,6 +5800,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               updatedAt: new Date(),
             })
             .where(eq(agentWakeupRequests.id, candidate.id));
+          if (deliveredStatus === "skipped" && !wakeRun && !delivered?.runId) {
+            await recordNativeReviewWakeRefusal(tx, { wake: candidate, issueId,
+              reason: delivered?.error ?? delivered?.reason ?? "Native review admission was refused" });
+          }
         });
 
         if (scopeKey) {

@@ -1,14 +1,21 @@
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import {
+  activityLog,
   agents,
+  agentWakeupRequests,
+  authUsers,
+  companies,
   heartbeatRuns,
   issueThreadInteractions,
   issues,
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { insertIssueComment } from "../issue-comment-writes.js";
+import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "../issue-thread-interaction-resolution.js";
 
@@ -217,6 +224,86 @@ export async function getNativeReviewAssignment(
   return valid ? { interaction, sourceDecision: decision, sourceRun } : null;
 }
 
+
+type ReviewRefusalTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/** Settle a terminal pre-run refusal alongside its outbox receipt, never by
+ * replaying the review or manufacturing a configured execution participant. */
+export async function recordNativeReviewWakeRefusal(tx: ReviewRefusalTransaction, input: {
+  wake: typeof agentWakeupRequests.$inferSelect;
+  issueId: string | null;
+  reason: string;
+}) {
+  const { wake, issueId } = input;
+  if (wake.reason !== "native_completion_review" || !issueId) return;
+  const context = readNativeReviewAssignmentContext(wake.payload?._paperclipWakeContext ?? wake.payload);
+  if (!context) return;
+  // Match the current card, not reviewer invokability: that is precisely what
+  // may have failed. Locks serialize operator resolution and crash recovery.
+  const [issue] = await tx.select().from(issues).where(and(
+    eq(issues.id, issueId), eq(issues.companyId, wake.companyId),
+  )).for("update");
+  if (!issue || issue.status !== "in_review" || issue.lastStatusDecisionId !== context.nativeReviewDecisionId
+    || issue.executionRunId || issue.checkoutRunId) return;
+  const [interaction] = await tx.select().from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.id, context.nativeReviewInteractionId),
+    eq(issueThreadInteractions.companyId, wake.companyId), eq(issueThreadInteractions.issueId, issueId),
+  )).for("update");
+  if (!interaction || interaction.status !== "pending" || interaction.kind !== "request_confirmation"
+    || interaction.addresseeAgentId !== wake.agentId
+    || !isNativeCompletionReview(interaction as InteractionFacts, context.nativeReviewDecisionId)) return;
+  const [decision] = await tx.select().from(statusDecisions).where(and(
+    eq(statusDecisions.id, context.nativeReviewDecisionId), eq(statusDecisions.companyId, wake.companyId),
+    eq(statusDecisions.issueId, issueId),
+  ));
+  if (!decision || decision.applicationState !== "applied" || decision.runId !== interaction.sourceRunId
+    || Number(decision.decisionJson?.projectedStatusVersion) !== issue.statusVersion) return;
+  const [sourceRun] = await tx.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, decision.runId), eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+  ));
+  const [reviewRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, wake.companyId),
+    sql`${heartbeatRuns.contextSnapshot}->>'nativeReviewInteractionId' = ${interaction.id}`,
+    sql`${heartbeatRuns.contextSnapshot}->>'nativeReviewDecisionId' = ${decision.id}`,
+  )).limit(1);
+  if (!sourceRun || reviewRun) return; // An admitted review belongs to run recovery.
+
+  const [company] = await tx.select({ owner: companies.defaultResponsibleUserId }).from(companies).where(eq(companies.id, wake.companyId));
+  const ownerUserId = issue.responsibleUserId ?? issue.createdByUserId ?? company?.owner ?? null;
+  const [owner] = ownerUserId ? await tx.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, ownerUserId)) : [];
+  const ownerName = ownerUserId ? `${owner?.name ?? ownerUserId} (${ownerUserId})` : "Board";
+  const reason = input.reason.slice(0, 1_000);
+  const nextAction = `${ownerName}: repair the reviewer binding or wake-on-demand policy, then explicitly resolve the pending review. `
+    + "The saved completion has not been approved; Paperclip will not replay the review automatically.";
+  const evidence = { wakeupRequestId: wake.id, interactionId: interaction.id, decisionId: decision.id,
+    sourceRunId: sourceRun.id, reason };
+  // Reuse the board-owned unresolved-review action lane. Never replace an
+  // independent active recovery obligation or give this action a retry policy.
+  const action = await issueRecoveryActionService(tx).upsertSourceScoped({
+    companyId: wake.companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board", ownerUserId,
+    returnOwnerAgentId: issue.assigneeAgentId, cause: "native_review_unresolved",
+    fingerprint: `native-review-refusal:${interaction.id}:${decision.id}`, evidence, nextAction,
+    wakePolicy: null, createOnly: true,
+  });
+  const now = new Date();
+  await notifyStatusCardIssueChange(tx, wake.companyId);
+  await notifyIssueAttentionRetentionWork(tx, { companyId: wake.companyId, issueId });
+  await tx.update(issues).set({ status: "blocked", statusVersion: issue.statusVersion + 1, updatedAt: now })
+    .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueId)));
+  const refusal = { code: "native_review_wake_refused", ...evidence, ownerUserId, recoveryActionId: action.id };
+  await tx.update(agentWakeupRequests).set({
+    payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ nativeReviewRefusal: refusal })}::jsonb`,
+    error: reason, updatedAt: now,
+  }).where(and(eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, wake.id)));
+  await insertIssueComment(tx, { companyId: wake.companyId, issueId,
+    body: `Completion review could not start: ${reason}\n\n${nextAction}\n\nReview: ${interaction.id}\nRecovery action: ${action.id}`,
+    presentation: systemNoticePresentation({ tone: "warning", title: "Completion review needs attention" }),
+  });
+  await tx.insert(activityLog).values({ companyId: wake.companyId, actorType: "system", actorId: "native-status-wake-dispatch",
+    action: "issue.native_review_wake_refused", entityType: "issue", entityId: issueId,
+    responsibleUserId: ownerUserId, details: { ...refusal, fromStatus: "in_review", toStatus: "blocked" },
+  });
+}
 
 /** Claim the normal issue execution lock without changing the worker assignee. */
 export async function claimNativeReviewExecutionLock(db: Db, input: {
