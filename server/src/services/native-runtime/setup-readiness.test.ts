@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
@@ -29,6 +29,9 @@ const context = {
   executionTarget: { kind: "remote" as const, transport: "sandbox" as const, providerKey: "test", remoteCwd: "/workspace", runner: { execute: vi.fn() } },
 };
 describe("Codex selected native account verification", () => {
+  // setup-readiness.ts imports native-session-executor.js lazily on first use (:102, :210, :246). Load it (with this
+  // file's mocks) once here, so the first test's 15-s timer measures the probe, not a ~10-s module transform + import.
+  beforeAll(async () => { await import("./native-session-executor.js"); }, 120_000);
   const receipt = (provider: "codex", model: string | null) => ({ provider, effectiveModel: model, providerDriver: "codex_app_server", helloProbePassed: true, cleanupConfirmed: true });
   beforeEach(() => {
     execute.mockReset(); nativeProbe.mockReset(); nativeProbeRuntimeDirectories.splice(0);
