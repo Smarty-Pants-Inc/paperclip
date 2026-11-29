@@ -20923,8 +20923,13 @@ describe("runnerd provider runtime wiring", () => {
         for (const operation of operations) for (const file of operation.files) await cp(file.sourcePath, file.targetPath, { recursive: true });
         copied++;
       });
+      const syncOut = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+        for (const operation of operations) for (const file of operation.files) {
+          await mkdir(dirname(file.targetPath), { recursive: true }); await cp(file.sourcePath, file.targetPath, { recursive: true });
+        }
+      });
       const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: "pi-main-environment", leaseId: "current-db-lease",
-        providerKey: "daytona", remoteCwd: workspace, runner: { execute, syncIn }, effectiveCapabilities: { runnerWebSocketIngress: true } };
+        providerKey: "daytona", remoteCwd: workspace, runner: { execute, syncIn, syncOut }, effectiveCapabilities: { runnerWebSocketIngress: true } };
       const artifactPreparation = vi.spyOn(nativeExecutionDriver, "prepareNativeRemoteRunner").mockResolvedValue(undefined);
       const controllerProjection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
       const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
@@ -20992,20 +20997,26 @@ describe("runnerd provider runtime wiring", () => {
         schema: "paperclip.pi-own-disk-relaunch.v1", state: "pending", phase: "staged", proof: {} }), { mode: 0o600 });
       const before = await readFile(tracePath), inode = (await lstat(tracePath)).ino;
       const leaseOwner = "pi-main-current-controller", updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
-      const db = leaseDb(next, { leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) }, {}, updates);
+      const db = leaseDb(next, { leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) }, {}, updates, {}, "running", [], [{
+        id: target.leaseId, companyId: next.binding.companyId, heartbeatRunId: next.binding.runId,
+        executionWorkspaceId: next.binding.executionWorkspaceId, providerLeaseId: "same-allocation", metadata: {},
+      }]);
       const select = db.select.bind(db);
       db.select = ((fields?: Record<string, unknown>) => fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
         ? priorNativeRunDb(first).select(fields as never) : select(fields as never)) as Db["select"];
       const live = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockResolvedValue(null);
       let validations = 0;
-      const authority = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteSettledOwnDiskAuthority").mockImplementation(async request => ({
+      const authorityFixture: typeof remoteWarmRecoveryRuntime.inspectRemoteSettledOwnDiskAuthority = async request => ({
         kind: "settled_own_disk", identity, previousExecution: first, checkpoint: request.loadCheckpoint(first)!,
         acceptedResultId: "accepted-result", acceptedTurnId: result.turnId, remote: { providerLeaseId: "same-allocation", remoteCwd: workspace },
         revalidate: async owner => {
           expect(owner).toBe(leaseOwner); validations++;
           if (mode === "cancelled" || mode === "changed-lease" && copied > 0) throw new Error("fixture_current_authority_changed");
         },
-      }));
+      });
+      // Allows the identical regression row to run on the pre-feature base: its executor never calls this hook.
+      const authority = typeof remoteWarmRecoveryRuntime.inspectRemoteSettledOwnDiskAuthority === "function"
+        ? vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteSettledOwnDiskAuthority").mockImplementation(authorityFixture) : vi.fn(authorityFixture);
       const originalBackend = state.createBackend.getMockImplementation()!;
       const recovered = { ...firstOwner, identity: () => ({ ...snapshot.identity, runId: next.binding.runId }),
         snapshot: async () => ({ ...snapshot, identity: { ...snapshot.identity, runId: next.binding.runId } }) };

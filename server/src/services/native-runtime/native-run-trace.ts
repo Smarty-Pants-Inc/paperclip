@@ -21,7 +21,7 @@ import {
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
 export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
 
-export type NativeRunSpanOutcome = "ok" | "failed";
+export type NativeRunSpanOutcome = "ok" | "failed" | "refused";
 
 type NativeRunnerLifecycleStep = Parameters<NonNullable<RunnerdCodexTransportOptions["onLifecycleStep"]>>[0];
 const RUNNER_LIFECYCLE_PARENTS: Record<NativeRunnerLifecycleStep["name"], "runner.session.resume" | "runner.session.bootstrap"> = {
@@ -588,7 +588,7 @@ export function createNativeRunTrace(input: {
       duration_ms: durationMs,
       outcome,
     });
-    if (outcome === "failed") { try { state.span.setStatus({ code: 2 }); } catch {} }
+    if (outcome !== "ok") { try { state.span.setStatus({ code: 2 }); } catch {} }
     try { state.span.end(endedAtMs); } catch {}
     if (state.persistRunLog) {
       const completed: NativeRunHistoricalSpan = {
