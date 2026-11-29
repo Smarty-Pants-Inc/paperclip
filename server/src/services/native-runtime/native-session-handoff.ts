@@ -5,9 +5,9 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { nativeFinalReplyKey } from "../heartbeat-run-summary.js";
-import { buildPreviousProviderSessionHandoff, type FreshSessionHandoffLoader, type PreviousProviderSessionHandoff } from "./previous-provider-session.js";
+import { buildPreviousProviderSessionHandoff, previousProviderSessionAuthorized, type FreshSessionHandoffLoader, type PreviousProviderSessionHandoff } from "./previous-provider-session.js";
 
-import { commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
+import { commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
 export { NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NATIVE_HANDOFF_COMMAND_MAX_BYTES, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES, nativeSessionHandoffMaxBytes } from "./native-turn-budget.js";
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
@@ -20,17 +20,43 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
   previousProviderSession?: PreviousProviderSessionHandoff;
 }): FreshSessionHandoffLoader {
   const packets = new Map<number, Promise<string | null>>();
-  return async (maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES, reader) => {
+  const history = (maxBytes: number) => {
+    if (!packets.has(maxBytes)) packets.set(maxBytes, buildNativeSessionHandoff({ ...input, maxBytes }));
+    return packets.get(maxBytes)!;
+  };
+  const loader: FreshSessionHandoffLoader = async (maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES, reader, cause) => {
     // Do not cache the private provider transcript across authorization changes.
-    // The carrier has a durable task/source/hash/version idempotency receipt.
-    const previous = input.previousProviderSession ? await buildPreviousProviderSessionHandoff({
-      db: input.db, handoff: input.previousProviderSession, maxBytes, reader,
+    // Reserve the stock omission note AND the encoded separator before adding
+    // this optional carrier. A tiny budget must behave just like stock history.
+    let previous = input.previousProviderSession ? await buildPreviousProviderSessionHandoff({
+      db: input.db, handoff: { ...input.previousProviderSession,
+        reason: cause ?? (input.previousProviderSession.reason === "provider_started_fresh_without_recovery"
+          ? loader.replacementReason ?? input.previousProviderSession.reason : input.previousProviderSession.reason) },
+      maxBytes: Math.max(0, maxBytes - NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES - commandTextBytes("\n\n")), reader,
     }) : null;
     const remaining = maxBytes - (previous ? commandTextBytes(previous + "\n\n") : 0);
-    if (!packets.has(remaining)) packets.set(remaining, buildNativeSessionHandoff({ ...input, maxBytes: remaining }));
-    const taskHistory = await packets.get(remaining)!;
-    return [previous, taskHistory].filter(Boolean).join("\n\n") || null;
+    let taskHistory: string | null;
+    try {
+      taskHistory = await history(remaining);
+    } catch (error) {
+      // The optional carrier must never turn a sendable stock history into a
+      // refusal, even if a future stock note grows beyond its reserve.
+      if (!previous || !(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+      previous = null;
+      taskHistory = await history(maxBytes);
+    }
+    // Task-history construction also awaits DB reads. Carry the same receipt
+    // farther to the runtime; this check alone is NOT the delivery boundary.
+    if (previous && loader.isAuthorized && !(await loader.isAuthorized())) previous = null;
+    const packet = [previous, taskHistory].filter(Boolean).join("\n\n");
+    if (commandTextBytes(packet) > maxBytes && previous) return history(maxBytes);
+    return packet || null;
   };
+  if (input.previousProviderSession) {
+    const handoff = input.previousProviderSession;
+    loader.isAuthorized = () => previousProviderSessionAuthorized(input.db, handoff.descriptor, handoff.runId);
+  }
+  return loader;
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */

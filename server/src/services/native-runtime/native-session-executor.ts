@@ -13551,10 +13551,11 @@ async function executePaperclipNativeSessionAttempt(
             providerTurnWait,
             // Runtime requests history before attachments and the queued-input delivery commit.
             // Count the entire known envelope (including planning context); reserve the later additions.
-            getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
+            getFreshSessionHandoff: input.getFreshSessionHandoff ? async cause => {
               turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution)),
-                source => readPreviousProviderSessionSource({ db: input.db, source, execution: input.execution, target: input.runnerExecutionTarget })) ?? "";
-              return turnHandoff;
+                source => readPreviousProviderSessionSource({ db: input.db, source, execution: input.execution, target: input.runnerExecutionTarget }), cause) ?? "";
+              const validate = input.getFreshSessionHandoff!.isAuthorized;
+              return turnHandoff && validate ? { text: turnHandoff, validate } : turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the
             // turn boundary instead of failing this run before its turn.
@@ -13568,6 +13569,8 @@ async function executePaperclipNativeSessionAttempt(
               // Stop interrupts the reserved turn. claimFirstTurnQueuedInput seals
               // durable input before runtime startTurn; revoking only the fence
               // afterwards would strand that receipt. No provider I/O under locks.
+              // The runtime separately rechecks the optional history's private
+              // authority AFTER this reservation/claim awaits, before startTurn.
               // Commit settlement before throwing so returned input survives.
               const admitted = await input.db.transaction(async tx => {
                 const binding = input.execution.binding;

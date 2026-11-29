@@ -1,3 +1,4 @@
+import type { FreshSessionHandoffLoader } from "../native-runtime/previous-provider-session.js";
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
@@ -127,7 +128,7 @@ export interface HeartbeatRuntimeSelectionInput {
     /** An automatic fresh attempt already spent this incident's one replacement. */
     warmRecoveryRetainSessionId?: string | null;
     isFailedChatRunRetry: boolean;
-    getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+    getFreshSessionHandoff: FreshSessionHandoffLoader | undefined;
   };
   workspace: {
     persistedExecutionWorkspace: { id: string; companyId?: string; metadata?: Record<string, unknown> | null } | null;
@@ -175,7 +176,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   pluginTaskDescription?: PluginTaskDescription;
   workspaceContinuationSource?: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
-  getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  getNativeFreshSessionHandoff: FreshSessionHandoffLoader | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
 
@@ -371,7 +372,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let nativeExecution: NativeExecutionInput | null = null;
   let workspaceContinuationSource: NativeExecutionInput | undefined;
   let toolRefreshOnResume: boolean | undefined;
-  let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  let getNativeFreshSessionHandoff: FreshSessionHandoffLoader | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
   let nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>> = null;
@@ -1002,6 +1003,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      if (getNativeFreshSessionHandoff && nativeExecutionWithCheckpoint.freshSessionReason) {
+        getNativeFreshSessionHandoff.replacementReason = nativeExecutionWithCheckpoint.freshSessionReason;
+      }
       if (
         nativeSessionId !==
         nativeExecutionWithCheckpoint.normalizedSessionId

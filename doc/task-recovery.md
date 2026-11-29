@@ -285,7 +285,17 @@ task uses a task attachment, read through `call_api` on the backing asset with
 24,576-byte pages. A person's chat instead uses bounded inline text; its
 transcript is not written to task attachments, run snapshots, comments or run
 events by the handover. Reassignment, person and conversation-generation
-boundaries are checked again before delivery.
+boundaries are checked again after task-history loading and, with the packet's
+authority receipt, after attachment/queued-input preparation immediately before
+`startTurn`. Failed authorization drops the optional history, not the current
+wake or its prepared supplemental input.
+
+Connected-chat predecessors use their own conversation/endpoint identity and
+immutable inbound-admission receipts for both wakes, including generation and
+principal; they do not borrow Agent Chat's generation field. Missing or
+unprovable lineage produces `previous_session_connected_chat_lineage_unavailable`,
+never a silent lost predecessor or a company-readable transcript attachment.
+This is a scope guard, not a new consent or trace-privacy policy.
 
 SHOWN by the same real-file/PostgreSQL suite: the renderer reads the active
 Pi JSONL branch without changing its source hash, excludes opaque state,
@@ -293,6 +303,20 @@ keeps ordered visible text and calls/results, and names byte cuts. Its output
 is bounded to 256 KiB. Registered secrets and known key patterns refuse the
 whole transcript; they are not masked and carried on. Missing or invalid
 sources produce a named unavailable entry, not an invented conversation.
+Historical dispatch trust is resolved for every contributing run, never from
+current task/agent settings. Quarantined history is withheld. The Pi file has no
+server-authored per-entry run receipt, so multi-run or missing-policy provenance
+withholds the whole carrier with a named notice rather than guessing attribution.
+
+Fresh-replacement causes are closed server/runner codes (for example,
+`checkpoint_missing`, `previous_execution_input_incompatible`,
+`tool_contract_changed`, or `provider_state_unavailable`), carried into the
+header and the single task notice. An unavailable instruction says no transcript
+was supplied and continues from authorized task history/current input, not an
+impossible read or an invented unresolved step. Every optional fallback is
+remeasured in encoded command bytes; stock history's omission note and the
+separator keep their room. If no optional packet fits, the task notice remains
+and stock history keeps its original budget.
 
 SHOWN by `native-harness-backup-storage.integration.test.ts`: a durable old
 save can be inspected in empty private scratch without rotating its source or

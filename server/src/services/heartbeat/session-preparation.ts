@@ -410,6 +410,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       reason: context.explicitFreshSession === true ? "explicit_fresh_session"
         : context.conversationReset === true ? "conversation_reset"
         : context.warmRecoveryFreshSession ? "warm_recovery_fresh_session"
+        : credentialIdentityResetRunId ? "credential_identity_changed"
+        : resetTaskSession && context.workspaceSelectionChanged === true ? "workspace_selection_changed"
+        : resetTaskSession && sessionConfigFreshness.reset ? "session_configuration_changed"
         : resetTaskSession ? "session_reset"
         : "provider_started_fresh_without_recovery" } } : {}),
     mode: resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous" ? "whole" : "bounded",

@@ -350,11 +350,22 @@ export interface NativeSessionGoalControl {
   tokenBudget?: number | null;
 }
 
+/** Closed server/runner causes; never parser, provider or transport payloads. */
+export const NATIVE_FRESH_SESSION_REASONS = [
+  "checkpoint_missing", "checkpoint_identity_mismatch", "previous_execution_input_incompatible",
+  "execution_contract_changed", "tool_contract_changed", "tool_refresh_requires_fresh",
+  "provider_state_unsaved", "provider_state_incompatible", "provider_side_effect_reconciled",
+  "provider_recovery_failed", "provider_state_unavailable", "provider_failed_terminal",
+  "provider_recovery_unsupported", "provider_governed_wait_state_unavailable",
+] as const;
+export type NativeFreshSessionReason = typeof NATIVE_FRESH_SESSION_REASONS[number];
+
 export interface ExecuteNativeSessionOptions {
   /** The control plane proved the old local runner stopped and charged a recovery attempt. */
   resumeInterruptedTurn?: boolean;
-  /** Read bounded task history only after recovery requires a fresh conversation. */
-  getFreshSessionHandoff?: () => Promise<string | null>;
+  /** Read bounded history only for an actual fresh conversation. A private
+   * packet's receipt is rechecked after preparation, immediately at delivery. */
+  getFreshSessionHandoff?: (cause?: NativeFreshSessionReason) => Promise<string | { text: string; validate: () => Promise<boolean> } | null>;
   /**
    * Seals this run's first-turn input immediately before `turn.start` and
    * returns user messages that arrived while the run was preparing.
@@ -2678,6 +2689,7 @@ export async function executeNativeSession(
       || settlement.turnId !== event.turnId)) throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
   }
   let recovered = false;
+  let freshSessionReason: NativeFreshSessionReason | undefined;
   let session: NativeSession | null = null;
   let continuityBreak: {
     reason: string;
@@ -2833,6 +2845,11 @@ export async function executeNativeSession(
         }
         throw failure;
       }
+      freshSessionReason = governedWaitFollowUpLostState ? "provider_governed_wait_state_unavailable"
+        : failedProviderSession ? "provider_failed_terminal"
+        : !options.backend.recoverSession ? "provider_recovery_unsupported"
+        : recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE ? "provider_state_incompatible"
+        : recovery.resumeStateUnavailable === true ? "provider_state_unavailable" : "provider_recovery_failed";
       continuityBreak = {
         reason: governedWaitFollowUpLostState
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
@@ -3468,9 +3485,15 @@ export async function executeNativeSession(
           let modelEnvelope = recovered
             ? buildNativeModelEnvelope(input, { resumedSession: true })
             : buildNativeModelEnvelope(input);
+          let handoffPrefix = "";
+          let validateHandoff: (() => Promise<boolean>) | undefined;
           if (!recovered && options.getFreshSessionHandoff && "task" in modelEnvelope) {
-            const handoff = await options.getFreshSessionHandoff();
-            if (handoff) modelEnvelope.task.prompt = `${handoff}\n\n${modelEnvelope.task.prompt}`;
+            const handoff = await options.getFreshSessionHandoff(freshSessionReason);
+            if (handoff) {
+              handoffPrefix = `${typeof handoff === "string" ? handoff : handoff.text}\n\n`;
+              validateHandoff = typeof handoff === "string" ? undefined : handoff.validate;
+              modelEnvelope.task.prompt = handoffPrefix + modelEnvelope.task.prompt;
+            }
           }
           const effectFreeInitialAcpxTurn =
             dispositionOnlyRecovery && persistedSession
@@ -3513,6 +3536,18 @@ export async function executeNativeSession(
           // the fenced checkpoint right before the submit. A new session's
           // normal path adds nothing before turn.start.
           if (recovered) await checkpoint();
+          // The receipt follows its bytes through ALL preparation awaits,
+          // including attachments and the queued-input delivery reservation.
+          // No further await may intervene before startTurn. A failed/unknown
+          // receipt drops only optional history, preserving the current wake
+          // and newly prepared supplemental input, rather than stopping it.
+          if (validateHandoff) {
+            let authorized = false;
+            try { authorized = await validateHandoff(); } catch { /* fail closed */ }
+            if (!authorized && "task" in modelEnvelope && modelEnvelope.task.prompt.startsWith(handoffPrefix)) {
+              modelEnvelope.task.prompt = modelEnvelope.task.prompt.slice(handoffPrefix.length);
+            }
+          }
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },
             // Prepared sessions stay reusable. Bind the durable one-shot marker

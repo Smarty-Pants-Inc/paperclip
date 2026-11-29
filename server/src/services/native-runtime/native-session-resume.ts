@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/db";
 import type {
   NativeExecutionInput,
+  NativeFreshSessionReason,
   PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
@@ -632,7 +633,10 @@ export function buildNativeExecutionWithCheckpoint(input: {
   execution: NativeExecutionInput;
   checkpoint: PersistedNativeSession | null;
   normalizedSessionId: string;
+  freshSessionReason: NativeFreshSessionReason | null;
 } {
+  let freshSessionReason: NativeFreshSessionReason = "checkpoint_missing";
+  const onIncompatible = (reason: NativeFreshSessionReason) => { freshSessionReason = reason; };
   const execution = input.buildExecution({
     normalizedSessionId: input.normalizedSessionId,
     resumedSession: input.previousRun !== null,
@@ -653,7 +657,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
       });
-      if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
+      if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId, freshSessionReason: null };
     }
   }
   const checkpoint = input.previousRun
@@ -664,6 +668,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        onIncompatible,
       })
     : null;
   if (checkpoint)
@@ -671,6 +676,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       execution,
       checkpoint,
       normalizedSessionId: input.normalizedSessionId,
+      freshSessionReason: null,
     };
   // Rebuild both task context and wake instructions. Merely rotating the ID
   // leaves a fresh provider with a compact delta and missing task context.
@@ -682,6 +688,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     }),
     checkpoint: null,
     normalizedSessionId,
+    freshSessionReason,
   };
 }
 
@@ -725,24 +732,26 @@ export function rebindNativeSessionCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  onIncompatible?: (reason: NativeFreshSessionReason) => void;
 }): PersistedNativeSession | null {
-  if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
+  const refuse = (reason: NativeFreshSessionReason) => { input.onIncompatible?.(reason); return null; };
+  if (input.refreshTools && input.toolRefreshOnResume !== true) return refuse("tool_refresh_requires_fresh");
   // The source is still the progress barrier. Its provider session cannot be
   // restored, so the next run starts a fresh session in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE) return refuse("provider_state_incompatible");
   // The saved session still holds the unsettled call and refuses attachment.
   // Generic Retry is blocked until an operator reconciles that action; the
   // reconciled continuation then starts a fresh session in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return refuse("provider_side_effect_reconciled");
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
-  if (isNativeProviderStateUnsaved(previousProfile)) return null;
+  if (isNativeProviderStateUnsaved(previousProfile)) return refuse("provider_state_unsaved");
   if (
     previousProfile.nativeToolContractFingerprint !==
     nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
   ) {
-    return null;
+    return refuse("tool_contract_changed");
   }
   const rawCheckpoint = record(previousProfile.sessionCheckpoint);
   const checkpointIdentity = record(rawCheckpoint.identity);
@@ -762,7 +771,7 @@ export function rebindNativeSessionCheckpoint(input: {
     checkpointIdentity.agentId !== current.binding.agentId ||
     checkpointIdentity.sessionId !== normalizedSessionId
   )
-    return null;
+    return refuse(typeof rawCheckpoint.sessionId === "string" ? "checkpoint_identity_mismatch" : "checkpoint_missing");
 
   let previousExecution: NativeExecutionInput;
   try {
@@ -770,7 +779,7 @@ export function rebindNativeSessionCheckpoint(input: {
       previousProfile.nativeExecutionInput,
     );
   } catch {
-    return null;
+    return refuse("previous_execution_input_incompatible");
   }
   const localContinuousPi = current.provider.kind === "pi_rpc" &&
     resolveSessionContinuity(current.provider.kind, input.sessionContinuity) === "continuous" &&
@@ -798,7 +807,7 @@ export function rebindNativeSessionCheckpoint(input: {
     ("runtimeContext" in previousExecution && "runtimeContext" in current &&
       !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi))
   )
-    return null;
+    return refuse("execution_contract_changed");
 
   const priorSemanticResult = record(rawCheckpoint.semanticResult);
   const priorContinuation = record(priorSemanticResult.continuation);

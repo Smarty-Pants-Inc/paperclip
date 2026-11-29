@@ -35,6 +35,7 @@ export type {
   NativeAcpxPermissionMode,
   NativeCodexApprovalPolicy,
   NativeExecutionInput,
+  NativeFreshSessionReason,
   NativeExecutionInputV4,
   NativeExecutionInputV5,
   NativeExecutionInputV6,
@@ -175,6 +176,7 @@ export const runnerBinaryTarget = runner.runnerBinaryTarget;
 export const coldAdmissionTimeoutMs = runner.coldAdmissionTimeoutMs;
 export const unreadSteeredMessageIds = runner.unreadSteeredMessageIds;
 export const executeNativeSession = runner.executeNativeSession;
+export const NATIVE_FRESH_SESSION_REASONS = runner.NATIVE_FRESH_SESSION_REASONS;
 export const applyNativeSessionGoalControl =
   runner.applyNativeSessionGoalControl;
 export const completeRetainedNativeSessionCleanup = runner.completeRetainedNativeSessionCleanup;
