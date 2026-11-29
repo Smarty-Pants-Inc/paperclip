@@ -91,7 +91,7 @@ export function TaskChatToolCard({ item, progress: givenProgress }: {
           />
         </span>
         <span data-conversation-tool-running={item.status === "in_progress" && shimmer ? "true" : undefined} className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
-          {!activeInDock || !item.target ? <span className="shrink-0 font-medium leading-4">{activeInDock ? item.rawName ?? item.name : item.name}</span> : null}
+          <span className="shrink-0 font-medium leading-4">{item.name}</span>
           {item.taskRefId ? (
             <TaskReferenceToolTarget taskRefId={item.taskRefId} target={item.target} />
           ) : item.target ? (
@@ -143,7 +143,7 @@ export function TaskChatToolCard({ item, progress: givenProgress }: {
           ) : null}
         </span>
       </button>
-      {progress && !activeInDock ? <TaskChatToolProgress progress={progress} /> : null}
+      {progress ? <TaskChatToolProgress progress={progress} /> : null}
       {item.target && showDetail && !item.diff?.lines?.length ? (
         <div
           className="task-chat-expanded-line-wrap ml-1.5 mt-0.5 min-w-0 max-w-full overflow-hidden border-l-2 border-border py-1 pl-2.5 font-mono text-(length:--text-micro) leading-relaxed text-muted-foreground"

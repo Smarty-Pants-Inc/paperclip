@@ -11,6 +11,9 @@ import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatStatusContext, TaskChatStatusLine, taskChatLineState, taskChatRunStartedAt } from "./TaskChatStatusLine";
 import { TaskChatSessionLogContext, TaskChatRunStatusScope } from "./TaskChatSessionLog";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
+import { TaskChatToolCard } from "./TaskChatToolCard";
+import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
+import { TaskChatToolProgress } from "./tool-call-progress";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import type { TaskChatItem, TaskChatProviderActivityItem } from "./task-chat-model";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
@@ -99,6 +102,68 @@ describe("one current-run status surface", () => {
     act(() => root.render(bubble("The release is ready for review.")));
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="task-chat-agent-bubble"]')?.textContent).toBe("The release is ready for review.");
+  });
+
+  it("keeps an empty current message when its attached turn has a tool", () => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatBubble item={{ ...writing, authorName: "Assistant", sourceRunId: "run-1", text: "" }} attachedTurn={<TaskChatToolCard item={tool} />} />
+    </TaskChatSessionLogContext.Provider></ThemeProvider></MemoryRouter>));
+    expect(container.querySelector('[data-conversation-message="agent"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-tool-card"]')?.textContent).toContain("git status --short");
+  });
+
+  it.each(["past", undefined])("preserves an empty bubble without current-run provenance (%s)", sourceRunId => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatBubble item={{ ...writing, authorName: "Assistant", sourceRunId, text: "" }} />
+    </TaskChatSessionLogContext.Provider></ThemeProvider></MemoryRouter>));
+    expect(container.querySelector('[data-conversation-message="agent"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
+  });
+
+  it.each(["past", undefined])("preserves an empty live header without current-run provenance (%s)", runId => {
+    act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatRunnerHeader runId={runId} agentName="Assistant" status="running" startedAtMs={start} />
+    </TaskChatSessionLogContext.Provider></MemoryRouter>));
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).not.toBeNull();
+  });
+
+  it("keeps the current tool's action and subject in the running activity row", () => {
+    act(() => root.render(<TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatRunnerActivityGroup item={{ id: "phase", kind: "activity_phase", active: true, summary: "Running a command", items: [tool] }} />
+    </TaskChatSessionLogContext.Provider>));
+    expect(container.querySelector('[data-activity-row="command"]')?.textContent).toContain("Running");
+    expect(container.textContent).toContain("git status --short");
+    expect(container.querySelector('.animate-spin,.shimmer-text,[data-conversation-tool-running="true"]')).toBeNull();
+  });
+
+  it.each([5, null])("keeps current tool progress with total %s, without motion or another clock", total => {
+    const progress = { invocationId: "call", runId: "run-1", toolName: "bash", startedAt: new Date(start).toISOString(),
+      updatedAt: new Date(start + 9_000).toISOString(), progress: 2, total, message: "Checking changed files", done: false };
+    act(() => root.render(<TaskChatStatusContext.Provider value="run-1"><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatToolCard item={tool} progress={progress} />
+      <TaskChatStatusLine clockKey="run-1" startedAtMs={start} state={taskChatLineState({ status: "running", items: [tool], stopping: false, reconnecting: false })} />
+    </TaskChatSessionLogContext.Provider></TaskChatStatusContext.Provider>));
+    expect(container.querySelector('[data-testid="task-chat-tool-card"]')?.textContent).toContain("Bash");
+    expect(container.textContent).toContain("git status --short");
+    expect(container.querySelector('[data-testid="task-chat-tool-progress-message"]')?.textContent).toBe("Checking changed files");
+    expect(container.querySelector('[role="progressbar"]')).not.toBeNull();
+    expect(container.querySelector('.animate-spin,.shimmer-text,.tool-call-progress-sweep,.tool-call-progress-fill,[data-conversation-tool-running="true"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-tool-progress-elapsed"]')).toBeNull();
+    expect(container.querySelectorAll('[aria-label="Elapsed run time"]')).toHaveLength(1);
+  });
+
+  it("leaves a past running tool's progress, motion and clock unchanged", () => {
+    const progress = { invocationId: "call", runId: "past", toolName: "bash", startedAt: new Date(start).toISOString(),
+      updatedAt: new Date(start + 9_000).toISOString(), progress: 2, total: null, message: "Checking changed files", done: false };
+    const content = <><TaskChatToolCard item={tool} progress={progress} /><TaskChatToolProgress progress={progress} nowMs={start + 9_000} /></>;
+    act(() => root.render(<TaskChatSessionLogContext.Provider value={null}>{content}</TaskChatSessionLogContext.Provider>));
+    const history = container.innerHTML;
+    act(() => root.render(<TaskChatSessionLogContext.Provider value="run-1"><TaskChatRunStatusScope runId="past">{content}</TaskChatRunStatusScope></TaskChatSessionLogContext.Provider>));
+    expect(container.innerHTML).toBe(history);
+    expect(container.querySelector('.animate-spin')).not.toBeNull();
+    expect(container.querySelector('.tool-call-progress-sweep')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-tool-progress-elapsed"]')).not.toBeNull();
   });
 
   it("keeps one elapsed clock through preparation, reasoning, tools, writing and a steer", () => {

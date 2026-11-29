@@ -12,6 +12,7 @@ import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn, formatDurationMs } from "@/lib/utils";
 import type { TaskChatToolItem } from "./task-chat-model";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 /**
  * Live progress for a running connected-app tool call. The provider streams
@@ -179,8 +180,10 @@ export function useToolCallProgress(item: TaskChatToolItem): ToolCallProgressSna
  * elapsed time.
  */
 export function TaskChatToolProgress({ progress, nowMs }: { progress: ToolCallProgressSnapshot; nowMs?: number }) {
-  // The shared one-second ticker, only while no fixed time is given.
-  useSecondTick(nowMs === undefined);
+  const currentRunId = useTaskChatSessionRun();
+  const statusInDock = currentRunId === progress.runId;
+  // The current run's status line owns the clock and motion, not its content.
+  useSecondTick(nowMs === undefined && !statusInDock);
   const now = nowMs ?? Date.now();
   const fraction = toolCallProgressFraction(progress);
   const percent = fraction === null ? null : Math.round(fraction * 100);
@@ -204,7 +207,8 @@ export function TaskChatToolProgress({ progress, nowMs }: { progress: ToolCallPr
           data-testid={percent === null ? "task-chat-tool-progress-indeterminate" : "task-chat-tool-progress-fill"}
           className={cn(
             "absolute inset-y-0 left-0 rounded-sm bg-(--status-agent-running)",
-            percent === null ? "tool-call-progress-sweep" : "tool-call-progress-fill",
+            statusInDock && percent === null && "w-2/5",
+            !statusInDock && (percent === null ? "tool-call-progress-sweep" : "tool-call-progress-fill"),
           )}
           style={percent === null ? undefined : { width: `${percent}%` }}
         />
@@ -214,7 +218,7 @@ export function TaskChatToolProgress({ progress, nowMs }: { progress: ToolCallPr
           <span className="min-w-0 flex-1 truncate" data-testid="task-chat-tool-progress-message">{message}</span>
         ) : <span className="flex-1" />}
         {percent !== null ? <span className="shrink-0 tabular-nums">{percent}%</span> : null}
-        <span className="shrink-0 tabular-nums" data-testid="task-chat-tool-progress-elapsed">{elapsed}</span>
+        {!statusInDock ? <span className="shrink-0 tabular-nums" data-testid="task-chat-tool-progress-elapsed">{elapsed}</span> : null}
       </div>
     </div>
   );

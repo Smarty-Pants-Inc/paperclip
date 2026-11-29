@@ -245,8 +245,8 @@ function TaskChatBubbleContent({
     lightboxSrc === null
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
-  if (currentRunId && (!item.sourceRunId || item.sourceRunId === currentRunId) && item.author === "agent" &&
-      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn) return null;
+  if (currentRunId && item.sourceRunId === currentRunId && item.author === "agent" &&
+      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn && !attachedTurn) return null;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}

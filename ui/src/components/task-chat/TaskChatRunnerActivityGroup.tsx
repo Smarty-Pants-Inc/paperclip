@@ -257,9 +257,9 @@ function ActivityRowContent({
   const shimmer = useTaskChatShimmer(item.id);
   const dockRunId = useTaskChatSessionRun();
   if (!presented) return null;
-  // The line names the current action; the transcript keeps its subject.
-  const row = dockRunId && presented.running ? { ...presented, running: false,
-    label: presented.target ? "" : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
+  // Tool actions and subjects stay informative; the dock owns their motion.
+  const row = dockRunId && presented.running && item.kind !== "tool" ? { ...presented, running: false,
+    label: presented.target ? "" : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
   const exitCode = "exitCode" in row ? row.exitCode : null;
