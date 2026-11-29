@@ -8541,7 +8541,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !(failureNoticeRunId && failureNoticeRunId === interruptionRunId &&
+          {/* A runless admission hold is already explained by the queued strip, not recovery optimism.
+              Workspace repair keeps its existing actionable notice. */}
+          {resolvedDetailTab === "chat" && !(!hasLiveRuns && queuedMessageWait &&
+            !["first_turn_pending", "workspace_repair_required"].includes(queuedMessageWait.reason) &&
+            (queuedMessageWait.reason !== "execution_recovery" ||
+              (issue.activeRecoveryAction && !["resolved", "cancelled"].includes(issue.activeRecoveryAction.status)) ||
+              interruptionRun?.execution?.phase === "recovery_needed")) &&
+            !(failureNoticeRunId && failureNoticeRunId === interruptionRunId &&
             !issue.executionBlocker?.workspaceRepairRequired && !issue.executionBlocker?.savedMessageCount &&
             queuedMessageWait?.reason !== "workspace_repair_required" &&
             issue.interruption?.retryWait?.reason !== "workspace_repair_required" &&

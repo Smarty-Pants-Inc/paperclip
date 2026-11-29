@@ -4005,11 +4005,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestAnswered = latestUserComment && (commentItems.some(item => item.kind === "message" && item.author === "agent" && !item.interstitial && item.channel !== "progress" && (item.atMs ?? 0) > toMs(latestUserComment.createdAt)) ||
     requestChain.some(id => settledReplyRunIds.has(id)) || (tailHasFinalResponse && (tailFinalRef.current.item?.atMs ?? 0) > toMs(latestUserComment.createdAt)));
   const requestStatus = terminalStatuses.get(requestRun?.id ?? "") ?? requestRun?.status;
+  const executionRecoveryPending = Boolean(
+    (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
+    [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
+      .some(run => run.execution?.phase === "recovery_needed" && !statusRelevance.isHistoricalRun(run.id))
+  );
+  // Thread placement is not consumption: the raw queue still owns a sent message's hold.
+  // The queued strip names it once; local Send/recovery optimism must not promise work.
+  const requestHeld = !liveRun && !runs.some(run => ["queued", "running"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
+    !!queuedMessageQueue?.executionWait && queuedMessageQueue.executionWait.reason !== "first_turn_pending" &&
+    !(queuedMessageQueue.state === "deferred" && queuedMessageQueue.executionWait.reason === "execution_recovery" && !executionRecoveryPending) &&
+    queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment?.id);
   // A message steered into (or queued behind) another live reply belongs to that reply's block;
   // a message with no run is pending only while it is being sent or the server says why it holds it.
   // A blocked task starts nothing by itself: its blocker notice speaks, not a pending
   // block, and no optimistic start block either (whatever the presentation claims).
-  const requestPending = !!latestUserComment && !requestAnswered && issueStatus !== "blocked" &&
+  const requestPending = !requestHeld && !!latestUserComment && !requestAnswered && issueStatus !== "blocked" &&
     !(liveRun && !requestChain.includes(liveRun.id)) &&
     (requestRun ? !isUserStop(requestRun.id) && (requestStatus === "queued" ||
       // Only a run the server cancelled to reconcile is followed by another for the same message.
@@ -4019,7 +4030,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestWait = latestUserComment && queuedCommentIds.has(latestUserComment.id) ? queuedMessageQueue?.executionWait : null;
   // Submission tracks the interruption identity present at Send. An older
   // recovery cannot own the new reply; a matching new outcome ends submission.
-  const recoveryOwnsStatus = !runnerSubmissionPending && (!tailRunId || tailChainIds.includes(observedRunId)) &&
+  const recoveryOwnsStatus = !requestHeld && !runnerSubmissionPending && (!tailRunId || tailChainIds.includes(observedRunId)) &&
     !isUserStop(observedRunId) && isConversationRecovery(props.interruption,
     terminalStatuses.get(observedRunId) ?? linkedRunMetaById.get(observedRunId)?.status);
   const requestLabel = recoveryOwnsStatus ? "Preparing your reply…"
@@ -4031,7 +4042,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A person's message the server holds behind a Stop's recovery is still on
   // its way: draw the working sign with the server's own words, not a blank.
   const optimisticRunnerStartup =
-    hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
+    !requestHeld && hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
     (!startupBlocked || requestPending) && !isUserStop(requestRun?.id ?? "") &&
     (!tailRunId || (requestPending && requestChain.includes(tailRunId))) &&
     (props.retryPreparing || (!isTerminalIssueStatus(issueStatus) && ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled")) || requestPending || runnerSubmissionPending ||
@@ -4058,7 +4069,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // resource-only recovery. It names the exact current-session person message.
   const owedMessage = props.interruption?.state === "failed" && props.interruption.canRetry &&
     props.interruption.unansweredCommentId === latestUserComment?.id;
-  const blockedChat = conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
+  const blockedChat = !requestHeld && conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
     latestUserComment.body.trim() !== "/new" && !requestStopped && (owedMessage || (!requestAnswered && !savedAnswer)) &&
     (owedMessage || (!failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? ""))) &&
     !liveRun && !runs.some(run => ["queued", "running", "scheduled_retry"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
@@ -4800,11 +4811,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
-                          executionRecoveryPending={Boolean(
-                            (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
-                            [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
-                              .some(run => run.execution?.phase === "recovery_needed" && !statusRelevance.isHistoricalRun(run.id))
-                          )}
+                          executionRecoveryPending={executionRecoveryPending}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
                           hiddenCommentIds={hiddenQueuedCommentIds}
