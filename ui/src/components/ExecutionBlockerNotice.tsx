@@ -377,13 +377,13 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const primaryContent = recovering && !decisive ? calmText
       : recovering || failureCopy !== failureText ? failureCopy : recoveryFailure;
     return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground" : personActionRequired
+      <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", !recovering && retryRequired ? "text-destructive" : "text-muted-foreground") : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
         {compact ? null : personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : recovering && !decisive && !scheduled && presentation.state !== "failed" && !presentation.failure ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : !scheduled ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" /> : null}
-        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{primaryContent}
+        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{compact && !recovering && retryRequired ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null}{primaryContent}
           {addedReason && (!recovering || decisive) ? <span className="block">{addedReason}</span> : null}
           {countdown ? <span className="block">{countdown}</span> : null}
           {alternative ? <span className="block">{alternative}</span> : null}
@@ -500,12 +500,12 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const finalAlternative = finalWaiting && canRetry && presentation.canRetry ? retryAlternative : "";
   return statusCopy([finalCopy, finalAlternative].filter(Boolean).join(" "),
     <div className={cn(!compact && !finalWaiting && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground" : cn(
+      <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", !finalWaiting && canRetry && presentation.canRetry ? "text-destructive" : "text-muted-foreground") : cn(
         "flex items-center justify-between gap-3 text-sm",
         !finalWaiting ? "rounded-lg bg-destructive/10 p-4 text-foreground" : "text-muted-foreground",
       )}>
         {!compact && !finalWaiting && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{finalCopy}{finalAlternative ? ` ${finalAlternative}` : ""}
+        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{compact && !finalWaiting && canRetry && presentation.canRetry ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null}{finalCopy}{finalAlternative ? ` ${finalAlternative}` : ""}
           {!presentation.retryWait && !presentation.workspaceFailure && !presentation.setupFailure ? newSession : null}
         </span>
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic} onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}
