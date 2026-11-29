@@ -1,5 +1,6 @@
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
+import { UnansweredReviewHint } from "./UnansweredReviewHint";
 import { ResumeReviewAction } from "./ResumeReviewAction";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -4634,6 +4635,7 @@ export function IssueThreadInteractionCard({
         </div>}
 
         <div className={compactDecision ? undefined : "mt-5"}>
+          <UnansweredReviewHint interaction={interaction} />
           {interaction.kind === "suggest_tasks" ? (
             <SuggestTasksCard
               footerSlot={footerSlot}

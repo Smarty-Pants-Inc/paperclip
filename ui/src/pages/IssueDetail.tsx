@@ -112,6 +112,7 @@ import {
 import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
+import { UnansweredReviewProvider } from "../components/UnansweredReviewHint";
 import { readCopyBack } from "../lib/copy-back";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -1731,6 +1732,22 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     }
     return [...byId.values()];
   }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data]);
+  const { data: reviewBoardAccess } = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(currentUserId),
+  });
+  const reviewViewer = useMemo(() => ({ board: Boolean(currentUserId
+    && reviewBoardAccess?.userId === currentUserId
+    && (reviewBoardAccess.isInstanceAdmin || reviewBoardAccess.companyIds.includes(companyId))) }),
+  [currentUserId, reviewBoardAccess, companyId]);
+  // Polled history wins over live snapshots, including when the field is removed.
+  const reviewRuns = useMemo(() => {
+    const byId = new Map<string, Pick<RunForIssue, "execution">>(resolvedLiveRuns.map(run => [run.id, run]));
+    if (resolvedActiveRun) byId.set(resolvedActiveRun.id, resolvedActiveRun);
+    for (const run of linkedRuns) byId.set(run.runId, run);
+    return [...byId.values()];
+  }, [resolvedLiveRuns, resolvedActiveRun, linkedRuns]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
     earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
@@ -2754,6 +2771,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           }}
         >
           <EmailThreadProvider companyId={companyId} issueId={issueId}>
+          <UnansweredReviewProvider runs={reviewRuns} viewer={reviewViewer}>
           <ThreadComponent
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
@@ -2965,6 +2983,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             externalReferences={externalReferences}
             linkCaseReferences={linkCaseReferences}
           />
+          </UnansweredReviewProvider>
           </EmailThreadProvider>
         </TaskChatScrollNavigation.Provider>
       )}

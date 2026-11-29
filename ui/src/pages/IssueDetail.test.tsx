@@ -58,6 +58,8 @@ import { getLastProjectId, trackRecentProject } from "../lib/recent-projects";
 import { ApiError } from "../api/client";
 import type { issuesApi } from "../api/issues";
 import type { TaskChatThreadProps } from "../components/TaskChatThread";
+import { UnansweredReviewHint } from "../components/UnansweredReviewHint";
+import { pendingRequestConfirmationInteraction } from "../fixtures/issueThreadInteractionFixtures";
 
 // These page fixtures exercise Classic task behavior. Preference identity and
 // persistence have their own hook tests; keep their readiness explicit here.
@@ -2444,6 +2446,40 @@ describe("IssueDetail", () => {
       expect(receipt).toMatchObject({ state: "saved" });
     }, { timeout: 3_000, interval: 50 });
   });
+
+  // Keep reason: never lose the card's answer path behind a newer unrelated run,
+  // or retain a refused-review hint after the authoritative projection clears it.
+  it.each([false, true].flatMap(board => [false, true].map(expanded => ({ board, expanded }))))(
+    "attaches an older run's unanswered review only for a board viewer (board=$board, expanded=$expanded)",
+    async ({ board, expanded }) => {
+      queryClient.setQueryData(["issues", "history-expanded", "PAP-1"], expanded);
+      const issue = createIssue();
+      const review: RequestConfirmationInteraction = { ...pendingRequestConfirmationInteraction,
+        id: "pending-review", companyId: issue.companyId, issueId: issue.id,
+        payload: { version: 1, prompt: "Review completed work", target: { type: "custom", key: "native_completion_review" } } };
+      mockIssuesApi.get.mockResolvedValue(issue);
+      mockIssuesApi.listInteractions.mockResolvedValue([review]);
+      mockAuthApi.getSession.mockResolvedValue({ user: { id: "operator" }, session: null });
+      mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ userId: "operator", user: { id: "operator" },
+        companyIds: board ? [issue.companyId] : [], isInstanceAdmin: false, source: "session", keyId: null });
+      taskThreadFixture.real = () => <UnansweredReviewHint interaction={review} />;
+      const older = { runId: "review-attempt", status: "failed", agentId: "reviewer", createdAt: "2026-11-29T00:36:00Z",
+        execution: { unansweredDecision: { interactionId: review.id, refusedRunId: "review-attempt", addresseeAgentId: "reviewer",
+          refusal: "native_predecessor_retirement_unproven", since: "2026-11-29T00:36:00Z", mayAnswer: { board: true, agentIds: ["reviewer"] } } } };
+      const latest = { runId: "unrelated-run", status: "succeeded", agentId: "writer", createdAt: "2026-11-29T00:37:00Z" };
+      mockActivityApi.recentRunsForIssue.mockResolvedValue([latest, older]);
+      mockActivityApi.runsForIssue.mockResolvedValue([latest, older]);
+      await act(async () => renderIssueView());
+      await waitForAssertion(() => {
+        expect(mockIssueChatThreadRender.mock.calls.at(-1)?.[0].linkedRuns).toHaveLength(2);
+        expect(container.querySelectorAll("[data-unanswered-review]")).toHaveLength(board ? 1 : 0);
+      });
+      mockActivityApi.recentRunsForIssue.mockResolvedValue([latest, { ...older, execution: {} }]);
+      mockActivityApi.runsForIssue.mockResolvedValue([latest, { ...older, execution: {} }]);
+      await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs("PAP-1") }); });
+      await waitForAssertion(() => expect(container.querySelector("[data-unanswered-review]")).toBeNull());
+    },
+  );
 
   it("forwards exact Stop proof and runtime mode from run history into the task thread", async () => {
     queryClient.setQueryData(["issues", "history-expanded", "PAP-1"], false);
