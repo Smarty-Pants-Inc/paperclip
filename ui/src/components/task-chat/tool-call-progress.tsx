@@ -203,15 +203,14 @@ export function TaskChatToolProgress({ progress, nowMs }: { progress: ToolCallPr
         aria-valuenow={percent ?? undefined}
         className="relative h-1 w-full overflow-hidden rounded-sm bg-muted"
       >
-        <div
+        {!(statusInDock && percent === null) ? <div
           data-testid={percent === null ? "task-chat-tool-progress-indeterminate" : "task-chat-tool-progress-fill"}
           className={cn(
             "absolute inset-y-0 left-0 rounded-sm bg-(--status-agent-running)",
-            statusInDock && percent === null && "w-2/5",
             !statusInDock && (percent === null ? "tool-call-progress-sweep" : "tool-call-progress-fill"),
           )}
           style={percent === null ? undefined : { width: `${percent}%` }}
-        />
+        /> : null}
       </div>
       <div className="flex min-w-0 items-baseline gap-2 text-(length:--text-micro) leading-4 text-muted-foreground">
         {message ? (

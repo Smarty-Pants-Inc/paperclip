@@ -23,6 +23,8 @@ import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
+import { TaskChatAnswerFooter, answerEndState } from "./TaskChatAnswerFooter";
+import { Button } from "@/components/ui/button";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
@@ -113,6 +115,16 @@ function renderItem(
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
 ) {
+  const footerRetryFor = (turn: TaskChatTurnItem) => {
+    const actions = turn.footerNotice?.kind === "message" ? renderMessageActions?.(turn.footerNotice) : null;
+    if (actions) return actions;
+    const marker = turn.footerRetryMarker;
+    const retry = marker && marker.retryable !== false ? onTryAgainNoLiveExecutionPath ?? (marker?.runId && onRetryFailedRun ? () => onRetryFailedRun(marker.runId!) : undefined) : undefined;
+    return retry ? <Button type="button" variant="outline" size="xs" disabled={retryFailedRunId === marker?.runId}
+      data-testid="task-chat-run-failed-try-again"
+      onClick={() => { void Promise.resolve().then(retry).catch(() => undefined); }}>
+      {retryFailedRunId === marker?.runId ? "Trying again..." : "Try again"}</Button> : null;
+  };
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
     case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
@@ -139,6 +151,7 @@ function renderItem(
       const turn = attachedTurnItem ? (
         <TaskChatTurn
           item={attachedTurnItem}
+          hideFooter={attachedTurnItem.standaloneHeader}
           timestampPrefix={
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
@@ -186,6 +199,13 @@ function renderItem(
           beforeTurn={item.attachedTurn?.standaloneHeader ? <>{turn}{appViews}</> : undefined}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
           hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
+          footer={attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped}
+            state={answerEndState({ duration: attachedTurnItem.summary.durationLabel, failed: attachedTurnItem.summary.failed, personStopped: attachedTurnItem.summary.personStopped, waitingLabel: attachedTurnItem.waitingLabel })}
+            at={attachedTurnItem.finishedAtMs ?? item.createdAtIso ?? item.atMs}
+            timestamp={item.timestamp} copyText={item.text} actions={actions}
+            notice={attachedTurnItem.footerNotice}
+            retry={footerRetryFor(attachedTurnItem)}
+          /> : undefined}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
           tryAgainNoLiveExecutionPathPending={
             tryAgainNoLiveExecutionPathPending
@@ -255,6 +275,7 @@ function renderItem(
       return (
         <TaskChatTurn
           item={item}
+          footerRetry={footerRetryFor(item)}
           renderChild={(child) =>
             renderItem(
               child,
@@ -346,7 +367,30 @@ export function TaskChatThreadView({
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
-  const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
+  const visibleItems = useMemo(() => {
+    const grouped = groupImageResources(compactedItems);
+    const owners = new Map<string, TaskChatTurnItem>();
+    for (const item of grouped) {
+      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+      if (turn?.standaloneHeader && turn.settled) owners.set(turn.id.split(":turn")[0]!, turn);
+    }
+    const notices = new Map<TaskChatTurnItem, TaskChatItem>();
+    for (const item of grouped) {
+      if (executionNotice?.itemId === item.id) continue;
+      const marker = item.kind === "marker" ? item : retryMarkers.get(item.id);
+      const runId = item.kind === "message" ? item.endStateRunId ?? marker?.runId : marker?.runId;
+      const owner = runId ? owners.get(runId) : undefined;
+      if (owner && (item.kind === "message" || (item.kind === "marker" && item.variant === "interrupted" && item.tone !== "neutral" && !item.credentialAccess))) notices.set(owner, item);
+    }
+    const moved = new Set(notices.values());
+    return grouped.filter(item => !moved.has(item)).map(item => {
+      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+      const notice = turn && notices.get(turn);
+      if (!turn || (notice?.kind !== "marker" && notice?.kind !== "message")) return item;
+      const decorated = { ...turn, footerNotice: notice, footerRetryMarker: notice.kind === "marker" ? notice : retryMarkers.get(notice.id) };
+      return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
+    });
+  }, [compactedItems, retryMarkers, executionNotice]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
       ? [...visibleItems]

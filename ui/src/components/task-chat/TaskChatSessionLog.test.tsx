@@ -94,6 +94,20 @@ describe("one current-run status surface", () => {
     },
   );
 
+  it.each(["optimistic startup", "pending request"])("keeps the runless %s header empty until content while the pinned line owns status", phase => {
+    const paint = (hasContent: boolean) => act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatRunnerHeader status="queued" agentName="Assistant" startedAtMs={start} hasContent={hasContent}
+        preparationLabel={phase === "optimistic startup" ? "Starting…" : undefined} />
+    </TaskChatSessionLogContext.Provider></MemoryRouter>));
+    paint(false);
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.textContent).toBe("");
+    paint(true);
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+  });
+
   it("folds the legacy live badge into the dock too", () => {
     render([tool], undefined, true);
     expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
@@ -126,6 +140,16 @@ describe("one current-run status surface", () => {
     expect(container.querySelector('[data-testid="task-chat-tool-card"]')?.textContent).toContain("git status --short");
   });
 
+  it("preserves a saved empty-body reply carrying a document card during another run", () => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatBubble item={{ id: "saved-card-reply", kind: "message", author: "agent", authorName: "Assistant", text: "", createdAtIso: new Date(start).toISOString() }}
+        beforeTurn={<TaskChatProtocolCard item={{ id: "saved-document", kind: "protocol", surface: "resource", resourceKind: "document", title: "Release notes", subtitle: "Saved document", href: "/documents/release-notes" }} />} />
+    </TaskChatSessionLogContext.Provider></ThemeProvider></MemoryRouter>));
+    expect(container.querySelector('[data-conversation-message="agent"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-resource-document"]')?.textContent).toContain("Release notes");
+    expect(container.querySelector('a[href="/documents/release-notes"]')).not.toBeNull();
+  });
+
   it.each(["past", undefined])("preserves an empty bubble without current-run provenance (%s)", sourceRunId => {
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
       <TaskChatBubble item={{ ...writing, authorName: "Assistant", sourceRunId, text: "" }} />
@@ -138,15 +162,16 @@ describe("one current-run status surface", () => {
     act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">
       <TaskChatRunnerHeader runId={runId} agentName="Assistant" status="running" startedAtMs={start} />
     </TaskChatSessionLogContext.Provider></MemoryRouter>));
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).not.toBeNull();
+    expect(Boolean(container.querySelector('[data-testid="task-chat-agent-identity"]'))).toBe(Boolean(runId));
+    expect(Boolean(container.querySelector('[data-testid="task-chat-turn-status-header"]'))).toBe(Boolean(runId));
   });
 
   it("keeps the current tool's action and subject in the running activity row", () => {
     act(() => root.render(<TaskChatSessionLogContext.Provider value="run-1">
       <TaskChatRunnerActivityGroup item={{ id: "phase", kind: "activity_phase", active: true, summary: "Running a command", items: [tool] }} />
     </TaskChatSessionLogContext.Provider>));
-    expect(container.querySelector('[data-activity-row="command"]')?.textContent).toContain("Running");
+    expect(container.querySelector('[data-activity-row="command"]')?.textContent).not.toMatch(/Running|Reading/);
+    expect(container.querySelector('[data-activity-row="command"] [data-activity-icon] svg')).not.toBeNull();
     expect(container.textContent).toContain("git status --short");
     expect(container.querySelector('.animate-spin,.shimmer-text,[data-conversation-tool-running="true"]')).toBeNull();
   });
@@ -161,7 +186,10 @@ describe("one current-run status surface", () => {
     expect(container.querySelector('[data-testid="task-chat-tool-card"]')?.textContent).toContain("Bash");
     expect(container.textContent).toContain("git status --short");
     expect(container.querySelector('[data-testid="task-chat-tool-progress-message"]')?.textContent).toBe("Checking changed files");
-    expect(container.querySelector('[role="progressbar"]')).not.toBeNull();
+    const track = container.querySelector('[role="progressbar"]');
+    expect(track).not.toBeNull();
+    if (total === null) expect(track?.childElementCount).toBe(0);
+    else expect((track?.firstElementChild as HTMLElement)?.style.width).toBe("40%");
     expect(container.querySelector('.animate-spin,.shimmer-text,.tool-call-progress-sweep,.tool-call-progress-fill,[data-conversation-tool-running="true"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-tool-progress-elapsed"]')).toBeNull();
     expect(container.querySelectorAll('[aria-label="Elapsed run time"]')).toHaveLength(1);
@@ -217,7 +245,7 @@ describe("one current-run status surface", () => {
   });
 
   it.each(["succeeded", "failed", "cancelled"])("leaves %s history byte-identical while another run is live", status => {
-    const header = <TaskChatRunnerHeader runId="past" agentName="Assistant" status={status} personStopped={status === "cancelled"} startedAtMs={start} finishedAtMs={start + 21_000} />;
+    const header = <TaskChatRunnerTurn items={[]} runId="past" agentName="Assistant" status={status} personStopped={status === "cancelled"} startedAtMs={start} finishedAtMs={start + 21_000} />;
     const notice: TaskChatProviderActivityItem = {
       id: "stopped", kind: "protocol", surface: "provider_activity", family: "provider_notice", eventType: "provider.notice.recorded",
       title: "Provider notice", status: "interrupted", details: [{ label: "Category", value: "context_compaction" }, { label: "Phase", value: "running" }], steps: [], links: [], children: [],
@@ -233,16 +261,18 @@ describe("one current-run status surface", () => {
 
   it.each(["failed", "cancelled"])("keeps a %s notice before the active-run cache catches up", status => {
     act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">
-      <TaskChatRunnerHeader runId="run-1" status={status} personStopped={status === "cancelled"} agentName="Assistant" startedAtMs={start} finishedAtMs={start + 21_000} />
+      <TaskChatRunnerTurn items={[]} runId="run-1" status={status} personStopped={status === "cancelled"} agentName="Assistant" startedAtMs={start} finishedAtMs={start + 21_000} />
     </TaskChatSessionLogContext.Provider></MemoryRouter>));
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe(status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
   });
 
   it("leaves finished-run headers and their frozen duration intact", () => {
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusContext.Provider value={null}><TaskChatSessionLogContext.Provider value={null}>
       <TaskChatRunnerTurn runId="past" agentName="Assistant" items={[{ ...writing, streaming: false }]} status="succeeded" startedAtMs={start} finishedAtMs={start + 21_000} />
     </TaskChatSessionLogContext.Provider></TaskChatStatusContext.Provider></ThemeProvider></MemoryRouter>));
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Worked for 21s");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 21s");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
   });
 });
