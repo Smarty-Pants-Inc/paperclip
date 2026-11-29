@@ -329,6 +329,8 @@ import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN
 import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
+import { assertNativePiOwnDiskPublication, NativePiOwnDiskRefused, prepareNativePiOwnDiskProjection, type NativePiOwnDiskAdmission } from "./native-pi-own-disk.js";
+import { inspectNativePiSettled } from "./native-pi-settled.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
@@ -5672,6 +5674,7 @@ export function nativePreProviderRetryAfterCleanupStateIsSafe(input: {
 
 async function verifyPriorRunnerdStateForSessionScope(input: {
   db: Db;
+  ownDiskAdmission?: NativePiOwnDiskAdmission;
   root: string;
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
@@ -5705,6 +5708,21 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
   if (!priorRun) return "authority_indeterminate";
   if (!TERMINAL_HEARTBEAT_RUN_STATUSES.has(priorRun.status)) {
     return "active";
+  }
+  const ownDisk = input.ownDiskAdmission;
+  if (ownDisk) {
+    if (!input.allowVerifiedBackup || input.execution.provider.kind !== "pi_rpc"
+      || input.execution.provider.conversationMode !== true || input.execution.session.lifecyclePolicy.mode !== "warm"
+      || ownDisk.authority.kind !== "settled_own_disk"
+      || scopedRunnerdStateRoot(ownDisk.authority.previousExecution) !== input.root
+      || scopedRunnerdStateRoot(input.execution) !== input.root
+      || ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"].some(
+        key => record(ownDisk.expected.identity)[key] !== record(input.identity)[key])) {
+      throw new NativePiOwnDiskRefused("projection_mismatch");
+    }
+    // This is a checked stopped predecessor, never an invented live warm owner.
+    await ownDisk.verifyPredecessor();
+    return "verified";
   }
   const persistedInput = record(
     priorRun.runnerProfileJson,
@@ -6691,7 +6709,15 @@ async function migrateRunnerdStateRootForExecution(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
   admittedPreviousExecution?: NativeExecutionInput;
+  ownDiskAdmission?: NativePiOwnDiskAdmission;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
+  if (input.ownDiskAdmission) {
+    const target = input.runnerExecutionTarget, admission = input.ownDiskAdmission;
+    if (input.restartRecovery || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
+      || target.sandboxLeaseAcquisition?.outcome !== "resumed" || target.remoteCwd !== admission.authority.remote.remoteCwd
+      || target.sandboxLeaseAcquisition.providerLeaseId !== admission.authority.remote.providerLeaseId
+      || sandboxProcessRestartKey(target) !== admission.expected.allocationRestartKey) throw new NativePiOwnDiskRefused("allocation_not_restarted");
+  }
   const scoped = scopedRunnerdStateRoot(input.execution);
   const previousRoot = input.admittedPreviousExecution ? scopedRunnerdStateRoot(input.admittedPreviousExecution) : undefined;
   if (previousRoot && previousRoot !== scoped && existsSync(scoped)) {
@@ -6877,6 +6903,7 @@ async function migrateRunnerdStateRootForExecution(input: {
         root: scoped,
         identity,
         execution: input.execution,
+        ownDiskAdmission: input.ownDiskAdmission,
         admittedPreviousExecution: input.admittedPreviousExecution,
         allowVerifiedBackup: input.allowVerifiedBackup,
         retainedWarmOwnerRunId: input.retainedWarmOwnerRunId,
@@ -6944,6 +6971,7 @@ async function migrateRunnerdStateRootForExecution(input: {
         root: legacy,
         identity,
         execution: input.execution,
+        ownDiskAdmission: input.ownDiskAdmission,
         admittedPreviousExecution: legacy === previousRoot ? input.admittedPreviousExecution : undefined,
         allowVerifiedBackup: input.allowVerifiedBackup,
         retainedWarmOwnerRunId: input.retainedWarmOwnerRunId,
@@ -17384,6 +17412,8 @@ export async function createRunnerdBackend(input: {
   recoveryPurpose?: "execution" | "stop_cleanup";
   durableEnvironmentLeaseId?: string;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void> };
+  /** Server-created cold capability; requires the ordinary current-run claim. Never a user/provider lifecycle flag. */
+  ownDiskRecovery?: { admission: NativePiOwnDiskAdmission; leaseOwner: string };
   /** A live owner already loaded its pack; backend setup must not replace it. */
   cachedWarmSession?: boolean;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
@@ -17473,6 +17503,7 @@ export async function createRunnerdBackend(input: {
         preparedExecutionAdmission: input.preparedExecutionAdmission,
         allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
         retainedWarmOwnerRunId: undefined,
+        ownDiskAdmission: input.ownDiskRecovery?.admission,
         admittedPreviousExecution: input.execution.provider.kind === "pi_rpc" && resolveSessionContinuity("pi_rpc", input.sessionContinuity) === "continuous" &&
           input.runnerExecutionTarget?.kind !== "remote" ? input.workspaceContinuationSource : undefined,
         allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
@@ -17686,6 +17717,16 @@ async function createRunnerdBackendWithinSessionClaim(
     throw new Error(
       "runner_transport_ineligible: remote process runner is unavailable",
     );
+  }
+  const ownDiskRecovery = input.ownDiskRecovery;
+  let ownDiskCut: Awaited<ReturnType<typeof prepareNativePiOwnDiskProjection>> | undefined;
+  let ownDiskRecoveryPending = ownDiskRecovery !== undefined;
+  if (ownDiskRecovery) {
+    if (input.remoteWarmRecovery || input.restartRecovery || input.cachedWarmSession || pluginTask || !remoteCommandRunner
+      || remoteTarget?.transport !== "sandbox" || input.execution.provider.kind !== "pi_rpc") {
+      throw new NativePiOwnDiskRefused("projection_mismatch");
+    }
+    await ownDiskRecovery.admission.authority.revalidate(ownDiskRecovery.leaseOwner);
   }
   const currentWakeComments = await timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(
     input.db,
@@ -18267,7 +18308,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const reattachProviderPack = input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery !== undefined;
   let retainProviderPack = input.cachedWarmSession === true || reattachProviderPack ||
     ["opencode", "pi_rpc"].includes(input.execution.provider.kind) && durableBinding !== null &&
-    !(continuousPi && !input.restartRecovery && !input.remoteWarmRecovery);
+    !(continuousPi && !input.restartRecovery && !input.remoteWarmRecovery && !input.ownDiskRecovery);
   if (requiresRemoteProviderPack && !retainProviderPack) resolveCurrentProviderPackManifest();
   // The transport hashes runnerBinary on the controller before an external
   // launcher starts runnerd. Keep that artifact identity in the controller's
@@ -18331,6 +18372,29 @@ async function createRunnerdBackendWithinSessionClaim(
   const remoteStateDirectory = remoteSessionRoot
     ? posix.join(remoteSessionRoot, "runner")
     : undefined;
+  const prepareOwnDiskRecovery = async (signal?: AbortSignal) => {
+    if (!ownDiskRecovery || !ownDiskRecoveryPending) return;
+    if (ownDiskCut) { await ownDiskCut.revalidate(); return; }
+    if (!remoteCommandRunner || !remoteStateDirectory || remoteTarget?.transport !== "sandbox" || !remoteTarget.leaseId
+      || remoteStateDirectory !== ownDiskRecovery.admission.runnerDirectory) throw new NativePiOwnDiskRefused("projection_mismatch");
+    const { admission, leaseOwner } = ownDiskRecovery;
+    await admission.verifyPredecessor();
+    await admission.authority.revalidate(leaseOwner);
+    const [owner] = await input.db.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.runId, input.execution.binding.runId), eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+      eq(nativeRunFinalizations.issueId, input.execution.binding.issueId),
+    )).limit(1);
+    if (!owner || owner.leaseOwner !== leaseOwner) throw new NativePiOwnDiskRefused("projection_mismatch");
+    ownDiskCut = await prepareNativePiOwnDiskProjection({ runner: remoteCommandRunner, runnerDirectory: remoteStateDirectory,
+      expected: admission.expected, source: admission.source, signal,
+      target: { runId: input.execution.binding.runId, leaseId: remoteTarget.leaseId,
+        providerLeaseId: admission.authority.remote.providerLeaseId, controllerStateValueSha256: admission.controllerStateValueSha256,
+        claimSha256: `sha256:${nativeSha256({ leaseOwner, attempt: owner.attempt, generation: owner.controllerGeneration,
+          bootId: owner.controllerBootId, pid: owner.controllerPid, host: owner.controllerHostHash,
+          startedAt: owner.controllerProcessStartedAt?.toISOString() ?? null })}` },
+      revalidateAuthority: () => admission.authority.revalidate(leaseOwner),
+    });
+  };
   const remoteRunnerFilesystemRoot = remoteSessionRoot
     ? posix.join(remoteSessionRoot, "filesystem")
     : null;
@@ -18937,6 +19001,8 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const restoreVerifiedHarnessBackup = async () => {
+    // This cut authorizes only the exact carried disk, never a possibly older server copy.
+    if (ownDiskRecovery) throw new NativePiOwnDiskRefused("evidence_changed");
     if (!remoteTarget || !remoteCommandRunner) {
       throw new Error("runner_harness_backup_unavailable");
     }
@@ -18994,6 +19060,12 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const ensureRemoteRunner = async (launchScope: "launch" | "recovery" | "none" = "launch") => {
+    // Cold preparation/fallback must not interpret a pending or unowned projection as stock suspended authority.
+    // The existing kept/live adoption path stages nothing and gets no extra probe here.
+    if (input.execution.provider.kind === "pi_rpc" && remoteCommandRunner && remoteStateDirectory && !adoptedProcess) {
+      await assertNativePiOwnDiskPublication({ runner: remoteCommandRunner, runnerDirectory: remoteStateDirectory,
+        allowedProjection: ownDiskRecoveryPending ? ownDiskCut?.proof : undefined });
+    }
     await measureNativeRunnerSpan(
       input.trace,
       "stage.sync",
@@ -19599,11 +19671,12 @@ async function createRunnerdBackendWithinSessionClaim(
           diagnosticsDirectory: posix.join(remoteSessionRoot!, "diagnostics"),
           runnerInstanceId: input.runnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
-          ensureArtifact: spec => {
+          ensureArtifact: async spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
             const isolatedCodex = input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured");
-            return ensureRemoteRunner(sourceRun ? isolatedCodex ? "recovery" : "none" : "launch");
+            await ensureRemoteRunner(sourceRun ? isolatedCodex ? "recovery" : "none" : "launch");
+            if (ownDiskRecoveryPending) await ownDiskCut?.revalidate();
           },
           onSpawn: input.onSpawn,
           onLog: input.onLog,
@@ -20059,8 +20132,9 @@ async function createRunnerdBackendWithinSessionClaim(
         resumeActiveTurnId:
           recoveryContext?.persistedSession?.activeTurnId ?? null,
         resumeProviderSession: recoveryContext?.persistedSession,
+        get settledOwnDiskCut() { return ownDiskRecoveryPending ? ownDiskCut : undefined; },
         providerRecoveryPolicy:
-          input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity"
+          ownDiskRecovery || input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity"
             ? "same_session_only"
             : recoveryContext?.providerRecoveryPolicy ??
           (input.execution.provider.kind === "acpx" &&
@@ -20180,6 +20254,8 @@ async function createRunnerdBackendWithinSessionClaim(
           beforeConnect: async (_identity, authority) => {
             runnerControlPlane = authority;
             await input.remoteWarmRecovery?.revalidate();
+            // The new process may now be alive: retain DB fencing, not the predecessor's no-live-process probe.
+            if (ownDiskRecoveryPending) await ownDiskRecovery?.admission.authority.revalidate(ownDiskRecovery.leaseOwner);
             if (stagedRecovery && authority.store.state.stagedRunAttachment) {
               const current = await verifyStagedAttachmentRestart(input, stagedRecovery);
               if (!current || current.templateDigest !== stagedRecovery.templateDigest ||
@@ -20367,6 +20443,7 @@ async function createRunnerdBackendWithinSessionClaim(
         liveSession.sessionId === nativeSessionKey(execution) && liveSession.companyId === execution.binding.companyId &&
         liveSession.agentId === execution.binding.agentId && liveSession.issueId === execution.binding.issueId;
       if (containsSourceTurn && !liveSession) {
+        if (ownDiskRecovery) await prepareOwnDiskRecovery(input.executionContext?.signal);
         // This can restore an older backup. Inspect the state actually selected,
         // not the newer server checkpoint or merely the same provider session ID.
         let state: Record<string, unknown> | null = null;
@@ -20419,6 +20496,7 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     descriptor: () => (replacementBackend ?? backend).descriptor(),
     openSession: async (sessionInput) => {
+      if (ownDiskRecovery) throw new NativePiOwnDiskRefused("projection_mismatch");
       cursorCloudRuntime?.register();
       try {
         const session = await backend.openSession(sessionInput);
@@ -20429,15 +20507,43 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     recoverSession: async (snapshot, options) => {
       cursorCloudRuntime?.register({ cleanupOnly: true });
+      const restoreStartedAtMs = Date.now();
+      // The historical receipt is only the first cold cut, never an authority for later warm turns.
+      const ownDiskAttempt = ownDiskRecoveryPending ? ownDiskRecovery : undefined;
       try {
-        const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        if (ownDiskAttempt) await prepareOwnDiskRecovery(options.signal);
+        const checkedSnapshot = ownDiskAttempt ? { ...snapshot, providerRecoveryPolicy: "same_session_only" as const } : snapshot;
+        const result = backend.recoverSession ? await backend.recoverSession(checkedSnapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        if (ownDiskAttempt) {
+          if (!result.recovered || !result.session) throw new NativePiOwnDiskRefused("settled_state_unavailable");
+          const reopened = await result.session.snapshot();
+          await ownDiskAttempt.admission.authority.revalidate(ownDiskAttempt.leaseOwner);
+          if (reopened.providerSessionId !== ownDiskAttempt.admission.expected.settled.piSessionId) {
+            await result.session.close({ reason: "own-disk Pi identity was not preserved" });
+            throw new NativePiOwnDiskRefused("receipt_identity_mismatch");
+          }
+          // Reopen is not permission to rewrite the carried conversation before the next user turn.
+          await inspectNativePiSettled({ runner: remoteCommandRunner!, runnerDirectory: remoteStateDirectory!,
+            expected: ownDiskAttempt.admission.expected.settled });
+          await ownDiskAttempt.admission.authority.revalidate(ownDiskAttempt.leaseOwner);
+          ownDiskRecoveryPending = false;
+          await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs, endedAtMs: Date.now(),
+            attributes: { outcome: "ok", stateSource: "verified_settled_own_disk", bytesTransferred: 0 } }).catch(() => undefined);
+        }
         const session = result.session ? wrapManagedSession(result.session) : undefined;
         if (result.recovered && session) await recordAdmittedProviderPack(session, snapshot.identity, Boolean(adoptedProcess));
         if (!result.recovered || !session) cursorCloudRuntime?.unregister();
         return session ? { ...result, session } : result;
-      } catch (error) { cursorCloudRuntime?.unregister(); throw error; }
+      } catch (error) {
+        cursorCloudRuntime?.unregister();
+        if (ownDiskAttempt) await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs,
+          endedAtMs: Date.now(), attributes: { outcome: "refused", stateSource: "verified_settled_own_disk",
+            reason: error instanceof NativePiOwnDiskRefused ? error.reason : "recovery_unproven" } }).catch(() => undefined);
+        throw error;
+      }
     },
     openReplacementSession: async (sessionInput, previous) => {
+      if (ownDiskRecovery) throw new NativePiOwnDiskRefused("projection_mismatch");
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
