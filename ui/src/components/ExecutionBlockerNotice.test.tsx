@@ -353,8 +353,8 @@ describe("ordinary task interruption", () => {
     { name: "presentation cannot Retry", red: false, retry: false, moving: false, canContinue: false, presentation: { canRetry: false } },
     { name: "blocker cannot Retry", red: false, retry: false, moving: false, canContinue: false, blockerRetry: false },
     { name: "active recovery", red: false, retry: false, moving: true, canContinue: false, presentation: { state: "working" as const, recoveryStep: "saving_previous_files" as const } },
-    { name: "scheduled recovery", red: false, retry: false, moving: true, canContinue: false, presentation: { state: "retry_scheduled" as const, nextRetryAt: "2026-11-27T14:00:00Z" } },
-    { name: "failed projection with next retry", red: false, retry: false, moving: true, canContinue: false, presentation: { nextRetryAt: "2026-11-27T14:00:00Z" } },
+    { name: "scheduled recovery", red: false, retry: true, moving: true, canContinue: false, presentation: { state: "retry_scheduled" as const, nextRetryAt: "2026-11-27T14:00:00Z" } },
+    { name: "failed projection with next retry", red: false, retry: true, moving: true, canContinue: false, presentation: { nextRetryAt: "2026-11-27T14:00:00Z" } },
     { name: "queued workspace recovery", red: false, retry: false, moving: true, canContinue: false, workspaceRecovery: { status: "queued" as const, stage: "restoring_files" as const, canRetry: true, message: "Recovery queued." } },
     { name: "running workspace recovery", red: false, retry: false, moving: true, canContinue: false, workspaceRecovery: { status: "recovering" as const, stage: "restoring_files" as const, canRetry: true, message: "Recovery running." } },
     { name: "accepted Retry", red: false, retry: false, moving: true, canContinue: false, optimistic: true },
@@ -379,6 +379,7 @@ describe("ordinary task interruption", () => {
       expect(Boolean(notice.querySelector("button"))).toBe(row.retry);
       const expectedCopy = !row.optimistic && row.presentation?.nextRetryAt
         ? `Trying again at ${new Date(row.presentation.nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+        : row.presentation?.recoveryStep ? "Saving files from the previous attempt…"
         : row.moving ? "Preparing your reply…"
         : row.nextAction || (row.retry ? `${pausedConversation} Press Retry to continue.`
           : row.blockerRetry === false
@@ -399,7 +400,7 @@ describe("ordinary task interruption", () => {
       : "Preparing your reply…");
     expect(notice.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
     expect(notice.querySelector("svg")?.classList.contains("lucide-loader-circle")).toBe(true);
-    expect(notice.querySelector("button")).toBeNull();
+    expect(notice.querySelector("button")?.textContent).toBe("Retry");
     expect(notice.textContent).not.toMatch(/Press Retry|Send a message/);
     expect(retry).not.toHaveBeenCalled();
   });
@@ -651,12 +652,15 @@ describe("ordinary task interruption", () => {
     expect(notice?.textContent).not.toContain("Couldn’t finish this attempt");
   });
 
-  it("shows persisted backoff with a usable Retry", async () => {
+  it("shows persisted backoff at a steady clock time with a usable Retry", async () => {
     vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-20T00:00:00Z"));
     await render({ ...failed, state: "retry_scheduled", nextRetryAt: "2026-10-20T00:00:30Z" });
-    expect(container.textContent).toContain("Trying again in 30s");
+    const retryTime = new Date("2026-10-20T00:00:30Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(container.textContent).toContain(`Trying again at ${retryTime}`);
+    const notice = container.textContent;
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-    expect(container.textContent).toContain("Trying again in 25s");
+    expect(container.textContent).toBe(notice);
+    expect(container.textContent).not.toMatch(/Trying again in \d+s/);
     expect(container.querySelector("button")?.textContent).toBe("Retry");
   });
   it.each(["working", "resolved"] as const)("does not duplicate the thread indicator for %s", async state => {
@@ -726,7 +730,9 @@ describe("ordinary task interruption", () => {
   it("names the step a scheduled recovery will retry", async () => {
     vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-20T00:00:00Z"));
     await render({ ...failed, state: "retry_scheduled", nextRetryAt: "2026-10-20T00:00:30Z", recoveryStep: "checking_previous_run" });
-    expect(container.textContent).toContain("Checking that the previous attempt stopped. Trying again in 30s…");
+    const retryTime = new Date("2026-10-20T00:00:30Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(container.textContent).toContain(`Checking that the previous attempt stopped. Trying again at ${retryTime}`);
+    expect(container.textContent).not.toMatch(/Trying again in \d+s/);
     expect(container.querySelector("button")?.textContent).toBe("Retry");
   });
   it("names the recovery step inside a provider failure notice", async () => {
@@ -734,7 +740,9 @@ describe("ordinary task interruption", () => {
     await render({ ...failed, state: "retry_scheduled", nextRetryAt: "2026-10-20T00:00:30Z", recoveryStep: "checking_previous_run",
       providerFailure: { schema: "paperclip.provider-failure.v1", provider: "openai", phase: "startup", category: "overloaded",
         retryability: "unknown", message: "Try later." } });
-    expect(container.textContent).toContain("Checking that the previous attempt stopped. Trying again in 30s…");
+    const retryTime = new Date("2026-10-20T00:00:30Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(container.textContent).toContain(`Checking that the previous attempt stopped. Trying again at ${retryTime}`);
+    expect(container.textContent).not.toMatch(/Trying again in \d+s/);
     expect(container.textContent).not.toContain("Paperclip will retry automatically.");
   });
   it("leaves genuine user decisions to their specific action surface", async () => {
@@ -748,6 +756,71 @@ describe("ordinary task interruption", () => {
     await render(failed, { optimistic: true }); expect(container.textContent).toBe("");
     await render(failed, { optimistic: true, takingLonger: true });
     expect(container.textContent).toContain("Taking longer than usual…");
+  });
+  it.each([false, true])("keeps one calm status during ordinary recovery admission (optimistic=%s)", async optimistic => {
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: optimistic ? "failed" : "working" }}
+      observedStatus="failed" conversationMode optimistic={optimistic} canRetry onRetry={retry} />));
+    expect(container.textContent).toBe("Preparing your reply…");
+    expect(container.querySelectorAll('[role="status"]')).toHaveLength(1);
+    expect(container.querySelectorAll("svg.lucide-loader-circle")).toHaveLength(1);
+    expect(container.querySelector("button, [role='alert']")).toBeNull();
+  });
+  it.each([
+    { name: "provider explanation", presentation: { ...failed, providerFailure: {
+      schema: "paperclip.provider-failure.v1", provider: "openai", phase: "startup", category: "overloaded",
+      retryability: "unknown", message: "Provider at capacity. Try later." } }, text: "Provider at capacity. Try later.", retryAllowed: true },
+    { name: "saved-work step", presentation: { ...failed, state: "working", canRetry: false,
+      recoveryStep: "saving_previous_files" }, text: "Saving files from the previous attempt…", retryAllowed: false },
+    { name: "accepted Retry wait", presentation: { ...failed, retryWait: { reason: "remote_cleanup",
+      message: "Retry is waiting for the previous environment to stop. Your message is saved." } },
+      text: "Retry is waiting for the previous environment to stop. Your message is saved.", retryAllowed: true },
+    { name: "scheduled step", presentation: { ...failed, state: "retry_scheduled", recoveryStep: "checking_previous_run" },
+      text: "Checking that the previous attempt stopped…", retryAllowed: true },
+  ] satisfies { name: string; presentation: TaskInterruptionPresentation; text: string; retryAllowed: boolean }[])(
+    "keeps the $name above calm conversation copy and honors read-only access", async row => {
+      for (const canRetry of [true, false]) {
+        await act(async () => root.render(<ExecutionBlockerNotice presentation={row.presentation}
+          observedStatus="failed" conversationMode canRetry={canRetry} onRetry={retry} />));
+        expect(container.textContent).toContain(row.text);
+        expect(container.textContent).not.toContain("Preparing your reply");
+        expect(container.querySelectorAll('[role="status"], [role="note"]')).toHaveLength(1);
+        expect(Boolean(container.querySelector("button"))).toBe(canRetry && row.retryAllowed);
+        if (canRetry && row.retryAllowed) await act(async () => container.querySelector<HTMLButtonElement>("button")!.click());
+      }
+      expect(retry).toHaveBeenCalledTimes(Number(row.retryAllowed));
+    });
+  it.each([
+    { providerFailure: { schema: "paperclip.provider-failure.v1" as const, provider: "openai", phase: "startup" as const,
+      category: "overloaded" as const, retryability: "unknown" as const, message: "Provider at capacity." } },
+    { retryWait: { reason: "remote_cleanup", message: "Retry is waiting for the previous environment to stop." } },
+  ])("does not expose Retry through a specific reason when either server capability refuses it (%j)", async reason => {
+    for (const state of ["failed", "retry_scheduled"] as const) {
+      for (const [presentationRetry, blockerRetry] of [[false, true], [true, false]]) {
+        await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, ...reason, state, canRetry: presentationRetry }}
+          observedStatus="failed" conversationMode blocker={{ ...recoveredBlocker, canRetry: blockerRetry }} canRetry onRetry={retry} />));
+        expect(container.textContent).toContain(reason.providerFailure?.message ?? reason.retryWait?.message);
+        expect(container.querySelector("button")).toBeNull();
+      }
+    }
+    expect(retry).not.toHaveBeenCalled();
+  });
+  it("keeps provider detail alongside the concrete Retry wait, including scheduled recovery", async () => {
+    const providerFailure = { schema: "paperclip.provider-failure.v1" as const, provider: "openai", phase: "startup" as const,
+      category: "overloaded" as const, retryability: "unknown" as const, message: "Provider at capacity. Try later." };
+    const retryWait = { reason: "remote_cleanup", message: "Retry is waiting for the previous environment to stop. Your message is saved." };
+    for (const state of ["failed", "retry_scheduled"] as const) {
+      await render({ ...failed, state, providerFailure, retryWait });
+      expect(container.textContent).toContain(providerFailure.message);
+      expect(container.textContent).toContain(retryWait.message);
+      expect(container.querySelectorAll('[role="note"]')).toHaveLength(1);
+      expect(container.textContent).not.toContain("Preparing your reply");
+    }
+  });
+  it("lets a definitive admission rejection win over a stale slow-admission flag", async () => {
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={failed} observedStatus="failed" conversationMode
+      takingLonger error={new Error("Your task access changed.")} canRetry onRetry={retry} />));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Your task access changed.");
+    expect(container.textContent).not.toMatch(/Taking longer|Preparing your reply/);
   });
   it("shows a definitive admission rejection instead of silently dropping Retry", async () => {
     await render(failed, { error: new Error("Your task access changed. Refresh the task.") });
