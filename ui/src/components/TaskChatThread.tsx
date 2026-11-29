@@ -131,6 +131,7 @@ import {
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
+import { TaskChatBubble } from "@/components/task-chat/TaskChatBubble";
 import type {
   FeedbackVoteValue,
   IssueDocument,
@@ -2371,7 +2372,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
-    const runnerSegmentsById = new Map<string, ComponentProps<typeof TaskChatRunnerTurn>>();
+    const runnerSegmentsById = new Map<string, ComponentProps<typeof TaskChatRunnerTurn> & {
+      afterAnswerItems?: TaskChatMessageItem[];
+    }>();
     // Runs whose settled turn made it into the assembled thread — the live tail
     // hands off to this as its "the settled turn has rendered" signal (PAP-462
     // B4), so the transcript stays mounted through the settle gap without ever
@@ -2923,6 +2926,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }
         return unreadSlots[low - 1]?.index;
       };
+      // A joint receipt can place the saved answer in a later slot while
+      // subsequent unowned prose still has the opening transcript segment.
+      // Follow authored order across segments, not just a segment's own final.
+      const precedingSavedSlot = new Map<TranscriptEntry, number>();
+      let savedSlot: number | undefined;
+      for (const entry of entries) {
+        if (entry.kind !== "assistant") continue;
+        const owner = entry.itemId ? replyPlacements?.byItem.get(entry.itemId) : undefined;
+        if (owner !== undefined) savedSlot = owner;
+        else if (savedSlot !== undefined) precedingSavedSlot.set(entry, savedSlot);
+      }
       const segments = splitTranscriptAtAnchors(
         entries,
         startSlotMs,
@@ -2930,22 +2944,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         replyPlacements?.byItem,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       ).map((segment, index) => {
-        if (!sourceIsPaperclipRunner || !replyPlacements?.bySegment.has(index) || index >= lastUnreadSegmentIndex) return segment;
+        const readBacked = index === 0 ? deliveryPointsByRun.get(source.id)?.opening
+          : Number.isFinite(timelineAnchors[index - 1]);
+        if (!sourceIsPaperclipRunner || index >= lastUnreadSegmentIndex ||
+            (readBacked && !replyPlacements?.bySegment.has(index))) return segment;
         // Without a later session read, new prose still lands in this saved
         // answer's segment. Hold it until its own receipt supplies a question
         // slot; neither an ACK nor a delta channel proves that ownership.
         // Keep earlier prose and tools, without inventing a read for them.
-        const savedFinalIndex = segment.entries.findLastIndex(entry => entry.kind === "assistant" &&
-          entry.channel === "final" && entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
-        return { ...segment, entries: segment.entries.filter((entry, entryIndex) => {
-          const keep = entry.kind !== "assistant" || entryIndex <= savedFinalIndex ||
-            (entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
+        return { ...segment, entries: segment.entries.filter(entry => {
+          const answeredSlot = precedingSavedSlot.get(entry);
+          const receiptSlot = entry.kind === "assistant" && entry.itemId ? replyPlacements?.byItem.get(entry.itemId) : undefined;
+          const keep = entry.kind !== "assistant" || (answeredSlot === undefined && (receiptSlot === undefined || receiptSlot === index));
           if (!keep && entry.kind === "assistant") {
             // Commentary is work, not a withheld final answer. Once a later
             // question bounds its authored position, keep it with that work,
             // including after the question's final has already been saved.
-            const target = entry.channel !== "final" ? proseSlot(entry) : undefined;
-            const owner = target ?? (releaseHeldProse ? lastUnreadSegmentIndex : undefined);
+            const target = entry.channel !== "final" || releaseHeldProse ? proseSlot(entry) : undefined;
+            const owner = receiptSlot ?? target ?? (entry.channel !== "final" ? answeredSlot : releaseHeldProse ? lastUnreadSegmentIndex : undefined);
             if (owner !== undefined) {
               const prose = releasedProse.get(owner) ?? [];
               // Unclassified commentary must not become the runner's fallback
@@ -2959,13 +2975,32 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }) };
       });
       // A terminal run may never save another reply, even on success. Release
-      // any still-unplaced words through the normal turn/footer path, at latest
-      // below the latest unread question. Rebuild from durable input on reload.
+      // held words by their start against sends, with the latest unread slot
+      // only as an unknown-position fallback. Rebuild from durable input on reload.
       for (const [index, prose] of releasedProse) {
         const target = segments[index]!;
         segments[index] = { ...target, entries: [...target.entries, ...prose]
           .sort((a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined
             ? a.eventSeq - b.eventSeq : toMs(a.ts) - toMs(b.ts)) };
+      }
+      // Prose authored after a saved answer but before another send belongs
+      // after that answer, not in its pre-answer work or a future question.
+      // Read-backed slots retain their existing projection. This is placement
+      // only: it creates neither another answer nor another footer/status owner.
+      const afterAnswerEntries = new Map<number, TranscriptEntry[]>();
+      for (const [index, segment] of segments.entries()) {
+        if (!sourceIsPaperclipRunner || !replyPlacements?.bySegment.has(index) ||
+            (index === 0 && deliveryPointsByRun.get(source.id)?.opening) ||
+            Number.isFinite(timelineAnchors[index === 0 ? 0 : index - 1])) continue;
+        const savedIndex = segment.entries.findLastIndex(entry => entry.kind === "assistant" &&
+          entry.channel === "final" && entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
+        if (savedIndex < 0) continue;
+        const after = segment.entries.filter((entry, position) => position > savedIndex &&
+          entry.kind === "assistant" && entry.channel !== "final" && (proseSlot(entry) ?? index) === index);
+        if (after.length === 0) continue;
+        afterAnswerEntries.set(index, after);
+        const moved = new Set(after);
+        segments[index] = { ...segment, entries: segment.entries.filter(entry => !moved.has(entry)) };
       }
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
         segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
@@ -3196,6 +3231,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? { ...item, channel: "progress" as const, interstitial: true } : item) : parsed;
         if (stableRunnerSegment) runnerSegmentsById.set(turnId, {
           runId: source.id,
+          afterAnswerItems: transcriptToTaskChatItems(afterAnswerEntries.get(segmentIndex) ?? [], {
+            runId: source.id, agentName: meta?.agentName, running: openSegments,
+          }).filter((item): item is TaskChatMessageItem => item.kind === "message")
+            .map(item => ({ ...item, channel: "progress", interstitial: false })),
           finalResponse: finalResponse ?? null,
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...responseItems, { ...finalResponse, channel: "final", interstitial: false }]
@@ -3399,6 +3438,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     openingInputsByRun,
     runnerSegmentId,
     continuousReplyPlacements,
+    deliveryPointsByRun,
     replyPlacementByCommentId,
     nativeReplyKeysByCommentId,
     messageItemsById,
@@ -3895,7 +3935,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityUnavailable: tailActivityUnavailable,
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
     } : segment;
-    return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
+    return <div data-testid={current ? "task-chat-live-transcript" : undefined} data-runner-segment={item.id}>
       <TaskChatShimmerScope items={presentation.items}>
       <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
         personStopped={item.summary.personStopped === true} />
@@ -3903,6 +3943,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
           onRuntimeRequestDecision={handleRuntimeRequestDecision} /> : null}
       </TaskChatShimmerScope>
+      {segment.afterAnswerItems?.map(prose => <TaskChatBubble key={prose.id}
+        item={{ ...prose, authorName: item.agentName, agentIcon: item.agentIcon, agent: item.agent }}
+        animateEntry={false} hideAgentIdentity footer={null} />)}
     </div>;
   };
   const pendingComposerInputs = useMemo<PendingComposerInput[]>(() => {
