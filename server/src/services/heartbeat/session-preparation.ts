@@ -6,6 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { capturePreviousProviderSession } from "../native-runtime/previous-provider-session.js";
 import { decideNativeContinuation, isWarmRecoveryRefusal, resolveSessionContinuity, sessionCannotContinue } from "../native-runtime/continued-session.js";
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { issueService } from "../issues.js";
@@ -375,6 +376,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }).continue) resetTaskSession = false;
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
+  // Capture the old descriptor before reset discards the resume pointer. The
+  // actual-fresh hook, not any reset flag, decides whether it is ever rendered.
+  const previousProviderSession = issueRef && agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc"
+    ? await capturePreviousProviderSession({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, currentRunId: run.id,
+      before: run.createdAt, preferredRunId: taskSession?.lastRunId ?? readNonEmptyString(context.previousRunId) ?? readNonEmptyString(context.retryOfRunId) }) : null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
@@ -400,6 +406,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     continuation: context.executionContinuation as ExecutionContinuationEnvelope | undefined,
+    ...(previousProviderSession ? { previousProviderSession: { descriptor: previousProviderSession, runId: run.id,
+      reason: context.explicitFreshSession === true ? "explicit_fresh_session"
+        : context.conversationReset === true ? "conversation_reset"
+        : context.warmRecoveryFreshSession ? "warm_recovery_fresh_session"
+        : resetTaskSession ? "session_reset"
+        : "provider_started_fresh_without_recovery" } } : {}),
     mode: resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous" ? "whole" : "bounded",
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),

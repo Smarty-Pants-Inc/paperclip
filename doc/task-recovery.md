@@ -277,7 +277,42 @@ Unknown admission reconciles the same request key. Backoff and real user gates
 replace Thinking when work is not active. Saved input is editable; Steer and
 Interrupt require a live target. Technical diagnostics remain inspectable.
 
+## Previous Pi conversation handover
+
+SHOWN by `previous-provider-session.test.ts`: the actual-fresh first-turn hook
+can add a `previous_provider_session` entry ahead of task history. An agent
+task uses a task attachment, read through `call_api` on the backing asset with
+24,576-byte pages. A person's chat instead uses bounded inline text; its
+transcript is not written to task attachments, run snapshots, comments or run
+events by the handover. Reassignment, person and conversation-generation
+boundaries are checked again before delivery.
+
+SHOWN by the same real-file/PostgreSQL suite: the renderer reads the active
+Pi JSONL branch without changing its source hash, excludes opaque state,
+keeps ordered visible text and calls/results, and names byte cuts. Its output
+is bounded to 256 KiB. Registered secrets and known key patterns refuse the
+whole transcript; they are not masked and carried on. Missing or invalid
+sources produce a named unavailable entry, not an invented conversation.
+
+SHOWN by `native-harness-backup-storage.integration.test.ts`: a durable old
+save can be inspected in empty private scratch without rotating its source or
+changing backup records. This is separate from restoring a live provider.
+
+These tests record the first submitted runtime envelope, not a live Pi
+provider request. Hosted acceptance must still show the new conversation's
+first tool call reading the carrier, its answer naming the old unresolved
+step, and a planted-key refusal on a real daily task.
+
 ## Qualification
+
+Run the focused handover suites from `server/`:
+
+```sh
+../node_modules/.bin/vitest run --config vitest.config.ts --maxWorkers=1 \
+  src/services/native-runtime/previous-provider-session.test.ts \
+  src/services/native-runtime/native-session-handoff.test.ts \
+  src/services/native-runtime/native-harness-backup-storage.integration.test.ts
+```
 
 Run the focused PostgreSQL/filesystem suites from `server/`:
 

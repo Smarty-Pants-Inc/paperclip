@@ -1,5 +1,7 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { nativeSessionHandoffMaxBytes } from "./native-session-handoff.js";
+import { type FreshSessionHandoffLoader, type PreviousProviderSession } from "./previous-provider-session.js";
+import { readPreviousPiSessionFile } from "./previous-pi-session.js";
 import { devPiLauncherPath } from "./dev-pi-launcher.js";
 import { resolveSessionContinuity } from "./continued-session.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
@@ -31,7 +33,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
-  nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+  nativeHarnessBackupOwner, persistNativeHarnessBackup, readDurableNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { restoreNativeProviderArtifacts, retainNativeProviderArtifacts, retainExistingNativeProviderArtifacts,
   retainReadyNativeProviderArtifacts, NativeProviderArtifactTransferTimeoutError, nativeProviderArtifactTransferBounds,
   type NativeProviderArtifactReceipt } from "./native-provider-artifacts.js";
@@ -8939,6 +8941,62 @@ export async function verifyNativeHarnessBackupStreamed(input: {
   return null;
 }
 
+/** Read-only source road for a fresh conversation. Never reconnect an old box,
+ * resume an old provider, or restore its backup into the new provider's home. */
+export async function readPreviousProviderSessionSource(input: {
+  db: Db; source: PreviousProviderSession; execution: NativeExecutionInput; target?: AdapterExecutionTarget | null;
+}): Promise<{ bytes: Buffer; source: "same_sandbox" | "verified_harness_save" } | null> {
+  const { source, target } = input;
+  if (!source.execution || source.execution.provider.kind !== "pi_rpc" || source.execution.binding.companyId !== input.execution.binding.companyId ||
+      source.execution.binding.agentId !== input.execution.binding.agentId || source.issueId !== input.execution.binding.issueId) return null;
+  const relative = posix.join("pi-sessions", createHash("sha256").update(source.normalizedSessionId).digest("hex"), "session.jsonl");
+  // A provider can be replaced beneath a kept normalized id (reference 5.5 A8).
+  // Its live path may already be the NEW file. Only an old verified save is
+  // admissible then; never present the successor's bytes as its predecessor.
+  const distinctLivePath = source.normalizedSessionId !== input.execution.session.normalizedSessionId;
+  const root = scopedRunnerdStateRoot(source.execution);
+  const scratch = mkdtempSync(join(tmpdir(), "paperclip-previous-session-"));
+  try {
+    if (distinctLivePath && target?.kind === "remote" && target.transport === "sandbox" && target.runner?.syncOut &&
+        source.sourceLeaseIds.includes(target.sandboxLeaseAcquisition?.providerLeaseId ?? "") &&
+        canonicalJson(nativeSessionWorkspaceScope(source.execution)) === canonicalJson(nativeSessionWorkspaceScope(input.execution))) {
+      try {
+        const copy = join(scratch, "same-sandbox-session.jsonl");
+        await target.runner.syncOut([{ operationId: `previous-session-${randomUUID()}`, files: [{
+          sourcePath: posix.join(remoteRunnerStateDirectory(target.remoteCwd, source.normalizedSessionId), relative),
+          targetPath: copy, kind: "file", mode: 0o600, followSymlinks: false,
+        }] }], { minimumTimeoutMs: 300_000 });
+        return { bytes: await readPreviousPiSessionFile(copy), source: "same_sandbox" };
+      } catch { /* No old box lookup: only this already-authorized target was read. */ }
+    } else if (distinctLivePath && target?.kind !== "remote") {
+      try {
+        const identity = record(readRunnerdControlPlaneState(root).identity);
+        if (identity.runnerInstanceId === source.runnerInstanceId && identity.normalizedSessionId === source.normalizedSessionId) {
+          return { bytes: await readPreviousPiSessionFile(resolve(root, "runner", relative)), source: "same_sandbox" };
+        }
+      } catch { /* Fall through to the verified, separately read save. */ }
+    }
+    if (!source.runnerInstanceId) return null;
+    let backup = await verifyNativeHarnessBackupStreamed({ root, execution: source.execution, runnerInstanceId: source.runnerInstanceId });
+    if (!backup) {
+      // Durable object storage is also restored ONLY into private scratch.
+      const storage = durableNativeHarnessStorage();
+      if (storage) await readDurableNativeHarnessBackup({ db: input.db, storage, companyId: source.companyId,
+        scopeDigest: createHash("sha256").update(nativeSessionScopeKey(source.execution)).digest("hex"),
+        backupRoot: harnessBackupRoot(scratch), downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
+      backup = await verifyNativeHarnessBackupStreamed({ root: scratch, execution: source.execution, runnerInstanceId: source.runnerInstanceId });
+    }
+    if (!backup) return null;
+    const bytes = await readPreviousPiSessionFile(resolve(backup.root, "runner", relative));
+    // Prove the save stayed stable across the read, not just before it.
+    const stable = await verifyNativeHarnessBackupStreamed({ root: backup.root.startsWith(scratch + "/") ? scratch : root,
+      execution: source.execution, runnerInstanceId: source.runnerInstanceId });
+    if (!stable || stable.root !== backup.root || canonicalJson(stable.manifest) !== canonicalJson(backup.manifest)) return null;
+    return { bytes, source: "verified_harness_save" };
+  } catch { return null; }
+  finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
 export function verifyNativeHarnessBackup(input: {
   root: string;
   execution: NativeExecutionInput;
@@ -11041,7 +11099,7 @@ export function resolveNativeCancellationStatus(input: {
 export async function executePaperclipNativeSession(input: {
   casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
-  getFreshSessionHandoff?: (maxBytes?: number) => Promise<string | null>;
+  getFreshSessionHandoff?: FreshSessionHandoffLoader;
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
@@ -13494,7 +13552,8 @@ async function executePaperclipNativeSessionAttempt(
             // Runtime requests history before attachments and the queued-input delivery commit.
             // Count the entire known envelope (including planning context); reserve the later additions.
             getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
+              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution)),
+                source => readPreviousProviderSessionSource({ db: input.db, source, execution: input.execution, target: input.runnerExecutionTarget })) ?? "";
               return turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the

@@ -173,6 +173,21 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect((await stat(join(replacement, "current", provider, "sessions"))).mode & 0o777).toBe(0o500);
     expect(await verifyDurableNativeHarnessBackup(f)).toBe(true);
   });
+  it("reads a durable previous-session snapshot only into empty private scratch without rotating its source", async () => {
+    const f = await fixture("pi"), before = await readFile(join(f.root, "manifest.json"));
+    await persistNativeHarnessBackup(f);
+    const modulePath = "./native-harness-backup-storage.ts";
+    const { readDurableNativeHarnessBackup } = await import(/* @vite-ignore */ modulePath) as typeof import("./native-harness-backup-storage.js");
+    const snapshot = join(environment.current.runtimeRoot, `previous-session-${randomUUID()}`); ownedHomes.push(snapshot);
+    const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+    expect(await readDurableNativeHarnessBackup({ ...f, backupRoot: snapshot })).toBe(true);
+    expect(await readFile(join(snapshot, "current", "pi", "sessions", "history.json"), "utf8")).toBe(JSON.stringify(f.identity));
+    expect(await readFile(join(f.root, "manifest.json"))).toEqual(before);
+    expect(await readFile(join(f.root, "pi", "sessions", "history.json"), "utf8")).toBe(JSON.stringify(f.identity));
+    expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toEqual(rows);
+    await expect(readDurableNativeHarnessBackup({ ...f, backupRoot: snapshot })).rejects.toThrow("native_harness_storage_snapshot_directory_not_empty");
+    expect(await readFile(join(f.root, "manifest.json"))).toEqual(before);
+  });
   async function artifactFixture(artifactVersion = randomUUID()) {
     const f = await fixture("opencode");
     const sourceRoot = join(f.home, "qualified-provider-pack");

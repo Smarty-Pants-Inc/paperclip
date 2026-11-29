@@ -415,9 +415,21 @@ export async function restoreDurableNativeHarnessBackup(input: {
   return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
 }
 
+/** Inspect an old save in a NEW private directory without publishing a backup
+ * change or rotating any live save. The caller owns and removes backupRoot. */
+export async function readDurableNativeHarnessBackup(input: {
+  db: Db; storage: StorageService; companyId: string; scopeDigest: string;
+  backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number;
+}): Promise<boolean> {
+  const { mkdir, readdir } = await import("node:fs/promises");
+  await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
+  if ((await readdir(input.backupRoot)).length) fail("snapshot_directory_not_empty");
+  return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal, snapshotOnly: true }));
+}
+
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal;
+  backupRoot: string; signal?: AbortSignal; snapshotOnly?: boolean;
 }): Promise<boolean> {
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
@@ -462,8 +474,13 @@ async function restoreCurrentNativeHarnessBackup(input: {
       await cp(restored, pending, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
       // A deadline or Stop that fired during the local copy must not publish.
       input.signal?.throwIfAborted();
-      await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
-        backupRoot: input.backupRoot, pendingRoot: pending });
+      if (input.snapshotOnly) {
+        const { rename } = await import("node:fs/promises");
+        await rename(pending, current);
+      } else {
+        await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
+          backupRoot: input.backupRoot, pendingRoot: pending });
+      }
     } finally { await removeNativeHarnessBackup(pending); }
     return true;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
