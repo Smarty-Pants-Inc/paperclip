@@ -24,7 +24,7 @@ import { NativePredecessorRetirementUnprovenError } from "./predecessor-retireme
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral } from "../heartbeat/agent-directory-busy.js";
 import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { readNativeControllerRecoveryInventory } from "./native-controller-recovery-inventory.js";
-import { inspectRemoteWarmSessionRecovery, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { inspectRemoteWarmSessionRecovery, inspectRemoteSettledOwnDiskAuthority, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../controller-instance-lease.js";
 import { readProcessStartedAt } from "../hot-restart.js";
@@ -655,7 +655,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
     const identity = { runId: fixture.scope.runId, normalizedSessionId: fixture.scope.normalizedSessionId,
       runnerInstanceId: fixture.native.runnerInstanceId, environmentLeaseId: fixture.native.environmentLeaseId,
       turnId: fixture.native.turnId, itemId: fixture.native.itemId };
-    const inspect = (overrides: Partial<Parameters<typeof inspectRemoteWarmSessionRecovery>[0]> = {}) => inspectRemoteWarmSessionRecovery({ db, execution: current, identity,
+    const inspectionInput = (overrides: Partial<Parameters<typeof inspectRemoteWarmSessionRecovery>[0]> = {}): Parameters<typeof inspectRemoteWarmSessionRecovery>[0] => ({ db, execution: current, identity,
       target: { kind: "remote", transport: "sandbox", environmentId, leaseId: randomUUID(), providerKey: "daytona",
         remoteCwd: "/workspace", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "warm-sandbox" } } as never,
       readControlState: () => ({ identity, commands: [{ type: "turn.start", status: "completed" }],
@@ -663,10 +663,62 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
       matchesExecution: saved => saved.binding.runId === fixture.scope.runId,
       loadCheckpoint: () => checkpoint, canReuseProcess: () => true, ...overrides,
     });
+    const inspect = (overrides: Parameters<typeof inspectionInput>[0] = {}) => inspectRemoteWarmSessionRecovery(inspectionInput(overrides));
+    const inspectOwnDisk = (overrides: Parameters<typeof inspectionInput>[0] = {}) => inspectRemoteSettledOwnDiskAuthority(inspectionInput(overrides));
     const recordOwner = (owner: Partial<typeof nativeRunFinalizations.$inferInsert>) => db.update(nativeRunFinalizations)
       .set(owner).where(eq(nativeRunFinalizations.runId, fixture.scope.runId));
-    return { fixture, runId, current, identity, checkpoint, inspect, recordOwner };
+    return { fixture, runId, current, identity, checkpoint, inspect, inspectionInput, inspectOwnDisk, recordOwner };
   }
+
+  async function seedOwnDiskAuthority(provider: NativeExecutionInput["provider"] = { kind: "pi_rpc", model: "example/model", conversationMode: true }) {
+    const f = await seedWarmFollowUpOnOldServer(provider);
+    await f.recordOwner({ controllerPid: 2147483647, controllerHostHash: currentProcessSpaceHash(),
+      controllerProcessStartedAt: new Date(Date.now() - 600_000) });
+    // The accepted logical turn is a separate DB fact, not inferred from a Runner lifecycle string.
+    const acceptedTurnId = `accepted-${randomUUID()}`;
+    await db.update(nativeRunResults).set({ turnId: acceptedTurnId }).where(eq(nativeRunResults.runId, f.fixture.scope.runId));
+    return { ...f, acceptedTurnId };
+  }
+
+  it("inspects finalized Pi own-disk authority on a restarted allocation without pretending it is live adoption", async () => {
+    const f = await seedOwnDiskAuthority(); const base = f.inspectionInput();
+    const target = { ...base.target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "warm-sandbox",
+      restoredFromSnapshotAt: "2026-11-28T19:41:00.000Z" } } as never;
+    await expect(f.inspect({ target })).resolves.toBeNull();
+    const cut = await f.inspectOwnDisk({ target });
+    expect(cut).toMatchObject({ kind: "settled_own_disk", identity: f.identity, checkpoint: f.checkpoint, acceptedTurnId: f.acceptedTurnId });
+    expect(cut.acceptedResultId).toBeTruthy();
+    expect(cut).not.toHaveProperty("reuseProcess");
+    expect(cut).not.toHaveProperty("portableSourceTaskId");
+  });
+
+  it.each(["held-answer-only", "missing-result-turn", "rejected-result", "pending-command", "later-turn", "foreign-checkpoint"])(
+    "own-disk authority retains the never-OK refusal: %s", async mode => {
+      const f = await seedOwnDiskAuthority(); const base = f.inspectionInput();
+      const overrides: Parameters<typeof f.inspectionInput>[0] = {};
+      if (mode === "held-answer-only") await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+      if (mode === "missing-result-turn") await db.update(nativeRunResults).set({ turnId: null }).where(eq(nativeRunResults.runId, f.fixture.scope.runId));
+      if (mode === "rejected-result") await db.update(nativeRunResults).set({ schemaStatus: "rejected" }).where(eq(nativeRunResults.runId, f.fixture.scope.runId));
+      if (mode === "pending-command") overrides.readControlState = () => ({ ...base.readControlState(), commands: [{ type: "turn.start", status: "pending" }] });
+      if (mode === "later-turn") overrides.readControlState = () => ({ ...base.readControlState(), committedEvents: [
+        ...(base.readControlState().committedEvents as unknown[]), { eventType: "turn.started", envelope: f.identity }] });
+      if (mode === "foreign-checkpoint") overrides.loadCheckpoint = () => ({ ...f.checkpoint, identity: { ...f.checkpoint.identity, runId: "foreign" } });
+      const reason = mode === "held-answer-only" ? "owner_unsettled" : mode === "foreign-checkpoint" ? "checkpoint_unsettled"
+        : mode === "pending-command" || mode === "later-turn" ? "journal_unsettled" : "accepted_result_unsettled";
+      await expect(f.inspectOwnDisk(overrides)).rejects.toThrow(`own_disk_recovery_refused=${reason}`);
+    });
+
+  it("never generalizes own-disk authority to Codex or a different provider allocation", async () => {
+    const codex = await seedOwnDiskAuthority({ kind: "codex", model: null });
+    await expect(codex.inspectOwnDisk()).rejects.toThrow("own_disk_recovery_refused=own_disk_not_pi");
+    const pi = await seedOwnDiskAuthority(); const base = pi.inspectionInput();
+    for (const outcome of ["created", "replacement"] as const) {
+      await expect(pi.inspectOwnDisk({ target: { ...base.target, sandboxLeaseAcquisition: { outcome, providerLeaseId: "other" } } as never }))
+        .rejects.toThrow("own_disk_recovery_refused=target_not_resumed_sandbox");
+    }
+    await expect(pi.inspectOwnDisk({ target: { ...base.target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "other" } } as never }))
+      .rejects.toThrow("own_disk_recovery_refused=prior_lease_mismatch");
+  });
 
   it.each([
     { kind: "pi_rpc", model: "example/model", conversationMode: true },
