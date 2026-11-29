@@ -1,4 +1,5 @@
 import { hasUnchangedNativeInputRefusal, latestTaskRunIsNativeInputSizeRefusal } from "../native-input-refusal.js";
+import { isPersonOwnWakeSql } from "../person-own-wake.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -226,6 +227,10 @@ import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
+
+const personOwnSavedWake = () => isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
+  companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
+  payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` });
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -2229,7 +2234,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
+        // A saved comment may have waited on controller/process settlement.
+        // Typed responses keep their existing release/admission owner.
+        or(sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
+          and(eq(agentWakeupRequests.reason, "issue_commented"),
+            sql`${agentWakeupRequests.payload}->>'commentId' is not null`,
+            sql`${agentWakeupRequests.payload}->>'interactionId' is null`)),
         sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
         cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
       .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(50);
@@ -2240,7 +2250,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
       // A later request hint is not permission to overtake an earlier person.
-      const saved = await db.select().from(agentWakeupRequests).where(and(
+      const saved = await db.select({ wake: agentWakeupRequests, own: personOwnSavedWake() }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
@@ -2248,9 +2258,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
         .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
       const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
-        hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-      const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
-        queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id)));
+        hinted.agentId, saved.flatMap(({ wake }) => queuedCommentIdsFromWakePayload(wake.payload))));
+      const pending = saved.filter(({ wake }) => !queuedCommentIdsFromWakePayload(wake.payload).length ||
+        queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+      // A hand-back carries old input; the person's next own receipt owns the
+      // new turn and adopts that input through ordinary comment coalescing.
+      const wake = (pending.find(receipt => receipt.own) ?? pending[0])?.wake;
       if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) continue;
       // Once a false-positive hold disappears, admission no longer sees its
       // source. Retain that source's Stop boundary; old input cannot undo Stop.
@@ -2265,7 +2278,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
           contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
           requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
-          idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
+          idempotencyKey: wake.idempotencyKey ?? undefined,
+          allowRunCoalescing: wake.reason === "issue_commented" && queuedCommentIdsFromWakePayload(wake.payload).length > 0,
           queuedCommentRequestId: wake.id,
         }, wake.id, wake.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
@@ -5101,9 +5115,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
               lt(agentWakeupRequests.requestedAt, incomingRequestedAt),
-              // Input-only handbacks join this run's first turn; they do not
-              // block a new person's request behind an exhausted retry budget.
-              sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+              // Hand-backs join this run's first turn; only an earlier
+              // person's own act may hold a new person's request behind it.
+              personOwnSavedWake(),
               executionWaitRequestId ? ne(agentWakeupRequests.id, executionWaitRequestId) : undefined,
               receiptRequest ? ne(agentWakeupRequests.id, receiptRequest.id) : undefined,
             )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
