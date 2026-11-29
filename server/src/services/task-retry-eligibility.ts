@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 
 const UNSTARTED_SUPERSEDED_RUN_CODES = ["recovery_no_longer_needed", "issue_closed_before_start", "issue_execution_lock_changed"];
 
@@ -28,12 +29,22 @@ export async function heldTaskRetryRefusals(db: Pick<Db, "selectDistinctOn">, co
   const issueId = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const rows = await db.selectDistinctOn([issueId], { issueId, sourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
     reason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
-    latestRunId: sql<string | null>`(select latest.id::text from ${heartbeatRuns} latest
-      where latest.company_id = ${companyId} and (latest.issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
-        or latest.native_issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
-        or latest.context_snapshot->>'issueId' = ${agentWakeupRequests.payload}->>'issueId')
-        and ${taskAttemptCondition({ status: sql`latest.status`, startedAt: sql`latest.started_at`, errorCode: sql`latest.error_code` })}
-      order by latest.created_at desc, latest.id desc limit 1)` })
+    latestRunId: sql<string | null>`(select candidates.id::text from (
+      (select latest.id, latest.created_at from ${heartbeatRuns} latest
+        where latest.company_id = ${companyId} and latest.issue_id = ${canonicalExecutionUuid(issueId)}
+          and ${taskAttemptCondition({ status: sql`latest.status`, startedAt: sql`latest.started_at`, errorCode: sql`latest.error_code` })}
+        order by latest.created_at desc, latest.id desc limit 1)
+      union all
+      (select latest.id, latest.created_at from ${heartbeatRuns} latest
+        where latest.company_id = ${companyId} and latest.native_issue_id = ${canonicalExecutionUuid(issueId)}
+          and ${taskAttemptCondition({ status: sql`latest.status`, startedAt: sql`latest.started_at`, errorCode: sql`latest.error_code` })}
+        order by latest.created_at desc, latest.id desc limit 1)
+      union all
+      (select latest.id, latest.created_at from ${heartbeatRuns} latest
+        where latest.company_id = ${companyId} and latest.context_snapshot->>'issueId' = ${issueId}
+          and ${taskAttemptCondition({ status: sql`latest.status`, startedAt: sql`latest.started_at`, errorCode: sql`latest.error_code` })}
+        order by latest.created_at desc, latest.id desc limit 1)
+    ) candidates order by candidates.created_at desc, candidates.id desc limit 1)` })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       isNull(agentWakeupRequests.runId), inArray(issueId, issueIds),
