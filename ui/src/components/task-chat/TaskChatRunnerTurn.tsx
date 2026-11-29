@@ -293,9 +293,11 @@ export function TaskChatRunnerTurn({
   // Standalone turns retain their replay latch; controlled segments must not
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
-  const timelineItems = paperclipRunnerTimelineItems(turnItems.map((item) =>
-    item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
-  ));
+  // The answer is drawn below, including while execution stays open. Its
+  // saved comment can have a different ID from the native transcript item.
+  const timelineItems = paperclipRunnerTimelineItems(turnItems.filter((item) =>
+    item.kind !== "message" || !final || (item.id !== final.id && item.id !== observedFinal?.id),
+  ).map((item) => item.kind === "message" ? { ...item, interstitial: true } : item));
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
     omitProgressRepeatedByResponse(timelineItems, final?.text),
