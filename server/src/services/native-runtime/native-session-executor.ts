@@ -13031,9 +13031,8 @@ async function executePaperclipNativeSessionAttempt(
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
         ...recovery,
-        providerAttempt: attempt,
-        revalidate: async (requireAttempt?: boolean) => {
-          if (remoteWarmRecoveryPending) await recovery.revalidate(leaseOwner, requireAttempt ? attempt : undefined);
+        revalidate: async () => {
+          if (remoteWarmRecoveryPending) await recovery.revalidate(leaseOwner);
         },
       }))(remoteWarmRecovery) : undefined,
       trace,
@@ -16421,18 +16420,15 @@ export const REMOTE_RUNNER_STALE_LINEAGE_STOP_SCRIPT = [
   "process.exit(0)",
 ].join("");
 
-// Shared by ordinary cleanup and the later-run, no-signal refusal fence.
-const REMOTE_RUNNER_STALE_STATE_SCAN_SCRIPT =
+const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
   'state_dir=""; previous_arg=""; for arg in "$@"; do if test "$previous_arg" = "--state-dir"; then state_dir=$arg; fi; previous_arg=$arg; done; ' +
   'if test -n "$state_dir" && test -r /proc/self/cmdline; then stale_pids=""; ' +
   'for stale_cmdline in $(grep -l -s -z -F -x -- "$state_dir" /proc/[0-9]*/cmdline 2>/dev/null || true); do ' +
   'stale_pid=${stale_cmdline#/proc/}; stale_pid=${stale_pid%/cmdline}; ' +
   'case "$stale_pid" in ""|*[!0-9]*|"$$") continue ;; esac; ' +
-  // This shell's own subshells and the grep name the directory too; only a runnerd is a candidate.
+  // This shell's own subshells and the grep name the directory too; only a runnerd goes on to node.
   'stale_binary=$( { tr "\\000" "\\n" < "$stale_cmdline" | head -n 1; } 2>/dev/null ) || continue; ' +
-  'test "${stale_binary##*/}" = "paperclip-runnerd" || continue; stale_pids="$stale_pids $stale_pid"; done; ';
-
-const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT = REMOTE_RUNNER_STALE_STATE_SCAN_SCRIPT +
+  'test "${stale_binary##*/}" = "paperclip-runnerd" || continue; stale_pids="$stale_pids $stale_pid"; done; ' +
   // The same path rules as the stderr log below: never write through a symlink or into a non-file.
   `if test -n "$stale_pids"; then fence_log="$diagnostics_directory/${REMOTE_RUNNER_PROCESS_STDERR_FILE}"; ` +
   'if test -L "$fence_log" || { test -e "$fence_log" && test ! -f "$fence_log"; }; then fence_log=/dev/null; fi; ' +
@@ -16453,20 +16449,6 @@ export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
   `if test "\${stderr_size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES}; then mv -f -- "$stderr_log" "$stderr_log.1"; fi; ` +
   `( ( exec sh -c '${REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT}' paperclip-runner-stderr-trim "$pid" "$stderr_log" </dev/null >/dev/null 2>&1 ) & ); fi; ` +
   'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
-
-/** Keep the stock state-folder scan, replacing only its stop action. A
- * nonce-bound diagnostic lets the controller distinguish this refusal from
- * an ordinary missing marker without ever signalling the competing holder. */
-export function remoteWarmBootstrapLaunchScript(script: string): string {
-  if (script.split(REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT).length !== 2) {
-    throw remoteWarmBootstrapRefused({}, "stale_state_fence_occurrence_mismatch");
-  }
-  const refusalFence = REMOTE_RUNNER_STALE_STATE_SCAN_SCRIPT +
-    `if test -n "$stale_pids"; then fence_log="$diagnostics_directory/${REMOTE_RUNNER_PROCESS_STDERR_FILE}"; ` +
-    'if test -L "$fence_log" || { test -e "$fence_log" && test ! -f "$fence_log"; }; then fence_log=/dev/null; fi; ' +
-    'printf "%s\\n" "runner_state_identity_mismatch: remote_warm_session_not_idle; warm_bootstrap_refused=state_folder_runner_alive; launch_nonce=$identity_nonce" >>"$fence_log"; exit 75; fi; fi; ';
-  return script.replace(REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT, () => refusalFence);
-}
 
 const REMOTE_RUNNER_FAILED_IDENTITY_CLEANUP_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; marker_wait=0; while { test ! -f "$identity_path" || test -L "$identity_path"; } && test "$marker_wait" -lt 50; do marker_wait=$((marker_wait + 1)); sleep 0.1; done; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test -n "$started_at" || exit 4; case "$pid" in ""|*[!0-9]*) exit 4 ;; esac; test "$pid" -gt 0 || exit 4; if kill -0 "$pid" 2>/dev/null; then if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi; signal_target=$pid; if command -v ps >/dev/null 2>&1; then session_id=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d " ") || true; if test "$session_id" = "$pid"; then signal_target="-$pid"; fi; fi; kill -TERM -- "$signal_target" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; term_wait=0; while kill -0 "$pid" 2>/dev/null && test "$term_wait" -lt 50; do term_wait=$((term_wait + 1)); sleep 0.1; done; if kill -0 "$pid" 2>/dev/null; then kill -KILL -- "$signal_target" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; kill_wait=0; while kill -0 "$pid" 2>/dev/null && test "$kill_wait" -lt 50; do kill_wait=$((kill_wait + 1)); sleep 0.1; done; fi; kill -0 "$pid" 2>/dev/null && exit 5; fi; test -f "$identity_path" && test ! -L "$identity_path" || exit 4; { IFS= read -r final_nonce; IFS= read -r final_pid; IFS= read -r final_started_at; IFS= read -r final_runner_id; } < "$identity_path"; test "$final_nonce" = "$nonce" && test "$final_pid" = "$pid" && test "$final_started_at" = "$started_at" && test "$final_runner_id" = "$runner_id" || exit 4; rm -f -- "$identity_path"';
@@ -16516,13 +16498,6 @@ class RemoteWarmRunnerSuspendedError extends Error {
   }
 }
 
-/** A typed runner-exit witness, not a live handle or an attempted cleanup. */
-type RemoteRunnerExitProof = Readonly<{
-  kind: "proven_exited";
-  pid: number;
-  markerSha256: string;
-}>;
-
 /** Verify remote ownership before exposing the transport's authenticated adoption path. */
 export async function verifyRemoteRunnerReattachment(input: {
   claim: Pick<Extract<
@@ -16536,7 +16511,6 @@ export async function verifyRemoteRunnerReattachment(input: {
   requireIdle?: boolean;
   recoveryDeadline?: number;
   stall?: RemoteRunnerPluginStall;
-  onProvenExit?: (proof: RemoteRunnerExitProof) => void;
 }) {
   const { claim, target, identity } = input;
   if (claim.remote.kind === "plugin_task") throw remoteRecoveryLeaseMismatch("runner_verification", "plugin_task");
@@ -16634,9 +16608,6 @@ export async function verifyRemoteRunnerReattachment(input: {
   };
   const verified = await check(undefined, probeDeadline, stall);
   if (!verified.alive) {
-    if (verified.reason === "process_not_running") input.onProvenExit?.(Object.freeze({
-      kind: "proven_exited", pid: processIdentity.pid, markerSha256: nativeSha256(marker.stdout),
-    }));
     throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: verified.reason,
       ...(verified.reason === "process_not_running" ? {
         ...describeExitedRemoteRunner(runnerState),
@@ -16781,99 +16752,6 @@ export async function verifyRemoteRunnerOrSettledExit(
   return undefined;
 }
 
-type RemoteWarmFailedBootstrap = {
-  exit: RemoteRunnerExitProof;
-  stateSha256: string;
-  providerAttempt: number;
-};
-
-function remoteWarmBootstrapRefused(state: Record<string, unknown>, reason: string): Error {
-  const diagnostic = { ...describeExitedRemoteRunner(state), ...describeExitedRemoteRunnerReason(state, text => text) };
-  return new Error(`runner_state_identity_mismatch: remote_warm_session_not_idle; lifecycle=${diagnostic.runnerLifecycle}`
-    + `; reason=${diagnostic.runnerRecoverableFailure ?? "unknown"}; warm_bootstrap_refused=${reason}`);
-}
-
-/** Later-run admission adds settled obligations to the existing same-run exit proofs.
- * The old authority is authenticated first; nothing here changes its lifecycle. */
-async function verifyRemoteWarmRunnerOrFreshBootstrap(input: Parameters<typeof verifyRemoteRunnerReattachment>[0] & {
-  providerAttempt?: number;
-  revalidate: (requireClaimedAttempt?: boolean) => Promise<void>;
-}): Promise<{ adoptedProcess?: Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>>; failed?: RemoteWarmFailedBootstrap }> {
-  const target = input.target;
-  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
-    return { adoptedProcess: await verifyRemoteRunnerReattachment({ ...input, requireIdle: true }) };
-  }
-  const state = await readRemoteRunnerState({ runner: target.runner,
-    stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, input.normalizedSessionId) });
-  if (state.lifecycle !== "recoverable_failure") {
-    return { adoptedProcess: await verifyRemoteRunnerReattachment({ ...input, requireIdle: true }) };
-  }
-  const deny = (reason: string): never => { throw remoteWarmBootstrapRefused(state, reason); };
-  if (state.schema !== "paperclip.runner.durable.state.v1") return deny("state_invalid");
-  if (!exitedRunnerRequestedFreshBootstrap({ ...describeExitedRemoteRunner(state),
-    ...describeExitedRemoteRunnerReason(state, text => text) })) return deny("failure_reason_not_bootstrap");
-  if (!Array.isArray(state.outbox)) return deny("outbox_invalid");
-  if (state.outbox.length) return deny("outbox_unsettled");
-  // Cleanup/transition are omitted by Rust when absent; terminal delivery is serialized even when null.
-  if (state.pendingTerminalDelivery !== null) return deny("pending_terminal_delivery");
-  if (state.pendingProviderCleanup != null) return deny("pending_provider_cleanup");
-  if (state.warmTransition != null) return deny("warm_transition_pending");
-  const providerAttempt = input.providerAttempt;
-  if (providerAttempt === undefined) return deny("attempt_missing");
-  if (!Number.isSafeInteger(providerAttempt) || providerAttempt < 1) return deny("attempt_invalid");
-  if (providerAttempt > NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT) return deny("attempt_exhausted");
-  let exit: RemoteRunnerExitProof | undefined;
-  let live: Awaited<ReturnType<typeof verifyRemoteRunnerOrSettledExit>>;
-  try {
-    live = await verifyRemoteRunnerOrSettledExit({ ...input, requireIdle: false, providerAttempt: providerAttempt!,
-      onProvenExit: proof => { exit = proof; } });
-  } catch (error) {
-    const diagnostic = readRemoteRunnerRecoveryError(error);
-    if (exit || diagnostic) throw new Error(remoteWarmBootstrapRefused(state,
-      `${exit ? "exit_proof_recheck" : "runner_proof"}_${diagnostic ? `${diagnostic.stage}_${diagnostic.reason}` : "failed"}`).message, { cause: error });
-    throw error;
-  }
-  if (live || !exit) return deny("runner_still_alive");
-  await input.revalidate(true);
-  const after = await readRemoteRunnerState({ runner: target.runner,
-    stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, input.normalizedSessionId) });
-  if (nativeSha256(after) !== nativeSha256(state)) return deny("state_changed_after_exit");
-  return { failed: { exit, stateSha256: nativeSha256(state), providerAttempt: providerAttempt! } };
-}
-
-/** Zero grace AND deadline make the existing recorded-lineage check no-signal:
- * a recorded live/unreadable member refuses before the signalling loop.
- * Coverage retains process_lineage.rs's >=50 ms observable-wrapper premise.
- * Zero journals do NOT prove every descendant gone: a shorter-lived wrapper
- * can leave an unrecorded escaped child. The additional state-folder scan
- * catches runnerd holders, not stray non-runnerd descendants.
- * Success consumes the witness; call once at final dispatch. A crash fails closed. */
-async function proveRemoteExitedRunnerLineage(input: {
-  runner: CommandManagedRuntimeRunner; remoteBinary: string; stateDirectory: string; runnerPid: number;
-}): Promise<void> {
-  // Never log an untrusted report (it may contain provider data). Only these
-  // fixed codes, not arbitrary report text, become live-row refusal reasons.
-  const deny = (reason: string): never => { throw remoteWarmBootstrapRefused({}, `provider_lineage_${reason}`); };
-  const result = await input.runner.execute({ command: input.remoteBinary,
-    args: ["reap-lineage", "--state-dir", input.stateDirectory, "--runner-pid", String(input.runnerPid),
-      "--grace-ms", "0", "--deadline-ms", "0"], bypassSession: true, timeoutMs: 10_000 })
-    .catch(() => deny("probe_failed"));
-  if (result.timedOut) return deny("probe_timeout");
-  if (!result.stdout.trim()) return deny("report_missing");
-  let report: Record<string, unknown>;
-  try { report = record(JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "")); } catch { return deny("report_invalid"); }
-  if (report.schema !== "paperclip.runner.process-lineage-reap.v1") return deny("report_schema");
-  if (report.signalled !== 0) return deny("signalled");
-  if (report.reason !== null) {
-    const reasons = ["journal_unavailable", "runner_alive", "journal_unreadable", "process_table_unreadable", "unattributed_orphan", "processes_remain"];
-    return deny(typeof report.reason === "string" && reasons.includes(report.reason) ? report.reason : "reason_unrecognized");
-  }
-  if (result.exitCode !== 0) return deny("command_failed");
-  if (report.verified !== true) return deny("not_verified");
-  if (!Number.isSafeInteger(report.journals) || Number(report.journals) < 0) return deny("journals_invalid");
-  if (!Array.isArray(report.remaining) || report.remaining.length) return deny("remaining_processes");
-}
-
 function runnerStateAllowsFreshStart(state: Record<string, unknown>): boolean {
   return ["ready", "suspended", "connecting"].includes(String(state.lifecycle))
     && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null;
@@ -16948,7 +16826,6 @@ async function waitForRemoteRunnerProcessIdentity(input: {
   nonce: string;
   runnerInstanceId: string;
   requireProcessStartFingerprint?: boolean;
-  refusalLogPath?: string;
 }): Promise<{ pid: number; startedAt: string; processStartFingerprint?: string }> {
   let deadline = Date.now() + REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS;
   const stallDeadline = Date.now() + REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS;
@@ -16958,13 +16835,9 @@ async function waitForRemoteRunnerProcessIdentity(input: {
         command: "sh",
         args: [
           "-c",
-          (input.refusalLogPath
-            ? 'if test -f "$2" && test ! -L "$2" && grep -Fq -- "$3" "$2"; then exit 75; fi; ' : "") +
-            'test -f "$1" && test ! -L "$1" && cat -- "$1"',
+          'test -f "$1" && test ! -L "$1" && cat -- "$1"',
           "paperclip-runner-process-identity",
           input.identityPath,
-          ...(input.refusalLogPath ? [input.refusalLogPath,
-            `warm_bootstrap_refused=state_folder_runner_alive; launch_nonce=${input.nonce}`] : []),
         ],
         bypassSession: true,
         timeoutMs: 2_000,
@@ -16973,9 +16846,6 @@ async function waitForRemoteRunnerProcessIdentity(input: {
         if (isPluginRpcTimeout(error)) deadline = Math.max(deadline, stallDeadline);
         return null;
       });
-    if (input.refusalLogPath && result?.exitCode === 75 && !result.timedOut) {
-      throw remoteWarmBootstrapRefused({}, "state_folder_runner_alive");
-    }
     const identity =
       result && result.exitCode === 0 && !result.timedOut
         ? parseRemoteRunnerProcessIdentity(result.stdout, input)
@@ -17044,8 +16914,6 @@ export function createRemoteRunnerProcessLauncher(input: {
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
-  /** Final later-run proof. Its typed exit witness replaces, never invokes, the stock stale-holder killer. */
-  proveExitedBeforeDispatch?: () => Promise<RemoteRunnerExitProof | undefined>;
   requireProcessStartFingerprint?: boolean;
   onSpawn?: (meta: {
     pid: number;
@@ -17200,10 +17068,6 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
-      const exitedBeforeDispatch = await input.proveExitedBeforeDispatch?.();
-      if (pendingSignal) return cancelledBeforeDispatch();
-      const launchScript = exitedBeforeDispatch ? remoteWarmBootstrapLaunchScript(REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT)
-        : REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT;
       launchDispatched = true;
       const launchResult = await runner.execute({
         command: "sh",
@@ -17214,7 +17078,7 @@ export function createRemoteRunnerProcessLauncher(input: {
           input.processIdentityPath,
           identityNonce,
           input.runnerInstanceId,
-          launchScript,
+          REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
           input.diagnosticsDirectory,
           input.remoteBinary,
           ...remoteArgs,
@@ -17226,12 +17090,9 @@ export function createRemoteRunnerProcessLauncher(input: {
         onLog: input.onLog,
       }).catch((error: unknown) => {
         if (isPluginRpcTimeout(error)) return null;
-        if (exitedBeforeDispatch) throw new Error(remoteWarmBootstrapRefused({}, "dispatch_failed_after_exit_proof").message, { cause: error });
         throw error;
       });
       if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
-        if (exitedBeforeDispatch) throw remoteWarmBootstrapRefused({}, launchResult.timedOut
-          ? "launch_timed_out_after_exit_proof" : "launch_failed_after_exit_proof");
         throw new Error(
           launchResult.timedOut
             ? "runner_remote_process_launch_timed_out"
@@ -17246,14 +17107,8 @@ export function createRemoteRunnerProcessLauncher(input: {
           nonce: identityNonce,
           runnerInstanceId: input.runnerInstanceId,
           requireProcessStartFingerprint: input.requireProcessStartFingerprint,
-          ...(exitedBeforeDispatch ? { refusalLogPath: posix.join(input.diagnosticsDirectory, REMOTE_RUNNER_PROCESS_STDERR_FILE) } : {}),
         });
-      } catch (error) {
-        if (exitedBeforeDispatch && error instanceof Error
-          && error.message.includes("warm_bootstrap_refused=state_folder_runner_alive")) {
-          exitConfirmed = true;
-          throw error;
-        }
+      } catch {
         const cleanupStartedAtMs = Date.now();
         const cleaned = await cleanupRemoteRunnerAfterIdentityFailure({
           runner,
@@ -17443,7 +17298,7 @@ export async function createRunnerdBackend(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   recoveryPurpose?: "execution" | "stop_cleanup";
   durableEnvironmentLeaseId?: string;
-  remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { providerAttempt?: number; revalidate: (requireClaimedAttempt?: boolean) => Promise<void> };
+  remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void> };
   /** A live owner already loaded its pack; backend setup must not replace it. */
   cachedWarmSession?: boolean;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
@@ -18420,23 +18275,6 @@ async function createRunnerdBackendWithinSessionClaim(
       : sourceRuntimeContext;
   let remotePrepared = false;
   let remoteHarnessStatePrepared = false;
-  let failedWarmBootstrap: RemoteWarmFailedBootstrap | undefined;
-  const revalidateFailedWarmBootstrap = async () => {
-    if (!failedWarmBootstrap || !input.remoteWarmRecovery) return;
-    await input.remoteWarmRecovery.revalidate();
-    const current = await verifyRemoteWarmRunnerOrFreshBootstrap({
-      claim: { runId: input.remoteWarmRecovery.identity.runId, remote: input.remoteWarmRecovery.remote },
-      target, identity: input.remoteWarmRecovery.identity, runId: input.remoteWarmRecovery.identity.runId,
-      normalizedSessionId: nativeSessionKey(input.execution), providerAttempt: input.remoteWarmRecovery.providerAttempt,
-      revalidate: input.remoteWarmRecovery.revalidate,
-    });
-    const deny = (reason: string): never => { throw remoteWarmBootstrapRefused({}, reason); };
-    if (!current.failed) return deny("retained_runner_not_failed");
-    if (current.failed.stateSha256 !== failedWarmBootstrap.stateSha256) return deny("retained_state_changed");
-    if (current.failed.exit.pid !== failedWarmBootstrap.exit.pid) return deny("retained_runner_pid_changed");
-    if (current.failed.exit.markerSha256 !== failedWarmBootstrap.exit.markerSha256) return deny("retained_exit_marker_changed");
-    if (current.failed.providerAttempt !== failedWarmBootstrap.providerAttempt) return deny("retained_attempt_changed");
-  };
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
   // into its epoch archive. Later host preparation validates that snapshot
@@ -18820,10 +18658,6 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const retainsFreshBootstrapRunnerState = async (): Promise<boolean> => {
-    if (failedWarmBootstrap) {
-      await revalidateFailedWarmBootstrap();
-      return true;
-    }
     if (!remoteCommandRunner || !remoteStateDirectory || !durableIdentity) return false;
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });
     return runnerStateRequestsFreshBootstrap(runnerState)
@@ -19150,7 +18984,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await input.onLog?.("stdout", "[paperclip-runner] The runner left its recovery read unanswered and made no progress; "
                       + "the relaunch stops it and its process lineage, then restores its saved journal.\n");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !adoptedProcess && !stagedRecovery &&
-                      (input.restartRecovery?.kind === "reattach_remote_runner" || failedWarmBootstrap) &&
+                      input.restartRecovery?.kind === "reattach_remote_runner" &&
                       await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", retainsFreshBootstrapRunnerState)) {
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new runner from the saved state of the runner whose connection lease ended.\n");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
@@ -19582,7 +19416,6 @@ async function createRunnerdBackendWithinSessionClaim(
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
           });
           await ensureRemoteRunner("none");
-          await revalidateFailedWarmBootstrap();
         }
       : undefined;
   const archiveExternalRunnerState =
@@ -19659,15 +19492,6 @@ async function createRunnerdBackendWithinSessionClaim(
             const isolatedCodex = input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured");
             return ensureRemoteRunner(sourceRun ? isolatedCodex ? "recovery" : "none" : "launch");
-          },
-          proveExitedBeforeDispatch: async () => {
-            if (!failedWarmBootstrap) return undefined;
-            await revalidateFailedWarmBootstrap();
-            await proveRemoteExitedRunnerLineage({ runner: remoteCommandRunner, remoteBinary,
-              stateDirectory: remoteStateDirectory, runnerPid: failedWarmBootstrap.exit.pid });
-            // No restore, artifact staging or other preparation may intervene after this reread.
-            await revalidateFailedWarmBootstrap();
-            return failedWarmBootstrap.exit;
           },
           onSpawn: input.onSpawn,
           onLog: input.onLog,
@@ -19808,15 +19632,12 @@ async function createRunnerdBackendWithinSessionClaim(
       : input.remoteWarmRecovery
       ? await (async () => {
           await input.remoteWarmRecovery!.revalidate();
-          const verified = await verifyRemoteWarmRunnerOrFreshBootstrap({
+          return verifyRemoteRunnerReattachment({
             claim: { runId: input.remoteWarmRecovery!.identity.runId, remote: input.remoteWarmRecovery!.remote },
             target, identity: input.remoteWarmRecovery!.identity,
             runId: input.remoteWarmRecovery!.identity.runId,
-            normalizedSessionId: nativeSessionKey(input.execution), providerAttempt: input.remoteWarmRecovery!.providerAttempt,
-            revalidate: input.remoteWarmRecovery!.revalidate,
+            normalizedSessionId: nativeSessionKey(input.execution), requireIdle: true,
           });
-          failedWarmBootstrap = verified.failed;
-          return verified.adoptedProcess;
         })()
       : input.restartRecovery?.kind === "reattach_remote_runner"
       ? await verifyRemoteRunnerOrSettledExit({
@@ -20244,7 +20065,7 @@ async function createRunnerdBackendWithinSessionClaim(
           },
           beforeConnect: async (_identity, authority) => {
             runnerControlPlane = authority;
-            await input.remoteWarmRecovery?.revalidate(failedWarmBootstrap ? true : undefined);
+            await input.remoteWarmRecovery?.revalidate();
             if (stagedRecovery && authority.store.state.stagedRunAttachment) {
               const current = await verifyStagedAttachmentRestart(input, stagedRecovery);
               if (!current || current.templateDigest !== stagedRecovery.templateDigest ||

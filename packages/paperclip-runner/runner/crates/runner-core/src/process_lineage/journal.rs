@@ -565,63 +565,6 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// Fix A must refuse a surviving admitted provider, never kill it to make
-    /// a later-run bootstrap safe. Zero grace AND deadline use the existing
-    /// reaper as a no-signal proof; naming this test process makes an accidental
-    /// signal a real failure rather than a mocked call-count assertion.
-    #[test]
-    fn zero_deadline_refuses_a_live_provider_without_signalling() {
-        let directory = temporary_directory("zero-deadline-live");
-        let writer = ProcessIdentity {
-            pid: i32::MAX,
-            started: 1,
-        };
-        assert!(!writer.is_alive());
-        write_marker(&directory, writer);
-        let root = paperclip_process_table::read(std::process::id() as i32)
-            .entry()
-            .unwrap();
-        let lineage = LineageState::with_known_root(root);
-        let path = directory
-            .join(JOURNAL_DIRECTORY_NAME)
-            .join("lineage-dead-0.json");
-        fs::write(
-            &path,
-            serde_json::to_vec(&lineage.journal_record(writer, root.started)).unwrap(),
-        )
-        .unwrap();
-        let report = reap_journals(&directory, writer.pid, Duration::ZERO, Duration::ZERO);
-        assert!(!report.verified);
-        assert_eq!(report.reason, Some("processes_remain"));
-        assert_eq!(report.signalled, 0);
-        assert!(report.remaining.contains(&root.pid));
-        assert!(path.exists());
-        assert!(root.pid == std::process::id() as i32);
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn zero_deadline_accepts_a_writer_whose_lineages_already_retired() {
-        let directory = temporary_directory("zero-deadline-gone");
-        let writer = ProcessIdentity {
-            pid: i32::MAX,
-            started: 1,
-        };
-        assert!(!writer.is_alive());
-        write_marker(&directory, writer);
-        let report = reap_journals(&directory, writer.pid, Duration::ZERO, Duration::ZERO);
-        assert!(report.verified);
-        assert_eq!(report.reason, None);
-        assert_eq!(report.signalled, 0);
-        assert!(report.remaining.is_empty());
-        // Success consumes its witness: a crash must not reuse this proof.
-        assert_eq!(
-            reap_journals(&directory, writer.pid, Duration::ZERO, Duration::ZERO).reason,
-            Some("journal_unavailable")
-        );
-        fs::remove_dir_all(directory).unwrap();
-    }
-
     #[test]
     fn reaping_refuses_an_unreadable_journal() {
         let directory = temporary_directory("unreadable");

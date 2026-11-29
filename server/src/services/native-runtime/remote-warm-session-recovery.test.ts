@@ -1,7 +1,5 @@
 import { sandboxRestartMetadata } from "../sandbox-snapshot-restore.js";
 import { describe, expect, it, vi } from "vitest";
-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import * as restartRecovery from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, describeFailedAttachment, describeOwnFailedAttachment, isSettledRemoteWarmControlState, summarizePostTerminalEvents } from "./remote-warm-session-recovery.js";
 
 const identity = { runId: "run", normalizedSessionId: "session", runnerInstanceId: "runner", environmentLeaseId: "lease", turnId: "turn", itemId: "item" };
@@ -43,69 +41,6 @@ describe("process loss skips live adoption without changing session identity", (
     expect(input.execution.session.normalizedSessionId).toBe("session");
     expect(input.loadCheckpoint).not.toHaveBeenCalled();
   });
-});
-
-// Keep reason: N2. A later-run proof must not follow a new claim epoch or a changed predecessor.
-describe("BUGS-76 bounded epoch fence", () => {
-  it.each(["current-attempt", "current-generation", "prior-pid", "prior-generation", "prior-attempt", "stable", "ordinary-current-generation"] as const)(
-    "revalidates the exact owner: %s", async mode => {
-      const previous = {
-        schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
-        binding: { companyId: "company", runId: identity.runId, issueId: "issue", agentId: "agent", executionWorkspaceId: "workspace" },
-        task: { identifier: "PAP-FENCE", title: "Fence", description: null, prompt: "Keep one writer.", workMode: "standard" },
-        workspace: { cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-        session: { normalizedSessionId: identity.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1,
-          lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
-        completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
-          contract: { revision: "1", objective: "Keep one writer.", criteria: [{ id: "objective", requirement: "One writer." }] } },
-        interactionResponses: [], credentialBindings: [],
-      };
-      const execution = { ...previous, binding: { ...previous.binding, runId: "next-run" } };
-      const checkpoint = { backendKind: "runner", driverKind: "codex_app_server", providerSessionId: "same-conversation",
-        identity: { ...previous.binding, sessionId: identity.normalizedSessionId }, activeTurnId: null, pendingRuntimeRequests: [] };
-      const controller = await restartRecovery.currentNativeControllerIdentity();
-      const sourceOwner = { phase: "committed", resultId: "result", leaseOwner: null, leaseExpiresAt: null,
-        controllerBootId: controller.bootId, controllerPid: controller.pid, controllerGeneration: 1, attempt: 1,
-        controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: controller.hostHash, updatedAt: new Date() };
-      const currentOwner = { ...sourceOwner, resultId: null, phase: "executing", leaseOwner: "owner",
-        leaseExpiresAt: new Date(Date.now() + 60_000), controllerGeneration: 2 };
-      let changed = false;
-      const db = { select: (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
-        const prior = { ...sourceOwner,
-          controllerPid: changed && mode === "prior-pid" ? controller.pid + 1 : sourceOwner.controllerPid,
-          controllerGeneration: changed && mode === "prior-generation" ? 2 : sourceOwner.controllerGeneration,
-          attempt: changed && mode === "prior-attempt" ? 2 : sourceOwner.attempt };
-        const run = { id: identity.runId, status: "succeeded", runnerProfileJson: { nativeExecutionInput: previous }, finishedAt: new Date() };
-        const rows = fields?.issue ? [{ run: { status: "running", resultJson: {} },
-          owner: { ...currentOwner,
-            attempt: changed && mode === "current-attempt" ? 2 : currentOwner.attempt,
-            controllerGeneration: changed && ["current-generation", "ordinary-current-generation"].includes(mode) ? 3 : currentOwner.controllerGeneration },
-          issue: { status: "in_progress", executionRunId: execution.binding.runId, assigneeAgentId: execution.binding.agentId },
-          agent: { status: "active", lifecycleState: "ready" }, company: { status: "active" } }]
-          : fields?.run ? [{ run, owner: prior }] : table === heartbeatRuns ? [run]
-          : table === nativeRunFinalizations ? [prior] : table === environmentLeases ? [{ status: "active", environmentId: "environment",
-            provider: "fixture", providerLeaseId: "same-box", metadata: { remoteCwd: "/workspace" } }] : [];
-        const result = Promise.resolve(structuredClone(rows));
-        const query = { then: result.then.bind(result), innerJoin: () => query, where: () => query, limit: () => query };
-        return query;
-      } }) } as unknown as Db;
-      const stopped = vi.spyOn(restartRecovery, "evaluateNativeControllerTakeover").mockResolvedValue({ allowed: true, reason: "fixture-stopped" });
-      try {
-        const proof = await inspectRemoteWarmSessionRecovery({ db, execution, identity,
-          target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment", leaseId: "lease",
-            providerKey: "fixture", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } },
-          matchesExecution: () => true, canReuseProcess: () => true, readControlState: () => state([terminal]), loadCheckpoint: () => checkpoint,
-        } as unknown as Parameters<typeof inspectRemoteWarmSessionRecovery>[0]);
-        expect(proof).not.toBeNull();
-        // Prior-owner checks also protect the ordinary warm road, without expectedAttempt.
-        const requireAttempt = !mode.startsWith("prior-") && mode !== "ordinary-current-generation";
-        await expect(proof!.revalidate("owner", requireAttempt ? 1 : undefined)).resolves.toBeUndefined();
-        changed = true;
-        const again = proof!.revalidate("owner", requireAttempt ? mode === "current-attempt" ? 2 : 1 : undefined);
-        if (mode === "stable" || mode === "ordinary-current-generation") await expect(again).resolves.toBeUndefined();
-        else await expect(again).rejects.toThrow(`warm_recovery_refused=${mode.startsWith("prior-") ? "owner_changed" : "current_owner_changed"}`);
-      } finally { stopped.mockRestore(); }
-    });
 });
 
 describe("settled remote warm control evidence", () => {
