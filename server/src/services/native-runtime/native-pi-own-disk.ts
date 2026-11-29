@@ -225,7 +225,17 @@ try {
   const intentPath = p.join(root, ".pi-own-disk-relaunch.json");
   let intent;
   try { intent = record(JSON.parse(readSmall(intentPath, 32768))); }
-  catch (error) { if (error.code === "ENOENT") { process.stdout.write('{"state":"absent"}'); process.exit(0); } throw error; }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    // Losing the intent cannot turn an already-derived projection into ordinary suspended authority.
+    let bytes;
+    try { bytes = readSmall(p.join(input.runnerDirectory, "runner-state.json"), 33554432); }
+    catch (readError) { if (readError.code !== "ENOENT") throw readError; }
+    let state;
+    if (bytes) { try { state = record(JSON.parse(bytes)); } catch { /* Stock inspection still refuses malformed ordinary state. */ } }
+    if (state && Object.hasOwn(state, "settledOwnDiskProjection")) refuse("projection_mismatch");
+    process.stdout.write('{"state":"absent"}'); process.exit(0);
+  }
   if (intent.schema !== "paperclip.pi-own-disk-relaunch.v1" || intent.state !== "committed" || intent.phase !== "committed") refuse("restore_interrupted");
   let current;
   try { current = record(JSON.parse(readSmall(p.join(input.runnerDirectory, "runner-state.json"), 33554432))); }

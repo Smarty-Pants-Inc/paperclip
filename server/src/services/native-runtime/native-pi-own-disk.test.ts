@@ -87,6 +87,16 @@ describe("metadata-only, checked new-boot Pi own-disk projection", () => {
     await assertNativePiOwnDiskPublication({ runner: f.runner, runnerDirectory: f.directory, allowedProjection: cut.proof });
     await expect(assertNativePiOwnDiskPublication({ runner: f.runner, runnerDirectory: f.directory })).rejects.toMatchObject({ reason: "restore_interrupted" });
   }, 30_000);
+  it("never treats a projected Runner whose intent was lost as ordinary suspended authority", async () => {
+    const f = await fixture(), source = await f.inspect();
+    const cut = await prepareNativePiOwnDiskProjection({ runner: f.runner, runnerDirectory: f.directory, expected: f.expected,
+      source, target: f.target, revalidateAuthority: async () => {} });
+    await rm(join(f.directory, "..", ".pi-own-disk-relaunch.json"));
+    for (const allowedProjection of [undefined, cut.proof]) await expect(assertNativePiOwnDiskPublication({
+      runner: f.runner, runnerDirectory: f.directory, allowedProjection,
+    })).rejects.toMatchObject({ reason: "projection_mismatch" });
+    expect(await readFile(f.trace, "utf8")).toBe(f.text); expect(await readFile(f.ledger, "utf8")).toBe("entered-comment-1\n");
+  });
   it.each(["same-cut", "changed-control", "changed-checkpoint"])("read-only predecessor capability pins authority/control/source before a claim: %s", async mode => {
     const f = await fixture();
     // This is the glue's snapshot-fence guard. Real DB authority rows are covered by native-controller-recovery.integration.test.
