@@ -1391,8 +1391,7 @@ async function closeIdleWarmNativeSessions(input: {
   let failed = 0;
   const failures: WarmNativeSessionCloseFailure[] = [];
   const retryIdleCloseAfterSweep: [string, WarmNativeSession][] = [];
-  let stopped = false;
-  const closeEntry = async (sessionId: string, entry: WarmNativeSession) => {
+  const closeEntry = async (sessionId: string, entry: WarmNativeSession, detach: boolean) => {
     if (entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(sessionId)
       || (input.canRetire && (entry.instructionPreparationRunId || closingWarmNativeSessions.has(sessionId)))) {
       // A busy turn can complete while another idle session is checkpointing.
@@ -1404,7 +1403,6 @@ async function closeIdleWarmNativeSessions(input: {
     }
     // The host owns retention after release; a quiet local handle needs no retirement for sleep.
     if (input.canRetire && entry.released && !entry.closeOnReleaseReason) return;
-    const detach = input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
     if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
     // Keep a fenced owner until both retirement and stopped collection succeed.
     // Failure must not make a live directory eligible for a replacement owner.
@@ -1451,25 +1449,37 @@ async function closeIdleWarmNativeSessions(input: {
       releaseIdleSessionToolAuthority(sessionId);
     }
   };
-  const closeQueues = new Map<string, [string, WarmNativeSession][]>();
-  const unreached = new Map<string, WarmNativeSession>();
-  // Budgeted restart admission visits recent owners first. A close already
-  // admitted is always awaited to settlement; abort only fences the next owner.
-  const owners = [...warmNativeSessions];
-  if (input.abort) owners.sort((a, b) => b[1].lastActivityAt.localeCompare(a[1].lastActivityAt));
-  for (const [sessionId, entry] of owners) {
-    if (input.environmentId !== undefined && entry.environmentId !== input.environmentId) continue;
-    if (input.providerLeaseId !== undefined && entry.providerLeaseId !== input.providerLeaseId) continue;
-    // Different sandboxes have independent Runner state and conversation
-    // backups. Only their agent-file collection shares a directory (queued
-    // above). Keep local and same-allocation closes serialized as before.
-    const queueKey = canonicalJson([entry.companyId, entry.agentId,
-      input.parallelSandboxes && entry.providerLeaseId && !entry.released
-        ? [entry.environmentId, entry.providerLeaseId] : null]);
-    const queue = closeQueues.get(queueKey);
-    if (queue) queue.push([sessionId, entry]); else closeQueues.set(queueKey, [[sessionId, entry]]);
-    unreached.set(sessionId, entry);
+  const owners = [...warmNativeSessions].filter(([, entry]) =>
+    (input.environmentId === undefined || entry.environmentId === input.environmentId)
+    && (input.providerLeaseId === undefined || entry.providerLeaseId === input.providerLeaseId));
+  if (input.parallelSandboxes || input.abort) {
+    // Restart admission is fair: each agent's newest owner first, round-robin
+    // across company+agent groups ordered by their newest activity; then each
+    // agent's next newest, and so on. Do not drain one agent's allocations first.
+    owners.sort((a, b) => b[1].lastActivityAt.localeCompare(a[1].lastActivityAt));
+    const byAgent = new Map<string, [string, WarmNativeSession][]>();
+    for (const owner of owners) {
+      const key = canonicalJson([owner[1].companyId, owner[1].agentId]);
+      const queue = byAgent.get(key);
+      if (queue) queue.push(owner); else byAgent.set(key, [owner]);
+    }
+    const count = owners.length;
+    owners.length = 0;
+    for (let rank = 0; owners.length < count; rank++) {
+      for (const queue of byAgent.values()) if (queue[rank]) owners.push(queue[rank]!);
+    }
   }
+  const unreached = new Map(owners);
+  const shouldDetach = (entry: WarmNativeSession) =>
+    input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
+  // Decide the action at dispatch, then derive its exclusion key. Released
+  // owners with a close fence still do full closes on their allocation. A fence
+  // can change while another close is awaited, so never cache this at snapshot.
+  const closeKey = (entry: WarmNativeSession, detach: boolean) => canonicalJson([
+    entry.companyId, entry.agentId,
+    input.parallelSandboxes && entry.providerLeaseId && !detach
+      ? [entry.environmentId, entry.providerLeaseId] : null,
+  ]);
   // The outer shutdown deadline stops waiting before admitted closes settle.
   // Report at abort, not after their I/O, so a slow save cannot hide queue tails.
   const reportUnreached = () => logger.warn({ reason: input.reason, unreachedCount: unreached.size,
@@ -1477,25 +1487,35 @@ async function closeIdleWarmNativeSessions(input: {
       runId: entry.runId, issueId: entry.issueId, normalizedSessionId: entry.normalizedSessionId,
       environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null })) },
   "idle warm native session sweep budget exhausted; owners unreached");
-  const pendingQueues = [...closeQueues.values()];
-  const closeOwnerQueues = async () => {
-    for (let queue = pendingQueues.shift(); queue; queue = pendingQueues.shift()) {
-      for (const [sessionId, entry] of queue) {
-        if (stopped || input.abort?.aborted || (input.canRetire && !input.canRetire())) {
-          stopped = true;
-          return;
-        }
-        unreached.delete(sessionId);
-        await closeEntry(sessionId, entry);
-      }
-    }
-  };
+  const activeKeys = new Set<string>();
+  const activeCloses = new Set<Promise<void>>();
   const concurrency = input.canRetire ? 1 : WARM_NATIVE_SESSION_CLOSE_CONCURRENCY;
   input.abort?.addEventListener("abort", reportUnreached, { once: true });
   try {
     if (input.abort?.aborted) reportUnreached();
-    await Promise.all(Array.from({ length: Math.min(concurrency, pendingQueues.length) }, closeOwnerQueues));
-  } finally { input.abort?.removeEventListener("abort", reportUnreached); }
+    for (const [sessionId, entry] of owners) {
+      // Wait for the next fair owner's key, rather than skipping it and letting
+      // another agent consume its turn. Refill the pool after any close settles.
+      while (activeCloses.size >= concurrency || activeKeys.has(closeKey(entry, shouldDetach(entry)))) {
+        await Promise.race(activeCloses);
+      }
+      if (input.abort?.aborted || (input.canRetire && !input.canRetire())) break;
+      const detach = shouldDetach(entry);
+      const key = closeKey(entry, detach);
+      activeKeys.add(key);
+      unreached.delete(sessionId);
+      const closing = closeEntry(sessionId, entry, detach).finally(() => {
+        activeKeys.delete(key);
+        activeCloses.delete(closing);
+      });
+      activeCloses.add(closing);
+    }
+    await Promise.all(activeCloses);
+  } finally {
+    // Even an unexpected admission/cleanup error must join already-started saves.
+    await Promise.allSettled(activeCloses);
+    input.abort?.removeEventListener("abort", reportUnreached);
+  }
   if (failures.length > 0) logger.warn({ reason: input.reason, failures }, "idle warm native sessions did not close");
   for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
   return { closed, busy, failed, failures };
