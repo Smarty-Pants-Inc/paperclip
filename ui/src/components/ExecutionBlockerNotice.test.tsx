@@ -370,13 +370,18 @@ describe("ordinary task interruption", () => {
           nextAction: row.nextAction, workspaceRecovery: row.workspaceRecovery }}
         canRetry={row.pageRetry ?? true} optimistic={row.optimistic} onRetry={retry} conversationMode />));
       const notice = container.querySelector('[role="status"][aria-label="Task status"]')!;
-      expect(notice.className).toBe(row.red
+      const scheduled = row.name === "scheduled recovery" || row.name === "failed projection with next retry";
+      const needsPerson = !scheduled && (row.red || row.moving);
+      expect(notice.className).toBe(needsPerson
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground");
-      const icon = notice.querySelector("svg")!;
-      expect(icon.classList.contains(row.red ? "lucide-circle-alert" : row.moving ? "lucide-loader-circle" : "lucide-circle-pause")).toBe(true);
-      expect(icon.getAttribute("aria-hidden")).toBe("true");
-      expect(icon.classList.contains("motion-safe:animate-spin")).toBe(row.moving);
+      const icon = notice.querySelector("svg");
+      if (scheduled) expect(icon).toBeNull();
+      else {
+        expect(icon?.classList.contains(needsPerson ? "lucide-circle-alert" : "lucide-circle-pause")).toBe(true);
+        expect(icon?.getAttribute("aria-hidden")).toBe("true");
+      }
+      expect(notice.querySelector('.lucide-loader-circle,[class*="animate-spin"]')).toBeNull();
       const retryAllowed = row.retry || row.moving;
       expect(Boolean(notice.querySelector("button"))).toBe(retryAllowed);
       const expectedCopy = row.nextAction || (retryAllowed ? `${pausedConversation} Press Retry to continue.`
@@ -400,7 +405,7 @@ describe("ordinary task interruption", () => {
     expect(notice.querySelector(":scope > span")?.textContent).toBe(recoveredBlocker.nextAction + (nextRetryAt
       ? `Trying again at ${new Date(nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""));
     expect(notice.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
-    expect(notice.querySelector("svg")?.classList.contains("lucide-loader-circle")).toBe(true);
+    expect(notice.querySelector("svg")).toBeNull();
     expect(notice.querySelector("button")?.textContent).toBe("Retry");
     expect(notice.textContent).not.toMatch(/Send a message/);
     expect(retry).not.toHaveBeenCalled();
@@ -481,8 +486,8 @@ describe("ordinary task interruption", () => {
         workspaceRecovery: { status: "recovering", canRetry: false } } as never} />));
     const waiting = container.querySelector('[role="status"]')!;
     const waitingClass = waiting.className;
-    expect(waiting.querySelector("svg")?.classList.contains("lucide-loader-circle")).toBe(true);
-    expect(waiting.querySelector("svg")?.classList.contains("motion-safe:animate-spin")).toBe(true);
+    expect(waiting.querySelector("svg")?.classList.contains("lucide-circle-pause")).toBe(true);
+    expect(waiting.querySelector("svg")?.classList.contains("motion-safe:animate-spin")).toBe(false);
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state, canRetry: false }}
       observedResultJson={personStops[0]} canRetry onRetry={retry}
       blocker={{ recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "native_continuation_requires_reconciliation",
@@ -574,8 +579,8 @@ describe("ordinary task interruption", () => {
         workspaceRecovery: { status, stage: "restoring_files", canRetry: false, message: "Recovering saved work…" } } as never} />));
     expect(container.querySelector('[role="status"]')?.textContent).toBe("Recovering saved work…");
     const icon = container.querySelector('[role="status"] svg');
-    expect(icon?.classList.contains("lucide-loader-circle")).toBe(true);
-    expect(icon?.classList.contains("motion-safe:animate-spin")).toBe(true);
+    expect(icon?.classList.contains("lucide-circle-pause")).toBe(true);
+    expect(icon?.classList.contains("motion-safe:animate-spin")).toBe(false);
     expect(container.querySelector('[class*="destructive"], button')).toBeNull();
     expect(retry).not.toHaveBeenCalled();
   });
@@ -783,6 +788,22 @@ describe("ordinary task interruption", () => {
       expect(container.textContent).toContain(providerFailure.message);
       expect(container.textContent).toContain(retryWait.message);
       expect(Boolean(container.querySelector('button'))).toBe(row.canRetry);
+    }
+  });
+  it("uses the stopped branch and one specific Retry instruction for a saved-work failure during startup", async () => {
+    const message = "Saving the agent's files failed. Retry to try again; the agent will not repeat its work.";
+    for (const state of ["working", "failed"] as const) {
+      await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state,
+        recoveryStep: "saving_previous_files", retryWait: { reason: "saved_work_recovery_failed", message } }}
+        observedStatus="failed" conversationMode blocker={{ ...recoveredBlocker, canRetry: true, nextAction: "", savedMessageCount: 1 }} canRetry onRetry={retry} />));
+      const notice = container.querySelector('[role="status"]')!;
+      expect(notice.className).toBe("flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
+      expect(notice.querySelector('.lucide-circle-alert')).not.toBeNull();
+      expect(notice.querySelector('.lucide-loader-circle,[class*="animate-spin"]')).toBeNull();
+      expect(notice.textContent).toContain("This conversation paused after a problem on our side. Your message is saved.");
+      expect(notice.textContent).toContain(message);
+      expect(notice.textContent).not.toContain("Press Retry to continue.");
+      expect(notice.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(1);
     }
   });
   it("keeps the existing /new exit beside a specific recovery reason", async () => {

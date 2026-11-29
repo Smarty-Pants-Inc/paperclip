@@ -1,7 +1,7 @@
 import { useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "@/components/WorkspaceBaseRefRecovery";
 import { WorkspaceBaseRefRecoveryNotice } from "@/components/WorkspaceBaseRefRecoveryNotice";
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "@/components/DispositionRecoveryNotice";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
 import {
   ChevronDown,
@@ -24,6 +24,7 @@ import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-co
 import { timeAgo } from "@/lib/timeAgo";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./adjacent-errors";
+import { unshownStatusText, useReportTaskStatus, useTaskChatStatus } from "./TaskChatStatusContext";
 
 const TONE_ICON: Record<SystemNoticeTone, LucideIcon> = {
   neutral: Info,
@@ -83,6 +84,12 @@ export function TaskChatSystemNotice({
     item.presentation.title?.trim().toLowerCase().startsWith("workspace ready") === true &&
     sections.some((section) => section.title?.trim().toLowerCase() === "workspace");
   const showBody = persistent || !isStructuredWorkspaceReadyNotice;
+  const { text: statusText } = useTaskChatStatus();
+  const [visibleTitle, visibleBody] = useMemo(() => [unshownStatusText(title, statusText.top), unshownStatusText(body, statusText.top)], [title, body, statusText.top]);
+  const ordinaryNotice = !(item.author === "system" && (workspaceRetry || branchRecovery || recoverySnapshot));
+  const hasCopy = Boolean(visibleTitle || showBody && visibleBody || sections.length);
+  useReportTaskStatus(ordinaryNotice && hasCopy
+    ? [visibleTitle, open && showBody ? visibleBody : ""].filter(Boolean).join(" ") : "", "footer");
   const ToneIcon = TONE_ICON[tone];
   const relative = item.createdAtIso ? timeAgo(item.createdAtIso) : undefined;
   const showTryAgain =
@@ -101,6 +108,8 @@ export function TaskChatSystemNotice({
   if (item.author === "system" && recoverySnapshot) {
     return <DispositionRecoveryNotice snapshot={recoverySnapshot} createdAt={item.createdAtIso} defaultExpanded={item.presentation?.detailsDefaultOpen} />;
   }
+
+  if (!hasCopy && !actions && !showTryAgain) return null;
 
   return (
     <div
@@ -123,8 +132,8 @@ export function TaskChatSystemNotice({
           )}
         >
           <ToneIcon className={cn("h-3.5 w-3.5 shrink-0", TONE_ICON_CLASS[tone])} aria-hidden />
-          <span className="truncate font-medium">{title}</span>
-          {detail ? <span className="hidden truncate sm:inline">· {detail}</span> : null}
+          <span className="truncate font-medium">{visibleTitle || "Show details"}</span>
+          {visibleTitle && detail ? <span className="hidden truncate sm:inline">· {detail}</span> : null}
           {relative ? <span className="shrink-0 text-muted-foreground">· {relative}</span> : null}
           <ChevronDown
             className={cn("tc-notice-chevron h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-180")}
@@ -155,10 +164,10 @@ export function TaskChatSystemNotice({
             <div className="px-3 py-2.5 text-foreground/90">
               {persistent ? <div className="mb-2 flex items-center gap-1.5 font-medium">
                 <TriangleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
-                <span>{title}</span>
+                <span>{visibleTitle}</span>
               </div> : null}
               <MarkdownBody softBreaks linkIssueReferences>
-                {body}
+                {visibleBody}
               </MarkdownBody>
             </div>
           ) : null}
