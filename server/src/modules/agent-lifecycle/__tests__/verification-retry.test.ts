@@ -15,7 +15,10 @@ import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/exter
 import { aiConnectionService } from "../../../services/ai-connections.js";
 import { heartbeatRuns } from "@paperclipai/db";
 import { executionProjectionsForRuns } from "../../../services/execution-projection.js";
-import { assertHarnessTestPassed } from "../../../services/agent-harness-verification.js";
+import { agentHarnessVerificationService, assertHarnessTestPassed } from "../../../services/agent-harness-verification.js";
+import { environments, plugins, sandboxCreationOperations } from "@paperclipai/db";
+import * as serverAdapters from "../../../adapters/index.js";
+import type { PluginWorkerManager } from "../../../services/plugin-worker-manager.js";
 import { logger } from "../../../middleware/logger.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_LIFECYCLE_VERIFICATION_RETRY_TEST_DATABASE_URL");
@@ -59,6 +62,116 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }
     return { agent: await current(agent.id), work, driver, runHost };
   }
+
+  // Money guard: keep the real verifier, ad-hoc acquire and durable lifecycle;
+  // only the provider RPC and adapter probe are local test doubles.
+  async function sandboxVerification(fault: "acquire" | "harness") {
+    const pluginId = randomUUID(), provider = `verification-${pluginId}`;
+    await db.insert(plugins).values({ id: pluginId, pluginKey: provider, packageName: "@test/verification-sandbox",
+      version: "1.0.0", apiVersion: 1, categories: ["automation"], status: "ready", manifestJson: {
+        id: provider, apiVersion: 1, version: "1.0.0", displayName: "Verification sandbox",
+        description: "Local verification budget fixture", author: "Paperclip", categories: ["automation"],
+        capabilities: ["environment.drivers.register"], entrypoints: { worker: "worker.js" },
+        environmentDrivers: [{ driverKey: provider, kind: "sandbox_provider", displayName: "Verification sandbox",
+          configSchema: { type: "object" } }],
+      } });
+    const [environment] = await db.insert(environments).values({ name: provider, driver: "sandbox", status: "active",
+      config: { provider, image: "fixture:latest", reuseLease: true } }).returning();
+    let failing = true;
+    const call = vi.fn(async (_id: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        if (failing && fault === "acquire") throw new Error("private acquire failure");
+        return { providerLeaseId: randomUUID(), metadata: { provider, remoteCwd: "/workspace" } };
+      }
+      if (method === "environmentRealizeWorkspace") return { cwd: "/workspace" };
+      if (method === "environmentReleaseLease") return {};
+      throw new Error(`Unexpected provider method: ${method}`);
+    });
+    const manager = { call, isRunning: (id: string) => id === pluginId,
+      getWorker: () => ({ supportedMethods: ["environmentAcquireLease", "environmentRealizeWorkspace", "environmentReleaseLease"] }) } as unknown as PluginWorkerManager;
+    const adapter = serverAdapters.requireServerAdapter("opencode_local");
+    const probe = vi.fn<typeof adapter.testEnvironment>(async input => {
+      expect(input.executionTarget).toMatchObject({ kind: "remote", transport: "sandbox" });
+      return { adapterType: "opencode_local", status: failing && fault === "harness" ? "fail" : "pass",
+        testedAt: new Date().toISOString(), checks: failing && fault === "harness" ? []
+          : [{ code: "opencode_hello_probe_passed", level: "info", message: "Local probe passed" }] };
+    });
+    vi.spyOn(serverAdapters, "requireServerAdapter").mockReturnValue({ ...adapter, testEnvironment: probe });
+    const verifier = agentHarnessVerificationService(db, manager);
+    const driver = { requiredPluginIds: async () => [], runPlugin: async () => "complete" as const,
+      runHost: async (agent: LifecycleAgent) => agent.lifecycleState === "verifying" ? verifier.verify(agent) : "complete" as const };
+    const work = configureAgentLifecycle(db, driver); workers.push(work);
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Sandbox budget", adapterType: "opencode_local",
+      adapterConfig: { command: "opencode" }, defaultEnvironmentId: environment!.id });
+    const due = async () => {
+      // Advance only the saved deadline, not the production 60-second defer.
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+      await work.process(agent.id);
+    };
+    const acquisitions = () => call.mock.calls.filter(([, method]) => method === "environmentAcquireLease").length;
+    return { agent, work, driver, due, acquisitions, probe, repair: () => { failing = false; } };
+  }
+
+  it.each(["acquire", "harness"] as const)("parks after three %s failures with no fourth acquire, including across restart", async fault => {
+    const fixture = await sandboxVerification(fault);
+    await fixture.due(); await fixture.due(); await fixture.due();
+    const held = await current(fixture.agent.id);
+    const failureCode = fault === "acquire" ? "test_environment_unavailable" : "harness_test_failed";
+    expect(held).toMatchObject({ lifecycleState: "verifying", status: "paused",
+      lifecycleOperation: { retryRequired: true, failureCode, verificationFailures: 3 } });
+    expect(held.lifecycleOperation).not.toHaveProperty("retryAt");
+    expect(held.lifecycleError).toBe(fault === "acquire"
+      ? "Execution configuration check failed. The test environment is unavailable. Check the agent's environment in Configuration. Automatic verification is paused. Update Configuration or choose Retry now."
+      : "Execution configuration check failed. The execution test did not pass. Open Configuration and run the agent test to inspect the failed checks. Automatic verification is paused. Update Configuration or choose Retry now.");
+    await fixture.work.stop();
+    const restarted = startAgentLifecycle(db, createAgentLifecycleEffects(), fixture.driver, () => true); workers.push(restarted);
+    expect(await restarted.hasPending()).toBe(false);
+    expect(restarted.nextRunAt()).toBeNull();
+    await restarted.sweep();
+    const store = createLifecycleStore(db, createAgentLifecycleEffects());
+    const tomorrow = new Date(Date.now() + 86_400_000);
+    expect(await store.pending(100, tomorrow)).not.toContain(held.id);
+    expect(await store.claim(held.id, "fourth-attempt", tomorrow)).toBeNull();
+    await restarted.sweep();
+    expect(fixture.acquisitions()).toBe(3);
+    expect((await current(held.id)).lifecycleOperation).toEqual(held.lifecycleOperation);
+    if (fault === "acquire") {
+      expect(fixture.probe).not.toHaveBeenCalled();
+      const intents = await db.select().from(sandboxCreationOperations).where(eq(sandboxCreationOperations.companyId, companyId));
+      expect(intents).toHaveLength(3);
+      expect(new Set(intents.map(intent => intent.runId)).size).toBe(3);
+      expect(intents.every(intent => intent.metadata?.creationHeartbeatRunId === null)).toBe(true);
+    }
+  });
+
+  it.each(["acquire", "harness"] as const)("recovers after two %s failures and clears the verification counter", async fault => {
+    const fixture = await sandboxVerification(fault);
+    await fixture.due(); await fixture.due();
+    expect((await current(fixture.agent.id)).lifecycleOperation).toMatchObject({ verificationFailures: 2 });
+    expect((await current(fixture.agent.id)).lifecycleOperation?.retryRequired).toBeUndefined();
+    fixture.repair(); await fixture.due();
+    expect(await current(fixture.agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle", lifecycleError: null });
+    expect((await current(fixture.agent.id)).lifecycleOperation).not.toHaveProperty("verificationFailures");
+    expect(fixture.acquisitions()).toBe(3);
+  });
+
+  it("explicit Retry after the acquire-failure park permits exactly one new verification", async () => {
+    const fixture = await sandboxVerification("acquire");
+    await fixture.due(); await fixture.due(); await fixture.due();
+    const parked = await current(fixture.agent.id);
+    expect(parked.lifecycleOperation).toMatchObject({ retryRequired: true, verificationFailures: 3 });
+    fixture.repair();
+    await createAgentLifecycle(db).retry(parked.id);
+    const retried = await current(parked.id);
+    expect(retried.lifecycleOperation!.id).toBe(parked.lifecycleOperation!.id);
+    expect(retried.lifecycleOperation).not.toHaveProperty("retryRequired");
+    expect(retried.lifecycleOperation).not.toHaveProperty("verificationFailures");
+    await fixture.work.process(parked.id);
+    await fixture.work.process(parked.id);
+    expect(fixture.acquisitions()).toBe(4);
+    expect(fixture.probe).toHaveBeenCalledOnce();
+    expect(await current(parked.id)).toMatchObject({ lifecycleState: "ready", status: "idle", lifecycleError: null });
+  });
 
   it("keeps a native 401 diagnostic in the operation and existing warning without changing public copy, then clears it on a passing retry", async () => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});

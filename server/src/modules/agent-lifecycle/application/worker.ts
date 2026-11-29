@@ -85,7 +85,7 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         // Claims can defer before runHost. Only a failed host test spends this budget.
         const failureCode = lifecycleFailureCode(error);
         const verificationFailures = failureContext.stage === "host" && agent.lifecycleState === "verifying"
-          && failureCode === "harness_test_failed"
+          && (failureCode === "harness_test_failed" || failureCode === "test_environment_unavailable")
           ? (agent.lifecycleOperation?.verificationFailures ?? 0) + 1 : undefined;
         failureContext = { ...failureContext, verificationFailures };
         const message = lifecycleFailureMessage(failureContext, error);
