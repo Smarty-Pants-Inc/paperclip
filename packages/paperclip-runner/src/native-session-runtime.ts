@@ -3486,6 +3486,8 @@ export async function executeNativeSession(
             ? buildNativeModelEnvelope(input, { resumedSession: true })
             : buildNativeModelEnvelope(input);
           let handoffPrefix = "";
+          const promptWithoutHandoff = "task" in modelEnvelope ? modelEnvelope.task.prompt : "";
+          let currentSupplemental = "";
           let validateHandoff: (() => Promise<boolean>) | undefined;
           if (!recovered && options.getFreshSessionHandoff && "task" in modelEnvelope) {
             const handoff = await options.getFreshSessionHandoff(freshSessionReason);
@@ -3526,6 +3528,7 @@ export async function executeNativeSession(
             const attachments = await options.prepareWakeAttachmentPrompt?.();
             const queuedInput = await options.getFirstTurnQueuedInput?.();
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
+            currentSupplemental = supplemental;
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;
             } else if (supplemental && "events" in modelEnvelope) {
@@ -3544,8 +3547,16 @@ export async function executeNativeSession(
           if (validateHandoff) {
             let authorized = false;
             try { authorized = await validateHandoff(); } catch { /* fail closed */ }
-            if (!authorized && "task" in modelEnvelope && modelEnvelope.task.prompt.startsWith(handoffPrefix)) {
-              modelEnvelope.task.prompt = modelEnvelope.task.prompt.slice(handoffPrefix.length);
+            if (!authorized && "task" in modelEnvelope) {
+              if (handoffPrefix && modelEnvelope.task.prompt.startsWith(handoffPrefix)) {
+                modelEnvelope.task.prompt = modelEnvelope.task.prompt.slice(handoffPrefix.length);
+              } else {
+                // A later preparer changed the boundary. Never send ambiguous
+                // bytes or try substring surgery: discard the ENTIRE prepared
+                // prompt and rebuild only from separately held current input.
+                modelEnvelope.task.prompt = ["NOTICE: previous_session_history_authority_lost. Optional history omitted.",
+                  promptWithoutHandoff, currentSupplemental].filter(Boolean).join("\n\n");
+              }
             }
           }
           const startedTaskTurn = await session.startTurn({

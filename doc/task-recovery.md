@@ -288,7 +288,11 @@ events by the handover. Reassignment, person and conversation-generation
 boundaries are checked again after task-history loading and, with the packet's
 authority receipt, after attachment/queued-input preparation immediately before
 `startTurn`. Failed authorization drops the optional history, not the current
-wake or its prepared supplemental input.
+wake or its prepared supplemental input. If later preparation has moved the
+history boundary, failed authority discards the entire ambiguous prepared prompt,
+rebuilds only from separately retained current input, and names
+`previous_session_history_authority_lost`; it never sends history just because
+that history is no longer at the beginning.
 
 Connected-chat predecessors use their own conversation/endpoint identity and
 immutable inbound-admission receipts for both wakes, including generation and
@@ -304,9 +308,17 @@ is bounded to 256 KiB. Registered secrets and known key patterns refuse the
 whole transcript; they are not masked and carried on. Missing or invalid
 sources produce a named unavailable entry, not an invented conversation.
 Historical dispatch trust is resolved for every contributing run, never from
-current task/agent settings. Quarantined history is withheld. The Pi file has no
-server-authored per-entry run receipt, so multi-run or missing-policy provenance
-withholds the whole carrier with a named notice rather than guessing attribution.
+current task/agent settings. Quarantined history is withheld. Multiple runs are
+carried only when the complete writer set is attributable and every immutable
+policy explicitly resolves standard. The inventory reads all company run and
+harness-backup receipts in one repeatable-read snapshot, without pagination or
+task/agent/status/native-ID filtering, then closes over normalized IDs, the Pi
+file's header/provider identity history, legacy before/after IDs, and backup
+scope/run receipts. A missing writer row, missing policy, or additional run
+without file/custody attribution withholds the whole carrier by name. Secret
+registries cover every enumerated writer, including legacy writers whose native
+session ID is null. This proves completeness against persisted managed-runtime
+receipts, not against arbitrary unrecorded filesystem writes or a lost tail.
 
 Fresh-replacement causes are closed server/runner codes (for example,
 `checkpoint_missing`, `previous_execution_input_incompatible`,

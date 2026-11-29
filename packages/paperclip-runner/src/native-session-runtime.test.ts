@@ -13,6 +13,7 @@ import { FakeCodexTransport, WORKSPACE } from "./drivers/codex/codex-app-server-
 
 import type { ControlPlanePort } from "./contracts/control-plane-port.js";
 import type { NativeExecutionInputV1, NativeExecutionInputV5 } from "./contracts/native-execution.js";
+import * as executionContract from "./contracts/native-execution.js";
 import type { NativeRunIdentity } from "./contracts/types.js";
 import type {
   NativeSession,
@@ -50,6 +51,52 @@ import {
   onNativeSessionCleanupQuarantined,
   type ExecuteNativeSessionOptions,
 } from "./native-session-runtime.js";
+
+// catch: https://github.com/Smarty-Pants-Inc/paperclip/commit/7b41239cb98dd480ddc82f822c0565633354acf5 (fix2 LOW)
+it("fix2 fails closed when preparation prepends before history and its authority receipt fails", async () => {
+  const original = executionContract.buildNativeModelEnvelope;
+  let prepared: ReturnType<typeof original> | undefined;
+  const envelopeSpy = vi.spyOn(executionContract, "buildNativeModelEnvelope").mockImplementation((...args) => {
+    prepared = original(...args); return prepared;
+  });
+  const wire: string[] = [];
+  const capabilities = { resume: false, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+  const recording: NativeSession = {
+    identity: () => identity, capabilities: async () => capabilities, async *events() {},
+    async startTurn(turn) { wire.push(turn.message.text); throw new Error("fix2-recorded-input"); },
+    async result() { return null; }, async snapshot() { return { backendKind: "mock", sessionId: "fix2-driver", identity,
+      providerSessionId: "fix2-provider", cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }; }, async close() {},
+  };
+  const backend: NativeSessionBackend = {
+    async descriptor() { return { kind: "mock", name: "fix2-recorder", version: "1", capabilities,
+      runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }; },
+    async openSession() { return recording; },
+  };
+  const port: ControlPlanePort = {
+    async openRun() {}, async loadSessionCheckpoint() { return null; }, async checkpointSession() {},
+    async appendEvent() { return { cursor: 0, highestContiguousSourceSeq: 0, disposition: "committed" }; },
+    async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; }, async completeRun() {},
+  };
+  try {
+    await expect(executeNativeSession({ input, backend, controlPlane: port, runnerInstanceId: "fix2-runner", controlPlaneInstanceId: "fix2-control",
+      getFreshSessionHandoff: async () => ({ text: "PRIVATE_HISTORY_MUST_NOT_BE_SENT", validate: async () => false }),
+      prepareWakeAttachmentPrompt: async () => {
+        if (!prepared || !("task" in prepared)) throw new Error("expected prepared task");
+        prepared.task.prompt = "LATER_PREPENDED_CONTEXT\n" + prepared.task.prompt;
+        return "CURRENT_ATTACHMENT";
+      }, getFirstTurnQueuedInput: async () => "CURRENT_QUEUED_REQUEST", requireSessionCloseBeforeReturn: true,
+    })).rejects.toThrow("fix2-recorded-input");
+    expect(wire).toHaveLength(1);
+    const sent = JSON.parse(wire[0]!) as { task: { prompt: string } };
+    expect(wire[0]).not.toContain("PRIVATE_HISTORY_MUST_NOT_BE_SENT");
+    expect(sent.task.prompt).not.toContain("PRIVATE_HISTORY_MUST_NOT_BE_SENT");
+    expect(sent.task.prompt).toContain("NOTICE: previous_session_history_authority_lost");
+    expect(sent.task.prompt).not.toContain("LATER_PREPENDED_CONTEXT");
+    expect(sent.task.prompt).toContain(input.task.prompt);
+    expect(sent.task.prompt).toContain("CURRENT_ATTACHMENT");
+    expect(sent.task.prompt).toContain("CURRENT_QUEUED_REQUEST");
+  } finally { envelopeSpy.mockRestore(); }
+});
 
 const identity = {
   runId: "run-recovery",

@@ -1,6 +1,6 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { nativeSessionHandoffMaxBytes } from "./native-session-handoff.js";
-import { type FreshSessionHandoffLoader, type PreviousProviderSession } from "./previous-provider-session.js";
+import { type FreshSessionHandoffLoader, type PreviousProviderSession, type PreviousSessionReader } from "./previous-provider-session.js";
 import { readPreviousPiSessionFile } from "./previous-pi-session.js";
 import { devPiLauncherPath } from "./dev-pi-launcher.js";
 import { resolveSessionContinuity } from "./continued-session.js";
@@ -8945,7 +8945,7 @@ export async function verifyNativeHarnessBackupStreamed(input: {
  * resume an old provider, or restore its backup into the new provider's home. */
 export async function readPreviousProviderSessionSource(input: {
   db: Db; source: PreviousProviderSession; execution: NativeExecutionInput; target?: AdapterExecutionTarget | null;
-}): Promise<{ bytes: Buffer; source: "same_sandbox" | "verified_harness_save" } | null> {
+}): ReturnType<PreviousSessionReader> {
   const { source, target } = input;
   if (!source.execution || source.execution.provider.kind !== "pi_rpc" || source.execution.binding.companyId !== input.execution.binding.companyId ||
       source.execution.binding.agentId !== input.execution.binding.agentId || source.issueId !== input.execution.binding.issueId) return null;
@@ -8955,6 +8955,7 @@ export async function readPreviousProviderSessionSource(input: {
   // admissible then; never present the successor's bytes as its predecessor.
   const distinctLivePath = source.normalizedSessionId !== input.execution.session.normalizedSessionId;
   const root = scopedRunnerdStateRoot(source.execution);
+  const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(source.execution)).digest("hex");
   const scratch = mkdtempSync(join(tmpdir(), "paperclip-previous-session-"));
   try {
     if (distinctLivePath && target?.kind === "remote" && target.transport === "sandbox" && target.runner?.syncOut &&
@@ -8962,17 +8963,19 @@ export async function readPreviousProviderSessionSource(input: {
         canonicalJson(nativeSessionWorkspaceScope(source.execution)) === canonicalJson(nativeSessionWorkspaceScope(input.execution))) {
       try {
         const copy = join(scratch, "same-sandbox-session.jsonl");
+        const sourcePath = posix.join(remoteRunnerStateDirectory(target.remoteCwd, source.normalizedSessionId), relative);
         await target.runner.syncOut([{ operationId: `previous-session-${randomUUID()}`, files: [{
-          sourcePath: posix.join(remoteRunnerStateDirectory(target.remoteCwd, source.normalizedSessionId), relative),
+          sourcePath,
           targetPath: copy, kind: "file", mode: 0o600, followSymlinks: false,
         }] }], { minimumTimeoutMs: 300_000 });
-        return { bytes: await readPreviousPiSessionFile(copy), source: "same_sandbox" };
+        return { bytes: await readPreviousPiSessionFile(copy), source: "same_sandbox", provenance: { scopeDigest, filePaths: [sourcePath] } };
       } catch { /* No old box lookup: only this already-authorized target was read. */ }
     } else if (distinctLivePath && target?.kind !== "remote") {
       try {
         const identity = record(readRunnerdControlPlaneState(root).identity);
         if (identity.runnerInstanceId === source.runnerInstanceId && identity.normalizedSessionId === source.normalizedSessionId) {
-          return { bytes: await readPreviousPiSessionFile(resolve(root, "runner", relative)), source: "same_sandbox" };
+          const sourcePath = resolve(root, "runner", relative);
+          return { bytes: await readPreviousPiSessionFile(sourcePath), source: "same_sandbox", provenance: { scopeDigest, filePaths: [sourcePath] } };
         }
       } catch { /* Fall through to the verified, separately read save. */ }
     }
@@ -8992,7 +8995,8 @@ export async function readPreviousProviderSessionSource(input: {
     const stable = await verifyNativeHarnessBackupStreamed({ root: backup.root.startsWith(scratch + "/") ? scratch : root,
       execution: source.execution, runnerInstanceId: source.runnerInstanceId });
     if (!stable || stable.root !== backup.root || canonicalJson(stable.manifest) !== canonicalJson(backup.manifest)) return null;
-    return { bytes, source: "verified_harness_save" };
+    return { bytes, source: "verified_harness_save", provenance: { scopeDigest, manifest: backup.manifest,
+      filePaths: [resolve(root, "runner", relative)] } };
   } catch { return null; }
   finally { rmSync(scratch, { recursive: true, force: true }); }
 }

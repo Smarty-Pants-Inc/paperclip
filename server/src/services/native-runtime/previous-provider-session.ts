@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, exists, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
-import { chatActions, chatConversations, chatEndpoints, environmentLeases, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { chatActions, chatConversations, chatEndpoints, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { NATIVE_FRESH_SESSION_REASONS, parseNativeExecutionInput, type NativeExecutionInput, type NativeFreshSessionReason } from "@paperclipai/paperclip-runner";
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -29,6 +29,8 @@ export type PreviousProviderSession = {
 };
 export type PreviousSessionReader = (source: PreviousProviderSession) => Promise<{
   bytes: Buffer; source: "same_sandbox" | "verified_harness_save";
+  /** Server-verified custody, never a field supplied by the old conversation. */
+  provenance?: { scopeDigest: string; filePaths?: string[]; manifest?: { normalizedSessionId: string; providerSessionIdentity: unknown; settledTurn?: { runId: string } } };
 } | null>;
 export type PreviousProviderSessionHandoff = {
   descriptor: PreviousProviderSession; runId: string; reason: string; storage?: StorageService;
@@ -154,6 +156,94 @@ async function authorized(db: Db, source: PreviousProviderSession, runId: string
   return { issue, privateChat: source.privateChat || Boolean(issue.conversationUserId) || await isChatTask(db, source.companyId, source.issueId) };
 }
 
+type SessionLineage = { normalized: Set<string>; provider: Set<string>; runs: Set<string> };
+const lineage = (): SessionLineage => ({ normalized: new Set(), provider: new Set(), runs: new Set() });
+function addSessionLineage(value: unknown, into: SessionLineage, parent = "") {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) { for (const item of value) addSessionLineage(item, into, parent); return; }
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "string" && item) {
+      if (key === "normalizedSessionId" || (key === "sessionId" && parent === "identity")) into.normalized.add(item);
+      else if (["providerSessionId", "providerBackendSessionId", "backendSessionId", "sessionId"].includes(key)) into.provider.add(item);
+      else if (key === "runId") into.runs.add(item);
+    } else addSessionLineage(item, into, key);
+  }
+}
+const intersects = (left: Set<string>, right: Set<string>) => [...left].some(id => right.has(id));
+/** Inventory, not a latest-N query: both tables are read in ONE repeatable-read
+ * snapshot, company-scoped, without task/agent/status/native-id filters or LIMIT.
+ * Close over normalized ids AND the file header/provider identity histories AND
+ * every backup run receipt (including superseded/retired custody). A receipt
+ * naming an absent run is not silently dropped by an inner join. */
+async function previousSessionContributors(db: Db, source: PreviousProviderSession,
+  found: NonNullable<Awaited<ReturnType<PreviousSessionReader>>>) {
+  const inventory = await db.transaction(async tx => {
+    await tx.execute(sql`set transaction isolation level repeatable read read only`);
+    const runs = await tx.select({ id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
+      before: heartbeatRuns.sessionIdBefore, after: heartbeatRuns.sessionIdAfter, profile: heartbeatRuns.runnerProfileJson,
+      executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, source.companyId));
+    const backups = await tx.select({ runId: nativeHarnessBackups.runId, scopeDigest: nativeHarnessBackups.scopeDigest })
+      .from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, source.companyId));
+    return { runs, backups };
+  });
+  const known = lineage(), scopes = new Set<string>();
+  known.normalized.add(source.normalizedSessionId); known.runs.add(source.sourceRunId);
+  let fileId = "";
+  try {
+    const newline = found.bytes.indexOf(10);
+    const header = JSON.parse(found.bytes.subarray(0, newline < 0 ? found.bytes.length : newline).toString("utf8"));
+    if (header.type === "session" && typeof header.id === "string") fileId = header.id;
+  } catch { /* renderer supplies the format refusal */ }
+  if (fileId) known.provider.add(fileId);
+  if (found.provenance) {
+    scopes.add(found.provenance.scopeDigest);
+    for (const path of found.provenance.filePaths ?? []) if (path) known.provider.add(path);
+    addSessionLineage(found.provenance.manifest, known);
+  }
+  const indexed = inventory.runs.map(run => {
+    const ids = lineage(); ids.runs.add(run.id);
+    if (run.nativeSessionId) ids.normalized.add(run.nativeSessionId);
+    for (const id of [run.before, run.after]) if (id) ids.provider.add(id);
+    // Server-owned checkpoints include replacement/identity history and legacy
+    // provider ids. Never parse assistant/tool text as a provenance receipt.
+    addSessionLineage(run.profile, ids);
+    return { ...run, ids };
+  });
+  const contributing = new Map<string, typeof indexed[number]>(), attributed = new Set([source.sourceRunId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const run of indexed) {
+      if (!(known.runs.has(run.id) || intersects(known.normalized, run.ids.normalized) || intersects(known.provider, run.ids.provider))) continue;
+      if (!contributing.has(run.id)) {
+        contributing.set(run.id, run);
+        for (const id of run.ids.normalized) known.normalized.add(id);
+        for (const id of run.ids.runs) known.runs.add(id);
+        changed = true;
+      }
+      // A normalized-id match alone cannot bootstrap its OWN provider proof.
+      // Only a rooted file identity/history or a scoped backup run receipt can.
+      if (attributed.has(run.id) || intersects(known.provider, run.ids.provider)) {
+        if (!attributed.has(run.id)) { attributed.add(run.id); changed = true; }
+        for (const id of run.ids.provider) if (!known.provider.has(id)) { known.provider.add(id); changed = true; }
+      }
+    }
+    for (const backup of inventory.backups) {
+      if (!known.runs.has(backup.runId) && !scopes.has(backup.scopeDigest)) continue;
+      if (!known.runs.has(backup.runId)) { known.runs.add(backup.runId); changed = true; }
+      if (!scopes.has(backup.scopeDigest)) { scopes.add(backup.scopeDigest); changed = true; }
+      if (!attributed.has(backup.runId)) { attributed.add(backup.runId); changed = true; }
+    }
+  }
+  // Matching only a normalized id is not file attribution for an additional
+  // run. Keep that conservative guard, but no longer reject attributable peers.
+  // The captured source itself is bound by the read-only source reader.
+  const complete = Boolean(fileId) && [...known.runs].every(id => contributing.has(id)) &&
+    [...contributing.values()].every(run => attributed.has(run.id));
+  return { runs: [...contributing.values()], runIds: [...known.runs], complete };
+}
+
 /** Called ONLY by the existing actual-fresh first-turn hook, never by a flag. */
 export async function buildPreviousProviderSessionHandoff(input: {
   db: Db; handoff: PreviousProviderSessionHandoff; maxBytes: number; reader?: PreviousSessionReader;
@@ -172,16 +262,11 @@ export async function buildPreviousProviderSessionHandoff(input: {
       const scope = await authorized(db, source, handoff.runId);
       if (!scope) return null;
       const registry = createRunSecretRedactionRegistry(db), outputStore = createRunOutputSecretStore(db);
-      // Every contributing run in this normalized session, plus the new run.
-      // Do not assume the most recent turn registered every older credential.
-      const contributing = await db.select({ id: heartbeatRuns.id,
-        executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.nativeSessionId, source.normalizedSessionId)));
-      // Do not filter away another task/agent's run sharing this file identity:
-      // that is additional un-attributable provenance, not permission to carry it.
+      const contributors = await previousSessionContributors(db, source, found), contributing = contributors.runs;
+      // Every attributed file writer, plus source/current run. Do not assume
+      // the most recent turn registered every older credential.
       const secretValues: string[] = [];
-      for (const runId of new Set([source.sourceRunId, handoff.runId, ...contributing.map(row => row.id)])) {
+      for (const runId of new Set([source.sourceRunId, handoff.runId, ...contributors.runIds])) {
         secretValues.push(...await registry.redactionValuesForRun(source.companyId, runId), ...await outputStore.valuesForRun(source.companyId, runId));
       }
       // Six is JSON's worst-case UTF-8 expansion. Leave room for instructions,
@@ -192,18 +277,19 @@ export async function buildPreviousProviderSessionHandoff(input: {
       const renderBudget = Math.min(PREVIOUS_SESSION_MAX_BYTES, scope.privateChat ? Math.max(1024, Math.floor((maxBytes - 6_000) / 6)) : PREVIOUS_SESSION_MAX_BYTES);
       const result = renderPreviousPiSession(found.bytes, { secretValues, maxBytes: renderBudget - Buffer.byteLength(coverageNote) });
       // Resolve EACH immutable dispatch policy, never the current agent/task's.
-      // Pi's JSONL has no server-authored entry -> run receipt. Until it does,
-      // a multi-run file cannot be split safely: withhold the entire carrier.
-      // A missing/non-object policy is unknown provenance, not default trust.
+      // All entries may be carried without partitioning them per run ONLY
+      // when the complete writer set is attributable and wholly standard.
+      // Missing/implicit policy is unknown provenance, not default trust.
       const policies = contributing.map(run => ({ ...run, trust: resolveCoreTrustPreset({
         companyId: source.companyId, run: { companyId: source.companyId, executionPolicy: run.executionPolicy },
       }) }));
-      const unknown = policies.some(run => !run.executionPolicy || typeof run.executionPolicy !== "object" || Array.isArray(run.executionPolicy));
+      const unknown = policies.some(run => !run.executionPolicy || typeof run.executionPolicy !== "object" || Array.isArray(run.executionPolicy) ||
+        (run.trust.kind === "standard" && run.trust.sourcePresets.run !== "standard"));
       const quarantined = policies.some(run => run.trust.kind !== "standard");
       if (result.status === "refused") refusal = result.code;
       else if (await registry.redactForIssue(source.companyId, source.issueId, result.text) !== result.text) refusal = "previous_session_secret_registry_hit";
       else if (quarantined) refusal = "previous_session_historical_output_quarantined";
-      else if (unknown || policies.length !== 1 || policies[0]!.id !== source.sourceRunId) refusal = "previous_session_provenance_unavailable";
+      else if (unknown || !contributors.complete) refusal = "previous_session_provenance_unavailable";
       else {
         const text = coverageNote + result.text, renderedSha256 = sha(text);
         turns = result.turns; toolCalls = result.toolCalls; lastAt = result.lastAt ?? lastAt;
