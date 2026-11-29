@@ -685,16 +685,19 @@ function TaskChatQueuedMessageQueue({
           const label = queuedMessageLabel(entry).replace(/\s+/g, " ").trim();
           const retrying = pending?.commentId === entry.comment.id;
           return <div key={key} role="status" data-testid={`task-chat-delivery-failure-${entry.comment.id}`}
-            className="flex min-w-0 flex-wrap items-center gap-2 bg-destructive/5 px-3 py-2 text-xs">
+            className={cn("flex min-w-0 flex-wrap items-center gap-2 px-3 py-2 text-xs",
+              queue.executionWait && /waiting|recovering|automatically|still starting|saved until/i.test(queue.executionWait.message)
+                && !/failed|refused|denied|paused|couldn[’']t|can[’']t/i.test(queue.executionWait.message)
+                ? "text-muted-foreground" : "bg-destructive/5")}>
             <span className="min-w-0 flex-1">
               <span className="block text-muted-foreground">Delivery not confirmed</span>
               <span className="block truncate" title={label}>{label || "Message"}</span>
             </span>
             <button type="button" className="min-h-11 shrink-0 rounded-md px-2 underline hover:bg-accent focus-visible:outline focus-visible:outline-ring disabled:opacity-50"
-              aria-label={`Retry delivery: ${label || "Message"}`}
+              aria-label={`${queue.executionWait ? "Waiting to retry delivery" : "Retry delivery"}: ${label || "Message"}`}
               disabled={Boolean(pending || reordering || stopPending || queue.executionWait || !queue.queueId)}
               onClick={() => void runRowAction(entry.comment.id, "steer", false, key)}>
-              {retrying ? "Retrying…" : "Retry delivery"}
+              {retrying ? "Retrying…" : queue.executionWait ? "Waiting to retry delivery" : "Retry delivery"}
             </button>
             {queue.executionWait && index === 0 && unshownHeldText ? <span className="w-full text-muted-foreground">{unshownHeldText}</span> : null}
           </div>;

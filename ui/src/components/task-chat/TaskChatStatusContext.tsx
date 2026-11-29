@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useId, useMemo, useState, type ReactNode } from "react";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 
 /** Queue custody, not cached run status, determines whether a request is held. */
@@ -79,8 +79,8 @@ export const useTaskChatStatus = () => useContext(TaskChatStatusContext);
 export function useReportTaskStatus(text: string, place: Place) {
   const { report } = useTaskChatStatus();
   const owner = useId();
-  useEffect(() => { report(place, owner, text); }, [text, place, owner, report]);
-  useEffect(() => () => report(place, owner, ""), [place, owner, report]);
+  useLayoutEffect(() => { report(place, owner, text); }, [text, place, owner, report]);
+  useLayoutEffect(() => () => report(place, owner, ""), [place, owner, report]);
 }
 
 export function TaskStatusCopy({ text, children }: { text: string; children: ReactNode }) {
