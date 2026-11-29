@@ -33,7 +33,7 @@ const decision: NonNullable<ExecutionProjection["unansweredDecision"]> = {
   refusal: "native_predecessor_retirement_unproven", since: "2026-11-29T00:36:00Z",
   mayAnswer: { board: true, agentIds: ["reviewer"] },
 };
-const line = "This review is waiting on an agent that could not run (its sandbox did not stop cleanly). A board member can answer it here.";
+const line = "This review is waiting on an agent that could not run (its sandbox did not stop cleanly). You can answer it here.";
 
 describe("unanswered completion review on its task card", () => {
   let container: HTMLDivElement, root: Root;

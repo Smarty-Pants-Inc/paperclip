@@ -53,6 +53,6 @@ export function UnansweredReviewHint({ interaction }: { interaction: IssueThread
     || !(viewer.board && decision.mayAnswer.board
       || viewer.agentId && decision.mayAnswer.agentIds.includes(viewer.agentId))) return null;
   return <p className="text-xs text-muted-foreground" data-unanswered-review>
-    This review is waiting on an agent that could not run ({reviewRefusalReason(decision.refusal)}). A board member can answer it here.
+    This review is waiting on an agent that could not run ({reviewRefusalReason(decision.refusal)}). You can answer it here.
   </p>;
 }
