@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, completionContracts } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, completionContracts } from "@paperclipai/db";
+import { activityService } from "./activity.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 
@@ -14,6 +15,87 @@ describe.skipIf(!support.supported)("persisted stopped-workspace projection", ()
     db = createDb(database.connectionString);
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+
+  // Keep reason: never hide an unanswered completion decision after its reviewer fails,
+  // never widen the card's audience, and never attach another run's decision.
+  async function failedReview() {
+    const companyId = randomUUID(), writerId = randomUUID(), reviewerId = randomUUID();
+    const issueId = randomUUID(), runId = randomUUID(), interactionId = randomUUID();
+    const failedAt = new Date("2026-11-29T00:36:00Z");
+    await db.insert(companies).values({ id: companyId, name: "Unanswered review guard", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values([
+      { id: writerId, companyId, name: "Writer", adapterType: "paperclip_runner" },
+      { id: reviewerId, companyId, name: "Reviewer", adapterType: "paperclip_runner" },
+    ]);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Completion awaits review", assigneeAgentId: writerId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: reviewerId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      error: "private sandbox path must not escape", createdAt: failedAt, finishedAt: failedAt,
+      contextSnapshot: { issueId, nativeReviewInteractionId: interactionId, privateContext: "do not expose" } });
+    await db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId, kind: "request_confirmation",
+      status: "pending", createdByAgentId: writerId, addresseeAgentId: reviewerId,
+      effectiveResolverPolicy: "anyone", payload: { version: 1, prompt: "private review prompt",
+        target: { type: "custom", key: "native_completion_review", revisionId: randomUUID() } } });
+    return { companyId, writerId, reviewerId, issueId, runId, interactionId, failedAt };
+  }
+
+  it("never hides a failed review's unanswered decision from the task's existing recent-run payload", async () => {
+    const f = await failedReview();
+    const expected = { interactionId: f.interactionId, addresseeAgentId: f.reviewerId, refusedRunId: f.runId,
+      refusal: "native_predecessor_retirement_unproven", since: f.failedAt.toISOString(),
+      mayAnswer: { board: true, agentIds: [f.reviewerId] } };
+    const project = async () => (await executionProjectionsForRuns(db, f.companyId, [f.runId])).get(f.runId);
+    expect(await project()).toMatchObject({ phase: "failed", unansweredDecision: expected });
+    // This is the task page's /issues/:id/runs?view=recent road, not GET /heartbeat-runs/:id.
+    const recent = await activityService(db).runsForIssue(f.companyId, f.issueId, null, 2, undefined, { skipLivenessBackfill: true });
+    expect(recent[0]).toMatchObject({ runId: f.runId, execution: { unansweredDecision: expected } });
+    expect(JSON.stringify(recent[0].execution)).not.toMatch(/private|sandbox path|review prompt|privateContext/);
+    await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(await project()).toMatchObject({ unansweredDecision: { mayAnswer: { board: true, agentIds: [] } } });
+    await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "not_creator", addresseeAgentId: f.writerId })
+      .where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(await project()).toMatchObject({ unansweredDecision: { mayAnswer: { board: true, agentIds: [] } } });
+    await db.update(issueThreadInteractions).set({ addresseeAgentId: null }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(await project()).toMatchObject({ unansweredDecision: { addresseeAgentId: null, mayAnswer: { board: true, agentIds: [f.reviewerId] } } });
+    expect((await executionProjectionsForRuns(db, randomUUID(), [f.runId])).size).toBe(0);
+  });
+
+  it("never offers an answered, superseded, or no-longer-newest review attempt", async () => {
+    const f = await failedReview();
+    const project = async () => (await executionProjectionsForRuns(db, f.companyId, [f.runId])).get(f.runId);
+    expect(await project()).toHaveProperty("unansweredDecision");
+    for (const status of ["answered", "superseded"]) {
+      await db.update(issueThreadInteractions).set({ status }).where(eq(issueThreadInteractions.id, f.interactionId));
+      expect(await project()).not.toHaveProperty("unansweredDecision");
+    }
+    await db.update(issueThreadInteractions).set({ status: "pending" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    const newerRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: newerRunId, companyId: f.companyId, agentId: f.reviewerId,
+      nativeIssueId: f.issueId, status: "queued", createdAt: new Date(f.failedAt.getTime() + 1000),
+      contextSnapshot: { issueId: f.issueId, nativeReviewInteractionId: f.interactionId } });
+    // The newest run is intentionally outside the requested projection batch.
+    expect(await project()).not.toHaveProperty("unansweredDecision");
+    expect((await executionProjectionsForRuns(db, f.companyId, [newerRunId])).get(newerRunId)).not.toHaveProperty("unansweredDecision");
+  });
+
+  it("never changes another run's projection for a task with an unanswered review", async () => {
+    const f = await failedReview();
+    const unrelatedId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: unrelatedId, companyId: f.companyId, agentId: f.writerId,
+      nativeIssueId: f.issueId, status: "failed", contextSnapshot: { issueId: f.issueId }, errorCode: "adapter_error" });
+    const before = (await executionProjectionsForRuns(db, f.companyId, [unrelatedId])).get(unrelatedId);
+    await db.update(issueThreadInteractions).set({ status: "superseded" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect((await executionProjectionsForRuns(db, f.companyId, [unrelatedId])).get(unrelatedId)).toEqual(before);
+    await db.update(issueThreadInteractions).set({ status: "pending" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    for (const status of ["succeeded", "cancelled", "timed_out", "running", "scheduled_retry"]) {
+      await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, f.runId));
+      expect((await executionProjectionsForRuns(db, f.companyId, [f.runId])).get(f.runId)).not.toHaveProperty("unansweredDecision");
+    }
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, prompt: "Another confirmation",
+      target: { type: "custom", key: "not_a_review" } } }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect((await executionProjectionsForRuns(db, f.companyId, [f.runId])).get(f.runId)).not.toHaveProperty("unansweredDecision");
+  });
 
   it("does not count agent directory waits as failed attempts in the batched projection", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();

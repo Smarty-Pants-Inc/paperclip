@@ -24,12 +24,14 @@ import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-li
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop, runStopPresentationJson } from "./run-cancellation.js";
+import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 const MAX_PREDECESSOR_CLEANUP_CHECKS = 16;
 const ANOTHER_ROUTINE_TASK = "another task in this routine";
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 const executionRunColumns = {
   id: heartbeatRuns.id,
   agentId: heartbeatRuns.agentId,
+  createdAt: heartbeatRuns.createdAt,
   driverKind: heartbeatRuns.driverKind,
   errorCode: heartbeatRuns.errorCode,
   executionControlDeadlineAt: heartbeatRuns.executionControlDeadlineAt,
@@ -48,6 +50,7 @@ const executionRunColumns = {
   status: heartbeatRuns.status,
   contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
     'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
+    'nativeReviewInteractionId', ${heartbeatRuns.contextSnapshot}->'nativeReviewInteractionId',
     'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
     'failureRetriesBeforeAiConnectionWait', ${heartbeatRuns.contextSnapshot}->'failureRetriesBeforeAiConnectionWait',
     'failureRetriesBeforeWorkspaceWait', ${heartbeatRuns.contextSnapshot}->'failureRetriesBeforeWorkspaceWait',
@@ -61,6 +64,13 @@ type SetupExecutionProjection = ExecutionProjection & {
   /** Only failed setup of queued, never-started work; bounded public copy. */
   setupFailure?: Pick<ReturnType<typeof lifecycleSetupFailure>, "code" | "title">;
 };
+type ReviewInteraction = Pick<typeof issueThreadInteractions.$inferSelect,
+  "id" | "issueId" | "kind" | "addresseeAgentId" | "addresseeUserId" | "createdByAgentId" | "createdByUserId"
+  | "sourceRunId" | "effectiveResolverPolicy" | "effectiveResolverPolicySource" | "resolverPolicyProvenance"> & {
+    completionReview: boolean;
+    governedAction: boolean;
+  };
+type PendingReview = { interaction: ReviewInteraction; newestRunId: string; agentIds: string[] };
 type Coordinator = typeof nativeRunFinalizations.$inferSelect;
 type WaitingExternalProvider = "muse" | "openai_dot";
 type Recovery = Pick<
@@ -114,8 +124,21 @@ export async function executionProjectionsForRuns(
   const pending = issueIds.length
     ? await read(async () => db
         .select({
+          id: issueThreadInteractions.id,
           issueId: issueThreadInteractions.issueId,
           kind: issueThreadInteractions.kind,
+          addresseeAgentId: issueThreadInteractions.addresseeAgentId,
+          addresseeUserId: issueThreadInteractions.addresseeUserId,
+          createdByAgentId: issueThreadInteractions.createdByAgentId,
+          createdByUserId: issueThreadInteractions.createdByUserId,
+          sourceRunId: issueThreadInteractions.sourceRunId,
+          effectiveResolverPolicy: issueThreadInteractions.effectiveResolverPolicy,
+          effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
+          resolverPolicyProvenance: issueThreadInteractions.resolverPolicyProvenance,
+          completionReview: sql<boolean>`${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
+            and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'`,
+          governedAction: sql<boolean>`${issueThreadInteractions.payload} ? 'toolAction'
+            or ${issueThreadInteractions.payload} ? 'secretProposal'`,
         })
         .from(issueThreadInteractions)
         .where(
@@ -126,6 +149,31 @@ export async function executionProjectionsForRuns(
           ),
         ))
     : [];
+  // A failed review must not remain silent, nor make an obsolete attempt look
+  // current. Read the newest attempt across all runs, not just this page's batch.
+  const failedReviewIds = new Set(runs.filter(run => run.status === "failed")
+    .map(run => text(run.contextSnapshot?.nativeReviewInteractionId)).filter((id): id is string => !!id));
+  const reviews = pending.filter(row => row.kind === "request_confirmation" && row.completionReview && failedReviewIds.has(row.id));
+  const reviewKey = sql<string>`${heartbeatRuns.contextSnapshot}->>'nativeReviewInteractionId'`;
+  const latestReviews = reviews.length ? await read(async () => db
+    .selectDistinctOn([reviewKey], { interactionId: reviewKey, runId: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId),
+      inArray(heartbeatRuns.issueId, [...new Set(reviews.map(row => row.issueId))]),
+      inArray(reviewKey, reviews.map(row => row.id))))
+    .orderBy(reviewKey, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))) : [];
+  const latestReviewById = new Map(latestReviews.map(row => [row.interactionId, row.runId]));
+  // Addressed cards need only their addressee. Unaddressed cards use the same
+  // canonical audience evaluator as attention/resolution, never a second policy.
+  const audienceAgents = reviews.some(row => !row.addresseeAgentId && !row.addresseeUserId)
+    ? await read(async () => db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId))) : [];
+  const reviewById = new Map(reviews.map(interaction => [interaction.id, {
+    interaction,
+    newestRunId: latestReviewById.get(interaction.id) ?? "",
+    agentIds: (interaction.addresseeAgentId ? [interaction.addresseeAgentId] : audienceAgents.map(agent => agent.id))
+      .filter(agentId => issueThreadInteractionAttentionAgentAllowed({ agentId, interaction, governedAction: interaction.governedAction }))
+      .sort(),
+  }]));
   const recovery = issueIds.length
     ? await read(async () => db
         .select({
@@ -319,6 +367,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        reviewById.get(text(run.contextSnapshot?.nativeReviewInteractionId) ?? ""),
       ),
     );
   }
@@ -349,6 +398,7 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  pendingReview?: PendingReview,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -379,6 +429,18 @@ export function projectExecution(
     predecessorRunId: run.retryOfRunId,
     successorRunId,
   };
+  if (pendingReview && run.status === "failed" && pendingReview.newestRunId === run.id
+    && pendingReview.interaction.id === text(run.contextSnapshot?.nativeReviewInteractionId)
+    && pendingReview.interaction.issueId === (run.nativeIssueId ?? text(run.contextSnapshot?.issueId))) {
+    projection.unansweredDecision = {
+      interactionId: pendingReview.interaction.id,
+      addresseeAgentId: pendingReview.interaction.addresseeAgentId,
+      refusedRunId: run.id,
+      refusal: run.errorCode,
+      since: (run.finishedAt ?? run.createdAt).toISOString(),
+      mayAnswer: { board: true, agentIds: pendingReview.agentIds },
+    };
+  }
   const set = (phase: ExecutionProjection["phase"], label: string) =>
     Object.assign(projection, { phase, label });
   if (recoveryAction?.status === "resolved" && recoveryAction.evidence?.automaticRecovery) {

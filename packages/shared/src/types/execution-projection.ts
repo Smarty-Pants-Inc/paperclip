@@ -72,6 +72,18 @@ export interface ExecutionProjection {
   successorRunId: string | null;
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
   agentQueue?: ExecutionAgentQueue | null;
+  /** The newest failed reviewer attempt left this completion decision unanswered.
+   * Audience is descriptive; resolution still rechecks access and run authority. */
+  unansweredDecision?: {
+    interactionId: string;
+    addresseeAgentId: string | null;
+    refusedRunId: string;
+    /** Stored error code, or null when the failed run recorded none; never raw error text. */
+    refusal: string | null;
+    /** When the failed attempt finished (or was created if no finish time was recorded). */
+    since: string;
+    mayAnswer: { board: true; agentIds: string[] };
+  };
 }
 
 /** These incidents require an explicit reconciliation, never a generic Retry. */
