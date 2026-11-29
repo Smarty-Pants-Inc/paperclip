@@ -123,7 +123,10 @@ describeEmbeddedPostgres("sandbox prewarm", () => {
       if (method !== "environmentAcquireLease") throw new Error(`Unexpected priming operation: ${method}`);
       return { providerLeaseId: f.lease.providerLeaseId!, metadata: { remoteCwd: "/workspace/task" } };
     });
-    const acquireInput = { companyId: f.companyId, environment: { ...f.environment, driver: "sandbox" as const, status: "active" as const },
+    type AcquireRunLeaseInput = Parameters<typeof f.input.environmentRuntime.acquireRunLease>[0];
+    const acquireInput: AcquireRunLeaseInput = { companyId: f.companyId, environment: { ...f.environment,
+      // The DB row widens the fixture's default empty envVars to Record<string, unknown>.
+      envVars: f.environment.envVars as AcquireRunLeaseInput["environment"]["envVars"], driver: "sandbox" as const, status: "active" as const },
       issueId: f.issue.id, agentId: f.agent.id, adapterType: "process", heartbeatRunId: f.run.id, persistedExecutionWorkspace: null };
     await ctx.db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.run.id));
     const primed = await f.input.environmentRuntime.acquireRunLease(acquireInput);
