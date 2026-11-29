@@ -5,7 +5,8 @@ import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { answeredContinuousHeldRun } from "../native-runtime/continuous-session-input.js";
+import { answeredContinuousHeldRun, retainedChatSessionRecoveryBlocked } from "../native-runtime/continuous-session-input.js";
+import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext, retryStartsFresh } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4093,6 +4094,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Delivery released the issue lock before calling wake. Revalidate
             // here for EVERY restoration, including historical actions without
             // freshContinuation.recordedAt, before admitting any new run.
+            if (await retainedChatSessionRecoveryBlocked(tx as unknown as Db, {
+              companyId: issue.companyId, issueId: issue.id, runId: sourceRunId,
+            })) {
+              await settleUnrecoverableExecutions(tx as unknown as Db, new Date(), {
+                restoredAction: { companyId: issue.companyId, id: action.id },
+              });
+              return { kind: "skipped" as const };
+            }
             if (await answeredContinuousHeldRun(tx as unknown as Db, {
               companyId: issue.companyId, issueId: issue.id, runId: sourceRunId,
             })) {

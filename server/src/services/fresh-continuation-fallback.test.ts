@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
+  activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -32,6 +32,9 @@ import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { publishContinuousNativeReply } from "./native-runtime/native-continuous-reply.js";
+import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "./heartbeat/session-preparation.js";
+import { getAdapterSessionCodec } from "./heartbeat/run-state.js";
+import { attachPaperclipSessionMetadataToSessionParams } from "./heartbeat/workspaces.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -144,6 +147,133 @@ suite("fresh-continuation fallback", () => {
     expect(record!.ownerType).toBe("system");
     return next[0]!;
   }
+
+  // Catch: an automatic restored-action wake must not resubmit an impossible held Pi chat.
+  it.each(["active", "restored", "fresh", "admission"] as const)("stops exact retained-binding chat recovery once (%s)", async phase => {
+    const refusal = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation" });
+    const sessionId = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      await db.update(issues).set({ status: "todo", conversationAgentId: agentId, conversationUserId: userId,
+        conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId, processPid: 999999999,
+        error: `native_session_interrupted: old failure; exact checkpoint resume refused: ${refusal}`,
+        resultJson: { nativeExactResumeRefusal: { refusal } },
+        runnerProfileJson: { sessionCheckpoint: { goal: { status: "paused" } } },
+      }).where(eq(heartbeatRuns.id, f.runId));
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+        sessionDisplayId: sessionId, sessionParamsJson: { sessionId }, lastRunId: f.runId });
+      if (phase !== "active") await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
+        cause: phase === "fresh" ? "fresh_continuation" : "native_continuation_requires_reconciliation",
+        evidence: { runId: f.runId, continuationDelivery: "pending", executionReconciliation: {
+          runId: f.runId, providerStopped: true, actionOutcome: "mixed", outcomeEvidence: "The original execution stopped." } },
+        wakePolicy: { kind: "resume_native_run", runId: f.runId }, monitorPolicy: { kind: "run_status", runId: f.runId },
+      }).where(eq(issueRecoveryActions.id, f.actionId!));
+      if (phase === "restored") await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+        triggerDetail: "system", reason: "issue_recovery_action_restored", status: "queued",
+        requestedByActorType: "system", requestedByActorId: "execution-recovery",
+        idempotencyKey: `execution-reconciliation:${f.actionId}`, payload: { issueId: f.issueId, recoveryActionId: f.actionId } });
+      if (phase === "active") await settleUnrecoverableExecutions(db);
+      if (phase === "admission") await heartbeatService(db).wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_recovery_action_restored",
+        idempotencyKey: `execution-reconciliation:${f.actionId}`,
+        requestedByActorType: "system", requestedByActorId: "execution-recovery",
+        payload: { issueId: f.issueId, recoveryActionId: f.actionId },
+        contextSnapshot: { issueId: f.issueId, recoveryActionId: f.actionId, previousRunId: f.runId,
+          retryOfRunId: f.runId, forceFreshSession: true, wakeReason: "issue_recovery_action_restored", source: "execution.reconciled" },
+      });
+      for (let tick = 0; tick < 3; tick++) {
+        await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + tick * 30_000));
+      }
+      await heartbeatService(db).drainActiveRunExecutions();
+      expect(await successors(f.runId)).toHaveLength(0);
+      expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+      const note = "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
+      expect(action).toMatchObject({ status: "resolved", outcome: "blocked", wakePolicy: null, monitorPolicy: null,
+        resolutionNote: note, nextAction: note, evidence: { automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked" } } });
+      expect(action.evidence.continuationDelivery).not.toBe("pending");
+      expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.runId),
+        eq(heartbeatRunEvents.message, note)))).toHaveLength(1);
+      expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`, inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])))).toHaveLength(0);
+      expect((await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issueId)))[0].sessionDisplayId).toBe(sessionId);
+      process.stdout.write(`RETAINED-RECOVERY ${JSON.stringify({ phase, sourceRunId: f.runId, actionId: f.actionId,
+        sessionId, status: action.status, outcome: action.outcome, notices: 1, successors: 0 })}\n`);
+      if (phase !== "admission") {
+        // Stopping automation does not consume or prohibit a later person's intent.
+        await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+        await occupySlot();
+        if (phase === "active") {
+          const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId,
+            observedRunId: f.runId, idempotencyKey: randomUUID() });
+          expect(retry).toMatchObject({ accepted: true, stale: false });
+          await heartbeatService(db).resumeTaskRetry(companyId, retry.requestId!);
+          const personalRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+            sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${retry.requestId}`));
+          expect(personalRuns).toHaveLength(1);
+        } else {
+          const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+            authorUserId: userId, body: "Continue with my new message." }).returning();
+          const personalRun = await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
+            reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
+            payload: { issueId: f.issueId, commentId: comment.id },
+            contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
+          expect(personalRun).not.toBeNull();
+        }
+      }
+    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  });
+
+  it.each([
+    { name: "another missing-evidence suffix", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure" },
+    { name: "unsettled runner", refusal: "remote_warm_session_not_idle", error: "old failure" },
+    { name: "ordinary retained chat", refusal: null, error: "ordinary provider failure" },
+    { name: "historical chain only", refusal: null, error: "native_controller_recovery_missing_evidence:retained_sandbox_binding; exact checkpoint resume refused: remote_warm_session_not_idle" },
+    { name: "current structured refusal overrides historical exact error", refusal: "remote_warm_session_not_idle", error: "native_controller_recovery_missing_evidence:retained_sandbox_binding" },
+  ])("retains today's chat continuation for $name", async ({ refusal, error }) => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", error });
+    const sessionId = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId,
+        resultJson: refusal ? { nativeExactResumeRefusal: { refusal } } : {},
+      }).where(eq(heartbeatRuns.id, f.runId));
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+        sessionDisplayId: sessionId, sessionParamsJson: { sessionId }, lastRunId: f.runId });
+      await settleUnrecoverableExecutions(db);
+      const next = await expectOneFreshSuccessor(f);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      const preparation: HeartbeatSessionPreparationInput = {
+        run: next, agent,
+        task: { context: { ...next.contextSnapshot }, issueRef: { id: f.issueId }, issueContext: null,
+          taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null,
+          acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
+        session: { taskSession: null, taskSessionDecodedParams: null, explicitResumeSessionParams: null,
+          explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec(agent.adapterType) },
+        config: { runtimeConfig: agent.adapterConfig, agentIdentity: undefined, issueAssigneeOverrides: null,
+          originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined,
+          secretManifest: [], runtimeSkillEntries: [], routineEnvContext: { env: null } },
+        workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
+          projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: {} as never,
+          requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
+        environment: { environmentResolution: { environmentId: null, source: "default" }, selectedEnvironmentId: null,
+          selectedEnvironmentForConfig: null }, getLatestAgentConfigRevision: async () => ({ id: agent.id, changedKeys: [], createdAt: agent.createdAt }),
+      };
+      const baseline = await prepareHeartbeatSession(db, preparation);
+      const [saved] = await db.update(agentTaskSessions).set({ sessionParamsJson:
+        attachPaperclipSessionMetadataToSessionParams({ sessionId }, null, baseline.sessionConfigMetadata),
+      }).where(eq(agentTaskSessions.taskKey, f.issueId)).returning();
+      const resumed = await prepareHeartbeatSession(db, { ...preparation, session: { ...preparation.session,
+        taskSession: saved, taskSessionDecodedParams: { sessionId } } });
+      expect(resumed.resetTaskSession).toBe(false);
+      expect(resumed.taskResumeSessionId).toBe(sessionId);
+      expect(resumed.previousSessionParams).toMatchObject({ sessionId });
+    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  });
 
   it.each(["per_run", "task_retry", "task_retry_lost_context"] as const)("a person's new-session Retry attributes its answer to the source question and clears interruption: %s", async route => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "reusable_sandbox_resume_failed", hold: "none" });
