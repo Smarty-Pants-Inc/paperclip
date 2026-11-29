@@ -56,10 +56,14 @@ export function taskChatTurnStart(
 ): { startedAtMs: number | null; newTurn: boolean } {
   const first = taskChatRunStartedAt(run, comments, requestCommentId);
   if (first == null) return { startedAtMs: null, newTurn: false };
-  const answers = transcript
-    .filter((entry) => entry.kind === "assistant" && entry.channel === "final")
-    .map((entry) => new Date(entry.ts).getTime())
-    .filter(Number.isFinite);
+  const answers = [
+    ...transcript.filter((entry) => entry.kind === "assistant" && entry.channel === "final")
+      .map((entry) => new Date(entry.ts).getTime()),
+    ...comments.filter((comment) => comment.authorType === "agent" && !comment.deletedAt &&
+      comment.presentation?.kind !== "system_notice" && comment.clientRequestId?.startsWith(`native-final:${run.id}:`) &&
+      (comment.createdByRunId ?? comment.runId ?? comment.derivedCreatedByRunId) === run.id)
+      .map((comment) => new Date(comment.createdAt).getTime()),
+  ].filter(Number.isFinite);
   const sends = comments
     .filter((comment) => comment.authorType === "user" && (
       comment.id === requestCommentId || comment.consumedByRunId === run.id || comment.steeredIntoRunId === run.id ||

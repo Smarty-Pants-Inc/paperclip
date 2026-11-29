@@ -8254,6 +8254,131 @@ describe("native opening placement and segment order", () => {
         for (const answer of ["OK", "PAGEONE", "SECONDPAGE"]) expect(container.textContent!.split(answer)).toHaveLength(2);
       }
     });
+    it.each([false, true, "partial"] as const)("keeps answer footers without working feedback while the open run is idle (reads=%s)", async reads => {
+      const data = fixture(reads);
+      await paint(data);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+      render(<TaskChatThread {...data.props} activeRun={null} linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(50) }]} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+      expect(footer?.textContent).toContain("Worked for");
+    });
+    it.each([false, true, "saved-only"] as const)("shows pending work from a saved send into an idle held turn until its next output (ack=%s)", async ack => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(19)));
+      const data = fixture(ack === true);
+      if (ack === "saved-only") data.entries = [];
+      await paint(data);
+      const previousFooter = container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent;
+      const previousHeaders = container.querySelectorAll('[data-testid="task-chat-runner-identity-row"]').length;
+      const followup = { ...comment("m4", "A later question.", 15), consumedByRunId: runId, steeredIntoRunId: runId };
+      data.props.comments = [...data.props.comments, followup];
+      if (ack === true) data.entries.push({ kind: "system", text: "", ts: at(15), eventSeq: 20,
+        steeringEvent: { kind: "ack", turnId: "turn", commentId: "m4" } });
+      const agent = { id: "assistant", name: "Assistant", icon: "code", adapterType: "paperclip_runner" } as Agent;
+      const props = { ...data.props, issueAssigneeAgentId: agent.id, agentMap: new Map([[agent.id, agent]]) };
+      await paint({ ...data, props });
+      const line = container.querySelector('[data-testid="task-chat-status-line"]');
+      expect(line?.textContent).toBe("Starting4s");
+      expect(line?.getAttribute("data-state")).toBe("working");
+      expect(line?.querySelector('[data-testid="task-chat-status-avatar"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toBe(previousFooter);
+      expect(container.querySelectorAll('[data-testid="task-chat-runner-identity-row"]')).toHaveLength(previousHeaders);
+      if (ack === true) {
+        data.entries.push({ kind: "system", text: "", ts: at(16), eventSeq: 21,
+          steeringEvent: { kind: "input", turnId: "turn" } });
+        nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
+        render(<TaskChatThread {...props} />);
+        await settleThreadLayout();
+        expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting4s");
+      }
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries,
+        { kind: "assistant", channel: "progress", text: "Reviewing the later question.", delta: true, ts: at(18), eventSeq: 21 }]);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Writing the answer4s");
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries,
+        { kind: "assistant", channel: "final", text: "Later answer.", itemId: "later", delta: false, ts: at(19), eventSeq: 22 }]);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    });
+    it.each([false, true])("shows work immediately at Send into an idle held turn and clears it on run end (reject=%s)", async reject => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(15)));
+      const data = fixture(false, true);
+      let resolveSend!: () => void;
+      let rejectSend!: (error: Error) => void;
+      const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>((resolve, reject) => {
+        resolveSend = resolve; rejectSend = reject;
+      }));
+      const agent = { id: "assistant", name: "Assistant", icon: "code", adapterType: "paperclip_runner" } as Agent;
+      const props = { ...data.props, onAdd, issueAssigneeAgentId: agent.id, agentMap: new Map([[agent.id, agent]]) };
+      await paint({ ...data, props });
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent;
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      await act(async () => editorCallbacks.change("A later question."));
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting0s");
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toBe(footer);
+      if (reject) {
+        await act(async () => rejectSend(new Error("Message not saved")));
+        expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+        return;
+      }
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(19)));
+      const saved = { ...comment("m2", "A later question.", 15), consumedByRunId: runId, steeredIntoRunId: runId,
+        clientRequestId: onAdd.mock.calls[0]![4] };
+      render(<TaskChatThread {...props} comments={[...props.comments, saved]} />);
+      await act(async () => resolveSend());
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting4s");
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toBe(footer);
+      // Another steer before any output keeps this turn's first Send clock.
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(20)));
+      onAdd.mockResolvedValueOnce(undefined);
+      await act(async () => editorCallbacks.change("Include the appendix too."));
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting5s");
+      render(<TaskChatThread {...props} comments={[...props.comments, saved]} activeRun={null}
+        linkedRuns={[{ ...props.linkedRuns[0]!, status: "succeeded", finishedAt: at(20) }]} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    });
+    it("clears an anonymous tool call at the next final instead of holding the working line forever", async () => {
+      const data = fixture(false, true);
+      await paint(data);
+      nativeTranscriptState.transcriptByRun.set(runId, [
+        { kind: "tool_call", ts: at(5), eventSeq: 0, name: "Bash", input: { command: "inspect" } }, ...data.entries]);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+    });
+    it.each(["tool", "streaming"] as const)("returns working feedback only when actual %s work starts after an answer", async work => {
+      const data = fixture(false);
+      await paint(data);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries, work === "tool"
+        ? { kind: "tool_call", ts: at(15), eventSeq: 20, toolUseId: "new-work", name: "Bash", input: { command: "inspect" } }
+        : { kind: "assistant", ts: at(15), eventSeq: 20, itemId: "new-work", channel: "progress", text: "Continuing the review.", delta: true }]);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).not.toBeNull();
+      const current = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].at(-1);
+      expect(current?.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
+      expect(container.textContent!.split("SECONDPAGE")).toHaveLength(2);
+    });
+    it("shows the finished footer from the run terminal even when it is outside the answer slot", async () => {
+      const data = fixture(false);
+      await paint(data);
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries,
+        { kind: "run_terminal", ts: at(50), runState: "succeeded" }]);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+      expect(container.textContent!.split("SECONDPAGE")).toHaveLength(2);
+    });
     it("orders equal placement clocks by question then authored time, not comment ID", async () => {
       const data = fixture(false);
       // No native history: earlier saved replies share the opening slot.
@@ -8286,6 +8411,7 @@ describe("native opening placement and segment order", () => {
       await settleThreadLayout();
       assertBefore("m1 — opening request", "OK");
       expect(container.textContent!.split("OK")).toHaveLength(2);
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
     });
   });
 
