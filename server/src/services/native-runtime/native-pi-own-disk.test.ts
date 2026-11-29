@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteSettledOwnDiskAuthority } from "./remote-warm-session-recovery.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { assertNativePiOwnDiskPublication, commitNativePiSavedCopy, inspectNativePiGone, inspectNativePiOwnDiskAdmission, inspectNativePiOwnDisk,
-  prepareNativePiOwnDiskProjection, preserveNativePiForSavedCopy, type NativePiOwnDiskExpected } from "./native-pi-own-disk.js";
+  prepareNativePiOwnDiskProjection, preserveNativePiForSavedCopy, type NativePiOwnDiskExpected, type NativePiGoneSource } from "./native-pi-own-disk.js";
 import { inspectNativePiRecoveryAdmission, nativePiSavedCopyMatchesAccepted, readNativePiSavedCursor,
   NATIVE_PI_CONVERSATION_KEPT, type NativePiVerifiedSavedCopy } from "./native-pi-recovery.js";
 
@@ -79,8 +79,9 @@ async function chooserFixture() {
   const control = { identity: f.expected.identity, commands: [{ status: "completed" }] };
   const input = { runner: f.runner, runnerDirectory: f.directory, allocationRestartKey: f.expected.allocationRestartKey,
     inspectAuthority: async () => latest, readControlState: () => control,
-    findSavedCopy: async (_authority: RemoteSettledOwnDiskAuthority, expected: typeof f.expected.settled) => {
-      reads++; return saved && await nativePiSavedCopyMatchesAccepted(saved, expected) ? saved : null;
+    findSavedCopy: async (_authority: RemoteSettledOwnDiskAuthority, expected: typeof f.expected.settled, source: NativePiGoneSource) => {
+      reads++; return saved && await nativePiSavedCopyMatchesAccepted(saved, expected, source)
+        ? { ...saved, ...(!saved.manifest.settledTurn ? { receiptless: true as const } : {}) } : null;
     } };
   return { ...f, backup, authority, input, choose: () => inspectNativePiRecoveryAdmission(input),
     setAuthority: (value: RemoteSettledOwnDiskAuthority) => { latest = value; },
@@ -88,6 +89,26 @@ async function chooserFixture() {
 }
 
 describe("latest-accepted Pi three-way chooser and kept-disk custody", () => {
+  it.each(["equal", "missing-last-entry-id", "old-native-cursor", "unequal-bytes", "unknown-tool", "unknown-carried-tool", "copy-not-suspended"] as const)(
+    "legacy receiptless copy needs an accepted native cursor, exact disk equality and settled side effects: %s", async mode => {
+      const f = await chooserFixture(), copyRunner = join(f.backup.root, "runner"), copyPi = join(copyRunner, "pi-sessions", hash(f.expected.identity.normalizedSessionId));
+      await rm(f.receiptPath); await rm(join(copyPi, "settled.json")); delete f.backup.manifest.settledTurn;
+      await writeFile(join(copyRunner, "runner-state.json"), JSON.stringify({ ...f.runnerState, lifecycle: mode === "copy-not-suspended" ? "ready" : "suspended" }));
+      if (mode === "old-native-cursor") await writeFile(join(copyRunner, "codex-provider-state.json"), JSON.stringify({ ...f.provider, completedProviderTurnId: "older-provider-turn" }));
+      if (mode === "unknown-tool") await writeFile(join(copyRunner, "codex-provider-state.json"), JSON.stringify({ ...f.provider, toolBridge: { pending: { unknown: {} } } }));
+      if (mode === "unknown-carried-tool") await writeFile(f.providerPath, JSON.stringify({ ...f.provider, toolBridge: { pending: { unknown: {} } } }));
+      if (mode === "missing-last-entry-id") {
+        const legacy = f.text.replace(',"id":"last-entry"', ""); await writeFile(f.trace, legacy); await writeFile(join(copyPi, "session.jsonl"), legacy);
+      }
+      if (mode === "unequal-bytes") await writeFile(f.trace, f.text + '{"type":"message","id":"not-in-copy"}\n');
+      const before = await readFile(f.trace);
+      if (mode === "equal" || mode === "missing-last-entry-id") {
+        const chosen = await f.choose(); expect(chosen.kind).toBe("saved_copy");
+        if (chosen.kind !== "saved_copy") throw new Error("wrong recovery road");
+        expect(chosen.admission.backup.receiptless).toBe(true); await chosen.admission.verifyPredecessor();
+      } else await expect(f.choose()).rejects.toThrow();
+      expect(await readFile(f.trace)).toEqual(before); await expect(readFile(f.receiptPath)).rejects.toMatchObject({ code: "ENOENT" });
+    });
   it("selects the exact own disk first without consulting a possibly older copy", async () => {
     const f = await chooserFixture(); f.setSaved(null);
     expect((await f.choose()).kind).toBe("own_disk"); expect(f.savedReads()).toBe(0);

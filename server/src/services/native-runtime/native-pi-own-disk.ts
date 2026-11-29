@@ -15,6 +15,7 @@ export interface NativePiOwnDiskExpected {
 export interface NativePiGoneSource {
   bootId: string;
   runnerStateSha256: string;
+  providerStateSha256: string;
   processMarkerSha256: string;
   sessionSha256: string;
   sessionBytes: number;
@@ -130,6 +131,8 @@ function writeNew(path, bytes) {
     const runnerBytes = readSmall(sourceRunnerPath, 33554432), state = parse(runnerBytes, "runner_unsettled");
     if (state.schema !== "paperclip.runner.durable.state.v1" || FIELDS.some(field => state[field] !== identity[field])
       || state.settledOwnDiskProjection !== undefined) refuse("projection_mismatch");
+    const providerBytes = readSmall(p.join(sourceDirectory, "codex-provider-state.json"), 33554432);
+    assertPiNativeSettled(state, parse(providerBytes, "provider_unsettled"), settled, ["ready", "suspended"]);
     const markerBytes = readSmall(p.join(sourceDirectory, "runner-process.identity")); noProcess(markerBytes, sourceDirectory);
     const sessionRoot = p.join(sourceDirectory, "pi-sessions", sessionHash); safeDirectory(sessionRoot);
     const fd = fs.openSync(p.join(sessionRoot, "session.jsonl"), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -147,9 +150,10 @@ function writeNew(path, bytes) {
       }
     } finally { fs.closeSync(fd); }
     if (!readSmall(sourceRunnerPath, 33554432).equals(runnerBytes)
+      || !readSmall(p.join(sourceDirectory, "codex-provider-state.json"), 33554432).equals(providerBytes)
       || !readSmall(p.join(sourceDirectory, "runner-process.identity")).equals(markerBytes)) refuse("evidence_changed");
     noProcess(markerBytes, sourceDirectory);
-    return { bootId, runnerStateSha256: sha(runnerBytes), processMarkerSha256: sha(markerBytes), sessionSha256, sessionBytes,
+    return { bootId, runnerStateSha256: sha(runnerBytes), providerStateSha256: sha(providerBytes), processMarkerSha256: sha(markerBytes), sessionSha256, sessionBytes,
       ...(diskTailBytes === undefined ? {} : { diskTailBytes }) };
   }
   const copyPath = p.join(root, ".pi-saved-copy-restore.json");
@@ -167,7 +171,7 @@ function writeNew(path, bytes) {
   }
   if (input.action === "preserve_copy" || input.action === "commit_copy") {
     if (!copy || !/^[a-f0-9-]{36}$/.test(copy.attemptId) || !/^sha256:[a-f0-9]{64}$/.test(copy.backupSha256)
-      || !copy.source || copy.source.bootId !== bootId) refuse("projection_mismatch");
+      || !copy.source || copy.source.bootId !== bootId || (copy.receiptless !== undefined && copy.receiptless !== true)) refuse("projection_mismatch");
     const kept = p.join(root, ".pi-kept-" + copy.attemptId), keptRunner = p.join(kept, "runner");
     if (input.action === "preserve_copy") {
       if (canonical(await inspectGone()) !== canonical(copy.source)) refuse("evidence_changed");
@@ -182,7 +186,9 @@ function writeNew(path, bytes) {
     }
     if (!copyPrior || copyPrior.state !== "pending" || canonical(copyPrior.proof) !== canonical(copy)
       || canonical(await inspectGone(keptRunner)) !== canonical(copy.source)) refuse("restore_interrupted");
-    await inspectPiSettled(directory, settled);
+    if (copy.receiptless) await inspectPiTraceAtHash(directory, settled,
+      { ...settled, sessionBytes: copy.source.sessionBytes, sessionSha256: copy.source.sessionSha256 });
+    else await inspectPiSettled(directory, settled);
     saveCopyIntent("committed");
     return process.stdout.write('{"state":"committed"}');
   }
@@ -199,26 +205,9 @@ function writeNew(path, bytes) {
   async function inspect() {
     const runnerBytes = readSmall(sourcePath(), 33554432), state = parse(runnerBytes, "runner_unsettled");
     if (state.settledOwnDiskProjection !== undefined) refuse("restore_interrupted");
-    if (state.schema !== "paperclip.runner.durable.state.v1" || FIELDS.some(field => state[field] !== identity[field])
-      || state.lifecycle !== "ready" || !Array.isArray(state.outbox) || state.outbox.length || state.backpressure !== false
-      || !Number.isSafeInteger(state.nextSourceSeq) || state.nextSourceSeq <= 0 || state.ackedSourceSeq !== state.nextSourceSeq - 1
-      || state.warmTransition !== undefined || (state.pendingTerminalDelivery ?? null) !== null
-      || (state.pendingProviderCleanup ?? null) !== null || (state.recoverableFailure ?? null) !== null
-      || !state.processedCommands || typeof state.processedCommands !== "object" || Array.isArray(state.processedCommands)
-      || Object.values(state.processedCommands).some(value => record(value).status !== "completed")) refuse("runner_unsettled");
+    if (FIELDS.some(field => state[field] !== identity[field])) refuse("runner_unsettled");
     const providerBytes = readSmall(p.join(directory, "codex-provider-state.json"), 33554432), provider = parse(providerBytes, "provider_unsettled");
-    if (provider.schema !== "paperclip.runner.codex-provider-state.v1" || !["session_open", "provider_exited"].includes(provider.lifecycle)
-      || record(provider.config).provider !== "pi_rpc" || record(provider.config).driver !== "pi_rpc"
-      || provider.threadId !== settled.piSessionId || provider.activeProviderTurnId !== null
-      || provider.ambiguousTurnStartPending !== false || provider.completedTurnAuthoritative !== true
-      || provider.completedProviderTurnId !== settled.turnId || (provider.startupAttempt ?? null) !== null
-      || provider.receiptLimitInterruptPending === true || provider.awaitingRunAttach === true
-      || !Array.isArray(provider.pendingEvents) || provider.pendingEvents.length
-      || !Array.isArray(provider.queuedEvents) || provider.queuedEvents.length
-      || !provider.toolBridge || !record(provider.toolBridge).pending || Array.isArray(record(provider.toolBridge).pending)
-      || typeof record(provider.toolBridge).pending !== "object" || Object.keys(record(provider.toolBridge).pending).length
-      || record(provider.toolBridge).durableRunReceiptLimitReached === true
-      || (provider.goal != null && (record(provider.goal).status === "active" || record(provider.goal).workingNow !== false))) refuse("provider_unsettled");
+    assertPiNativeSettled(state, provider, settled, ["ready"]);
     const markerBytes = readSmall(p.join(directory, "runner-process.identity")); noProcess(markerBytes);
     const pi = await inspectPiSettled(directory, settled);
     const ancillary = {};
@@ -396,7 +385,7 @@ export async function nativePiHasStockSuspension(input: {
   return result.state === "stock_suspended";
 }
 
-export interface NativePiCopyPreservation { attemptId: string; backupSha256: string; source: NativePiGoneSource }
+export interface NativePiCopyPreservation { attemptId: string; backupSha256: string; source: NativePiGoneSource; receiptless?: true }
 
 /** Preserve before any ordinary directory staging. A pending intent fences every unowned reader on re-entry. */
 export async function preserveNativePiForSavedCopy(input: {
