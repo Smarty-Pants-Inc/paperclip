@@ -239,6 +239,7 @@ export function TaskChatRunnerTurn({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const dockRunId = useTaskChatSessionRun();
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
@@ -312,7 +313,7 @@ export function TaskChatRunnerTurn({
         status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
         finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null}
       <TaskChatRunHealthBanner failures={mcpStartupFailures} />
-      {activityUnavailable ? (
+      {activityUnavailable && !(dockRunId && dockRunId === runId) ? (
         <div
           className="px-1 py-1 text-xs text-muted-foreground"
           role="status"
@@ -374,6 +375,7 @@ export function TaskChatRunnerTurn({
         </div>
       ) : null}
       {terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
+        duration={formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs)}
         state={answerEndState({ duration: formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs), failed: terminalStatusFailed(status), personStopped,
           waitingLabel: awaitingContinuation ? waitSummary : null })}
         at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs ?? Date.now()}

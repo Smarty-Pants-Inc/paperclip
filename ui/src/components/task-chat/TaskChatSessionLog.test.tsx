@@ -10,7 +10,8 @@ import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatLiveRunPill } from "./TaskChatLiveRunPill";
 import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatStatusContext, TaskChatStatusLine, taskChatLineState, taskChatRunStartedAt } from "./TaskChatStatusLine";
-import { TaskChatSessionLogContext, TaskChatRunStatusScope } from "./TaskChatSessionLog";
+import { TaskChatSessionLogContext, TaskChatRunStatusScope, taskChatRunHasContent } from "./TaskChatSessionLog";
+import { pendingAskUserQuestionsInteraction, pendingRequestConfirmationInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -88,7 +89,7 @@ describe("one current-run status surface", () => {
           status: "queued", execution, items: [], stopping: false, reconnecting: false,
         })} />
       </TaskChatSessionLogContext.Provider></MemoryRouter>));
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`Starting · ${ahead} ahead·Configure9s`);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`Waiting in line · ${ahead} ahead·Configure9s`);
       expect(container.textContent?.match(new RegExp(`${ahead} ahead`, "g"))).toHaveLength(1);
       expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
     },
@@ -106,6 +107,25 @@ describe("one current-run status surface", () => {
     paint(true);
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+  });
+
+  it.each(["user_input", "permission_approval"] as const)("shows the owner of a runtime %s request before any prose", requestKind => {
+    render([{ id: "request", kind: "protocol", surface: "runtime_request", runId: "run-1", requestId: "request",
+      requestKind, turnId: "turn", requestType: requestKind === "permission_approval" ? "permission" : "input", status: "pending",
+      prompt: "May I continue?", choices: [], fields: [] }]);
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')?.textContent).toContain("Assistant");
+  });
+
+  it.each([pendingAskUserQuestionsInteraction, pendingRequestConfirmationInteraction])("counts a saved $kind as reply content", interaction => {
+    const item: TaskChatItem = { id: interaction.id, kind: "interaction", interaction };
+    expect(taskChatRunHasContent([item])).toBe(true);
+  });
+
+  it.each(["run-1", "past", null, undefined])("only hides reconnect feedback owned by the dock (%s)", dock => {
+    act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value={dock}>
+      <TaskChatRunnerTurn runId="run-1" agentName="Assistant" items={[]} status="running" startedAtMs={start} activityUnavailable />
+    </TaskChatSessionLogContext.Provider></MemoryRouter>));
+    expect(Boolean(container.querySelector('[data-testid="task-chat-activity-unavailable"]'))).toBe(dock !== "run-1");
   });
 
   it("folds the legacy live badge into the dock too", () => {

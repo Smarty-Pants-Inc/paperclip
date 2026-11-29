@@ -36,7 +36,7 @@ describe("status-line queue configuration", () => {
     render();
     const label = container.querySelector('[role="status"]')!;
     const link = container.querySelector("a")!;
-    expect(label.textContent).toBe("Starting · 2 ahead");
+    expect(label.textContent).toBe("Waiting in line · 2 ahead");
     expect(link).not.toBeNull();
     expect(link.textContent).toBe("Configure");
     expect(link.getAttribute("href")).toBe(`/PAP${agentQueueConfigureHref(queue)}`);

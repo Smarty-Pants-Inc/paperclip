@@ -4853,6 +4853,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         }
                                       />
                                       {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")}
+                                        duration={formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs)}
                                         state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
                                           failed: tailStatus !== "succeeded", personStopped: isUserStop(tailRunId ?? "") })}
                                         at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}

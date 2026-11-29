@@ -19,7 +19,7 @@ export function TaskChatRunStatusScope({ runId, children }: { runId?: string | n
 export function taskChatRunHasContent(items: readonly TaskChatItem[]): boolean {
   return items.some(item => item.kind === "message" ? Boolean(item.text.trim())
     : item.kind === "thinking" ? item.lines.some(line => line.trim())
-    : item.kind === "tool" || (item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution") ? true
+    : item.kind === "tool" || item.kind === "interaction" || (item.kind === "protocol" && (item.surface === "runtime_request" || item.surface === "provider_activity" && item.family === "tool_execution")) ? true
     : item.kind === "activity_phase" ? taskChatRunHasContent(item.items) || Boolean(item.interstitial?.text.trim())
     : false);
 }
