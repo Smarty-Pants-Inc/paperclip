@@ -201,6 +201,7 @@ function renderItem(
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
           hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
           footer={attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped} waiting={Boolean(attachedTurnItem.waitingLabel)}
+            duration={attachedTurnItem.summary.durationLabel}
             state={answerEndState({ duration: attachedTurnItem.summary.durationLabel, failed: attachedTurnItem.summary.failed, personStopped: attachedTurnItem.summary.personStopped, waitingLabel: attachedTurnItem.waitingLabel })}
             at={attachedTurnItem.finishedAtMs ?? item.createdAtIso ?? item.atMs}
             timestamp={item.timestamp} copyText={item.text} actions={actions}
