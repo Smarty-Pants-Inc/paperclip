@@ -238,6 +238,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
   "bytesTransferred",
+  "diskTailBytes", // numeric custody diagnostic only; never trace entries, paths or receipt content
   "check",
   "inputBytes", "toolSchemaBytes", "toolCount", "contextReused", "tokenDataAvailable",
   "connectionOwner",

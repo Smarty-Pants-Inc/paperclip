@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteSettledOwnDiskAuthority } from "./remote-warm-session-recovery.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { assertNativePiOwnDiskPublication, inspectNativePiOwnDiskAdmission, inspectNativePiOwnDisk, prepareNativePiOwnDiskProjection, type NativePiOwnDiskExpected } from "./native-pi-own-disk.js";
+import { assertNativePiOwnDiskPublication, commitNativePiSavedCopy, inspectNativePiGone, inspectNativePiOwnDiskAdmission, inspectNativePiOwnDisk,
+  prepareNativePiOwnDiskProjection, preserveNativePiForSavedCopy, type NativePiOwnDiskExpected } from "./native-pi-own-disk.js";
+import { inspectNativePiRecoveryAdmission, nativePiSavedCopyMatchesAccepted, readNativePiSavedCursor,
+  NATIVE_PI_CONVERSATION_KEPT, type NativePiVerifiedSavedCopy } from "./native-pi-recovery.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -61,6 +64,119 @@ async function fixture() {
   return { root, directory, sessionRoot, trace, receiptPath, text, ledger, homeFile, runnerPath, runnerBytes, runnerState,
     provider, providerPath, markerPath, marker, expected, runner, target, inspect };
 }
+
+// Keep reason: never-OK trace custody, latest-accepted history and two-writer guards. No installed claim.
+async function chooserFixture() {
+  const f = await fixture();
+  const backupRoot = join(f.root, "verified-copy"); await mkdir(backupRoot, { mode: 0o700 });
+  await cp(f.directory, join(backupRoot, "runner"), { recursive: true });
+  const backup = { root: backupRoot, bytes: Buffer.byteLength(f.text), manifest: { settledTurn: readNativePiSavedCursor(backupRoot, f.expected.identity.normalizedSessionId) } } as NativePiVerifiedSavedCopy;
+  const authority = { kind: "settled_own_disk", identity: f.expected.identity, acceptedResultId: "accepted-result",
+    acceptedTurnId: f.expected.settled.turnId, checkpoint: { providerSessionId: f.expected.settled.piSessionId },
+    previousExecution: { binding: { runId: f.expected.identity.runId } },
+    remote: { remoteCwd: f.expected.settled.remoteCwd, providerLeaseId: f.target.providerLeaseId }, revalidate: async () => {} } as unknown as RemoteSettledOwnDiskAuthority;
+  let latest = authority, saved: NativePiVerifiedSavedCopy | null = backup, reads = 0;
+  const control = { identity: f.expected.identity, commands: [{ status: "completed" }] };
+  const input = { runner: f.runner, runnerDirectory: f.directory, allocationRestartKey: f.expected.allocationRestartKey,
+    inspectAuthority: async () => latest, readControlState: () => control,
+    findSavedCopy: async (_authority: RemoteSettledOwnDiskAuthority, expected: typeof f.expected.settled) => {
+      reads++; return saved && await nativePiSavedCopyMatchesAccepted(saved, expected) ? saved : null;
+    } };
+  return { ...f, backup, authority, input, choose: () => inspectNativePiRecoveryAdmission(input),
+    setAuthority: (value: RemoteSettledOwnDiskAuthority) => { latest = value; },
+    setSaved: (value: NativePiVerifiedSavedCopy | null) => { saved = value; }, savedReads: () => reads };
+}
+
+describe("latest-accepted Pi three-way chooser and kept-disk custody", () => {
+  it("selects the exact own disk first without consulting a possibly older copy", async () => {
+    const f = await chooserFixture(); f.setSaved(null);
+    expect((await f.choose()).kind).toBe("own_disk"); expect(f.savedReads()).toBe(0);
+    expect(await readFile(f.trace, "utf8")).toBe(f.text);
+  });
+  it.each(["no-copy", "older-copy", "legacy-copy", "opaque-newer-copy"] as const)(
+    "stale receipt plus longer tail never rewinds or restores on %s", async mode => {
+      const f = await chooserFixture(), receipt = JSON.parse(await readFile(f.receiptPath, "utf8"));
+      await writeFile(f.receiptPath, JSON.stringify({ ...receipt, turnId: "one-turn-behind" }));
+      const tail = '{"type":"message","id":"newer-entry"}\n'; await writeFile(f.trace, f.text + tail);
+      const before = await readFile(f.trace), inode = (await stat(f.trace)).ino;
+      f.setSaved(mode === "no-copy" ? null : { ...f.backup, manifest: { ...f.backup.manifest,
+        settledTurn: mode === "legacy-copy" ? undefined : { runId: receipt.runId,
+          turnId: mode === "opaque-newer-copy" ? "zzzz-opaque-uuid-is-not-an-order" : "one-turn-behind" } } });
+      const error = await f.choose().then(() => null, error => error);
+      expect(error).toMatchObject({ code: "native_pi_newest_copy_unreachable", diskTailBytes: Buffer.byteLength(tail) });
+      expect(error.message).toContain(NATIVE_PI_CONVERSATION_KEPT);
+      expect(await readFile(f.trace)).toEqual(before); expect((await stat(f.trace)).ino).toBe(inode);
+      expect(await readFile(f.runnerPath, "utf8")).toBe(f.runnerBytes);
+      expect((await readdir(join(f.directory, ".."))).some(name => name.startsWith(".pi-kept-"))).toBe(false);
+      expect(await readFile(join(f.backup.root, "runner", "pi-sessions", hash(f.expected.identity.normalizedSessionId), "session.jsonl"), "utf8")).toBe(f.text);
+    });
+  it.each(["missing", "absent-entry-id", "stale-with-tail"] as const)("selects a real latest-turn copy after %s, without writing during admission", async mode => {
+    const f = await chooserFixture(), receipt = JSON.parse(await readFile(f.receiptPath, "utf8"));
+    if (mode === "missing") await rm(f.receiptPath);
+    else if (mode === "absent-entry-id") { delete receipt.lastEntryId; await writeFile(f.receiptPath, JSON.stringify(receipt)); }
+    else { await writeFile(f.receiptPath, JSON.stringify({ ...receipt, turnId: "old-turn" })); await writeFile(f.trace, f.text + '{"type":"message"'); }
+    const before = await readFile(f.trace), inode = (await stat(f.trace)).ino;
+    const selected = await f.choose(); expect(selected.kind).toBe("saved_copy");
+    if (selected.kind === "saved_copy") await selected.admission.verifyPredecessor();
+    expect(await readFile(f.trace)).toEqual(before); expect((await stat(f.trace)).ino).toBe(inode);
+    expect(await readFile(f.runnerPath, "utf8")).toBe(f.runnerBytes);
+  });
+  it.each(["cursor-forgery", "longer-copy", "missing-copy-entry-id", "hash-mismatch"] as const)("does not trust a matching manifest cursor alone: %s", async mode => {
+    const f = await chooserFixture(), root = join(f.backup.root, "runner", "pi-sessions", hash(f.expected.identity.normalizedSessionId));
+    const receipt = JSON.parse(await readFile(join(root, "settled.json"), "utf8"));
+    if (mode === "longer-copy") await writeFile(join(root, "session.jsonl"), f.text + '{"type":"message","id":"extra"}\n');
+    else {
+      if (mode === "cursor-forgery") receipt.turnId = "old-turn";
+      if (mode === "missing-copy-entry-id") delete receipt.lastEntryId;
+      if (mode === "hash-mismatch") receipt.sessionSha256 = "0".repeat(64);
+      await writeFile(join(root, "settled.json"), JSON.stringify(receipt));
+    }
+    expect(await nativePiSavedCopyMatchesAccepted(f.backup, f.expected.settled)).toBe(false);
+  });
+  it("retains all carried trace bytes and their inode beside the fresh copy; pending and lost intents fence re-entry", async () => {
+    const f = await chooserFixture(); await writeFile(f.trace, f.text + '{"type":"message"');
+    const before = await readFile(f.trace), inode = (await stat(f.trace)).ino;
+    const selected = await f.choose(); expect(selected.kind).toBe("saved_copy");
+    if (selected.kind !== "saved_copy") throw new Error("latest-turn copy not selected");
+    const copy = { attemptId: randomUUID(), backupSha256: `sha256:${hash(JSON.stringify(f.backup.manifest))}`, source: selected.admission.source };
+    const remote = { runner: f.runner, runnerDirectory: f.directory, expected: f.expected, copy };
+    await preserveNativePiForSavedCopy(remote);
+    const kept = join(f.directory, "..", `.pi-kept-${copy.attemptId}`, "runner", "pi-sessions", hash(f.expected.identity.normalizedSessionId), "session.jsonl");
+    expect(await readFile(kept)).toEqual(before); expect((await stat(kept)).ino).toBe(inode);
+    await expect(assertNativePiOwnDiskPublication(remote)).rejects.toMatchObject({ reason: "restore_interrupted" });
+    await expect(f.choose()).rejects.toMatchObject({ reason: "restore_interrupted" });
+    await cp(join(f.backup.root, "runner"), f.directory, { recursive: true });
+    await commitNativePiSavedCopy(remote); await assertNativePiOwnDiskPublication(remote);
+    expect(await readFile(f.trace, "utf8")).toBe(f.text);
+    expect(await readFile(kept)).toEqual(before); expect((await stat(kept)).ino).toBe(inode);
+    await rm(join(f.directory, "..", ".pi-saved-copy-restore.json"));
+    await expect(assertNativePiOwnDiskPublication(remote)).rejects.toMatchObject({ reason: "restore_interrupted" });
+  });
+  it("a killed preservation leaves an inspectable whole disk and no admissible new Runner", async () => {
+    const f = await chooserFixture(); await writeFile(f.trace, f.text + '{"type":"message"');
+    const source = await inspectNativePiGone({ runner: f.runner, runnerDirectory: f.directory, expected: f.expected });
+    const copy = { attemptId: randomUUID(), backupSha256: `sha256:${hash("fixture backup")}`, source };
+    const runner = localRunner((script, input) => input.action === "preserve_copy"
+      ? script.replace("fs.renameSync(directory, keptRunner);", 'fs.renameSync(directory, keptRunner); process.kill(process.pid, "SIGKILL");') : script);
+    await expect(preserveNativePiForSavedCopy({ runner, runnerDirectory: f.directory, expected: f.expected, copy })).rejects.toMatchObject({ reason: "process_unknown" });
+    const kept = join(f.directory, "..", `.pi-kept-${copy.attemptId}`, "runner", "pi-sessions", hash(f.expected.identity.normalizedSessionId), "session.jsonl");
+    expect(await readFile(kept, "utf8")).toBe(f.text + '{"type":"message"');
+    await expect(assertNativePiOwnDiskPublication({ runner: f.runner, runnerDirectory: f.directory })).rejects.toMatchObject({ reason: "restore_interrupted" });
+  });
+  it("unknown process evidence never consults a copy or writes anything", async () => {
+    const f = await chooserFixture(); await writeFile(f.trace, f.text + '{"type":"message"');
+    await writeFile(f.markerPath, f.marker.replace("2147483647", String(process.pid)));
+    await expect(f.choose()).rejects.toMatchObject({ reason: "process_unknown" });
+    expect(f.savedReads()).toBe(0); expect(await readFile(f.trace, "utf8")).toBe(f.text + '{"type":"message"');
+  });
+  it("revalidates the accepted cursor and controller cut before preserving for copy", async () => {
+    const f = await chooserFixture(); await rm(f.receiptPath);
+    const selected = await f.choose(); if (selected.kind !== "saved_copy") throw new Error("copy not selected");
+    f.setAuthority({ ...f.authority, acceptedTurnId: "a-later-accepted-turn" });
+    await expect(selected.admission.verifyPredecessor()).rejects.toMatchObject({ reason: "evidence_changed" });
+    expect(await readFile(f.trace, "utf8")).toBe(f.text);
+  });
+});
 
 describe("metadata-only, checked new-boot Pi own-disk projection", () => {
   it("reads positively dead settled evidence, publishes only derived control, and retains original state/trace/input/home bytes", async () => {

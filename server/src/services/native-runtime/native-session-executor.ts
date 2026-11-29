@@ -326,10 +326,13 @@ import {
   remoteRecoveryProbeReason, runnerStateRequestsFreshBootstrap,
 } from "./remote-runner-recovery-diagnostics.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
-import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { describeOwnFailedAttachment, inspectRemoteSettledOwnDiskAuthority, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
-import { assertNativePiOwnDiskPublication, NativePiOwnDiskRefused, prepareNativePiOwnDiskProjection, type NativePiOwnDiskAdmission } from "./native-pi-own-disk.js";
+import { assertNativePiOwnDiskPublication, commitNativePiSavedCopy, NativePiOwnDiskRefused, prepareNativePiOwnDiskProjection,
+  preserveNativePiForSavedCopy, type NativePiOwnDiskAdmission } from "./native-pi-own-disk.js";
+import { inspectNativePiRecoveryAdmission, nativePiSavedCopyMatchesAccepted, readNativePiSavedCursor,
+  NativePiRecoveryRefused, NATIVE_PI_NEWEST_COPY_UNREACHABLE, NATIVE_PI_CONVERSATION_KEPT, type NativePiSavedCopyAdmission } from "./native-pi-recovery.js";
 import { inspectNativePiSettled } from "./native-pi-settled.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
 import { persistActivity, publishActivity } from "../activity-log.js";
@@ -5674,7 +5677,7 @@ export function nativePreProviderRetryAfterCleanupStateIsSafe(input: {
 
 async function verifyPriorRunnerdStateForSessionScope(input: {
   db: Db;
-  ownDiskAdmission?: NativePiOwnDiskAdmission;
+  ownDiskAdmission?: NativePiOwnDiskAdmission | NativePiSavedCopyAdmission;
   root: string;
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
@@ -6709,7 +6712,7 @@ async function migrateRunnerdStateRootForExecution(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
   admittedPreviousExecution?: NativeExecutionInput;
-  ownDiskAdmission?: NativePiOwnDiskAdmission;
+  ownDiskAdmission?: NativePiOwnDiskAdmission | NativePiSavedCopyAdmission;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   if (input.ownDiskAdmission) {
     const target = input.runnerExecutionTarget, admission = input.ownDiskAdmission;
@@ -8205,6 +8208,8 @@ export interface NativeHarnessBackupManifest {
   }>;
   completedAt: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
+  /** Optional v1 extension: receipt cursor INSIDE the hashed tree. Legacy absence is never freshness proof. */
+  settledTurn?: { runId: string; turnId: string };
 }
 
 export function resolveNativeHarnessPersistenceProfile(
@@ -8836,6 +8841,8 @@ function nativeHarnessBackupManifest(
     runnerContractVersion: RUNNERD_BINARY_CONTRACT_VERSION,
     directories,
     completedAt: input.completedAt ?? new Date().toISOString(),
+    ...(input.execution.provider.kind === "pi_rpc"
+      ? { settledTurn: readNativePiSavedCursor(input.backupRoot, nativeSessionKey(input.execution)) } : {}),
   };
 }
 
@@ -8844,6 +8851,7 @@ export async function verifyNativeHarnessBackupStreamed(input: {
   root: string;
   execution: NativeExecutionInput;
   runnerInstanceId: string;
+  accept?: (backup: VerifiedHarnessBackup) => Promise<boolean>;
 }): Promise<VerifiedHarnessBackup | null> {
   for (const {
     root: candidateRoot,
@@ -8872,7 +8880,8 @@ export async function verifyNativeHarnessBackupStreamed(input: {
         break;
       }
     }
-    if (valid) return { root: candidateRoot, manifest, bytes };
+    const backup = { root: candidateRoot, manifest, bytes };
+    if (valid && (!input.accept || await input.accept(backup))) return backup;
   }
   return null;
 }
@@ -9297,6 +9306,7 @@ export function nativeSessionFailureDisposition(
     // A same-run retry would meet the same unretired owner on the same sandbox;
     // the next run starts on a fresh one instead.
     sourceFailureCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+    sourceFailureCode === NATIVE_PI_NEWEST_COPY_UNREACHABLE ||
     sourceFailureCode === "runner_task_admission_rejected" ||
     sourceFailureCode === "runner_ingress_access_rejected" ||
     sourceFailureCode === "native_provider_runtime_missing" ||
@@ -9514,6 +9524,7 @@ function classifyNativeSessionFailure(
   | "native_provider_terminal_failed"
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
+  | typeof NATIVE_PI_NEWEST_COPY_UNREACHABLE
   | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING
   | "native_provider_approval_required"
   | "native_provider_usage_limit"
@@ -9551,6 +9562,8 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
   | "native_session_interrupted" {
+  if (error instanceof NativePiRecoveryRefused) return error.code;
+  if (error instanceof Error && error.message.includes(`${NATIVE_PI_NEWEST_COPY_UNREACHABLE}:`)) return NATIVE_PI_NEWEST_COPY_UNREACHABLE;
   if (error instanceof NativeTurnPromptExceedsCommandBoundError) return error.code;
   if (error instanceof Error && error.message.startsWith(`${NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND}:`)) return NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
@@ -11596,6 +11609,21 @@ async function executePaperclipNativeSessionAttempt(
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
   let remoteWarmRecovery: RemoteWarmSessionRecovery | undefined;
+  let ownDiskAdmission: NativePiOwnDiskAdmission | undefined;
+  let savedCopyAdmission: NativePiSavedCopyAdmission | undefined;
+  const guardPiRestore = async <T>(operation: string, action: () => Promise<T>): Promise<T> => {
+    const startedAtMs = Date.now();
+    try { return await action(); }
+    catch (error) {
+      if (!ownDiskAdmission && !savedCopyAdmission) throw error;
+      const tail = savedCopyAdmission?.source.diskTailBytes;
+      await trace.record({ name: "harness_state.restore_from_live_save", startedAtMs, endedAtMs: Date.now(),
+        attributes: { outcome: "refused", operation, stateSource: "checked_pi_recovery",
+          reason: error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.reason : "authority_unproven",
+          ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
+      throw error instanceof NativePiRecoveryRefused ? error : new NativePiRecoveryRefused("recovery_unproven", tail, { cause: error });
+    }
+  };
   let pluginTaskDescription: PluginTaskDescription | undefined;
   let portableSource: Awaited<ReturnType<typeof readyPortableTaskSource>>;
   if (portableTarget?.runnerTask && portableTarget.leaseId) {
@@ -11723,20 +11751,67 @@ async function executePaperclipNativeSessionAttempt(
     return remoteWarmRecovery;
   };
   remoteWarmRecovery = await admitRemoteWarmSession();
+  // This is the PROVEN-GONE road only. Closed cached transports re-enter admitRemoteWarmSession above,
+  // not this chooser. A restart generation is provider evidence, never a user/agent override.
+  const recoveryTarget = input.runnerExecutionTarget;
+  if (!remoteWarmRecovery && !input.restartRecovery && input.useRunnerd && !input.backend
+    && !idleWarmNativeSessionOwnerRunId(input) && input.execution.provider.kind === "pi_rpc"
+    && input.execution.provider.conversationMode === true && input.execution.session.lifecyclePolicy.mode === "warm"
+    && recoveryTarget?.kind === "remote" && recoveryTarget.transport === "sandbox" && recoveryTarget.runner
+    && !recoveryTarget.runnerTask && recoveryTarget.sandboxLeaseAcquisition?.outcome === "resumed" && sandboxProcessRestartKey(recoveryTarget)) {
+    const root = scopedRunnerdStateRoot(input.execution), identity = readRunnerdDurableIdentity(root);
+    if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId) {
+      const startedAtMs = Date.now();
+      const readControlState = () => record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+        NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+      try {
+        const selected = await inspectNativePiRecoveryAdmission({ runner: recoveryTarget.runner,
+          runnerDirectory: posix.join(recoveryTarget.remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
+            createHash("sha256").update(nativeSessionKey(input.execution)).digest("hex"), "runner"),
+          allocationRestartKey: sandboxProcessRestartKey(recoveryTarget)!, readControlState,
+          inspectAuthority: () => inspectRemoteSettledOwnDiskAuthority({ db: input.db, execution: input.execution,
+            target: recoveryTarget, identity, readControlState,
+            matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume),
+            loadCheckpoint: previous => loadWarmNativeCheckpoint(previous, nativeSessionConfigDigest(previous, "remote"), "remote") }),
+          findSavedCopy: (_authority, expected) => verifyNativeHarnessBackupStreamed({ root, execution: input.execution,
+            runnerInstanceId: identity.runnerInstanceId, accept: async backup =>
+              runnerdAuthorityLifecycle(backup.root, identity) === "suspended"
+              && !nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root })
+              && await nativePiSavedCopyMatchesAccepted(backup, expected) }),
+        });
+        if (selected.kind === "own_disk") ownDiskAdmission = selected.admission;
+        else if (selected.kind === "saved_copy") {
+          savedCopyAdmission = selected.admission;
+          if (selected.admission.source.diskTailBytes) await input.onLog?.("stdout",
+            `[paperclip-runner] disk tail ${selected.admission.source.diskTailBytes} bytes after receipt; every byte kept.\n`);
+        }
+      } catch (error) {
+        const tail = error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.diskTailBytes : undefined;
+        if (tail) await input.onLog?.("stdout", `[paperclip-runner] disk tail ${tail} bytes after receipt; every byte kept.\n`);
+        await trace.record({ name: "harness_state.restore_from_live_save", startedAtMs, endedAtMs: Date.now(),
+          attributes: { outcome: "refused", operation: "main_admission", stateSource: "checked_pi_recovery",
+            reason: error instanceof NativePiRecoveryRefused || error instanceof NativePiOwnDiskRefused ? error.reason : "authority_unproven",
+            ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
+        if (error instanceof NativeControllerRecoveryWaitingError) throw error;
+        throw error instanceof NativePiRecoveryRefused ? error : new NativePiRecoveryRefused("recovery_unproven", tail, { cause: error });
+      }
+    }
+  }
   if (input.useRunnerd) {
-    retainedTransition = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
+    retainedTransition = await timeController("state_migration", () => guardPiRestore("main_migration", () => migrateRunnerdStateRootForExecution({
       db: input.db,
       execution: input.execution,
       preparedExecutionAdmission: input.preparedExecutionAdmission,
       allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
       retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId(input) ?? remoteWarmRecovery?.identity.runId,
+      ownDiskAdmission: ownDiskAdmission ?? savedCopyAdmission,
       allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
       onLog: input.onLog,
       restartRecovery: input.restartRecovery,
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
       admittedPreviousExecution: input.workspaceContinuationSource,
-    }));
+    })));
   }
   const durableRunnerBinding = input.useRunnerd
     ? loadRunnerdDurableBinding(input.execution, retainedTransition)
@@ -12888,6 +12963,12 @@ async function executePaperclipNativeSessionAttempt(
       );
     }
   }
+  if (ownDiskAdmission || savedCopyAdmission) {
+    const admission = (ownDiskAdmission ?? savedCopyAdmission)!;
+    if (existingWarmSession || relaunchReleased || remoteWarmRecovery) throw new NativePiRecoveryRefused("conflicting_recovery_roads");
+    persistedWarmSession = loadWarmNativeCheckpoint(input.execution, nativeSessionConfigDigest(admission.authority.previousExecution, "remote"), "remote");
+    if (!persistedWarmSession) throw new NativePiRecoveryRefused("checkpoint_unavailable", savedCopyAdmission?.source.diskTailBytes);
+  }
   if (existingWarmSession || relaunchReleased) {
     warmOwnerSelectedAtMs = warmOwnerSelectionStartedAtMs;
     trace.recordRunnerStep({ name: "runner.attach.owner_selection", startedAtMs: warmOwnerSelectionStartedAtMs,
@@ -13048,7 +13129,7 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
-    const createExecutionBackend = () => createRunnerdBackend({
+    const createExecutionBackend = () => guardPiRestore("main_backend_setup", () => createRunnerdBackend({
       ...input,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
@@ -13072,6 +13153,8 @@ async function executePaperclipNativeSessionAttempt(
       onPluginTaskOwner: owner => { if (relaunchReleased && !relaunchReleased.owner) relaunchReleased.owner = owner; },
       beginRetainedRunAttachment: existingWarmSession && reusingReleasedRunner ? beginRetainedRunAttachment(existingWarmSession) : undefined,
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
+      ownDiskRecovery: ownDiskAdmission ? { admission: ownDiskAdmission, leaseOwner } : undefined,
+      savedCopyRecovery: savedCopyAdmission ? { admission: savedCopyAdmission, leaseOwner } : undefined,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
         ...recovery,
         revalidate: async () => {
@@ -13080,7 +13163,7 @@ async function executePaperclipNativeSessionAttempt(
       }))(remoteWarmRecovery) : undefined,
       trace,
       toolTrace,
-    });
+    }));
     const releasedRecovery = remoteWarmRecovery;
     if (releasedRecovery?.releasedSource && releasedRecovery.releasedSourceRunner && releasedRecovery.reuseProcess
         && !releasedRecovery.portableSourceTaskId && pluginTaskDescription?.resumeIdentityVersion === 1 && warmConfigDigest !== null) {
@@ -14404,6 +14487,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? NATIVE_STARTUP_MODEL_REJECTED_ACTION
                   : sourceFailureCode === "native_provider_model_rejected"
                     ? NATIVE_TURN_MODEL_REJECTED_ACTION
+                  : sourceFailureCode === NATIVE_PI_NEWEST_COPY_UNREACHABLE
+                    ? NATIVE_PI_CONVERSATION_KEPT
                   : sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE
                     ? NATIVE_PROVIDER_STATE_INCOMPATIBLE_ACTION
                   : sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
@@ -14704,6 +14789,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_STARTUP_MODEL_REJECTED_ACTION
               : sourceFailureCode === "native_provider_model_rejected"
                 ? NATIVE_TURN_MODEL_REJECTED_ACTION
+              : sourceFailureCode === NATIVE_PI_NEWEST_COPY_UNREACHABLE
+                ? NATIVE_PI_CONVERSATION_KEPT
               : sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE
                 ? NATIVE_PROVIDER_STATE_INCOMPATIBLE_ACTION
               : sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
@@ -17414,6 +17501,7 @@ export async function createRunnerdBackend(input: {
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void> };
   /** Server-created cold capability; requires the ordinary current-run claim. Never a user/provider lifecycle flag. */
   ownDiskRecovery?: { admission: NativePiOwnDiskAdmission; leaseOwner: string };
+  savedCopyRecovery?: { admission: NativePiSavedCopyAdmission; leaseOwner: string };
   /** A live owner already loaded its pack; backend setup must not replace it. */
   cachedWarmSession?: boolean;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
@@ -17503,7 +17591,7 @@ export async function createRunnerdBackend(input: {
         preparedExecutionAdmission: input.preparedExecutionAdmission,
         allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
         retainedWarmOwnerRunId: undefined,
-        ownDiskAdmission: input.ownDiskRecovery?.admission,
+        ownDiskAdmission: input.ownDiskRecovery?.admission ?? input.savedCopyRecovery?.admission,
         admittedPreviousExecution: input.execution.provider.kind === "pi_rpc" && resolveSessionContinuity("pi_rpc", input.sessionContinuity) === "continuous" &&
           input.runnerExecutionTarget?.kind !== "remote" ? input.workspaceContinuationSource : undefined,
         allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
@@ -17719,14 +17807,18 @@ async function createRunnerdBackendWithinSessionClaim(
     );
   }
   const ownDiskRecovery = input.ownDiskRecovery;
+  const savedCopyRecovery = input.savedCopyRecovery;
+  let savedCopyRecoveryPending = savedCopyRecovery !== undefined;
+  let savedCopyRestored = false;
   let ownDiskCut: Awaited<ReturnType<typeof prepareNativePiOwnDiskProjection>> | undefined;
   let ownDiskRecoveryPending = ownDiskRecovery !== undefined;
-  if (ownDiskRecovery) {
-    if (input.remoteWarmRecovery || input.restartRecovery || input.cachedWarmSession || pluginTask || !remoteCommandRunner
+  if (ownDiskRecovery || savedCopyRecovery) {
+    if (ownDiskRecovery && savedCopyRecovery || input.remoteWarmRecovery || input.restartRecovery || input.cachedWarmSession || pluginTask || !remoteCommandRunner
       || remoteTarget?.transport !== "sandbox" || input.execution.provider.kind !== "pi_rpc") {
       throw new NativePiOwnDiskRefused("projection_mismatch");
     }
-    await ownDiskRecovery.admission.authority.revalidate(ownDiskRecovery.leaseOwner);
+    const recovery = (ownDiskRecovery ?? savedCopyRecovery)!;
+    await recovery.admission.authority.revalidate(recovery.leaseOwner);
   }
   const currentWakeComments = await timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(
     input.db,
@@ -18308,7 +18400,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const reattachProviderPack = input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery !== undefined;
   let retainProviderPack = input.cachedWarmSession === true || reattachProviderPack ||
     ["opencode", "pi_rpc"].includes(input.execution.provider.kind) && durableBinding !== null &&
-    !(continuousPi && !input.restartRecovery && !input.remoteWarmRecovery && !input.ownDiskRecovery);
+    !(continuousPi && !input.restartRecovery && !input.remoteWarmRecovery && !input.ownDiskRecovery && !input.savedCopyRecovery);
   if (requiresRemoteProviderPack && !retainProviderPack) resolveCurrentProviderPackManifest();
   // The transport hashes runnerBinary on the controller before an external
   // launcher starts runnerd. Keep that artifact identity in the controller's
@@ -19006,7 +19098,7 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!remoteTarget || !remoteCommandRunner) {
       throw new Error("runner_harness_backup_unavailable");
     }
-    const backup = retiredSourceBackup ?? await verifyNativeHarnessBackupStreamed({
+    const backup = savedCopyRecovery?.admission.backup ?? retiredSourceBackup ?? await verifyNativeHarnessBackupStreamed({
       root,
       execution: input.execution,
       runnerInstanceId: input.runnerInstanceId,
@@ -19025,6 +19117,10 @@ async function createRunnerdBackendWithinSessionClaim(
       "harness_state.failover_restore",
       async () => {
         for (const directory of persistenceProfile.directories) {
+          if (savedCopyRecovery) {
+            await savedCopyRecovery.admission.authority.revalidate(savedCopyRecovery.leaseOwner);
+            await savedCopyRecovery.admission.revalidateSavedCopy();
+          }
           const targetPath = remotePersistencePath(directory);
           if (!targetPath) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
           await stageRemoteRunnerDirectory({
@@ -19057,6 +19153,29 @@ async function createRunnerdBackendWithinSessionClaim(
       throw new Error("runner_harness_state_mismatch: restored_provider_identity_changed");
     }
     return backup;
+  };
+
+  const prepareSavedCopyRecovery = async (signal?: AbortSignal) => {
+    if (!savedCopyRecovery || !savedCopyRecoveryPending) return;
+    const { admission, leaseOwner } = savedCopyRecovery;
+    const check = async () => { signal?.throwIfAborted(); await admission.authority.revalidate(leaseOwner); signal?.throwIfAborted(); };
+    if (savedCopyRestored) { await check(); return; }
+    if (!remoteCommandRunner || !remoteStateDirectory || admission.runnerDirectory !== remoteStateDirectory) {
+      throw new NativePiRecoveryRefused("projection_mismatch", admission.source.diskTailBytes);
+    }
+    await check(); await admission.verifyPredecessor(); await check();
+    const copy = { attemptId: randomUUID(), backupSha256: `sha256:${nativeSha256(admission.backup.manifest)}`, source: admission.source };
+    const remote = { runner: remoteCommandRunner, runnerDirectory: remoteStateDirectory, expected: admission.expected, copy };
+    await preserveNativePiForSavedCopy(remote);
+    await check();
+    await restoreVerifiedHarnessBackup();
+    await check();
+    await admission.revalidateSavedCopy();
+    await check();
+    await commitNativePiSavedCopy(remote);
+    await check();
+    savedCopyRestored = true;
+    remoteHarnessStatePrepared = true;
   };
 
   const ensureRemoteRunner = async (launchScope: "launch" | "recovery" | "none" = "launch") => {
@@ -19595,6 +19714,8 @@ async function createRunnerdBackendWithinSessionClaim(
   const prepareExternalRunnerState =
     remoteTarget && remoteCommandRunner
       ? async () => {
+          if (ownDiskRecoveryPending) await prepareOwnDiskRecovery(input.executionContext?.signal);
+          if (savedCopyRecoveryPending) await prepareSavedCopyRecovery(input.executionContext?.signal);
           selectedRemoteMode ??= resolveRemoteRunnerTransportMode({
             target: remoteTarget,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
@@ -19677,6 +19798,7 @@ async function createRunnerdBackendWithinSessionClaim(
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured");
             await ensureRemoteRunner(sourceRun ? isolatedCodex ? "recovery" : "none" : "launch");
             if (ownDiskRecoveryPending) await ownDiskCut?.revalidate();
+            if (savedCopyRecoveryPending) await savedCopyRecovery?.admission.authority.revalidate(savedCopyRecovery.leaseOwner);
           },
           onSpawn: input.onSpawn,
           onLog: input.onLog,
@@ -20496,7 +20618,7 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     descriptor: () => (replacementBackend ?? backend).descriptor(),
     openSession: async (sessionInput) => {
-      if (ownDiskRecovery) throw new NativePiOwnDiskRefused("projection_mismatch");
+      if (ownDiskRecovery || savedCopyRecovery) throw new NativePiRecoveryRefused("fresh_session_forbidden", savedCopyRecovery?.admission.source.diskTailBytes);
       cursorCloudRuntime?.register();
       try {
         const session = await backend.openSession(sessionInput);
@@ -20510,25 +20632,31 @@ async function createRunnerdBackendWithinSessionClaim(
       const restoreStartedAtMs = Date.now();
       // The historical receipt is only the first cold cut, never an authority for later warm turns.
       const ownDiskAttempt = ownDiskRecoveryPending ? ownDiskRecovery : undefined;
+      const savedCopyAttempt = savedCopyRecoveryPending ? savedCopyRecovery : undefined;
+      const piAttempt = ownDiskAttempt ?? savedCopyAttempt;
       try {
         if (ownDiskAttempt) await prepareOwnDiskRecovery(options.signal);
-        const checkedSnapshot = ownDiskAttempt ? { ...snapshot, providerRecoveryPolicy: "same_session_only" as const } : snapshot;
+        if (savedCopyAttempt) await prepareSavedCopyRecovery(options.signal);
+        const checkedSnapshot = piAttempt ? { ...snapshot, providerRecoveryPolicy: "same_session_only" as const } : snapshot;
         const result = backend.recoverSession ? await backend.recoverSession(checkedSnapshot, options) : { recovered: false, reason: "driver does not support recovery" };
-        if (ownDiskAttempt) {
+        if (piAttempt) {
           if (!result.recovered || !result.session) throw new NativePiOwnDiskRefused("settled_state_unavailable");
           const reopened = await result.session.snapshot();
-          await ownDiskAttempt.admission.authority.revalidate(ownDiskAttempt.leaseOwner);
-          if (reopened.providerSessionId !== ownDiskAttempt.admission.expected.settled.piSessionId) {
+          await piAttempt.admission.authority.revalidate(piAttempt.leaseOwner);
+          if (reopened.providerSessionId !== piAttempt.admission.expected.settled.piSessionId) {
             await result.session.close({ reason: "own-disk Pi identity was not preserved" });
             throw new NativePiOwnDiskRefused("receipt_identity_mismatch");
           }
           // Reopen is not permission to rewrite the carried conversation before the next user turn.
           await inspectNativePiSettled({ runner: remoteCommandRunner!, runnerDirectory: remoteStateDirectory!,
-            expected: ownDiskAttempt.admission.expected.settled });
-          await ownDiskAttempt.admission.authority.revalidate(ownDiskAttempt.leaseOwner);
+            expected: piAttempt.admission.expected.settled });
+          await piAttempt.admission.authority.revalidate(piAttempt.leaseOwner);
           ownDiskRecoveryPending = false;
+          savedCopyRecoveryPending = false;
           await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs, endedAtMs: Date.now(),
-            attributes: { outcome: "ok", stateSource: "verified_settled_own_disk", bytesTransferred: 0 } }).catch(() => undefined);
+            attributes: { outcome: "ok", operation: "main_backend", stateSource: ownDiskAttempt ? "verified_settled_own_disk" : "verified_latest_saved_copy",
+              bytesTransferred: savedCopyAttempt?.admission.backup.bytes ?? 0,
+              ...(savedCopyAttempt?.admission.source.diskTailBytes === undefined ? {} : { diskTailBytes: savedCopyAttempt.admission.source.diskTailBytes }) } }).catch(() => undefined);
         }
         const session = result.session ? wrapManagedSession(result.session) : undefined;
         if (result.recovered && session) await recordAdmittedProviderPack(session, snapshot.identity, Boolean(adoptedProcess));
@@ -20536,14 +20664,20 @@ async function createRunnerdBackendWithinSessionClaim(
         return session ? { ...result, session } : result;
       } catch (error) {
         cursorCloudRuntime?.unregister();
-        if (ownDiskAttempt) await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs,
-          endedAtMs: Date.now(), attributes: { outcome: "refused", stateSource: "verified_settled_own_disk",
-            reason: error instanceof NativePiOwnDiskRefused ? error.reason : "recovery_unproven" } }).catch(() => undefined);
+        if (piAttempt) {
+          const tail = savedCopyAttempt?.admission.source.diskTailBytes;
+          await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs,
+            endedAtMs: Date.now(), attributes: { outcome: "refused", operation: "main_backend",
+              stateSource: ownDiskAttempt ? "verified_settled_own_disk" : "verified_latest_saved_copy",
+              reason: error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.reason : "recovery_unproven",
+              ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
+          throw error instanceof NativePiRecoveryRefused ? error : new NativePiRecoveryRefused("recovery_unproven", tail, { cause: error });
+        }
         throw error;
       }
     },
     openReplacementSession: async (sessionInput, previous) => {
-      if (ownDiskRecovery) throw new NativePiOwnDiskRefused("projection_mismatch");
+      if (ownDiskRecovery || savedCopyRecovery) throw new NativePiRecoveryRefused("fresh_session_forbidden", savedCopyRecovery?.admission.source.diskTailBytes);
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");

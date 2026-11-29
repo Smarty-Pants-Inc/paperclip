@@ -12,6 +12,14 @@ export interface NativePiOwnDiskExpected {
   /** Provider-issued loss generation for this exact resumed allocation, not a user/agent flag. */
   allocationRestartKey: string;
 }
+export interface NativePiGoneSource {
+  bootId: string;
+  runnerStateSha256: string;
+  processMarkerSha256: string;
+  sessionSha256: string;
+  sessionBytes: number;
+  diskTailBytes?: number;
+}
 export interface NativePiOwnDiskSource {
   bootId: string;
   runnerStateSha256: string;
@@ -95,14 +103,14 @@ function writeNew(path, bytes) {
     if (owned && ["published", "committed"].includes(prior.phase)) return originalPath;
     return canonicalPath;
   }
-  function noProcess(marker) {
+  function noProcess(marker, markerDirectory = directory) {
     const lines = marker.toString("utf8").trim().split("\n"), [nonce, pid, startedAt, runner, fingerprint] = lines;
     if (lines.length !== 5 || !/^[a-zA-Z0-9_-]+$/.test(nonce) || !/^[1-9][0-9]*$/.test(pid)
       || !Number.isSafeInteger(Number(pid)) || !Number.isFinite(Date.parse(startedAt)) || runner !== identity.runnerInstanceId
       || !/^linux:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}:[0-9]+$/.test(fingerprint)) refuse("marker_invalid");
     // Use the stock classifier exactly: reused PID/generation, missing marker and timeout are unknown, never dead.
     const result = childProcess.spawnSync("sh", ["-c", PROCESS_CHECK, "paperclip-pi-own-disk-process",
-      p.join(directory, "runner-process.identity"), nonce, runner, pid, fingerprint], { timeout: 10000, stdio: "ignore" });
+      p.join(markerDirectory, "runner-process.identity"), nonce, runner, pid, fingerprint], { timeout: 10000, stdio: "ignore" });
     if (result.error || result.signal || result.status !== 45) refuse(result.status === 0 ? "process_alive" : "process_unknown");
     // No same-boot claim that a vanished Runner proves every detached tool is gone.
     if (fingerprint.split(":")[1] === bootId) refuse("allocation_not_restarted");
@@ -115,6 +123,78 @@ function writeNew(path, bytes) {
           || args.some(arg => arg.startsWith(sessionPrefix) || arg.includes("=" + sessionPrefix))) refuse("process_alive");
       } catch (error) { if (error.refusal) throw error; if (!["ENOENT", "ESRCH"].includes(error.code)) refuse("process_unknown"); }
     }
+  }
+  async function inspectGone(sourceDirectory = directory) {
+    safeDirectory(sourceDirectory);
+    const sourceRunnerPath = p.join(sourceDirectory, "runner-state.json");
+    const runnerBytes = readSmall(sourceRunnerPath, 33554432), state = parse(runnerBytes, "runner_unsettled");
+    if (state.schema !== "paperclip.runner.durable.state.v1" || FIELDS.some(field => state[field] !== identity[field])
+      || state.settledOwnDiskProjection !== undefined) refuse("projection_mismatch");
+    const markerBytes = readSmall(p.join(sourceDirectory, "runner-process.identity")); noProcess(markerBytes, sourceDirectory);
+    const sessionRoot = p.join(sourceDirectory, "pi-sessions", sessionHash); safeDirectory(sessionRoot);
+    const fd = fs.openSync(p.join(sessionRoot, "session.jsonl"), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    let sessionBytes, sessionSha256, diskTailBytes;
+    try {
+      const before = fileStat(fd), hash = crypto.createHash("sha256");
+      for await (const chunk of fs.createReadStream("", { fd, autoClose: false })) hash.update(chunk);
+      unchanged(before, fileStat(fd)); sessionBytes = before.size; sessionSha256 = "sha256:" + hash.digest("hex");
+      try {
+        const receipt = parseReceipt(readSmall(p.join(sessionRoot, "settled.json")), settled);
+        if (before.size > receipt.sessionBytes) diskTailBytes = before.size - receipt.sessionBytes;
+      } catch (error) {
+        // Missing/invalid receipts are ineligible, not permission to edit the trace. Only a bounded numeric tail is diagnostic.
+        if (error.refusal === "evidence_changed" || error.refusal === "unsafe_file") throw error;
+      }
+    } finally { fs.closeSync(fd); }
+    if (!readSmall(sourceRunnerPath, 33554432).equals(runnerBytes)
+      || !readSmall(p.join(sourceDirectory, "runner-process.identity")).equals(markerBytes)) refuse("evidence_changed");
+    noProcess(markerBytes, sourceDirectory);
+    return { bootId, runnerStateSha256: sha(runnerBytes), processMarkerSha256: sha(markerBytes), sessionSha256, sessionBytes,
+      ...(diskTailBytes === undefined ? {} : { diskTailBytes }) };
+  }
+  const copyPath = p.join(root, ".pi-saved-copy-restore.json");
+  let copyPrior;
+  try { copyPrior = parse(readSmall(copyPath, 32768), "restore_interrupted"); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  const copy = input.copy;
+  if (copyPrior && (copyPrior.schema !== "paperclip.pi-saved-copy-restore.v1"
+    || !["pending", "committed"].includes(copyPrior.state))) refuse("restore_interrupted");
+  if (copyPrior?.state === "pending" && (input.action !== "commit_copy" || canonical(copyPrior.proof) !== canonical(copy))) refuse("restore_interrupted");
+  function saveCopyIntent(state) {
+    const temp = p.join(root, ".pi-saved-copy-intent-" + crypto.randomUUID());
+    writeNew(temp, JSON.stringify({ schema: "paperclip.pi-saved-copy-restore.v1", state, proof: copy }));
+    fs.renameSync(temp, copyPath); flush(root);
+  }
+  if (input.action === "preserve_copy" || input.action === "commit_copy") {
+    if (!copy || !/^[a-f0-9-]{36}$/.test(copy.attemptId) || !/^sha256:[a-f0-9]{64}$/.test(copy.backupSha256)
+      || !copy.source || copy.source.bootId !== bootId) refuse("projection_mismatch");
+    const kept = p.join(root, ".pi-kept-" + copy.attemptId), keptRunner = p.join(kept, "runner");
+    if (input.action === "preserve_copy") {
+      if (canonical(await inspectGone()) !== canonical(copy.source)) refuse("evidence_changed");
+      fs.mkdirSync(kept, { mode: 448 }); flush(root);
+      if (copyPrior) writeNew(p.join(kept, "previous-copy-intent.json"), JSON.stringify(copyPrior));
+      saveCopyIntent("pending");
+      // Custody is by rename of the WHOLE tree. No byte of the carried trace is cut, overwritten, copied or deleted.
+      fs.renameSync(directory, keptRunner); flush(kept); flush(root);
+      fs.mkdirSync(directory, { mode: 448 }); flush(root);
+      writeNew(p.join(directory, ".pi-saved-copy-source.json"), JSON.stringify(copy));
+      return process.stdout.write('{"state":"preserved"}');
+    }
+    if (!copyPrior || copyPrior.state !== "pending" || canonical(copyPrior.proof) !== canonical(copy)
+      || canonical(await inspectGone(keptRunner)) !== canonical(copy.source)) refuse("restore_interrupted");
+    await inspectPiSettled(directory, settled);
+    saveCopyIntent("committed");
+    return process.stdout.write('{"state":"committed"}');
+  }
+  if (input.action === "inspect_lifecycle") {
+    if (prior?.state === "pending") refuse("restore_interrupted");
+    const state = parse(readSmall(canonicalPath, 33554432), "runner_unsettled");
+    if (FIELDS.some(field => state[field] !== identity[field]) || state.settledOwnDiskProjection !== undefined) refuse("projection_mismatch");
+    return process.stdout.write(JSON.stringify({ state: state.lifecycle === "suspended" ? "stock_suspended" : "candidate" }));
+  }
+  if (input.action === "inspect_gone") {
+    if (prior?.state === "pending") refuse("restore_interrupted");
+    return process.stdout.write(JSON.stringify({ state: "verified", proof: await inspectGone() }));
   }
   async function inspect() {
     const runnerBytes = readSmall(sourcePath(), 33554432), state = parse(runnerBytes, "runner_unsettled");
@@ -222,6 +302,15 @@ const PUBLICATION_GUARD_SCRIPT = NATIVE_PI_SETTLED_HELPERS + String.raw`
 try {
   const input = JSON.parse(fs.readFileSync(0, "utf8")), root = p.dirname(input.runnerDirectory);
   if (!p.isAbsolute(root) || p.normalize(root) !== root) refuse("unsafe_file");
+  const copyPath = p.join(root, ".pi-saved-copy-restore.json");
+  let copy;
+  try { copy = record(JSON.parse(readSmall(copyPath, 32768))); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  if (copy && (copy.schema !== "paperclip.pi-saved-copy-restore.v1" || copy.state !== "committed")) refuse("restore_interrupted");
+  let copied;
+  try { copied = record(JSON.parse(readSmall(p.join(input.runnerDirectory, ".pi-saved-copy-source.json"), 32768))); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  if (copied && (!copy || JSON.stringify(copy.proof) !== JSON.stringify(copied))) refuse("restore_interrupted");
   const intentPath = p.join(root, ".pi-own-disk-relaunch.json");
   let intent;
   try { intent = record(JSON.parse(readSmall(intentPath, 32768))); }
@@ -266,15 +355,16 @@ export async function assertNativePiOwnDiskPublication(input: {
 }
 
 async function operation(input: { runner: CommandManagedRuntimeRunner; runnerDirectory: string; expected: NativePiOwnDiskExpected;
-  action: "inspect" | "stage" | "publish" | "commit" | "verify"; projection?: SettledOwnDiskProjection }): Promise<{ state: string; proof?: NativePiOwnDiskSource }> {
+  action: "inspect" | "inspect_lifecycle" | "inspect_gone" | "preserve_copy" | "commit_copy" | "stage" | "publish" | "commit" | "verify";
+  projection?: SettledOwnDiskProjection; copy?: NativePiCopyPreservation }): Promise<{ state: string; proof?: NativePiOwnDiskSource | NativePiGoneSource }> {
   let output;
   try {
     output = await input.runner.execute({ command: "node", args: ["-e", NATIVE_PI_OWN_DISK_SCRIPT],
-      stdin: JSON.stringify({ runnerDirectory: input.runnerDirectory, expected: input.expected, action: input.action, projection: input.projection }),
+      stdin: JSON.stringify({ runnerDirectory: input.runnerDirectory, expected: input.expected, action: input.action, projection: input.projection, copy: input.copy }),
       bypassSession: true, timeoutMs: 90_000, commandTimeoutMs: 90_000 });
   } catch { throw new NativePiOwnDiskRefused("process_unknown"); }
   if (output.exitCode !== 0 || output.timedOut) throw new NativePiOwnDiskRefused("process_unknown");
-  let result: { state: string; proof?: NativePiOwnDiskSource; reason?: string; diskTailBytes?: number };
+  let result: { state: string; proof?: NativePiOwnDiskSource | NativePiGoneSource; reason?: string; diskTailBytes?: number };
   try { result = JSON.parse(output.stdout); } catch { throw new NativePiOwnDiskRefused("settled_state_unavailable"); }
   if (result.state === "refused") throw new NativePiOwnDiskRefused(REASONS.has(result.reason!) ? result.reason! : "settled_state_unavailable",
     Number.isSafeInteger(result.diskTailBytes) && result.diskTailBytes! > 0 ? result.diskTailBytes : undefined);
@@ -284,8 +374,40 @@ export async function inspectNativePiOwnDisk(input: {
   runner: CommandManagedRuntimeRunner; runnerDirectory: string; expected: NativePiOwnDiskExpected;
 }): Promise<NativePiOwnDiskSource> {
   const result = await operation({ ...input, action: "inspect" });
-  if (result.state !== "verified" || !result.proof) throw new NativePiOwnDiskRefused("settled_state_unavailable");
+  if (result.state !== "verified" || !result.proof || !("settled" in result.proof)) throw new NativePiOwnDiskRefused("settled_state_unavailable");
   return result.proof;
+}
+
+/** Independent death/custody proof for the safe-copy road. It grants NO own-disk relaunch permission. */
+export async function inspectNativePiGone(input: {
+  runner: CommandManagedRuntimeRunner; runnerDirectory: string; expected: NativePiOwnDiskExpected;
+}): Promise<NativePiGoneSource> {
+  const result = await operation({ ...input, action: "inspect_gone" });
+  if (result.state !== "verified" || !result.proof || !("sessionBytes" in result.proof)) throw new NativePiOwnDiskRefused("process_unknown");
+  return result.proof;
+}
+
+/** Only classifies lifecycle; stock suspended admission still performs its full identity/provider checks. */
+export async function nativePiHasStockSuspension(input: {
+  runner: CommandManagedRuntimeRunner; runnerDirectory: string; expected: NativePiOwnDiskExpected;
+}): Promise<boolean> {
+  const result = await operation({ ...input, action: "inspect_lifecycle" });
+  if (result.state !== "stock_suspended" && result.state !== "candidate") throw new NativePiOwnDiskRefused("settled_state_unavailable");
+  return result.state === "stock_suspended";
+}
+
+export interface NativePiCopyPreservation { attemptId: string; backupSha256: string; source: NativePiGoneSource }
+
+/** Preserve before any ordinary directory staging. A pending intent fences every unowned reader on re-entry. */
+export async function preserveNativePiForSavedCopy(input: {
+  runner: CommandManagedRuntimeRunner; runnerDirectory: string; expected: NativePiOwnDiskExpected; copy: NativePiCopyPreservation;
+}): Promise<void> {
+  if ((await operation({ ...input, action: "preserve_copy" })).state !== "preserved") throw new NativePiOwnDiskRefused("restore_interrupted");
+}
+export async function commitNativePiSavedCopy(input: {
+  runner: CommandManagedRuntimeRunner; runnerDirectory: string; expected: NativePiOwnDiskExpected; copy: NativePiCopyPreservation;
+}): Promise<void> {
+  if ((await operation({ ...input, action: "commit_copy" })).state !== "committed") throw new NativePiOwnDiskRefused("restore_interrupted");
 }
 
 /** Preclaim inspection stays read-only. The ordinary DB claim is still needed before publication/rotation. */
