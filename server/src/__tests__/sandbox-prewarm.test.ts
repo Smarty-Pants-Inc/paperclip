@@ -81,7 +81,9 @@ describeEmbeddedPostgres("sandbox prewarm", () => {
       companyId: f.companyId, environmentId: f.environment.id, issueId: f.issue.id,
       providerLeaseId: f.lease.providerLeaseId, leaseStatus: status, requestedCwd: "/workspace/task",
       lastRun: expect.objectContaining({ id: f.run.id, status: "succeeded" }),
-    }), 60_000);
+    }), expect.toSatisfy((timeoutMs: unknown) =>
+      // Config resolution consumes part of the 60s resume budget; allow up to 30s elapsed.
+      typeof timeoutMs === "number" && timeoutMs > 30_000 && timeoutMs <= 60_000));
     expect(await ctx.db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId))).toEqual(before);
     expect(await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     expect(await ctx.db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId))).toEqual([
@@ -351,7 +353,8 @@ describeEmbeddedPostgres("sandbox prewarm", () => {
     const before = await ctx.db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId));
     expect(await prewarmIssueSandbox(f.input)).toMatchObject({ outcome: "resumed" });
     expect(f.call).toHaveBeenCalledExactlyOnceWith(f.pluginId, "environmentResumeLease",
-      expect.objectContaining({ providerLeaseId: f.lease.providerLeaseId }), 60_000);
+      expect.objectContaining({ providerLeaseId: f.lease.providerLeaseId }),
+      expect.toSatisfy((timeoutMs: unknown) => typeof timeoutMs === "number" && timeoutMs > 30_000 && timeoutMs <= 60_000));
     expect(await ctx.db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId))).toEqual(before);
   });
 
