@@ -2946,6 +2946,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         : (legacyTimelineAnchorsByRun.get(source.id) ?? []);
       const replyPlacements = continuousReplyPlacements.get(source.id);
       const lastUnreadSegmentIndex = timelineAnchors.findLastIndex(anchor => !Number.isFinite(anchor)) + 1;
+      const terminalProse: TranscriptEntry[] = [];
+      const releaseHeldProse = sourceIsPaperclipRunner && isTerminalRunStatus(source.status) && source.status !== "succeeded" &&
+        lastUnreadSegmentIndex > 0 && !replyPlacements?.bySegment.has(lastUnreadSegmentIndex);
       const segments = splitTranscriptAtAnchors(
         entries,
         startSlotMs,
@@ -2960,9 +2963,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // Keep earlier prose and tools, without inventing a read for them.
         const savedFinalIndex = segment.entries.findLastIndex(entry => entry.kind === "assistant" &&
           entry.channel === "final" && entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
-        return { ...segment, entries: segment.entries.filter((entry, entryIndex) => entry.kind !== "assistant" ||
-          entryIndex <= savedFinalIndex || (entry.itemId && replyPlacements.byItem.get(entry.itemId) === index)) };
+        return { ...segment, entries: segment.entries.filter((entry, entryIndex) => {
+          const keep = entry.kind !== "assistant" || entryIndex <= savedFinalIndex ||
+            (entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
+          if (!keep && releaseHeldProse) terminalProse.push(entry);
+          return keep;
+        }) };
       });
+      // No saved receipt may follow a stopped/failed stream. Preserve its held
+      // words below the latest unanswered input, without inventing a read point
+      // or moving tools. The existing terminal turn owns its failure footer.
+      if (terminalProse.length > 0) {
+        const target = segments[lastUnreadSegmentIndex]!;
+        segments[lastUnreadSegmentIndex] = { ...target, entries: [...target.entries, ...terminalProse] };
+      }
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
         segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
       const runtimeRequests = runtimeRequestSegmentContext(entries, {

@@ -8315,6 +8315,50 @@ describe("native opening placement and segment order", () => {
         });
       }
     }
+    // Keep reason: stopping or failing must not discard prose held for an unread question.
+    for (const compactHistory of [false, true]) for (const status of ["cancelled", "failed", "timed_out"] as const)
+      for (const channel of ["final", "progress", undefined] as const) {
+      it(`reveals held later prose once after ${status} (compact=${compactHistory}, channel=${channel ?? "unknown"})`, async () => {
+        const data = fixture(false);
+        const [m1, a1, m2, a2] = data.props.comments;
+        data.props.comments = [m1!, a1!, m2!];
+        const partial = "Later answer so far";
+        data.entries = [data.entries[0]!, { kind: "assistant", channel, text: partial,
+          itemId: a2!.id, ts: at(12), eventSeq: 7, delta: true } as never];
+        nativeTranscriptState.hydratedRunIds = new Set([runId]);
+        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+        render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
+        await settleThreadLayout();
+        expect(container.textContent).not.toContain(partial);
+        const terminal = { ...data.props.linkedRuns[0]!, status, finishedAt: at(15),
+          ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) };
+        const check = () => {
+          assertBefore(m1!.body, a1!.body);
+          assertBefore(a1!.body, m2!.body);
+          assertBefore(m2!.body, partial);
+          for (const text of [a1!.body, partial]) expect(container.textContent!.split(text)).toHaveLength(2);
+          const turns = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')];
+          expect(turns.find(node => node.textContent?.includes(a1!.body))?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 10s");
+          expect(turns.find(node => node.textContent?.includes(partial))?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent)
+            .toContain(status === "cancelled" ? "Stopped" : status === "failed" ? "Run failed" : "Run timed out");
+        };
+        for (let reload = 0; reload < 2; reload++) {
+          if (reload) render(<div />);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null} linkedRuns={[terminal]} />);
+          await settleThreadLayout();
+          check();
+        }
+        // A lagging saved receipt replaces the partial in the same question slot.
+        nativeTranscriptState.transcriptByRun.set(runId, [data.entries[0]!, {
+          ...data.entries[1]!, text: a2!.body, delta: false }]);
+        render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null}
+          linkedRuns={[terminal]} comments={[...data.props.comments, a2!]} />);
+        await settleThreadLayout();
+        expect(container.textContent).not.toContain(partial);
+        assertBefore(m2!.body, a2!.body);
+        for (const text of [a1!.body, a2!.body]) expect(container.textContent!.split(text)).toHaveLength(2);
+      });
+    }
     it.each([false, true])("holds a third unread answer without replaying either saved answer (compact=%s)", async compactHistory => {
       const data = fixture(false);
       const lastAnswer = data.props.comments[5]!;
