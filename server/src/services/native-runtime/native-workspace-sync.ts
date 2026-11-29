@@ -26,7 +26,7 @@ import {
   type AdapterExecutionTarget,
   type PreparedAdapterExecutionTargetRuntime,
 } from "@paperclipai/adapter-utils/execution-target";
-import { disposeGitWorkspaceSnapshot, type GitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
+import { disposeGitWorkspaceSnapshot, isProjectRepositoryPath, type GitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import {
   directorySnapshotSha256,
   disposeDirectorySnapshot,
@@ -459,7 +459,7 @@ function parseGitSnapshot(
     const seen = new Set<string>();
     for (const raw of candidate.repositories) {
       const repo = parseObject(raw);
-      if (typeof repo.path !== "string" || !/^\.paperclip-repositories\/[a-zA-Z0-9_-]+$/.test(repo.path) || seen.has(repo.path)) return undefined;
+      if (typeof repo.path !== "string" || !isProjectRepositoryPath(repo.path) || seen.has(repo.path)) return undefined;
       const snapshot = parseGitSnapshot(repo.snapshot, true);
       if (!snapshot) return undefined;
       seen.add(repo.path);
@@ -616,7 +616,7 @@ async function readDescriptor(input: {
       || !/^capture-[A-Za-z0-9_-]+$/.test(path.basename(capture.localRoot))
       || capture.snapshot?.version !== 2 || !validManifestShape(capture.snapshot.entries)
       || !Array.isArray(capture.git) || capture.git.some(g => !g || typeof g.relative !== "string"
-        || (g.relative !== "" && !/^\.paperclip-repositories\/[A-Za-z0-9_-]+$/.test(g.relative))
+        || (g.relative !== "" && !isProjectRepositoryPath(g.relative))
         || typeof g.exportRef !== "string" || !g.exportRef.startsWith("refs/paperclip/")
         || !/^[0-9a-f]{40,64}$/.test(g.head) || typeof g.clean !== "boolean")) {
       throw new Error("native_workspace_copy_back_capture_invalid");

@@ -13,6 +13,7 @@ import {
 import { buildSshSpawnTarget, type SshRemoteExecutionSpec } from "./ssh.js";
 import { redactCommandText } from "./command-redaction.js";
 import { paperclipChatFilePreparationDelivery } from "./chat-file-delivery.js";
+import { isProjectRepositoryPath } from "./git-workspace-sync.js";
 import {
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   resolvePaperclipRunnerModel,
@@ -3466,7 +3467,7 @@ export function shapePaperclipWorkspaceEnvForExecution(input: {
       return nextHint;
     }
     const relative = localWorkspaceCwd ? path.relative(localWorkspaceCwd, hintCwd).split(path.sep).join("/") : "";
-    if (realizedWorkspaceCwd && /^\.paperclip-repositories\/[a-zA-Z0-9_-]+$/.test(relative)) {
+    if (realizedWorkspaceCwd && isProjectRepositoryPath(relative)) {
       nextHint.cwd = path.posix.join(realizedWorkspaceCwd, relative);
       return nextHint;
     }

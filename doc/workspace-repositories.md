@@ -167,16 +167,27 @@ worktree or Git-metadata depth, even if selected in the controller baseline:
 | `.aws`, `.netrc`, `.npmrc`, `.pypirc`, `kubeconfig`, `id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `.docker/config.json`, `.kube/config` | Existing product [credential-file denial](../server/src/services/workspace-file-resources.ts#L340-L347). No attempt to distinguish a dummy/example key by reading it. |
 | `sessions`, `archived_sessions`, `session_index.jsonl`, `history.jsonl`, `state_*.sqlite*`, `thread_history_*.sqlite*` | Actual [preserved Codex session stores and indexes](../packages/adapters/codex-local/src/server/ssh-session-state.ts#L17), including SQLite sidecars. |
 | `durable-sessions`, `pi-sessions` | Actual [durable session root](../server/src/services/native-runtime/native-session-executor.ts#L2809) and [Pi session home](../server/src/services/native-runtime/native-session-executor.ts#L662). `.acpx` is also conservatively reserved as a conventional ACPX conversation home; custom renamed homes still require publisher classification. |
-| `.paperclip*` (every name beginning `.paperclip`) | Controller/runtime/config and unowned upload state, including `.paperclip-native-config-before` written by [Codex configuration staging](../packages/adapters/codex-local/src/server/execute.ts#L808). This is a literal prefix: `.paperclip`, `.paperclip-*`, `.paperclip.*` and `.paperclipX...` are all refused before entry access. Unknown owners must not be read or cleaned. |
+| `.paperclip*` (except the stock managed-checkout road below) | Controller/runtime/config and unowned upload state, including `.paperclip-native-config-before` written by [Codex configuration staging](../packages/adapters/codex-local/src/server/execute.ts#L808). `.paperclip`, other `.paperclip-*`, `.paperclip.*` and `.paperclipX...` names are refused before entry access. Unknown owners must not be read or cleaned. |
 
 These are **disqualifiers**, not prune/ignore rules: finding one stops setup,
 without fallback-upload permission, admission or deletion. This intentionally
 can miss otherwise harmless project directories named `sessions` or `.claude`.
 It is not detection of arbitrary secret bytes or custom-named session homes.
 Publication must classify those too, including actual `.git/config` bytes.
-The `.paperclip*` prefix has no managed-checkout exception: a workspace containing
-`.paperclip-repositories` cannot use seed admission at this revision. This
-seed-only restriction does not change ordinary archive/staging behavior. An
+The sole exception is the exact top-level directory `.paperclip-repositories`
+and its one-level checkout names matching the server's shared
+[`PROJECT_REPOSITORY_PATH_PATTERN`](../packages/adapter-utils/src/git-workspace-sync.ts):
+`^\.paperclip-repositories/[a-zA-Z0-9_-]+$`. Both task repositories and managed
+project checkouts use this road; it is not limited to `task-repo-*`. A checkout
+declaration cannot name two levels, traversal, dotted or Unicode children. The
+container and checkout roots must be directories, not files or symlinks. Each
+checkout's ordinary nested content and Git metadata still receive the complete
+seed policy: `.env*`, `.git-credentials`, `.ssh`, sessions and every nested
+`.paperclip*` name remain disqualifiers before entry access. No whole subtree is
+waived. The embedded Python scanner receives the same regex through the shared
+seed policy, not an independently maintained pattern.
+
+This seed-only exception does not change ordinary archive/staging behavior. An
 authorized controller checkout below its own `.paperclip` instance home remains
 usable: host ancestors are not inherited or selected workspace entries.
 
