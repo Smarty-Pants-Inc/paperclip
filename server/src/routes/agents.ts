@@ -21,7 +21,9 @@ import { resolveNewAgentRunnerForCompany } from "../services/agent-runner-select
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
-import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createAgentLifecycle, requestAgentHireInTransaction, scheduleAgentLifecycle } from "../services/agent-lifecycle.js";
+import { withAccountingTransaction } from "../services/accounting-transaction.js";
+import { INHERITABLE_PRIVACY_ENV_KEYS } from "../lib/inheritable-privacy-env.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -2407,6 +2409,34 @@ export function agentRoutes(
       adapterConfig: { ...adapterConfig, env: nextEnv },
       inheritedFixedClaudeOAuthBinding,
     };
+  }
+
+  // Server-owned privacy inheritance is deliberately separate from credential
+  // inheritance: it crosses harness/connection choices, but only tightens privacy.
+  // Read and lock the authenticated parent's config in the child's write transaction.
+  async function applyHiringAgentPrivacyInheritance(
+    tx: Db,
+    req: Request,
+    companyId: string,
+    adapterConfig: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (req.actor.type !== "agent" || !req.actor.agentId) return adapterConfig;
+    const [parent] = await tx.select({ adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
+      .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId))).for("share");
+    if (!parent) throw forbidden("The caller agent is not in this company");
+    const parentEnv = asRecord(parent.adapterConfig.env);
+    if (!parentEnv) return adapterConfig;
+    // Persistence canonicalizes strings as plain bindings. Never resolve a secret
+    // reference, coerce a boolean, or trim another value into the restrictive one.
+    const plainValue = (value: unknown): unknown =>
+      typeof value === "string" ? value : asRecord(value)?.type === "plain" ? asRecord(value)?.value : undefined;
+    const existingEnv = asRecord(adapterConfig.env);
+    const keys = INHERITABLE_PRIVACY_ENV_KEYS.filter(key =>
+      plainValue(parentEnv[key]) === "false" && plainValue(existingEnv?.[key]) !== "false");
+    if (!keys.length) return adapterConfig;
+    return { ...adapterConfig, env: {
+      ...(existingEnv ?? {}), ...Object.fromEntries(keys.map(key => [key, "false"])),
+    } };
   }
 
   function applyModelCreateDefaults(
@@ -4824,7 +4854,22 @@ export function agentRoutes(
       const status = requiresApproval ? "pending_approval" : "idle";
       const managedHireBinding = normalizedHireInput.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedHireInput.runtimeConfig.aiConnection) : undefined;
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
-      const createdAgent = await svcLifecycle.requestHire(
+      // Both native caller-runtime and explicit hires converge here, after the
+      // untrusted env guards. Board hires retain their existing lifecycle path.
+      const requestHire: typeof svcLifecycle.requestHire = req.actor.type === "agent"
+        ? async (targetCompanyId, data, options) => {
+          const agent = await withAccountingTransaction(db, targetCompanyId, async (tx, publications) => {
+            const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, data.adapterConfig ?? {});
+            if (adapterConfig !== data.adapterConfig) {
+              configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, data.defaultEnvironmentId));
+            }
+            return requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
+          });
+          scheduleAgentLifecycle(db, agent.id);
+          return agent;
+        }
+        : svcLifecycle.requestHire;
+      const createdAgent = await requestHire(
         companyId,
         {
           id: hiredAgentId,
