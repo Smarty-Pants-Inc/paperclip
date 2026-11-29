@@ -1906,9 +1906,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         toMs(commentsById.get(requestCommentByRun.get(runId) ?? "")?.createdAt) || 1;
       // A resumed turn replies below ALL its attributed inputs. The server
       // freezes the IDs, not their order (explicit answers can name them in
-      // any order). Select the last question in canonical send order when
-      // the transcript is unavailable. If the item has already been authored,
-      // its stream position below wins over later attribution metadata.
+      // any order). Select the last question in canonical send order. A real
+      // read cursor can prove the authored slot, but an unread reservation
+      // leaves all output in segment 0 and proves no answer ownership.
       const slots = steeringSlotsByRun.get(runId) ?? [];
       let questionSlot: number | undefined;
       for (const id of questionIds ?? []) {
@@ -1922,8 +1922,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Legacy per-run (unsuffixed) completions belong to the opening request.
       // A saved answer needs no transcript wait: the server already supplies
       // its owner. Timeout, Stop and recovery therefore cannot change it.
-      // A saved receipt may enrich already-authored text, never relocate it.
-      const segmentIndex = (itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined) ?? questionSlot ?? 0;
+      const authoredSlot = itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined;
+      const unreadQuestion = questionSlot !== undefined && !Number.isFinite(slots[questionSlot - 1]?.readMs);
+      const segmentIndex = (unreadQuestion ? questionSlot : authoredSlot) ?? questionSlot ?? 0;
       const atMs = segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt));
       const placement = placementForRun(runId);
       if (itemId) placement.byItem.set(itemId, segmentIndex);
@@ -2054,6 +2055,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const entries: {
       ms: number;
       order: number;
+      questionOrder?: number;
+      authoredMs?: number;
       id: string;
       item: TaskChatItem;
     }[] = [];
@@ -2069,6 +2072,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const item = commentItems[index];
       if (!item || (queuedCommentIds.has(comment.id) && (returnedCommentIds.has(comment.id) || !steeringAnchorByCommentId.has(comment.id)))) return;
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
+      const replyPlacement = !isInput ? replyPlacementByCommentId.get(comment.id) : undefined;
       entries.push({
         // Steering input keeps send order. Session reads split output only.
         ms: item.kind === "message" && isUnrecoveredFilesNotice(item)
@@ -2080,9 +2084,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             : toMs(comment.createdAt),
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
-        order:
-          1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
-            replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+        order: replyPlacement ? 1.001 :
+          1 + Math.min(isInput ? 0 : comment.conversationAnchorSequence ?? 0, 999) / 1000,
+        questionOrder: replyPlacement?.segmentIndex,
+        authoredMs: toMs(comment.createdAt),
         id: comment.clientId ?? item.id,
         item,
       });
@@ -2268,7 +2273,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     return entries.sort(
-      (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
+      (a, b) => a.ms - b.ms || a.order - b.order ||
+        (a.questionOrder ?? 0) - (b.questionOrder ?? 0) ||
+        (a.authoredMs ?? a.ms) - (b.authoredMs ?? b.ms) || a.id.localeCompare(b.id),
     );
   }, [
     createdProjectItems,
@@ -3215,7 +3222,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // their run's start time instead of piling up under the newest message
     // (PAP-367).
     entriesWithFailures.sort(
-      (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
+      (a, b) => a.ms - b.ms || a.order - b.order ||
+        (a.questionOrder ?? 0) - (b.questionOrder ?? 0) ||
+        (a.authoredMs ?? a.ms) - (b.authoredMs ?? b.ms) || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
     const out = assembleThreadItems(
