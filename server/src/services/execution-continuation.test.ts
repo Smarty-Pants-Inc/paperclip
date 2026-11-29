@@ -280,6 +280,56 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       await db.update(issueComments).set({ body: "Edited after refusal", updatedAt: new Date("2026-01-04T00:00:00Z") }).where(eq(issueComments.id, laterEditId));
       expect((await row.readNext()).readCommentIds).not.toContain(laterEditId);
     });
+    // Keep reason: BUGS-20 / SMA-2066 must not replay accepted history after a size refusal.
+    // catch: https://github.com/Smarty-Pants-Inc/paperclip/blob/2e3c25130c65dd7673308c19f3c16f57b05f8c5c/server/src/services/execution-continuation.ts#L450-L466
+    it("BUGS-20 resume delta uses the last accepted revisions across a refused turn", async () => {
+      for (const savedState of ["intact", "missing", "collapsed", "bounded", "checkpoint"]) {
+        const row = await refusedTurnWithReadHistory(true, savedState);
+        const originId = row.history[0]!.id, wakeId = randomUUID();
+        const laterEditId = row.history.slice(2).find(comment => comment.id !== row.editedId)!.id;
+        const laterAt = new Date("2026-01-04T00:00:00Z");
+        await db.update(issueComments).set({ body: "Edited after refusal", updatedAt: laterAt }).where(eq(issueComments.id, laterEditId));
+        await db.insert(issueComments).values({ id: wakeId, companyId, issueId: row.taskId, authorType: "user", authorUserId: "local-board",
+          body: "Wake after refusal", createdAt: laterAt, updatedAt: laterAt });
+        let readState: NativeContinuationReadState | undefined;
+        const resume = (nativeSessionId = row.sessionId, nativeProviderSessionId: string | null = row.providerSessionId, captureReads = true) =>
+          buildExecutionContinuation({ db, companyId, issueId: row.taskId, agentId, runId: randomUUID(), previousContextRunId: row.refusedRunId,
+            nativeSessionId, nativeProviderSessionId, context: { wakeReason: "issue_commented", commentIds: [originId, wakeId] },
+            summary: null, exposeLowTrustRaw: false, ...(captureReads ? { onNativeReadState: (state: NativeContinuationReadState) => { readState = state; } } : {}) });
+        const continuation = await resume();
+        const expectedIds = [row.newId, row.editedId, laterEditId, originId, wakeId].sort();
+        console.log("BUG20_DELTA_ROW " + JSON.stringify({ taskId: row.taskId, acceptedRunId: row.acceptedRunId, refusedRunId: row.refusedRunId,
+          savedState, total: continuation.messages.length, read: readState?.readCommentIds.length,
+          deltaIds: continuation.resumeDelta?.messages.map(message => message.id), expectedIds }));
+        expect(continuation.messages).toHaveLength(32);
+        expect(continuation.resumeDelta?.baseRunId).toBe(row.refusedRunId);
+        expect(continuation.resumeDelta?.messages.map(message => message.id).sort()).toEqual(expectedIds);
+        expect(readState?.readCommentIds).toHaveLength(28);
+        // Delta delivery cannot depend on a caller asking for budget metadata.
+        expect((await resume(row.sessionId, row.providerSessionId, false)).resumeDelta).toEqual(continuation.resumeDelta);
+        const prompt = renderPaperclipWakePrompt({ executionContinuation: continuation }, { resumedSession: true });
+        expect(prompt).toContain("task_history_delta");
+        expect(prompt).not.toContain(row.history[1]!.body);
+        expect(prompt).toContain(row.history[0]!.body);
+        expect(prompt).toContain("Changed after accepted turn");
+        expect(prompt).toContain("New after accepted turn");
+        expect(prompt).toContain("Edited after refusal");
+        expect(prompt).toContain("Wake after refusal");
+        // A later provider replacement cannot re-label the accepted witness.
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: row.acceptedRunId, seq: 3, eventType: "session.started",
+          payload: { prpEvent: { payload: { providerSessionId: "delta-replacement-provider" } } } });
+        expect((await resume()).resumeDelta).toEqual(continuation.resumeDelta);
+        const allIds = continuation.messages.map(message => message.id).sort();
+        for (const [sessionId, providerId] of [[randomUUID(), row.providerSessionId], [row.sessionId, "delta-replacement-provider"], [row.sessionId, null]] as const) {
+          expect((await resume(sessionId, providerId)).resumeDelta?.messages.map(message => message.id).sort()).toEqual(allIds);
+        }
+        // Prepared inputs and even a provider identity alone are never delivery proof.
+        const acceptance = (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, row.acceptedRunId)))
+          .find(event => event.eventType === "turn.accepted")!;
+        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, acceptance.id));
+        expect((await resume()).resumeDelta?.messages.map(message => message.id).sort()).toEqual(allIds);
+      }
+    });
     it("BUGS-20 never carries accepted reads into a fresh or different generation", async () => {
       const row = await refusedTurnWithReadHistory();
       // A later provider event cannot re-label the initial snapshot's acceptance.
