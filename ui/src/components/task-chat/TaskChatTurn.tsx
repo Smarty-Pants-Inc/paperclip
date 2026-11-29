@@ -118,7 +118,7 @@ function TaskChatTurnContent({
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {(item.agentName || !item.historical) && (!dockRunId || hasContent) ? <div
+        {(item.agentName || !item.historical) && hasContent ? <div
           className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
@@ -162,6 +162,7 @@ function TaskChatTurnContent({
           </div>
         ) : null}
         {item.settled && !hideFooter ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} waiting={Boolean(item.waitingLabel)}
+          duration={item.summary.durationLabel}
           state={answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
           timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
