@@ -8541,13 +8541,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {/* A runless admission hold is already explained by the queued strip, not recovery optimism.
-              Workspace repair keeps its existing actionable notice. */}
-          {resolvedDetailTab === "chat" && !(!hasLiveRuns && queuedMessageWait &&
-            !["first_turn_pending", "workspace_repair_required"].includes(queuedMessageWait.reason) &&
-            (queuedMessageWait.reason !== "execution_recovery" ||
-              (issue.activeRecoveryAction && !["resolved", "cancelled"].includes(issue.activeRecoveryAction.status)) ||
-              interruptionRun?.execution?.phase === "recovery_needed")) &&
+          {resolvedDetailTab === "chat" &&
             !(failureNoticeRunId && failureNoticeRunId === interruptionRunId &&
             !issue.executionBlocker?.workspaceRepairRequired && !issue.executionBlocker?.savedMessageCount &&
             queuedMessageWait?.reason !== "workspace_repair_required" &&
@@ -8555,6 +8549,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             issue.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status)) && (
             <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
+              requestHeld={!hasLiveRuns && !!queuedMessageWait && queuedMessageWait.reason !== "first_turn_pending"}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}

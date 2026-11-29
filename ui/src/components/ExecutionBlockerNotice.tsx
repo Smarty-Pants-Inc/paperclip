@@ -170,11 +170,13 @@ const blockerAction: Record<string, string> = {
 };
 
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
-export function ExecutionBlockerNotice({ presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait }: {
+export function ExecutionBlockerNotice({ presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, requestHeld = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   observedStatus?: string;
   /** Admission wait for a message still in the server's queue. */
   queuedMessageWait?: IssueQueuedCommentQueue["executionWait"];
+  /** A runless held message replaces calm startup copy, never reasons or remedies. */
+  requestHeld?: boolean;
   /** Saved, unanswered chat with no live work or actionable interruption projection. */
   savedMessageBlocked?: boolean;
   conversationMode?: boolean;
@@ -283,6 +285,10 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
     const retryRequired = recoveryRetryAllowed && !optimistic && (!recovering
       || presentation.state === "retry_scheduled" || Boolean(presentation.nextRetryAt))
       && blocker?.workspaceRecovery?.status !== "queued" && blocker?.workspaceRecovery?.status !== "recovering";
+    // The queue owns the hold explanation. Keep any Retry this branch offers,
+    // but do not promise progress while the latest message cannot start.
+    const hideWorkingCopy = requestHeld && recovering;
+    if (hideWorkingCopy && !retryRequired) return null;
     const personActionRequired = !recovering && (recoveryRetryAllowed || messageContinues);
     const message = recovering ? step ? scheduledRecovery
       : retryTime ? retryIn : "Preparing your reply…" : recoveryFailure;
@@ -290,10 +296,10 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
       <div role="status" aria-label="Task status" className={personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
-        {personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+        {hideWorkingCopy ? null : personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : recovering ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : <PauseCircle className="size-4 shrink-0" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{message}</span>
+        {!hideWorkingCopy && <span className="min-w-0 flex-1">{message}</span>}
         {retryRequired &&
           <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
