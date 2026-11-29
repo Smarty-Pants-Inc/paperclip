@@ -147,6 +147,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
+import { isRequestHeld, TaskStatusBoundary, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -704,6 +705,8 @@ const HELD_BY_RECOVERY_REASONS = new Set([
 ]);
 
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const { canRetry: pageRetryCapability } = useTaskChatStatus();
+  const serverRetryAllowed = pageRetryCapability ?? props.interruption?.canRetry;
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
   const historyRecoveryGrace = recoveredAt !== null && Date.now() - recoveredAt < 10_000;
@@ -4005,22 +4008,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestAnswered = latestUserComment && (commentItems.some(item => item.kind === "message" && item.author === "agent" && !item.interstitial && item.channel !== "progress" && (item.atMs ?? 0) > toMs(latestUserComment.createdAt)) ||
     requestChain.some(id => settledReplyRunIds.has(id)) || (tailHasFinalResponse && (tailFinalRef.current.item?.atMs ?? 0) > toMs(latestUserComment.createdAt)));
   const requestStatus = terminalStatuses.get(requestRun?.id ?? "") ?? requestRun?.status;
-  const executionRecoveryPending = Boolean(
-    (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
-    [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
-      .some(run => run.execution?.phase === "recovery_needed" && !statusRelevance.isHistoricalRun(run.id))
-  );
-  // Thread placement is not consumption: the raw queue still owns a sent message's hold.
-  // The queued strip names it once; local Send/recovery optimism must not promise work.
-  const requestHeld = !liveRun && !runs.some(run => ["queued", "running"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
-    !!queuedMessageQueue?.executionWait && queuedMessageQueue.executionWait.reason !== "first_turn_pending" &&
-    !(queuedMessageQueue.state === "deferred" && queuedMessageQueue.executionWait.reason === "execution_recovery" && !executionRecoveryPending) &&
-    queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment?.id);
   // A message steered into (or queued behind) another live reply belongs to that reply's block;
   // a message with no run is pending only while it is being sent or the server says why it holds it.
   // A blocked task starts nothing by itself: its blocker notice speaks, not a pending
   // block, and no optimistic start block either (whatever the presentation claims).
-  const requestPending = !requestHeld && !!latestUserComment && !requestAnswered && issueStatus !== "blocked" &&
+  const requestPending = !!latestUserComment && !requestAnswered && issueStatus !== "blocked" &&
     !(liveRun && !requestChain.includes(liveRun.id)) &&
     (requestRun ? !isUserStop(requestRun.id) && (requestStatus === "queued" ||
       // Only a run the server cancelled to reconcile is followed by another for the same message.
@@ -4030,7 +4022,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestWait = latestUserComment && queuedCommentIds.has(latestUserComment.id) ? queuedMessageQueue?.executionWait : null;
   // Submission tracks the interruption identity present at Send. An older
   // recovery cannot own the new reply; a matching new outcome ends submission.
-  const recoveryOwnsStatus = !requestHeld && !runnerSubmissionPending && (!tailRunId || tailChainIds.includes(observedRunId)) &&
+  const recoveryOwnsStatus = !runnerSubmissionPending && (!tailRunId || tailChainIds.includes(observedRunId)) &&
     !isUserStop(observedRunId) && isConversationRecovery(props.interruption,
     terminalStatuses.get(observedRunId) ?? linkedRunMetaById.get(observedRunId)?.status);
   const requestLabel = recoveryOwnsStatus ? "Preparing your reply…"
@@ -4041,8 +4033,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (!requestWait && !requestExecution?.cause && (!requestRun || requestStatus === "queued")));
   // A person's message the server holds behind a Stop's recovery is still on
   // its way: draw the working sign with the server's own words, not a blank.
+  const heldRequestVisible = isRequestHeld(queuedMessageQueue, latestUserComment?.id) && !composerPause;
   const optimisticRunnerStartup =
-    !requestHeld && hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
+    !heldRequestVisible && hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
     (!startupBlocked || requestPending) && !isUserStop(requestRun?.id ?? "") &&
     (!tailRunId || (requestPending && requestChain.includes(tailRunId))) &&
     (props.retryPreparing || (!isTerminalIssueStatus(issueStatus) && ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled")) || requestPending || runnerSubmissionPending ||
@@ -4069,7 +4062,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // resource-only recovery. It names the exact current-session person message.
   const owedMessage = props.interruption?.state === "failed" && props.interruption.canRetry &&
     props.interruption.unansweredCommentId === latestUserComment?.id;
-  const blockedChat = !requestHeld && conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
+  const blockedChat = conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
     latestUserComment.body.trim() !== "/new" && !requestStopped && (owedMessage || (!requestAnswered && !savedAnswer)) &&
     (owedMessage || (!failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? ""))) &&
     !liveRun && !runs.some(run => ["queued", "running", "scheduled_retry"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
@@ -4086,7 +4079,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // missing identity must never borrow that run's facts.
   const blockedNoticeRun = linkedRunMetaById.get(props.interruption?.observedRunId ?? "");
   // A person-stopped older run must not hide Retry for a later ordinary message.
-  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode presentation={!retryAllowed ? props.interruption : null}
+  const blockedCapabilityIsCurrent = latestRun && props.interruption?.observedRunId === latestRun.id &&
+    (!latestUserComment || toMs(latestUserComment.createdAt) <= toMs(blockedNoticeRun?.finishedAt ?? latestRun.createdAt));
+  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
+    presentation={!retryAllowed || blockedCapabilityIsCurrent ? props.interruption : null}
     observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
     issueId={issueId ?? undefined}
     canRetry={!!blockedRetry} onRetry={() => { void Promise.resolve().then(blockedRetry).catch(() => undefined); }}
@@ -4098,10 +4094,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A non-retryable receipt uses the same full-width explanation/action layout
   // as the page notice, not the compact summary's single-Retry action slot.
   const refusedReceiptNotice = noticeOwnedRunId && retryRefusedRunIds.has(noticeOwnedRunId) && props.interruption?.state === "failed" && props.interruption.failure
-    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
+    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <TaskStatusBoundary place="footer"><ExecutionBlockerNotice
         presentation={props.interruption} observedResultJson={linkedRunMetaById.get(noticeOwnedRunId)?.resultJson}
         canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
-        conversationMode={conversationMode} /> } : undefined;
+        conversationMode={conversationMode} /></TaskStatusBoundary> } : undefined;
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -4123,7 +4119,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const failedRunId = [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
       const retryAnswered = failedRunId && [...runChainIdsById].some(([id, chain]) => id !== failedRunId && chain.includes(failedRunId) &&
         linkedRunMetaById.get(id)?.status === "succeeded" && settledReplyRunIds.has(id));
-      if (failedRunId && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
+      if (failedRunId && !(serverRetryAllowed === false && failedRunId === props.interruption?.observedRunId)
+        && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
         disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing}
         onClick={() => { void Promise.resolve().then(() => retryFailedRunHandler?.(failedRunId)).catch(() => undefined); }}>
         {retryFailedRunId === failedRunId ? "Retrying…" : "Retry"}</Button>;
@@ -4146,7 +4143,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       );
     },
     [
-      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
+      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, serverRetryAllowed, props.interruption?.observedRunId, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
       runChainIdsById, linkedRunMetaById, settledReplyRunIds,
       onVote,
       feedbackVoteByTargetId,
@@ -4751,7 +4748,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {requestPending && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
+                              {requestPending && !heldRequestVisible && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
                                 <TaskChatShimmerScope items={[]}><TaskChatRunnerHeader status="queued" startedAtMs={null}
                                   agentName={tailAgent?.name} agent={tailAgent} working={requestWorking} preparationLabel={requestLabel} /></TaskChatShimmerScope>
                               </div> : null}
@@ -4811,7 +4808,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
-                          executionRecoveryPending={executionRecoveryPending}
+                          heldRequest={heldRequestVisible}
+                          executionRecoveryPending={Boolean(
+                            (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
+                            [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
+                              .some(run => run.execution?.phase === "recovery_needed" && !statusRelevance.isHistoricalRun(run.id))
+                          )}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
                           hiddenCommentIds={hiddenQueuedCommentIds}
