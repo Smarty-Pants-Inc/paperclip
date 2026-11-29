@@ -1,12 +1,19 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { PluginEnvironmentResumeLeaseResult } from "@paperclipai/plugin-sdk";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { resumeReplyConfirmsAbsence } from "../retained-sandbox-absent-error.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { publicCopyBack, publishCopyBackRefresh, readNativeWorkspaceCopyBack } from "./native-workspace-copy-back.js";
+import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { verifyRecoverableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+
+export function nativeGoneCopyBackRecoveryNote(input: { savedAt?: string; lastWholeCopyAt: string }) {
+  const save = input.savedAt ? `, at ${input.savedAt}` : " (save time unavailable)";
+  return `The sandbox was deleted. The conversation continues from its last save${save}. Files changed in that sandbox after ${input.lastWholeCopyAt} could not be recovered.`;
+}
 
 /** Default OFF. Enable only with Boat's explicit absence replies (boat4 >=0.4.12). */
 export function nativeCopyBackGoneContinuationEnabled() {
@@ -33,13 +40,26 @@ export async function recordProviderConfirmedGoneCopyBack(input: GoneInput & {
   await input.ownership.assertHeld();
   const events: Array<{ workspaceId: string; state: "incomplete" }> = [];
   const recorded = await input.db.transaction(async tx => {
+    // Queue admission binds the task's execution lock BEFORE acquisition;
+    // runtime selection writes nativeIssueId only AFTER acquisition. Lock the
+    // admitting task first, in the same issue-before-workspace order.
+    const [admitted] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("share");
     const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).for("update");
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, input.leaseId)));
     const [successor] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
     const summary = workspace?.metadata?.copyBack as { runId?: string; lastWholeCopyAt?: string } | undefined;
+    const backup = readNativeHarnessBackupStamp(lease?.metadata?.nativeHarnessBackup, lease?.providerLeaseId ?? "");
     if (!workspace || workspace.providerType !== "local_fs" || !workspace.cwd || !lease?.providerLeaseId
       || lease.executionWorkspaceId !== workspace.id || lease.issueId !== input.issueId || lease.metadata?.agentId !== successor?.agentId
-      || successor?.nativeIssueId !== input.issueId || !summary?.lastWholeCopyAt || !Number.isFinite(Date.parse(summary.lastWholeCopyAt))) return false;
+      || !successor || admitted?.executionRunId !== successor.id || successor.contextSnapshot?.issueId !== input.issueId
+      || (successor.nativeIssueId !== null && successor.nativeIssueId !== input.issueId)
+      || (successor.issueId !== null && successor.issueId !== input.issueId)
+      || !summary?.lastWholeCopyAt || !Number.isFinite(Date.parse(summary.lastWholeCopyAt)) || !backup) return false;
+    // F1 can reach this recorder before its caller checks the backup. Verify
+    // here too: no gone fact or continuation notice may precede that proof.
+    if (!await verifyRecoverableNativeHarnessBackup({ db: tx as unknown as Db, companyId: input.companyId,
+      stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })) return false;
     let tail = null;
     const now = new Date().toISOString();
     for (const id of input.sourceIds) {
@@ -67,10 +87,10 @@ export async function recordProviderConfirmedGoneCopyBack(input: GoneInput & {
     const prior = workspace.metadata?.nativeWorkspaceCopyBackRecovery as { sourceRunId?: string; reason?: string } | undefined;
     const replay = prior?.sourceRunId === tail.runId && prior.reason === "source_sandbox_gone";
     if (!replay) await insertIssueComment(tx, { companyId: input.companyId, issueId: input.issueId, authorType: "system", createdByRunId: tail.runId,
-      body: "Some files from the last turn could not be saved: the sandbox they were on is gone." });
+      body: nativeGoneCopyBackRecoveryNote({ savedAt: backup.completedAt, lastWholeCopyAt: summary.lastWholeCopyAt }) });
     await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, copyBack: publicCopyBack(tail),
       nativeWorkspaceCopyBackRecovery: replay ? workspace.metadata!.nativeWorkspaceCopyBackRecovery : {
-        sourceRunId: tail.runId, reason: "source_sandbox_gone", lastWholeCopyAt: summary.lastWholeCopyAt,
+        sourceRunId: tail.runId, reason: "source_sandbox_gone", savedAt: backup.completedAt, lastWholeCopyAt: summary.lastWholeCopyAt,
       } }, updatedAt: new Date() }).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, workspace.id)));
     // The allocation is proven absent: never resume it again or dispatch a
     // destructive RPC against a possibly recycled id. The durable source copy

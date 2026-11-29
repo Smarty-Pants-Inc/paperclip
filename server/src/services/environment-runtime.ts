@@ -2071,12 +2071,16 @@ function createSandboxEnvironmentDriver(
             // A pending captured source may only be abandoned by the guarded
             // normalized reply above. A timeout, 5xx, unknown or switch-OFF
             // response must not fall through a generic replacement policy.
-            if (!goneCopyBackReplacement && await capturedCopyBackNeedsGoneGuard()) throw new ReusableSandboxResumeError({
-              provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId, cause: error,
-              preservationFailure: error instanceof RunnerHarnessBackupUnavailableError ? error.code
-                : error instanceof Error && error.message === "native_workspace_copy_back_source_must_be_retained"
-                  ? "native_workspace_copy_back_source_must_be_retained" : undefined,
-            });
+            if (!goneCopyBackReplacement && await capturedCopyBackNeedsGoneGuard()) {
+              const preservationFailure = error instanceof RunnerHarnessBackupUnavailableError ? error.code
+                : "native_workspace_copy_back_source_must_be_retained";
+              // Fixed host codes only: never log provider messages or file content.
+              logger.warn({ companyId: input.companyId, runId: input.heartbeatRunId, leaseId: reusableLease.id,
+                preservationFailure }, "reusable sandbox resume refused: captured workspace preservation required");
+              throw new ReusableSandboxResumeError({
+                provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId, cause: error, preservationFailure,
+              });
+            }
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({

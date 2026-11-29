@@ -217,16 +217,28 @@ mismatches are never gone evidence either.
 With the switch ON, the bound pending/incomplete copies become incomplete with
 `reason: "source_sandbox_gone"` and a separate internal `sourceGoneAt` receipt
 under all physical copy-owner fences. No transfer or successful export is
-fabricated. The exact one system notice is:
+fabricated. Admission is bound to the same company-scoped issue execution lock
+that admitted the successor and its context issue. Acquisition precedes the native
+run binding: `nativeIssueId` may still be null, but a non-null different task is
+always refused. The existing agent, lease, workspace, physical-copy fences and
+verified lease-bound harness backup remain required. Refusals log a fixed
+`preservationFailure` code, without provider messages or file content.
+The exact one system notice is:
 
-> Some files from the last turn could not be saved: the sandbox they were on is gone.
+> The sandbox was deleted. The conversation continues from its last save, at <savedAt>. Files changed in that sandbox after <lastWholeCopyAt> could not be recovered.
 
 Only then may the next turn use the last whole host copy on the existing
 replacement/session-backup road. The old logical lease expires without a stop or
 destroy RPC; the allocation is proven absent, and an id might later be recycled.
 The selected actual agent input contains this one server system note:
 
-> The files from your last turn were not saved: the sandbox they were on is gone. The workspace is at the last whole copy from <ISO time>; redo any work from that turn that is not there.
+> The sandbox was deleted. The conversation continues from its last save, at <savedAt>. Files changed in that sandbox after <lastWholeCopyAt> could not be recovered.
+
+`savedAt` is the verified source lease backup stamp's `completedAt`, not the
+copy-back time or the replacement's creation time. It is persisted with the
+recovery fact so retries carry the same notice. Older gone facts without that
+field remain readable and explicitly say `(save time unavailable)`; no timestamp
+is invented and historical comments are not rewritten.
 
 The result and conversation are unchanged. Replay does not duplicate the notice
 or live transition event. A durable local download must be replayed, not discarded

@@ -12,21 +12,21 @@ import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizat
 import { publicCopyBack, publishCopyBackRefresh, readNativeWorkspaceCopyBack, settleSynchronousWorkspaceCopyBack } from "./native-workspace-copy-back.js";
 import { readNativeWorkspaceSyncReference, resumeNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { RetainedSandboxAbsentError } from "../retained-sandbox-absent-error.js";
-import { recordProviderConfirmedGoneCopyBack } from "./native-workspace-copy-back-gone.js";
+import { nativeGoneCopyBackRecoveryNote, recordProviderConfirmedGoneCopyBack } from "./native-workspace-copy-back-gone.js";
 
 const LOSS_KEY = "nativeWorkspaceCopyBackRecovery";
-interface Recovery { sourceRunId: string; lastWholeCopyAt: string; reason: "source_unreachable" | "source_sandbox_gone"; notifiedRunId?: string }
+interface Recovery { sourceRunId: string; lastWholeCopyAt: string; savedAt?: string; reason: "source_unreachable" | "source_sandbox_gone"; notifiedRunId?: string }
 function readRecovery(value: unknown): Recovery | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Recovery;
   return typeof v.sourceRunId === "string" && ["source_unreachable", "source_sandbox_gone"].includes(v.reason)
     && typeof v.lastWholeCopyAt === "string" && Number.isFinite(Date.parse(v.lastWholeCopyAt))
+    && (v.savedAt === undefined || typeof v.savedAt === "string" && Number.isFinite(Date.parse(v.savedAt)))
     && (v.notifiedRunId === undefined || typeof v.notifiedRunId === "string") ? v : null;
 }
-export function nativeCopyBackRecoveryNote(recovery: Pick<Recovery, "reason" | "lastWholeCopyAt">) {
-  const warning = recovery.reason === "source_sandbox_gone"
-    ? "The files from your last turn were not saved: the sandbox they were on is gone."
-    : "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here.";
+export function nativeCopyBackRecoveryNote(recovery: Pick<Recovery, "reason" | "lastWholeCopyAt" | "savedAt">) {
+  if (recovery.reason === "source_sandbox_gone") return nativeGoneCopyBackRecoveryNote(recovery);
+  const warning = "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here.";
   return `${warning} The workspace is at the last whole copy from ${recovery.lastWholeCopyAt}; redo any work from that turn that is not there.`;
 }
 

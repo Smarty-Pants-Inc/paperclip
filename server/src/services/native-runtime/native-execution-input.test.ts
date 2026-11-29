@@ -648,7 +648,9 @@ describe("native serialized-command budget", () => {
     const c = shape(3, 100);
     c.trigger.reason = "issue_commented"; c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const note = (reason === "gone" ? "The files from your last turn were not saved: the sandbox they were on is gone." : "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here.") + " The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
+    const note = reason === "gone"
+      ? "The sandbox was deleted. The conversation continues from its last save, at 2026-11-28T19:05:00.000Z. Files changed in that sandbox after 2026-11-28T19:00:00.000Z could not be recovered."
+      : "The files from your last turn are still on the previous sandbox, which is kept; they could not be copied here. The workspace is at the last whole copy from 2026-11-28T19:00:00.000Z; redo any work from that turn that is not there.";
     const { input } = prepare(c, { workspaceRecoveryNote: note, resumedSession: mode !== "fresh", sessionContinuity: mode === "continuous" ? "continuous" : "paperclip",
       previousTurn: mode !== "fresh" ? { runId: "previous", task: args.issue } : null,
       wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } });
