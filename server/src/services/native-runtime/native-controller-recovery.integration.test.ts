@@ -680,6 +680,93 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
     return { ...f, acceptedTurnId };
   }
 
+  async function addNewerOwnDiskProgress(f: Awaited<ReturnType<typeof seedOwnDiskAuthority>>,
+    mode: "checkpoint" | "accepted-no-checkpoint" | "held-no-checkpoint" | "held-inherited-checkpoint" | "malformed-inherited-checkpoint" | "foreign-session") {
+    const id = randomUUID(), [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, nativeIssueId: f.fixture.scope.issueId,
+      nativeSessionId: mode === "foreign-session" ? randomUUID() : f.fixture.scope.normalizedSessionId,
+      completionContractId: source.completionContractId, status: "failed", runtimeMode: "native", createdAt: new Date(Date.now() + 1_000),
+      runnerProfileJson: mode === "checkpoint" || mode === "held-inherited-checkpoint" || mode === "malformed-inherited-checkpoint" ? { sessionCheckpoint: { ...f.checkpoint,
+        providerSessionId: mode === "checkpoint" ? "newer-provider-session" : f.checkpoint.providerSessionId,
+        identity: { ...f.checkpoint.identity, runId: id } } } : {},
+      resultJson: mode === "malformed-inherited-checkpoint" ? { continuousReplies: "unknown legacy ledger" }
+        : mode === "held-no-checkpoint" || mode === "held-inherited-checkpoint" ? { continuousReplies: { later: { turnId: "later-held-turn", cursor: 40, commentId: randomUUID() } } } : {},
+    });
+    if (mode === "accepted-no-checkpoint" || mode === "foreign-session") await db.insert(nativeRunResults).values({
+      companyId, issueId: f.fixture.scope.issueId, runId: id, completionContractId: source.completionContractId!,
+      serverFingerprint: "later-accepted", schemaStatus: "accepted", turnId: "later-accepted-turn", resultJson: {}, canonicalSha256: "fixture",
+    });
+  }
+
+  it.each(["checkpoint", "accepted-no-checkpoint", "held-no-checkpoint", "held-inherited-checkpoint", "malformed-inherited-checkpoint", "foreign-session"] as const)(
+    "checks the conversation's latest progress, not only the named predecessor result: %s", async mode => {
+      const f = await seedOwnDiskAuthority(); await addNewerOwnDiskProgress(f, mode);
+      if (mode === "foreign-session") await expect(f.inspectOwnDisk()).resolves.toMatchObject({ acceptedTurnId: f.acceptedTurnId });
+      else await expect(f.inspectOwnDisk()).rejects.toThrow("own_disk_recovery_refused=accepted_frontier_unproven");
+    });
+
+  it.each(["matching", "newer-turn", "unbound-cursor", "cursor-collision", "malformed"] as const)(
+    "checks the newest published turn WITHIN the named predecessor run: %s", async mode => {
+      const f = await seedOwnDiskAuthority();
+      const replies = mode === "malformed" ? "unknown ledger" : {
+        old: { turnId: "older-turn", cursor: mode === "cursor-collision" ? 8 : 2 },
+        newest: { turnId: mode === "newer-turn" ? "newer-held-turn" : f.acceptedTurnId,
+          cursor: mode === "unbound-cursor" ? undefined : 8 },
+      };
+      await db.update(heartbeatRuns).set({ resultJson: { continuousReplies: replies } }).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+      if (mode === "matching") await expect(f.inspectOwnDisk()).resolves.toMatchObject({ acceptedTurnId: f.acceptedTurnId });
+      else await expect(f.inspectOwnDisk()).rejects.toThrow("own_disk_recovery_refused=accepted_frontier_unproven");
+    });
+
+  it.each(["held-reply", "accepted-result", "malformed-ledger"] as const)(
+    "does not hide this run's accepted/provisional progress behind currentRunId exclusion: %s", async mode => {
+      const f = await seedOwnDiskAuthority();
+      if (mode === "accepted-result") {
+        const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+        await db.update(heartbeatRuns).set({ completionContractId: source.completionContractId }).where(eq(heartbeatRuns.id, f.runId));
+        await db.insert(nativeRunResults).values({ companyId, issueId: f.fixture.scope.issueId, runId: f.runId,
+          completionContractId: source.completionContractId!, serverFingerprint: "current-progress", schemaStatus: "accepted",
+          turnId: "current-accepted-turn", resultJson: {}, canonicalSha256: "fixture" });
+      } else await db.update(heartbeatRuns).set({ resultJson: { continuousReplies: mode === "malformed-ledger" ? "unknown legacy ledger"
+        : { held: { turnId: "current-held-turn", cursor: 30, commentId: randomUUID() } } } }).where(eq(heartbeatRuns.id, f.runId));
+      await expect(f.inspectOwnDisk()).rejects.toThrow("own_disk_recovery_refused=accepted_frontier_unproven");
+    });
+
+  it.each(["newer-held", "same-run-newer-held", "changed-current-epoch", "changed-source-epoch", "changed-current-input", "changed-source-status", "changed-source-checkpoint"] as const)(
+    "rechecks the accepted progress/admission after the ordinary new claim: %s", async mode => {
+    const f = await seedOwnDiskAuthority(), base = f.inspectionInput();
+    const cut = await f.inspectOwnDisk({ target: base.target });
+    const controller = await currentNativeControllerIdentity(), leaseOwner = "claimed-current-owner";
+    await db.update(nativeRunFinalizations).set({ controllerBootId: controller.bootId, controllerPid: controller.pid,
+      leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(nativeRunFinalizations.runId, f.runId));
+    await db.insert(environmentLeases).values({ id: base.target.leaseId!, companyId, environmentId: base.target.environmentId!,
+      issueId: f.fixture.scope.issueId, heartbeatRunId: f.runId, provider: "daytona", providerLeaseId: "warm-sandbox",
+      status: "active", metadata: { remoteCwd: base.target.remoteCwd } });
+    await expect(cut.revalidate(leaseOwner)).resolves.toBeUndefined();
+    if (mode === "newer-held") await addNewerOwnDiskProgress(f, "held-inherited-checkpoint");
+    if (mode === "same-run-newer-held") await db.update(heartbeatRuns).set({ resultJson: { continuousReplies: {
+      latest: { turnId: "later-held-answer", cursor: 80, commentId: randomUUID() },
+    } } }).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+    if (mode === "changed-current-epoch") await db.update(nativeRunFinalizations).set({ controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1` })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    if (mode === "changed-source-epoch") await db.update(nativeRunFinalizations).set({ controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1` })
+      .where(eq(nativeRunFinalizations.runId, f.fixture.scope.runId));
+    if (mode === "changed-current-input") {
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { ...current.runnerProfileJson, nativeExecutionInput: {
+        ...f.current, task: { ...f.current.task, prompt: "changed after the claim" } } } }).where(eq(heartbeatRuns.id, f.runId));
+    }
+    if (mode === "changed-source-status") await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+    if (mode === "changed-source-checkpoint") {
+      const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { ...source.runnerProfileJson,
+        sessionCheckpoint: { ...f.checkpoint, providerSessionId: "newer-pi-session" } } }).where(eq(heartbeatRuns.id, f.fixture.scope.runId));
+    }
+    await expect(cut.revalidate(leaseOwner)).rejects.toThrow(`own_disk_recovery_refused=${mode === "changed-current-input"
+      ? "current_run_not_admitted" : mode === "changed-current-epoch" ? "current_owner_changed"
+      : mode === "changed-source-epoch" ? "owner_changed" : "accepted_frontier_unproven"}`);
+  });
+
   it("inspects finalized Pi own-disk authority on a restarted allocation without pretending it is live adoption", async () => {
     const f = await seedOwnDiskAuthority(); const base = f.inspectionInput();
     const target = { ...base.target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "warm-sandbox",

@@ -249,7 +249,35 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Checked own-disk recovery also fences accepted results/held replies whose checkpoint failed. */
+  includeAcceptedProgress?: boolean;
 };
+
+function publishedSessionReplyProgress() {
+  // A malformed nonempty ledger is unknown progress, never a no-work proof.
+  return sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'continuousReplies' <> '{}'::jsonb
+    and ${heartbeatRuns.resultJson}->'continuousReplies' <> 'null'::jsonb, false)`;
+}
+
+function acceptedSessionProgress(db: Db) {
+  // Keep the correlated SELECT sealed: single-table raw selections otherwise unqualify nested column names.
+  return sql<boolean>`${exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, heartbeatRuns.companyId), eq(nativeRunResults.runId, heartbeatRuns.id),
+    eq(nativeRunResults.schemaStatus, "accepted"))))}
+    or ${publishedSessionReplyProgress()}`;
+}
+
+/** Current-run progress cannot be hidden by the predecessor selector's normal currentRunId exclusion. */
+export async function hasNativeAcceptedSessionProgress(db: Db, input: {
+  companyId: string; agentId: string; issueId: string; normalizedSessionId: string; runId: string;
+}): Promise<boolean | null> {
+  const [run] = await db.select({ progress: acceptedSessionProgress(db).as("accepted_progress") }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+    eq(heartbeatRuns.runtimeMode, "native"),
+  )).limit(1);
+  return run?.progress ?? null;
+}
 
 const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
@@ -323,6 +351,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
       where ${nativeRunnerCheckpoints.companyId} = ${heartbeatRuns.companyId} and ${nativeRunnerCheckpoints.runId} = ${heartbeatRuns.id})`,
     result: sql<boolean>`exists (select 1 from ${nativeRunResults}
       where ${nativeRunResults.companyId} = ${heartbeatRuns.companyId} and ${nativeRunResults.runId} = ${heartbeatRuns.id})`,
+    publishedReply: publishedSessionReplyProgress(),
   }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
     eq(nativeRunFinalizations.issueId, input.issueId),
@@ -341,7 +370,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
     (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
     recovery.providerWorkStarted !== true &&
     (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)) &&
-    evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result &&
+    evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result && !evidence.publishedReply &&
     !(await nativeSessionProviderEvidence(db, [runId])).has(runId));
 }
 
@@ -356,6 +385,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
       hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
+      hasAcceptedProgress: (input.includeAcceptedProgress ? acceptedSessionProgress(db) : sql<boolean>`false`).as("has_accepted_progress"),
     })
     .from(heartbeatRuns)
     .where(
@@ -377,6 +407,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ne(candidates.runtimeMode, "native"),
       not(inArray(candidates.status, terminalStatuses)),
       candidates.hasCheckpoint,
+      input.includeAcceptedProgress ? eq(candidates.hasAcceptedProgress, true) : undefined,
       isNotNull(candidates.processPid),
       isNotNull(candidates.processGroupId),
       isNotNull(candidates.processStartedAt),

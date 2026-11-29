@@ -10,6 +10,8 @@ import { readyPortableTaskSource } from "../plugin-task-ownership.js";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
+import { findNativeSessionResumeRun, hasNativeAcceptedSessionProgress } from "./native-session-resume.js";
+import { canonicalNativeJson } from "./canonical.js";
 
 export const WARM_OWNER_RECHECK_MS = 5_000;
 const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
@@ -173,10 +175,26 @@ export function describeFailedAttachment(failureMessage: unknown): string | null
   return `This run could not attach to its provider session: ${cause}. A later run may start a new provider thread.`;
 }
 
+/** A prior finalized result is not authority to ignore a later held answer in that SAME run.
+ * Until its newest published turn also has this finalized-result binding, the own-disk road stays ineligible.
+ * Only metadata is inspected; neither response text nor comment bodies are returned/logged. */
+function heldReplyFrontierMatches(resultJson: unknown, acceptedTurnId: string): boolean {
+  const replies = record(resultJson).continuousReplies;
+  if (replies == null) return true;
+  if (typeof replies !== "object" || Array.isArray(replies)) return false;
+  const entries = Object.values(replies).map(record);
+  if (!entries.length) return true;
+  if (entries.some(entry => typeof entry.turnId !== "string" || !entry.turnId
+    || !Number.isSafeInteger(entry.cursor) || Number(entry.cursor) <= 0)) return false;
+  let newest = 0;
+  for (const entry of entries) newest = Math.max(newest, Number(entry.cursor));
+  return entries.filter(entry => entry.cursor === newest).every(entry => entry.turnId === acceptedTurnId);
+}
+
 type WarmRecoveryRefusal = "identity_incomplete" | "target_not_resumed_sandbox" | "owner_unsettled" | "execution_mismatch"
   | "checkpoint_unsettled" | "journal_unsettled" | "controller_not_stopped" | "prior_lease_mismatch"
   | "current_run_not_admitted" | "current_owner_changed" | "owner_changed" | "current_lease_changed"
-  | "own_disk_not_pi" | "accepted_result_unsettled";
+  | "own_disk_not_pi" | "accepted_result_unsettled" | "accepted_frontier_unproven";
 
 /** Authority only, not process-death or file-integrity permission. The own-disk coordinator
  * must add those independent proofs before any of the three relaunch gates admits this cut. */
@@ -276,6 +294,31 @@ Promise<(RemoteWarmSessionRecovery & { acceptedResultId?: string; acceptedTurnId
     if (!accepted || accepted.schemaStatus !== "accepted" || accepted.rejectionCode !== null ||
         typeof accepted.turnId !== "string" || !accepted.turnId) return deny("accepted_result_unsettled");
   }
+  const assertAcceptedFrontier = async (checkpoint: PersistedNativeSession) => {
+    if (!accepted) return;
+    if (await hasNativeAcceptedSessionProgress(input.db, { companyId: binding.companyId, agentId: binding.agentId,
+      issueId: binding.issueId, normalizedSessionId: identity.normalizedSessionId!, runId: binding.runId }) !== false) return deny("accepted_frontier_unproven");
+    // Reuse the session's progress-barrier selector; a named old predecessor is not necessarily its newest progress.
+    // Include accepted/held progress even when checkpoint enrichment failed. Never skip it for an older usable save.
+    const latest = await findNativeSessionResumeRun(input.db, { companyId: binding.companyId, agentId: binding.agentId,
+      issueId: binding.issueId, normalizedSessionId: identity.normalizedSessionId!, currentRunId: binding.runId,
+      beforeCreatedAt: new Date(), includeProgressBarrier: true, includeAcceptedProgress: true });
+    if (!latest || latest.id !== identity.runId || latest.status !== "succeeded") return deny("accepted_frontier_unproven");
+    const [source] = await input.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, identity.runId!), eq(heartbeatRuns.companyId, binding.companyId),
+      eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+      eq(heartbeatRuns.nativeSessionId, identity.normalizedSessionId!),
+    )).limit(1);
+    if (!source || !heldReplyFrontierMatches(source.resultJson, accepted.turnId!)) return deny("accepted_frontier_unproven");
+    let frozen: NativeExecutionInput;
+    try { frozen = parseNativeExecutionInput(latest.runnerProfileJson.nativeExecutionInput); }
+    catch { return deny("accepted_frontier_unproven"); }
+    const saved = record(latest.runnerProfileJson.sessionCheckpoint);
+    if (canonicalNativeJson(frozen) !== canonicalNativeJson(previous)
+      || saved.providerSessionId !== checkpoint.providerSessionId || saved.driverKind !== checkpoint.driverKind
+      || saved.activeTurnId !== null || !Array.isArray(saved.pendingRuntimeRequests) || saved.pendingRuntimeRequests.length
+      || canonicalNativeJson(saved.identity) !== canonicalNativeJson(checkpoint.identity)) return deny("accepted_frontier_unproven");
+  };
   const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
     idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
   if (liveOwnerRetryAt) {
@@ -288,6 +331,7 @@ Promise<(RemoteWarmSessionRecovery & { acceptedResultId?: string; acceptedTurnId
       checkpoint.identity.agentId !== binding.agentId || checkpoint.identity.sessionId !== identity.normalizedSessionId ||
       checkpoint.driverKind !== previous.session.driverKind || !checkpoint.providerSessionId ||
       checkpoint.activeTurnId !== null || checkpoint.pendingRuntimeRequests?.length !== 0) return deny("checkpoint_unsettled");
+  if (accepted) await assertAcceptedFrontier(checkpoint);
   const control = input.readControlState();
   // A finalized Pi conversation has a server terminal but may lack a Runner terminal.
   const completedPiConversation = previous.provider.kind === "pi_rpc" && previous.provider.conversationMode === true;
@@ -312,6 +356,7 @@ Promise<(RemoteWarmSessionRecovery & { acceptedResultId?: string; acceptedTurnId
       !["released", "expired", "active", ...(input.portableSourceTaskId ? ["retained"] : [])].includes(priorLeases[0].status)) {
     return deny("prior_lease_mismatch");
   }
+  let claimedEpoch: string | undefined;
   return {
     identity, checkpoint, previousExecution: previous, reuseProcess: road === "warm" && input.canReuseProcess(previous),
     ...(accepted ? { acceptedResultId: accepted.id, acceptedTurnId: accepted.turnId! } : {}),
@@ -349,15 +394,29 @@ Promise<(RemoteWarmSessionRecovery & { acceptedResultId?: string; acceptedTurnId
           current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid) {
         return refuseCurrentRun("current_owner_changed");
       }
+      if (accepted) {
+        const epoch = canonicalNativeJson({ leaseOwner, attempt: current.owner.attempt, generation: current.owner.controllerGeneration,
+          bootId: current.owner.controllerBootId, pid: current.owner.controllerPid, host: current.owner.controllerHostHash,
+          startedAt: current.owner.controllerProcessStartedAt?.toISOString() ?? null });
+        if (claimedEpoch !== undefined && epoch !== claimedEpoch) return refuseCurrentRun("current_owner_changed");
+        claimedEpoch = epoch;
+      }
       if (!priorOwner || priorOwner.leaseOwner || priorOwner.phase !== "committed" ||
           priorOwner.resultId !== prior.owner.resultId || priorOwner.controllerBootId !== prior.owner.controllerBootId) {
         return deny("owner_changed");
       }
       if (accepted) {
+        await assertAcceptedFrontier(checkpoint);
+        let frozenCurrent: NativeExecutionInput;
+        try { frozenCurrent = parseNativeExecutionInput(current.run.runnerProfileJson?.nativeExecutionInput); }
+        catch { return refuseCurrentRun("current_run_not_admitted"); }
+        if (current.run.nativeSessionId !== identity.normalizedSessionId
+          || canonicalNativeJson(frozenCurrent) !== canonicalNativeJson(input.execution)) return refuseCurrentRun("current_run_not_admitted");
         const latest = await acceptedResult();
         if (!latest || latest.schemaStatus !== "accepted" || latest.rejectionCode !== null ||
             latest.turnId !== accepted.turnId || latest.canonicalSha256 !== accepted.canonicalSha256 ||
-            priorOwner.controllerPid !== prior.owner.controllerPid ||
+            priorOwner.controllerPid !== prior.owner.controllerPid || priorOwner.controllerGeneration !== prior.owner.controllerGeneration
+            || priorOwner.attempt !== prior.owner.attempt ||
             priorOwner.controllerProcessStartedAt?.getTime() !== prior.owner.controllerProcessStartedAt?.getTime()) return deny("owner_changed");
       }
       if (!lease || lease.status !== "active" ||
