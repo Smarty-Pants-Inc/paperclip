@@ -2,10 +2,10 @@ import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
 import { execFile as execFileCallback } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { hashFile } from "./file-hash.js";
 import {
   constants as fsConstants,
-  createReadStream,
   promises as fs,
 } from "node:fs";
 import os from "node:os";
@@ -876,13 +876,7 @@ async function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T>): 
 }
 
 async function sha256File(filePath: string): Promise<string> {
-  return await new Promise((resolveDigest, rejectDigest) => {
-    const digest = createHash("sha256");
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk) => digest.update(chunk));
-    stream.on("error", rejectDigest);
-    stream.on("end", () => resolveDigest(digest.digest("hex")));
-  });
+  return await hashFile(filePath);
 }
 
 async function copyDurableSeedArchive(input: {
@@ -1040,14 +1034,12 @@ export async function exportSandboxWorkspaceSnapshot(input: {
 export async function restoreVerifiedSnapshotArchive(input: {
   archivePath: string; localDir: string; sha256: string; byteSize: number;
 }): Promise<void> {
-  const hash = createHash("sha256");
   let size = 0;
-  for await (const bytes of createReadStream(input.archivePath)) {
+  const digest = await hashFile(input.archivePath, "sha256", bytes => {
     size += bytes.length;
     if (size > input.byteSize) throw new Error("Workspace snapshot size changed");
-    hash.update(bytes);
-  }
-  if (size !== input.byteSize || hash.digest("hex") !== input.sha256)
+  });
+  if (size !== input.byteSize || digest !== input.sha256)
     throw new Error("Workspace snapshot digest changed");
   await fs.mkdir(input.localDir, { recursive: true });
   if ((await fs.readdir(input.localDir)).length) throw new Error("Workspace snapshot destination is not empty");

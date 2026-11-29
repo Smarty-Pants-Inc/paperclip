@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -18,6 +18,8 @@ import {
 
 import {
   assertSyncOperationsConfined,
+  createTarballFromDirectory,
+  restoreVerifiedSnapshotArchive,
   escapeTarExcludeLiteral,
   mirrorDirectory,
   prepareSandboxManagedRuntime,
@@ -46,6 +48,37 @@ import {
   type StartupTracer,
 } from "./acpx-engine/startup-timing.js";
 import type { RunProcessResult } from "./server-utils.js";
+
+it("refuses a one-byte-corrupted verified snapshot before extracting it", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "snapshot-hash-"));
+  try {
+    const source = path.join(root, "source");
+    await mkdir(source);
+    await writeFile(path.join(source, "note.txt"), "preserved workspace bytes");
+    const archivePath = path.join(root, "snapshot.tar");
+    await createTarballFromDirectory({ localDir: source, archivePath });
+    const bytes = await readFile(archivePath);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const input = { archivePath, localDir: path.join(root, "restored"), sha256, byteSize: bytes.length };
+    await restoreVerifiedSnapshotArchive(input);
+    expect(await readFile(path.join(input.localDir, "note.txt"), "utf8"))
+      .toBe("preserved workspace bytes");
+    bytes[0] = bytes[0]! ^ 1;
+    expect(createHash("sha256").update(bytes).digest("hex")).not.toBe(sha256);
+    await writeFile(archivePath, bytes);
+    const localDir = path.join(root, "refused");
+    await expect(restoreVerifiedSnapshotArchive({ ...input, localDir }))
+      .rejects.toThrow("Workspace snapshot digest changed");
+    await expect(stat(localDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(restoreVerifiedSnapshotArchive({ ...input, localDir, byteSize: bytes.length - 1 }))
+      .rejects.toThrow("Workspace snapshot size changed");
+    await expect(restoreVerifiedSnapshotArchive({ ...input, localDir, byteSize: bytes.length + 1 }))
+      .rejects.toThrow("Workspace snapshot digest changed");
+    await expect(stat(localDir)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 function toArrayBuffer(bytes: Buffer): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;

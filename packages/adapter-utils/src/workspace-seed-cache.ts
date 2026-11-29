@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { constants } from "node:fs";
+import { hashFile } from "./file-hash.js";
 import { directorySnapshotSha256, withDirectoryMergeLock, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import { assertWorkspaceManifestDiskSpace } from "./workspace-manifest.js";
 import type { GitWorkspaceSnapshot } from "./git-workspace-sync.js";
@@ -22,9 +23,7 @@ export function workspaceSeedCloneSnapshot(snapshot: GitWorkspaceSnapshot): GitW
   };
 }
 async function digest(file: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest("hex");
+  return hashFile(file);
 }
 
 /** A privateCopyDirectory must be caller-owned staging; its caller owns cleanup. */

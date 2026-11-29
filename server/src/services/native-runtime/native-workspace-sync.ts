@@ -13,7 +13,7 @@ import type { AdapterRuntimeEvent } from "@paperclipai/adapter-utils";
 import type { WorkspaceCheckpointMetrics } from "@paperclipai/adapter-utils/workspace-checkpoint";
 import type { RuntimeSpanRunner } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { hashFile } from "@paperclipai/adapter-utils/file-hash";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -201,13 +201,7 @@ function durableSeedPaths(runId: string): {
 }
 
 async function sha256File(filePath: string): Promise<string> {
-  return measureRunPhase("workspace_sync.archive_hash", () => new Promise((resolveDigest, rejectDigest) => {
-    const digest = createHash("sha256");
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk) => digest.update(chunk));
-    stream.on("error", rejectDigest);
-    stream.on("end", () => resolveDigest(digest.digest("hex")));
-  }));
+  return measureRunPhase("workspace_sync.archive_hash", () => hashFile(filePath));
 }
 
 async function verifiedDurableSeed(input: {
