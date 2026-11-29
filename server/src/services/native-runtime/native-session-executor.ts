@@ -11618,8 +11618,8 @@ async function executePaperclipNativeSessionAttempt(
     catch (error) {
       if (!ownDiskAdmission && !savedCopyAdmission) throw error;
       const tail = savedCopyAdmission?.source.diskTailBytes;
-      await trace.record({ name: "harness_state.restore_from_live_save", startedAtMs, endedAtMs: Date.now(),
-        attributes: { outcome: "refused", operation, stateSource: "checked_pi_recovery",
+      await trace.record({ name: "harness_state.restore_from_live_save", startedAtMs, endedAtMs: Date.now(), outcome: "refused",
+        attributes: { operation, stateSource: "checked_pi_recovery",
           reason: error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.reason : "authority_unproven",
           ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
       throw error instanceof NativePiRecoveryRefused ? error : new NativePiRecoveryRefused("recovery_unproven", tail, { cause: error });
@@ -11789,8 +11789,8 @@ async function executePaperclipNativeSessionAttempt(
       } catch (error) {
         const tail = error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.diskTailBytes : undefined;
         if (tail) await input.onLog?.("stdout", `[paperclip-runner] disk tail ${tail} bytes after receipt; every byte kept.\n`);
-        await trace.record({ name: "harness_state.restore_from_live_save", startedAtMs, endedAtMs: Date.now(),
-          attributes: { outcome: "refused", operation: "main_admission", stateSource: "checked_pi_recovery",
+        await trace.record({ name: "harness_state.restore_from_live_save", startedAtMs, endedAtMs: Date.now(), outcome: "refused",
+          attributes: { operation: "main_admission", stateSource: "checked_pi_recovery",
             reason: error instanceof NativePiRecoveryRefused || error instanceof NativePiOwnDiskRefused ? error.reason : "authority_unproven",
             ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
         if (error instanceof NativeControllerRecoveryWaitingError) throw error;
@@ -20668,7 +20668,7 @@ async function createRunnerdBackendWithinSessionClaim(
         if (piAttempt) {
           const tail = savedCopyAttempt?.admission.source.diskTailBytes;
           await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs,
-            endedAtMs: Date.now(), attributes: { outcome: "refused", operation: "main_backend",
+            endedAtMs: Date.now(), outcome: "refused", attributes: { operation: "main_backend",
               stateSource: ownDiskAttempt ? "verified_settled_own_disk" : "verified_latest_saved_copy",
               reason: error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.reason : "recovery_unproven",
               ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
