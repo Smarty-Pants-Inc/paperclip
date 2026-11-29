@@ -130,16 +130,19 @@ describe("TaskChatQueuedMessages", () => {
     expect(container.querySelector('p[role="status"]')?.textContent).toBe(message);
   });
 
-  it("adds only held sentences that the top notice is not already showing", () => {
-    const message = "Waiting for the previous environment to stop. Your message is saved.";
+  it.each([
+    { shown: "Your message is saved.", message: "Waiting for the previous environment to stop. Your message is saved." },
+    { shown: "Your message is saved!", message: "Waiting for the previous environment to stop. YOUR   MESSAGE is saved." },
+    { shown: "Your message is saved; the agent will not repeat its work.", message: "Waiting for the previous environment to stop. Your message is saved." },
+  ])("adds only held sentences that the top notice is not already showing: $shown", ({ shown, message }) => {
     flushSync(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusProvider canRetry={false}>
-      <TaskStatusBoundary><p>Your message is saved.</p></TaskStatusBoundary>
+      <TaskStatusBoundary text={shown}><p>{shown}</p></TaskStatusBoundary>
       <TaskChatQueuedMessages queue={{ ...queue, entries: queue.entries.slice(0, 1), executionWait: { reason: "remote_cleanup", message } }}
         hiddenCommentIds={new Set([queue.entries[0].comment.id])}
         onEdit={vi.fn()} onReorder={vi.fn()} onSteer={vi.fn()} onDiscard={vi.fn()} />
     </TaskChatStatusProvider></ThemeProvider></MemoryRouter>));
-    expect(container.textContent?.split("Your message is saved.")).toHaveLength(2);
     expect(container.querySelector('p[role="status"]')?.textContent).toBe("Waiting for the previous environment to stop.");
+    expect(container.textContent).toContain(shown);
   });
 
   it("keeps the interrupt handoff words when deferred queue rows are visible", () => {

@@ -46,7 +46,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-import { isRequestHeld, statusSentences, useTaskChatStatus } from "./TaskChatStatusContext";
+import { isRequestHeld, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
 
 type QueueAction = "steer" | "interrupt" | "discard" | null;
 
@@ -604,15 +604,15 @@ function TaskChatQueuedMessageQueue({
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
   const held = isRequestHeld(queue);
-  const elsewhere = new Set([...statusSentences(text.top), ...statusSentences(text.footer)]);
-  const heldSentences = [...new Set(statusSentences(queue.executionWait?.message ?? ""))];
-  const unshownHeldText = heldSentences.filter(sentence => !elsewhere.has(sentence)).join(" ");
+  const heldSource = useMemo(() => [...new Set(statusSentences(queue.executionWait?.message ?? ""))].join(" "), [queue.executionWait?.message]);
+  const unshownHeldText = useMemo(() => unshownStatusText(heldSource, `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
   // A failed-delivery row already owns the hold; don't echo it in the strip.
   const statusMessage = failedEntries.length ? null : held ? unshownHeldText
     : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
+  const heldStatusVisible = heldRequest && held && Boolean(heldSource);
   useLayoutEffect(() => {
-    reportHeld(holdOwner, heldRequest && held && Boolean(unshownHeldText || heldSentences.some(sentence => elsewhere.has(sentence))));
-  });
+    reportHeld(holdOwner, heldStatusVisible);
+  }, [reportHeld, holdOwner, heldStatusVisible]);
   useLayoutEffect(() => () => reportHeld(holdOwner, false), [reportHeld, holdOwner]);
 
   if (entries.length === 0 && failedEntries.length === 0 && !visibleError && !statusMessage) return null;
