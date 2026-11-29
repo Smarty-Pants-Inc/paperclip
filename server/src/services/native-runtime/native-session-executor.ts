@@ -18,7 +18,7 @@ import { nativePostResultFailureCategory, type NativePostResultFailureCategory }
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
-import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
+import { nativeBackupStampIsNewer, nativeBackupTipLease } from "./native-backup-tip-lease.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
@@ -19141,7 +19141,7 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const recordHarnessBackupStampForCurrentLease = async (
     backup: VerifiedHarnessBackup,
-    alsoTip = false,
+    alsoTip = true,
   ) => {
     if (remoteTarget?.transport !== "sandbox" || !remoteTarget.leaseId) {
       return;
@@ -19176,39 +19176,88 @@ async function createRunnerdBackendWithinSessionClaim(
       completedAt: backup.manifest.completedAt,
     });
     const leaseId = remoteTarget.leaseId;
-    const updated = await writeEnvironmentCleanup(input.db, tx => tx
-      .update(environmentLeases)
-      // Smarty seam: merge the stamp into the CURRENT metadata; a whole-object write could erase a concurrent handoff.
-      .set({
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
-        updatedAt: new Date(),
-      })
-      .where(eq(environmentLeases.id, leaseId))
-      .returning({ id: environmentLeases.id })
-      .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId });
-    if (!updated) throw new Error("runner_harness_backup_lease_missing");
+    const runId = input.execution.binding.runId;
+    // The launch row may itself be the tip; never replace a newer receipt there either.
+    if (nativeBackupStampIsNewer(leaseRow.metadata, stamp.completedAt)) {
+      logger.info({ leaseId, runId, reason: "newer_backup_stamp" }, "native harness backup tip stamp skipped");
+      return;
+    }
+    const stampIsSameOrNewer = (metadata: Record<string, unknown> | null) => {
+      const completedAt = (metadata?.nativeHarnessBackup as { completedAt?: unknown } | null | undefined)?.completedAt;
+      return nativeBackupStampIsNewer(metadata, stamp.completedAt)
+        || (typeof completedAt === "string" && Date.parse(completedAt) === Date.parse(stamp.completedAt));
+    };
+    // A changed stamp can be an OLDER save that raced our CAS. Re-read and retry
+    // against that value, not the stale one, using the freshness check's time order.
+    const maxStampAttempts = 3;
+    let launchMetadata = leaseRow.metadata;
+    for (let attempt = 0; attempt < maxStampAttempts; attempt++) {
+      const updated = await writeEnvironmentCleanup(input.db, tx => tx
+        .update(environmentLeases)
+        // Smarty seam: merge the stamp into the CURRENT metadata; a whole-object write could erase a concurrent handoff.
+        .set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(environmentLeases.id, leaseId),
+          sql`coalesce(${environmentLeases.metadata}->'nativeHarnessBackup', 'null'::jsonb) = ${JSON.stringify(launchMetadata?.nativeHarnessBackup ?? null)}::jsonb`))
+        .returning({ id: environmentLeases.id })
+        .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId });
+      if (updated) break;
+      const [existing] = await input.db.select({ metadata: environmentLeases.metadata, providerLeaseId: environmentLeases.providerLeaseId })
+        .from(environmentLeases).where(eq(environmentLeases.id, leaseId)).limit(1);
+      if (!existing?.providerLeaseId) throw new Error("runner_harness_backup_lease_missing");
+      if (existing.providerLeaseId !== leaseRow.providerLeaseId) throw new Error("runner_harness_backup_lease_mismatch");
+      if (stampIsSameOrNewer(existing.metadata)) {
+        logger.info({ leaseId, runId, reason: "launch_stamp_changed" }, "native harness backup tip stamp skipped");
+        return;
+      }
+      // Do not report an older receipt as a successful freshness skip on exhaustion.
+      if (attempt === maxStampAttempts - 1) throw new Error("runner_harness_backup_stamp_contended");
+      launchMetadata = existing.metadata;
+    }
     // Smarty seam: a later run that reused this runner owns the sandbox's tip row, which the restore roads read.
     // The launch row's stamp above is the save; a failed tip write leaves today's state and is logged, not thrown.
-    if (!alsoTip) return;
+    if (!alsoTip) {
+      logger.info({ leaseId, runId, reason: "also_tip_disabled" }, "native harness backup tip stamp skipped");
+      return;
+    }
     try {
       const tip = await nativeBackupTipLease(input.db, { stampedLeaseId: leaseId, companyId: leaseRow.companyId,
         providerLeaseId: leaseRow.providerLeaseId, executionWorkspaceId: leaseRow.executionWorkspaceId,
         normalizedSessionId: backup.manifest.normalizedSessionId, completedAt: backup.manifest.completedAt,
         currentRunId: input.execution.binding.runId });
-      if (!tip) return;
-      // Only while it is still the tip (no successor written since it was read); the stamp merges into its current metadata.
-      const stamped = await writeEnvironmentCleanup(input.db, tx => tx.update(environmentLeases)
-        .set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
-          updatedAt: new Date() })
-        .where(and(eq(environmentLeases.id, tip.id), sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'reusableLeaseSuccessor')`))
-        .returning({ id: environmentLeases.id }).then(rows => rows[0] ?? null),
-      { companyId: leaseRow.companyId, runId: tip.heartbeatRunId ?? undefined, leaseId: tip.id });
+      if (!tip) return; // The helper logs each rejection once, including the lease and run.
+      // Only while it is still the tip AND its stamp has not changed since the freshness check.
+      // Compare only the stamp: unrelated concurrent metadata must survive the merge.
+      let tipMetadata = tip.metadata;
+      let stamped: { id: string } | null = null;
+      for (let attempt = 0; attempt < maxStampAttempts; attempt++) {
+        stamped = await writeEnvironmentCleanup(input.db, tx => tx.update(environmentLeases)
+          .set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
+            updatedAt: new Date() })
+          .where(and(eq(environmentLeases.id, tip.id), sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'reusableLeaseSuccessor')`,
+            sql`coalesce(${environmentLeases.metadata}->'nativeHarnessBackup', 'null'::jsonb) = ${JSON.stringify(tipMetadata?.nativeHarnessBackup ?? null)}::jsonb`))
+          .returning({ id: environmentLeases.id }).then(rows => rows[0] ?? null),
+        { companyId: leaseRow.companyId, runId: tip.heartbeatRunId ?? undefined, leaseId: tip.id });
+        if (stamped) break;
+        const [existing] = await input.db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
+          .where(eq(environmentLeases.id, tip.id)).limit(1);
+        if (!existing || Object.hasOwn(existing.metadata ?? {}, "reusableLeaseSuccessor") || stampIsSameOrNewer(existing.metadata)) {
+          logger.info({ leaseId: tip.id, runId, reason: "tip_changed_before_stamp" }, "native harness backup tip stamp skipped");
+          break;
+        }
+        if (attempt === maxStampAttempts - 1) throw new Error("runner_harness_backup_stamp_contended");
+        tipMetadata = existing.metadata;
+      }
       await input.onLog?.("stderr", stamped
         ? `[paperclip-runner] backup stamp copied to the sandbox's current lease row ${stamped.id}\n`
-        : `[paperclip-runner] the sandbox's lease row ${tip.id} gained a successor before the stamp; not stamped\n`);
-    } catch (error) {
-      const detail = redactSensitiveText(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").slice(0, 512);
-      await input.onLog?.("stderr", `[paperclip-runner] the backup stamp was not copied to the sandbox's current lease row: ${detail}\n`);
+        : `[paperclip-runner] the sandbox's lease row ${tip.id} gained a successor or changed its backup stamp; not stamped (run ${runId})\n`);
+    } catch {
+      // A tip-copy failure cannot revoke the launch row's save. Never log a raw SQL/error payload.
+      logger.warn({ leaseId, runId, reason: "tip_stamp_failed" }, "native harness backup tip stamp failed");
+      await Promise.resolve().then(() => input.onLog?.("stderr",
+        `[paperclip-runner] the backup stamp was not copied to the sandbox's current lease row (lease ${leaseId}, run ${runId})\n`)).catch(() => undefined);
     }
   };
 
@@ -19248,7 +19297,7 @@ async function createRunnerdBackendWithinSessionClaim(
     // Record provenance BEFORE copying. A failure during copy/inspection must
     // not leave restored files looking like an untouched own-box continuation
     // to this invocation or to a later invocation of the same retry run.
-    await recordHarnessBackupStampForCurrentLease(backup);
+    await recordHarnessBackupStampForCurrentLease(backup, true);
     harnessStateRestored = true;
     await measureNativeRunnerSpan(
       input.trace,

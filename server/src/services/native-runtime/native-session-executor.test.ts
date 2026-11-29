@@ -25817,6 +25817,249 @@ describe("runnerd provider runtime wiring", () => {
     bug64Report("4", { manifestSha: createHash("sha256").update(manifest).digest("hex") });
   });
 
+  // Keep reason: BUGS-46; N1/N3 guards on the real save/restore paths and production lease SQL.
+  async function bug46Harness() {
+    const pg = await startRecoveryPostgres("bug46-stamp-");
+    const realDb = createDb(pg.connectionString);
+    onTestFinished(async () => { await realDb.$client.end({ timeout: 2 }); await pg.cleanup(); });
+    const [company] = await realDb.insert(companies).values({ name: "BUGS-46 test" }).returning();
+    const [agent] = await realDb.insert(agents).values({ companyId: company.id, name: "Stamp owner" }).returning();
+    const normalizedSessionId = randomUUID();
+    const [run] = await realDb.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "succeeded", nativeSessionId: normalizedSessionId }).returning();
+    const [workspace] = await realDb.insert(executionWorkspaces).values({ companyId: company.id,
+      mode: "shared", strategyType: "project", name: "Stamp workspace" }).returning();
+    const lease = { companyId: company.id, heartbeatRunId: run.id, executionWorkspaceId: workspace.id,
+      providerLeaseId: "bug64-allocation" };
+    const [launch] = await realDb.insert(environmentLeases).values({ ...lease,
+      metadata: { retainedLaunch: true, reusableLeaseSuccessor: { runId: run.id } } }).returning();
+    const [tip] = await realDb.insert(environmentLeases).values({ ...lease, metadata: { retainedTip: true } }).returning();
+    const current: NativeExecutionInputV1 = { ...execution,
+      provider: { kind: "pi_rpc", model: "openai/gpt-5.1", sessionContinuity: "paperclip" },
+      workspace: { ...execution.workspace, cwd: "/workspace" }, binding: { ...execution.binding,
+      companyId: company.id, agentId: agent.id, runId: run.id, issueId: randomUUID(), executionWorkspaceId: workspace.id },
+      session: { ...execution.session, normalizedSessionId, driverKind: "pi_rpc",
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } } };
+    const db = leaseDb(current), select = db.select.bind(db);
+    db.select = ((fields?: Parameters<Db["select"]>[0]) => ({ from: (table: unknown) =>
+      (table === environmentLeases || table === heartbeatRunEvents ? (fields ? realDb.select(fields) : realDb.select())
+        : (fields ? select(fields) : select())).from(table as never) })) as unknown as Db["select"];
+    const cleanup = await import("../environment-cleanup-notifications.js");
+    const writeCleanup = cleanup.writeEnvironmentCleanup;
+    vi.spyOn(cleanup, "writeEnvironmentCleanup").mockImplementation((_db, write, scope) => writeCleanup(realDb, write, scope));
+    const { logger } = await import("../../middleware/logger.js");
+    const logged = vi.spyOn(logger, "info").mockImplementation(() => undefined);
+    const warned = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const harness = await bug64Harness(current, db, launch.id);
+    await writeFile(harness.conversation, '{"type":"session","id":"bug64-pi-session"}\n{"type":"message","id":"kept"}\n', { mode: 0o600 });
+    const readLease = async (id: string) => (await realDb.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
+    return { ...harness, realDb, launch, tip, logged, warned, readLease };
+  }
+
+  // Keep reason: BUGS-46b / N3; interleave real lease writes before the production stamp CAS.
+  it.each([
+    ["launch", 1], ["tip", 1], ["launch", 2], ["tip", 2], ["launch", 3], ["tip", 3],
+  ] as const)("BUGS-46b: concurrent older %s stamps retry within three attempts (older writes=%i)", async (rowKind, olderWrites) => {
+    const harness = await bug46Harness();
+    const target = harness[rowKind];
+    const cleanup = await import("../environment-cleanup-notifications.js");
+    const writeCleanup = vi.mocked(cleanup.writeEnvironmentCleanup).getMockImplementation()!;
+    let injected = 0, completedAt = "";
+    vi.spyOn(cleanup, "writeEnvironmentCleanup").mockImplementation(async (database, write, scope) => {
+      if (scope.leaseId === target.id && injected < olderWrites) {
+        injected++;
+        completedAt = JSON.parse(await readFile(join(harness.currentRoot, "manifest.json"), "utf8")).completedAt;
+        const current = await harness.readLease(target.id);
+        await harness.realDb.update(environmentLeases).set({ metadata: { ...current.metadata,
+          concurrentMetadata: "kept", nativeHarnessBackup: { completedAt: `2000-01-01T00:00:0${injected}.000Z`,
+            manifestSha256: `concurrent-older-save-${injected}` } } }).where(eq(environmentLeases.id, target.id));
+      }
+      return writeCleanup(database, write, scope);
+    });
+    const checkpoint = harness.registration.checkpoint!("settled");
+    if (olderWrites === 3 && rowKind === "launch") await expect(checkpoint).rejects.toThrow("runner_harness_backup_stamp_contended");
+    else await expect(checkpoint).resolves.toBeUndefined();
+    const launch = await harness.readLease(harness.launch.id), tip = await harness.readLease(harness.tip.id);
+    expect(injected).toBe(olderWrites);
+    expect(completedAt).not.toBe("");
+    if (olderWrites < 3) {
+      expect(launch.metadata).toHaveProperty("nativeHarnessBackup.completedAt", completedAt);
+      expect(tip.metadata).toHaveProperty("nativeHarnessBackup", launch.metadata!.nativeHarnessBackup);
+      expect(harness.warned).not.toHaveBeenCalled();
+    } else {
+      // Exhaustion is a failure, never a misleading same/newer freshness skip.
+      expect((await harness.readLease(target.id)).metadata).toHaveProperty("nativeHarnessBackup.manifestSha256", "concurrent-older-save-3");
+      if (rowKind === "tip") {
+        expect(launch.metadata).toHaveProperty("nativeHarnessBackup.completedAt", completedAt);
+        expect(harness.warned).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: harness.launch.id,
+          runId: harness.execution.binding.runId, reason: "tip_stamp_failed" }), "native harness backup tip stamp failed");
+      }
+    }
+    expect((await harness.readLease(target.id)).metadata).toHaveProperty("concurrentMetadata", "kept");
+    expect(harness.logged).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it.each([
+    ["launch", "same"], ["launch", "newer"], ["tip", "same"], ["tip", "newer"],
+  ] as const)("BUGS-46b: a concurrent %s stamp with %s completion is kept and logged", async (rowKind, freshness) => {
+    const harness = await bug46Harness();
+    const target = harness[rowKind];
+    const cleanup = await import("../environment-cleanup-notifications.js");
+    const writeCleanup = vi.mocked(cleanup.writeEnvironmentCleanup).getMockImplementation()!;
+    let concurrent: { completedAt: string; manifestSha256: string } | undefined;
+    vi.spyOn(cleanup, "writeEnvironmentCleanup").mockImplementation(async (database, write, scope) => {
+      if (scope.leaseId === target.id && !concurrent) {
+        const manifest = JSON.parse(await readFile(join(harness.currentRoot, "manifest.json"), "utf8"));
+        // Equal instants with different ISO spellings must compare by time, not string order.
+        concurrent = { completedAt: freshness === "same" ? manifest.completedAt.replace("Z", "+00:00") : "2099-01-01T00:00:00.000Z",
+          manifestSha256: "concurrent-kept-save" };
+        const current = await harness.readLease(target.id);
+        await harness.realDb.update(environmentLeases).set({ metadata: { ...current.metadata,
+          nativeHarnessBackup: concurrent } }).where(eq(environmentLeases.id, target.id));
+      }
+      return writeCleanup(database, write, scope);
+    });
+    await harness.registration.checkpoint!("settled");
+    expect(concurrent).toBeDefined();
+    expect((await harness.readLease(target.id)).metadata).toHaveProperty("nativeHarnessBackup", concurrent);
+    expect(harness.logged).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: target.id,
+      runId: harness.execution.binding.runId, reason: rowKind === "launch" ? "launch_stamp_changed" : "tip_changed_before_stamp" }),
+    "native harness backup tip stamp skipped");
+  }, 60_000);
+
+  it("BUGS-46 (1): a restart-sweep save of a held warm Pi runner stamps its sandbox tip", async () => {
+    const harness = await bug46Harness();
+    // The fixture prepared the close/checkpoint closure, not a launched local Runner.
+    // Let normal warm admission create its own controller root rather than adopt that fixture's journal.
+    await rm(harness.options.stateDirectory!, { recursive: true, force: true });
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close: async () => { await harness.registration.checkpoint!("settled"); } });
+      return { result: { summary: "completed" }, terminal: { runTerminalState: "succeeded" }, turnId: "bug46-turn",
+        normalizedSessionId: harness.execution.session.normalizedSessionId, providerSessionId: "bug64-pi-session",
+        driverKind: "pi_rpc", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    });
+    try {
+      await executePaperclipNativeSession({ ...harness, useRunnerd: true });
+      expect((await harness.readLease(harness.tip.id)).metadata).not.toHaveProperty("nativeHarnessBackup");
+      await expect(closeIdleWarmNativeSessionsForRestart()).resolves.toMatchObject({ closed: 1, failed: 0 });
+      const launch = await harness.readLease(harness.launch.id), tip = await harness.readLease(harness.tip.id);
+      expect(launch.metadata).toHaveProperty("nativeHarnessBackup");
+      expect(tip.metadata).toHaveProperty("nativeHarnessBackup", launch.metadata!.nativeHarnessBackup);
+      expect(tip.metadata).toHaveProperty("retainedTip", true);
+    } finally { await closeIdleWarmNativeSessionsForRestart(); }
+  }, 60_000);
+
+  it("BUGS-46 (2): the failover restore stamps the tip before copying its verified Pi save", async () => {
+    const harness = await bug46Harness();
+    await harness.registration.checkpoint!("settled");
+    await harness.realDb.update(environmentLeases).set({ metadata: { retainedTip: true } }).where(eq(environmentLeases.id, harness.tip.id));
+    await harness.registration.release();
+    await rename(harness.target.remoteCwd, join(isolatedStateDirectory, "retired-remote"));
+    harness.target.sandboxLeaseAcquisition.outcome = "replacement";
+    harness.target.sandboxLeaseAcquisition.providerLeaseId = "bug46-replacement";
+    await harness.realDb.update(environmentLeases).set({ providerLeaseId: "bug46-replacement" });
+    const before = createHash("sha256").update(await readFile(join(harness.currentRoot, "runner/pi-sessions", harness.sessionHash, "session.jsonl"))).digest("hex");
+    await harness.options.prepareExternalRunnerState();
+    const launch = await harness.readLease(harness.launch.id), tip = await harness.readLease(harness.tip.id);
+    expect(tip.metadata).toHaveProperty("nativeHarnessBackup", launch.metadata!.nativeHarnessBackup);
+    expect(createHash("sha256").update(await readFile(harness.conversation)).digest("hex")).toBe(before);
+  }, 60_000);
+
+  it("BUGS-46 (3): a tip that gains a successor is not stamped and logs its lease/run once", async () => {
+    const harness = await bug46Harness();
+    const tips = await import("./native-backup-tip-lease.js"), selectTip = tips.nativeBackupTipLease;
+    vi.spyOn(tips, "nativeBackupTipLease").mockImplementation(async (database, input) => {
+      const selected = await selectTip(database, input);
+      if (selected) await harness.realDb.update(environmentLeases).set({ metadata: { ...selected.metadata,
+        reusableLeaseSuccessor: { runId: randomUUID() } } }).where(eq(environmentLeases.id, selected.id));
+      return selected;
+    });
+    await harness.registration.checkpoint!("settled");
+    expect((await harness.readLease(harness.tip.id)).metadata).not.toHaveProperty("nativeHarnessBackup");
+    expect(harness.logged).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: harness.tip.id,
+      runId: harness.execution.binding.runId, reason: "tip_changed_before_stamp" }), "native harness backup tip stamp skipped");
+  }, 60_000);
+
+  it.each([false, true])("BUGS-46 (4): a newer tip stamp is kept and logged (concurrent=%s)", async concurrent => {
+    const harness = await bug46Harness();
+    const newer = { completedAt: "2099-01-01T00:00:00.000Z", manifestSha256: "test-newer-save" };
+    const setNewer = () => harness.realDb.update(environmentLeases).set({ metadata: { ...harness.tip.metadata,
+      nativeHarnessBackup: newer } }).where(eq(environmentLeases.id, harness.tip.id));
+    if (concurrent) {
+      const tips = await import("./native-backup-tip-lease.js"), selectTip = tips.nativeBackupTipLease;
+      vi.spyOn(tips, "nativeBackupTipLease").mockImplementation(async (database, input) => {
+        const selected = await selectTip(database, input); await setNewer(); return selected;
+      });
+    } else await setNewer();
+    await harness.registration.checkpoint!("settled");
+    expect((await harness.readLease(harness.tip.id)).metadata).toHaveProperty("nativeHarnessBackup", newer);
+    expect(harness.logged).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: harness.tip.id,
+      runId: harness.execution.binding.runId, reason: concurrent ? "tip_changed_before_stamp" : "newer_backup_stamp" }),
+    "native harness backup tip stamp skipped");
+  }, 60_000);
+
+  it.each([false, true])("BUGS-46: a newer launch-row tip stamp survives too (concurrent=%s)", async concurrent => {
+    const harness = await bug46Harness();
+    await harness.realDb.delete(environmentLeases).where(eq(environmentLeases.id, harness.tip.id));
+    await harness.realDb.update(environmentLeases).set({ metadata: { retainedLaunch: true } }).where(eq(environmentLeases.id, harness.launch.id));
+    const newer = { completedAt: "2099-01-01T00:00:00.000Z", manifestSha256: "test-newer-launch-save" };
+    const setNewer = () => harness.realDb.update(environmentLeases).set({ metadata: { retainedLaunch: true,
+      nativeHarnessBackup: newer } }).where(eq(environmentLeases.id, harness.launch.id));
+    if (concurrent) {
+      const cleanup = await import("../environment-cleanup-notifications.js"), writeCleanup = cleanup.writeEnvironmentCleanup;
+      vi.spyOn(cleanup, "writeEnvironmentCleanup").mockImplementationOnce(async (database, write, scope) => {
+        await setNewer(); return writeCleanup(database, write, scope);
+      });
+    } else await setNewer();
+    await harness.registration.checkpoint!("settled");
+    expect((await harness.readLease(harness.launch.id)).metadata).toHaveProperty("nativeHarnessBackup", newer);
+    expect(harness.logged).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: harness.launch.id,
+      runId: harness.execution.binding.runId, reason: concurrent ? "launch_stamp_changed" : "newer_backup_stamp" }),
+    "native harness backup tip stamp skipped");
+  }, 60_000);
+
+  it.each([false, true])("BUGS-46: a failed tip-copy is logged without content and does not fail the save (run log unavailable=%s)", async runLogUnavailable => {
+    const harness = await bug46Harness();
+    const tips = await import("./native-backup-tip-lease.js");
+    vi.spyOn(tips, "nativeBackupTipLease").mockRejectedValue(new Error("private-fixture-body"));
+    if (runLogUnavailable) vi.spyOn(harness.logs, "push").mockImplementation(() => { throw new Error("run log unavailable"); });
+    await expect(harness.registration.checkpoint!("settled")).resolves.toBeUndefined();
+    expect((await harness.readLease(harness.launch.id)).metadata).toHaveProperty("nativeHarnessBackup");
+    expect(harness.warned).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: harness.launch.id,
+      runId: harness.execution.binding.runId, reason: "tip_stamp_failed" }), "native harness backup tip stamp failed");
+    expect(JSON.stringify([harness.logged.mock.calls, harness.warned.mock.calls, harness.logs])).not.toContain("private-fixture-body");
+  }, 60_000);
+
+  it.each(["not_exactly_one_tip", "already_stamped", "workspace_mismatch", "tip_run_not_terminal", "invalid_completed_at", "later_provider_work"])(
+    "BUGS-46: helper skip %s logs its reason once without conversation content", async reason => {
+      const harness = await bug46Harness();
+      const { nativeBackupTipLease } = await import("./native-backup-tip-lease.js");
+      let expectedLeaseId = harness.tip.id;
+      const input = { stampedLeaseId: harness.launch.id, companyId: harness.execution.binding.companyId,
+        providerLeaseId: "bug64-allocation", executionWorkspaceId: harness.execution.binding.executionWorkspaceId!,
+        normalizedSessionId: harness.execution.session.normalizedSessionId!, completedAt: "2026-01-01T00:00:00.000Z",
+        currentRunId: harness.execution.binding.runId };
+      if (reason === "not_exactly_one_tip") {
+        await harness.realDb.update(environmentLeases).set({ metadata: { reusableLeaseSuccessor: {} } }).where(eq(environmentLeases.id, harness.tip.id));
+        expectedLeaseId = harness.launch.id;
+      } else if (reason === "already_stamped") input.stampedLeaseId = harness.tip.id;
+      else if (reason === "workspace_mismatch") input.executionWorkspaceId = randomUUID();
+      else if (reason === "tip_run_not_terminal") {
+        const [live] = await harness.realDb.insert(heartbeatRuns).values({ companyId: input.companyId,
+          agentId: harness.execution.binding.agentId, status: "running" }).returning();
+        await harness.realDb.update(environmentLeases).set({ heartbeatRunId: live.id }).where(eq(environmentLeases.id, harness.tip.id));
+      } else if (reason === "invalid_completed_at") input.completedAt = "invalid";
+      else {
+        const { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } = await import("./native-retired-backup-source.js");
+        await harness.realDb.insert(heartbeatRunEvents).values({ companyId: input.companyId, runId: input.currentRunId,
+          agentId: harness.execution.binding.agentId, seq: 1, eventType: [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES][0]!, createdAt: new Date("2026-01-02T00:00:00.000Z") });
+      }
+      expect(await nativeBackupTipLease(harness.realDb, input)).toBeNull();
+      expect(harness.logged).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ leaseId: expectedLeaseId,
+        runId: input.currentRunId, reason }), "native harness backup tip stamp skipped");
+      expect(JSON.stringify(harness.logged.mock.calls)).not.toContain("test conversation");
+    }, 60_000);
+
   // Keep reason: real-driver guard for stamp merges and the concurrent-successor fence; no copied stamp SQL.
   it.each([false, true])("real Postgres backup stamp preserves metadata and fences a successor (race=%s)", async race => {
     const pg = await startRecoveryPostgres("native-stamp-guard-");
