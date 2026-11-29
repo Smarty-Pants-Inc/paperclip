@@ -1385,9 +1385,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             }, condition, { replace: true, publications });
           },
           async insertDeferred(request) {
-            await notifySavedPersonExecutionDisposition(tx, { companyId, issueId, actorType: request.requestedByActorType });
             await notifyDeferredExecutionWork(tx, { companyId });
-            await tx.insert(agentWakeupRequests).values({ ...request, companyId, status: DEFERRED_WAKE_STATUS });
+            const [wake] = await tx.insert(agentWakeupRequests).values({ ...request, companyId, status: DEFERRED_WAKE_STATUS }).returning();
+            await notifySavedPersonExecutionDisposition(tx, { companyId, issueId, wake });
           },
           async recordWait({ request, condition, nextAction, coalesce }) {
             await recordExecutionWait(tx as unknown as Db, {
