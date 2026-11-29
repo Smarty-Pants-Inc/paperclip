@@ -1219,6 +1219,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           .where(and(inArray(chatDeliveries.companyId, companyIds), inArray(chatDeliveries.state, ["received", "processing", "retry"])));
         await db.update(chatPublications).set({ state: "cancelled", nextAttemptAt: null })
           .where(and(inArray(chatPublications.companyId, companyIds), inArray(chatPublications.state, ["pending", "awaiting_consent", "streaming", "retry"])));
+        // A fixture's recovery action left behind becomes a later case's pending continuation
+        // under another test's global sweep (cancelling it is not enough), so remove it.
+        await db.delete(issueRecoveryActions).where(inArray(issueRecoveryActions.companyId, companyIds));
       }
       fixtureServices.clear();
       fixtureCompanies.clear();
