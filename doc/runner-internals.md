@@ -614,6 +614,16 @@ owner as quiet or launch a replacement over it. The next retirement attempt uses
 the same owner and must finish provider closure and stopped-file collection.
 The existing explicit-reset exception still requires its typed retirement proof.
 
+The restart sweep uses at most four close workers. Unreleased owners on distinct
+sandbox allocations can suspend and save their session-scoped harness backups
+concurrently, even for one agent. Full closes still serialize by agent for local
+owners and by agent+allocation for remote owners. Stopped instruction collection
+queues by company and agent, after each owner's complete close, with the existing
+database and directory locks still authoritative. An expired budget stops admission,
+not an admitted owner's checkpoint. At expiry the sweep logs one warning with
+`unreachedCount` and every unreached owner's company, agent, run, issue,
+conversation, environment and provider lease ids, before awaiting in-flight saves.
+
 A successful changed `agent_files` save (`instruction_save: saved`, including a
 warm checkpoint whose `checkpointState` is `saved`) starts eager retirement of
 this process's other stale, idle warm owners for that company and agent. Each
