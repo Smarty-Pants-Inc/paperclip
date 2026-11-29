@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import { useSecondTick } from "@/hooks/useSecondTick";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { cn } from "@/lib/utils";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -136,15 +137,21 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, startedAtMs }: {
+export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentName }: {
   state: TaskChatLineState;
   clockKey: string;
   startedAtMs: number | null;
+  /** Same running-agent identity supplied to the reply header, not draft recipient. */
+  agent?: AvatarAgent | null;
+  agentName?: string | null;
 }) {
   useSecondTick(true);
   const elapsed = startedAtMs == null ? null : Math.max(0, Date.now() - startedAtMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
+    {agent || agentName ? <span className="inline-flex shrink-0" data-testid="task-chat-status-avatar">
+      <AgentAvatar agent={agent} name={agentName ?? undefined} label={agentName ?? agent?.name ?? "Agent"} size={16} />
+    </span> : null}
     <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
