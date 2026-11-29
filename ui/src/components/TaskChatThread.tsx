@@ -4212,11 +4212,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A person's message the server holds behind a Stop's recovery is still on
   // its way: draw the working sign with the server's own words, not a blank.
   const heldRequestVisible = isRequestHeld(queuedMessageQueue, latestUserComment?.id) && !composerPause;
+  const interruptionStarting = !isTerminalIssueStatus(issueStatus) &&
+    ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled");
   const optimisticRunnerStartup =
     !heldRequestVisible && hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
     (!startupBlocked || requestPending) && !isUserStop(requestRun?.id ?? "") &&
     (!tailRunId || (requestPending && requestChain.includes(tailRunId))) &&
-    (props.retryPreparing || (!isTerminalIssueStatus(issueStatus) && ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled")) || requestPending || runnerSubmissionPending ||
+    (props.retryPreparing || interruptionStarting || requestPending || runnerSubmissionPending ||
       commentItems.some(
         (item) =>
           item.kind === "message" &&
@@ -4224,17 +4226,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           item.optimistic === "pending",
       ));
 
-  // Admission has no run owner yet. Keep its feedback in the dock, using
-  // the recipient and send time captured at Send, not the next draft's assignee.
-  const runlessRequestPending = !liveRun && !recoveryOwnsStatus &&
-    hasAgentAssignee && !composerPause &&
-    (runnerSubmissionPending || (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
-      (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))));
-  const requestAgentId = submissionAgentId ?? issueAssigneeAgentId;
+  // Retry admission has no run yet, and can still carry the failed attempt's
+  // recovery ownership. Keep its clock from the press through acknowledgement;
+  // projections have no saved start time, so observe their startup transition.
+  const retryStartup = props.retryPreparing || (!runnerSubmissionPending && optimisticRunnerStartup && interruptionStarting);
+  const retryStartRef = useRef<{ issueId: typeof issueId; atMs: number } | null>(null);
+  if (!retryStartup || liveRun) retryStartRef.current = null;
+  else if (!retryStartRef.current || retryStartRef.current.issueId !== issueId)
+    retryStartRef.current = { issueId, atMs: Date.now() };
+  // Admission has no run owner yet. A send uses its captured recipient and
+  // send time, while Retry belongs to the task's agent, not the next draft.
+  const runlessRequestPending = !liveRun && hasAgentAssignee && !composerPause &&
+    (retryStartup || (!recoveryOwnsStatus && (runnerSubmissionPending ||
+      (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
+        (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))))));
+  const requestAgentId = retryStartup ? issueAssigneeAgentId : submissionAgentId ?? issueAssigneeAgentId;
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
+  const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
+    : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
   const statusLine = runStatusLine ?? (runlessRequestPending ? <TaskChatStatusLine
-    clockKey={`send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
-    startedAtMs={submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null)}
+    clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
+    startedAtMs={requestStartedAtMs}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     agentName={requestAgent?.name}
     state={{ label: "Starting", working: true }}
