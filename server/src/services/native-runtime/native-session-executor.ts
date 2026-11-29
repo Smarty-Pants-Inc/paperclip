@@ -16826,7 +16826,7 @@ export function remoteWarmBootstrapLaunchScript(script: string): string {
     `if test -n "$stale_pids"; then fence_log="$diagnostics_directory/${REMOTE_RUNNER_PROCESS_STDERR_FILE}"; ` +
     'if test -L "$fence_log" || { test -e "$fence_log" && test ! -f "$fence_log"; }; then fence_log=/dev/null; fi; ' +
     'printf "%s\\n" "runner_state_identity_mismatch: remote_warm_session_not_idle; warm_bootstrap_refused=state_folder_runner_alive; launch_nonce=$identity_nonce" >>"$fence_log"; exit 75; fi; fi; ';
-  return script.replace(REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT, refusalFence);
+  return script.replace(REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT, () => refusalFence);
 }
 
 const REMOTE_RUNNER_FAILED_IDENTITY_CLEANUP_SCRIPT =

@@ -1452,6 +1452,12 @@ describe("remote controller restart adoption", () => {
 
 
 describe("remote runner launch fingerprint compatibility", () => {
+  // Keep reason: N2. A replacement string interprets $$ and corrupts the stock scan's own-PID exclusion.
+  it("BUGS-76 A2 preserves the stock own-pid test text in the generated launch script", async () => {
+    const { remoteWarmBootstrapLaunchScript } = await import("./native-session-executor.js");
+    expect(remoteWarmBootstrapLaunchScript(REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT)).toContain('"$$")');
+  });
+
   // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21710
   it.each(["missing", "changed", "duplicated"] as const)("BUGS-76 A2 refuses drifted stale-state fence text: %s", async mode => {
     const executor = await import("./native-session-executor.js") as unknown as {
