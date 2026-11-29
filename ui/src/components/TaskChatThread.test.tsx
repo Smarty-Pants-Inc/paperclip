@@ -7522,6 +7522,33 @@ describe("TaskChatThread live transcript", () => {
     }
   });
 
+  // Keep reason: a terminal provider turn does not close its durable human question.
+  it.each(["succeeded", "failed", "cancelled"] as const)("keeps the saved question pending after its run is %s without a contradictory cancellation", status => {
+    const runId = "ended-question-run";
+    transcriptState.transcriptByRun.set(runId, [{
+      kind: "runtime_request", ts: "2026-08-23T20:00:00.000Z", requestId: "question-1",
+      requestKind: "runtime", turnId: "turn-1", requestType: "input", status: "pending",
+      prompt: "Waiting for your answer", choices: [], fields: [{ name: "answer", label: "Your answer", placeholder: null }],
+      questionSet: null,
+    }]);
+    const saved = {
+      ...questionInteraction("saved-question", "Which reconnect policy?", "2026-08-23T20:00:00.000Z"),
+      sourceRunId: runId, continuationPolicy: "none", title: "Waiting for your answer",
+      payload: { version: 1, runtimeRequestId: "question-1", questions: [{ id: "policy", prompt: "Which reconnect policy?", required: true, selectionMode: "single", options: [{ id: "manual", label: "Manual recovery" }] }] },
+    } as IssueThreadInteraction;
+    render(<TaskChatThread issueId="issue-1" interactions={[saved]} comments={[]} onAdd={async () => {}}
+      onSubmitInteractionAnswers={vi.fn()} issueStatus="in_progress" linkedRuns={[{
+        runId, status, agentId: "agent-1", agentName: "Runner", adapterType: "codex_local",
+        startedAt: "2026-08-23T20:00:00.000Z", finishedAt: "2026-08-23T20:00:02.000Z",
+        createdAt: "2026-08-23T20:00:00.000Z",
+      }]} />);
+    expect(container.querySelector('[data-testid="task-chat-runtime-request"]')).toBeNull();
+    expect(container.textContent).toContain("Which reconnect policy?");
+    expect(container.textContent).toContain("Manual recovery");
+    expect(container.textContent).toContain("Waiting for your answer");
+    expect(saved.status).toBe("pending");
+  });
+
   it.each([false, true])("resolves canonical input with stale adapter metadata (saved card: %s)", async (hasSavedCard) => {
     transcriptState.transcriptByRun.set("run-input", [
       {

@@ -1,4 +1,5 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import type { IssueThreadInteraction } from "@paperclipai/shared";
 import { TaskChatImageGrid } from "./TaskChatImageGrid";
 import { imageResourceSource } from "./image-resources";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
@@ -59,6 +60,9 @@ import { parseUnifiedDiffLines } from "./diff-lines";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromDocumentSummary, subjectFromWorkProduct, workProductStateBadge } from "@/components/artifacts/v1";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+
+/** Saved questions, not a provider turn's end, own whether a person can answer. */
+export const TaskChatQuestionInteractionsContext = createContext<readonly IssueThreadInteraction[]>([]);
 
 export interface TaskChatProtocolCardProps {
   item: TaskChatProtocolItem;
@@ -1159,6 +1163,13 @@ export function TaskChatProtocolCard({
   imageUploadHandler,
   mentions,
 }: TaskChatProtocolCardProps) {
+  const interactions = useContext(TaskChatQuestionInteractionsContext);
+  // A terminal transcript can call its runtime request cancelled while the
+  // saved question remains open. Let that question's card own the state.
+  if (presentation === "timeline" && item.surface === "runtime_request" && item.requestType === "input"
+    && item.status !== "pending" && interactions.some(interaction =>
+      interaction.kind === "ask_user_questions" && interaction.status === "pending"
+      && interaction.sourceRunId === item.runId && interaction.payload.runtimeRequestId === item.requestId)) return null;
   switch (item.surface) {
     case "provider_activity":
       return isStatusNotice(item)

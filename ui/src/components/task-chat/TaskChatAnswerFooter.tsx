@@ -72,16 +72,10 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
   return <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer">
-    {override === undefined && open && expandable ? <div id={detailsId} className="mb-1 rounded-lg border border-border bg-muted/25 px-3 py-2 text-sm" data-testid="task-chat-answer-details">
-      {detail ? <MarkdownBody softBreaks linkIssueReferences>{detail}</MarkdownBody> : null}
-      {sections.length ? <SystemNoticeMetadataSections sections={sections} tone={humanized?.tone ?? "neutral"} /> : null}
-      {marker?.runHref ? <Link to={marker.runHref}>View run</Link> : null}
-      {marker?.planHref ? <Link to={marker.planHref}>View saved plan</Link> : null}
-    </div> : null}
     <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-baseline" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
       <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
         {override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
-          <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className="size-3 shrink-0" aria-hidden />
+          <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className={`size-3 shrink-0${open ? " rotate-180" : ""}`} aria-hidden />
         </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span>}
         {override !== undefined && duration ? <span className="shrink-0" aria-label={`Run length: ${duration}`}>{duration}</span> : null}
         {override === undefined && retry ? <span className="shrink-0">{retry}</span> : null}
@@ -91,5 +85,11 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
         {copyText.trim() ? actions ?? <TaskChatBubbleActions copyText={copyText} /> : null}
       </div>
     </div>
+    {override === undefined && open && expandable ? <div id={detailsId} className="mt-1 rounded-lg border border-border bg-muted/25 px-3 py-2 text-sm" data-testid="task-chat-answer-details">
+      {detail ? <MarkdownBody softBreaks linkIssueReferences>{detail}</MarkdownBody> : null}
+      {sections.length ? <SystemNoticeMetadataSections sections={sections} tone={humanized?.tone ?? "neutral"} /> : null}
+      {marker?.runHref ? <Link to={marker.runHref}>View run</Link> : null}
+      {marker?.planHref ? <Link to={marker.planHref}>View saved plan</Link> : null}
+    </div> : null}
   </div>;
 }

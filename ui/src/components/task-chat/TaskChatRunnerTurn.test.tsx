@@ -204,6 +204,35 @@ describe("TaskChatRunnerTurn", () => {
     expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
   });
 
+  // Keep reason: failure disclosures must expand below their unchanged status line.
+  it.each(["marker", "message"] as const)("opens %s failure details below the label and flips its chevron", kind => {
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatAnswerFooter failed state="Couldn't finish" duration="3m 38s"
+        notice={kind === "marker"
+          ? { id: "failure", kind: "marker", variant: "interrupted", tone: "error", label: "Run failed", detail: "The provider disconnected." }
+          : { id: "failure", kind: "message", author: "system", text: "The provider disconnected.", presentation: { kind: "system_notice", tone: "danger", title: "Run failed", detailsDefaultOpen: false } }}
+        retry={<button>Try again</button>} />
+    </ThemeProvider></MemoryRouter>));
+    const line = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!;
+    const toggle = line.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+    const chevron = toggle.querySelector("svg.lucide-chevron-down")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(chevron.classList.contains("rotate-180")).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
+    act(() => toggle.click());
+    const details = container.querySelector('[data-testid="task-chat-answer-details"]')!;
+    expect(toggle.getAttribute("aria-controls")).toBe(details.id);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(chevron.classList.contains("rotate-180")).toBe(true);
+    expect(line.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(details.textContent).toContain("The provider disconnected.");
+    expect(line.textContent).toContain("Try again");
+    act(() => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(chevron.classList.contains("rotate-180")).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
+  });
+
   it("alerts for a failed footer offering Retry even without an error notice", () => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatAnswerFooter failed state="Couldn't finish" retry={<button>Retry</button>} />
