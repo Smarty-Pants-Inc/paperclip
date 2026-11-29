@@ -147,7 +147,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
-import { isRequestHeld, useReportTaskStatus, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
+import { isRequestHeld, TaskStatusBoundary, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -707,8 +707,6 @@ const HELD_BY_RECOVERY_REASONS = new Set([
 export function TaskChatThread(props: TaskChatThreadProps) {
   const { canRetry: pageRetryCapability } = useTaskChatStatus();
   const serverRetryAllowed = pageRetryCapability ?? props.interruption?.canRetry;
-  const statusHistoryRef = useRef<HTMLDivElement>(null);
-  useReportTaskStatus(statusHistoryRef, "footer", '[data-testid="task-chat-system-notice"],[data-testid="task-chat-turn-summary"]');
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
   const historyRecoveryGrace = recoveredAt !== null && Date.now() - recoveredAt < 10_000;
@@ -4096,10 +4094,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A non-retryable receipt uses the same full-width explanation/action layout
   // as the page notice, not the compact summary's single-Retry action slot.
   const refusedReceiptNotice = noticeOwnedRunId && retryRefusedRunIds.has(noticeOwnedRunId) && props.interruption?.state === "failed" && props.interruption.failure
-    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
+    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <TaskStatusBoundary place="footer"><ExecutionBlockerNotice
         presentation={props.interruption} observedResultJson={linkedRunMetaById.get(noticeOwnedRunId)?.resultJson}
         canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
-        conversationMode={conversationMode} /> } : undefined;
+        conversationMode={conversationMode} /></TaskStatusBoundary> } : undefined;
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -4587,7 +4585,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 </div>
               ) : null}
               <div
-                ref={statusHistoryRef}
                 data-testid="task-chat-history-content"
                 className={cn(
                   "flex min-h-0 flex-1 flex-col",
