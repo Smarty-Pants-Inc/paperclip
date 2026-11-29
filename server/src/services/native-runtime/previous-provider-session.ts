@@ -589,8 +589,14 @@ export async function buildPreviousProviderSessionHandoff(input: {
         entry = { ...entry, turns, toolCalls, lastAt, sha256: renderedSha256, sourceSha256: result.sourceSha256,
           wholeOrCut: result.wholeOrCut, omittedEntries: result.omittedEntries, source: found.source, coverage };
         if (scope.privateChat) {
-          carrier = "the inline previous-conversation transcript below";
-          inline = text; entry.carrier = { kind: "inline" };
+          await db.transaction(async tx => {
+            if (!await transcriptCopiesAllowed(tx as unknown as Db, source, true)) {
+              refusal = "previous_session_owner_forbids_copies";
+              return;
+            }
+            carrier = "the inline previous-conversation transcript below";
+            inline = text; entry.carrier = { kind: "inline" };
+          });
         } else if (!runnerApiToolsEnabled(source.companyId)) {
           refusal = "previous_session_asset_reader_unavailable";
         } else {
@@ -600,25 +606,42 @@ export async function buildPreviousProviderSessionHandoff(input: {
           const svc = issueService(db);
           const existing = (await svc.listAttachments(source.issueId)).find(row => row.companyId === source.companyId && row.originalFilename === filename && row.sha256 === renderedSha256);
           const storage = handoff.storage ?? getStorageService();
-          // Upload outside DB locks; registration below serializes concurrent retries.
-          const stored = existing ? null : await storage.putFile({ companyId: source.companyId, namespace: `issues/${source.issueId}`,
-            originalFilename: filename, contentType: "text/plain", body: Buffer.from(text) });
-          const attachment = await db.transaction(async tx => {
-            await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, source.companyId), eq(issues.id, source.issueId))).for("update");
-            const current = await authorized(tx as unknown as Db, source, handoff.runId);
-            if (!current || current.privateChat) return null;
-            const service = issueService(tx as unknown as Db);
-            const prior = (await service.listAttachments(source.issueId)).find(row => row.companyId === source.companyId && row.originalFilename === filename && row.sha256 === renderedSha256);
-            if (prior) return prior;
-            if (!stored) return null;
-            return service.createAttachment({ issueId: source.issueId, ...stored, createdByAgentId: source.agentId,
-              // System handover, not a model's deliverable. Do not register as a work product.
-            });
-          });
-          if (!attachment) return null;
-          carrier = `previous-conversation task attachment ${attachment.id} (asset ${attachment.assetId})`;
-          entry.carrier = { kind: "task_attachment", attachmentId: attachment.id, assetId: attachment.assetId, receipt,
-            read: { operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId: attachment.assetId }, responseText: { offsetBytes: 0, limitBytes: 24576 } } };
+          // Do not make an avoidable upload after a denial. A change DURING the
+          // upload is checked under the authoritative row locks at registration.
+          if (!await transcriptCopiesAllowed(db, source)) refusal = "previous_session_owner_forbids_copies";
+          else {
+            const stored = existing ? null : await storage.putFile({ companyId: source.companyId, namespace: `issues/${source.issueId}`,
+              originalFilename: filename, contentType: "text/plain", body: Buffer.from(text) });
+            let registeredKey: string | undefined, policyDenied = false;
+            try {
+              const attachment = await db.transaction(async tx => {
+                await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, source.companyId), eq(issues.id, source.issueId))).for("update");
+                if (!await transcriptCopiesAllowed(tx as unknown as Db, source, true)) { policyDenied = true; return null; }
+                const current = await authorized(tx as unknown as Db, source, handoff.runId);
+                if (!current || current.privateChat) return null;
+                const service = issueService(tx as unknown as Db);
+                const prior = (await service.listAttachments(source.issueId)).find(row => row.companyId === source.companyId && row.originalFilename === filename && row.sha256 === renderedSha256);
+                if (prior) return prior;
+                if (!stored) return null;
+                return service.createAttachment({ issueId: source.issueId, ...stored, createdByAgentId: source.agentId,
+                  // System handover, not a model's deliverable. Do not register as a work product.
+                });
+              });
+              registeredKey = attachment?.objectKey;
+              if (!attachment) {
+                if (!policyDenied) return null;
+                refusal = "previous_session_owner_forbids_copies";
+              } else {
+                carrier = `previous-conversation task attachment ${attachment.id} (asset ${attachment.assetId})`;
+                entry.carrier = { kind: "task_attachment", attachmentId: attachment.id, assetId: attachment.assetId, receipt,
+                  read: { operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId: attachment.assetId }, responseText: { offsetBytes: 0, limitBytes: 24576 } } };
+              }
+            } finally {
+              // Delete only THIS attempt's unregistered object, including when a
+              // concurrent retry won. Never delete another run's shared carrier.
+              if (stored && registeredKey !== stored.objectKey) await storage.deleteObject(source.companyId, stored.objectKey);
+            }
+          }
         }
         if (entry.carrier) refusal = "";
       }
@@ -628,6 +651,13 @@ export async function buildPreviousProviderSessionHandoff(input: {
     refusal = "previous_session_source_or_carrier_unavailable";
   }
   if (!(await authorized(db, source, handoff.runId))) return null;
+  const refuseCopies = () => {
+    inline = ""; carrier = "the unavailable previous-conversation transcript";
+    refusal = "previous_session_owner_forbids_copies";
+    const { carrier: _carrier, ...metadata } = entry;
+    entry = { ...metadata, availability: "unavailable", refusalCode: refusal };
+  };
+  if (!await transcriptCopiesAllowed(db, source)) refuseCopies();
   if (refusal) entry = { ...entry, availability: "unavailable", refusalCode: refusal };
   const instruction = () => refusal
     ? `The previous session could not be read (${refusal}; replacement: ${reason}). No previous transcript was supplied. Continue from the task's own authorized history and current request. Do not invent prior contents or repeat actions whose outcome is uncertain.`
@@ -650,6 +680,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
   await db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, source.issueId), eq(issues.companyId, source.companyId))).for("update");
     if (!(await authorized(tx as unknown as Db, source, handoff.runId))) return;
+    if (!await transcriptCopiesAllowed(tx as unknown as Db, source, true)) refuseCopies();
     const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, handoff.runId), eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.agentId, source.agentId))).for("update");
     if (!run || run.resultJson?.previousProviderSessionNotice === source.sourceRunId) return;
     await issueService(tx as unknown as Db).addComment(source.issueId, notice(), {}, { authorType: "system",
@@ -660,6 +691,8 @@ export async function buildPreviousProviderSessionHandoff(input: {
   // Notice writes can wait behind an authority change (or trigger one). Never
   // return previously rendered private bytes after that final asynchronous step.
   if (!(await authorized(db, source, handoff.runId))) return null;
+  // The final asynchronous notice/authority reads may outlive a policy edit too.
+  if (!await transcriptCopiesAllowed(db, source)) refuseCopies();
   // Even the unavailable fallback is optional. Its durable notice above still
   // names the refusal when the remaining command room cannot hold the packet.
   const packet = render();

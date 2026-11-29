@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { link, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { and, desc, eq, inArray } from "drizzle-orm";
@@ -50,7 +50,7 @@ export async function pinPreviousProviderSessionSave(input: { db: Db; source: Pr
       for (const row of candidates) {
         const attempt = join(scratch, row.id);
         if (!await readDurableNativeHarnessBackup({ db, storage, companyId: source.companyId, scopeDigest,
-          backupRoot: attempt, exact: { backupId: row.id, manifestSha256: row.manifestSha256 }, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS })) continue;
+          backupRoot: join(attempt, "failover-backups"), exact: { backupId: row.id, manifestSha256: row.manifestSha256 }, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS })) continue;
         backup = await inspect(attempt);
         if (backup) { durable = { backupId: row.id, manifestSha256: row.manifestSha256 }; break; }
       }
@@ -69,10 +69,18 @@ export async function pinPreviousProviderSessionSave(input: { db: Db; source: Pr
     if (!durable) {
       const destination = previousSessionPinPath(source, runId, sha256);
       await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-      await link(join(backup.root, relativeFile(source)), destination);
-      // Compare against the digest computed BEFORE the link, not a new promise
-      // of whatever inode happens to occupy current after a publication race.
-      if (hash(await readPreviousPiSessionFile(destination)) !== sha256) return null;
+      const linked = await db.transaction(async tx => {
+        if (!await transcriptCopiesAllowed(tx as unknown as Db, source, true)) return false;
+        await link(join(backup!.root, relativeFile(source)), destination);
+        // Compare against the digest computed BEFORE the link, not a new promise
+        // of whatever inode happens to occupy current after a publication race.
+        if (hash(await readPreviousPiSessionFile(destination)) !== sha256) {
+          await unlink(destination);
+          return false;
+        }
+        return true;
+      });
+      if (!linked) return null;
     }
     const stable = durable ? null : await inspect(root);
     // Local candidates are re-verified as an exact generation, not substituted.

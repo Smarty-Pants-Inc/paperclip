@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { agents, issues, type Db } from "@paperclipai/db";
+import { plainValue } from "../../lib/inheritable-privacy-env.js";
 
 type CopyPolicy = { userIds: ReadonlySet<string> };
 let bootPolicy: CopyPolicy | undefined;
@@ -30,12 +31,16 @@ export function ownerForbidsTranscriptCopies(agent: { companyId: string; adapter
   const env = (agent.adapterConfig as Record<string, unknown>).env;
   if (env != null && (typeof env !== "object" || Array.isArray(env))) return true;
   const flag = env && (env as Record<string, unknown>).LANGFUSE_TRACING_ENABLED;
-  return flag === false || typeof flag === "string" && flag.trim().toLowerCase() === "false" ||
+  const value = plainValue(flag);
+  return flag !== undefined && (typeof value !== "string" || value.trim().toLowerCase() === "false") ||
     Boolean(agent.responsibleUserId && policy.userIds.has(agent.responsibleUserId));
 }
-export async function transcriptCopiesAllowed(db: Db, source: { companyId: string; agentId: string; issueId: string; responsibleUserId: string | null }) {
-  const [row] = await db.select({ companyId: agents.companyId, adapterConfig: agents.adapterConfig, responsibleUserId: issues.responsibleUserId })
+// In a copy-creating transaction, hold both authoritative rows FOR SHARE until
+// commit, so an agent-config or task-owner update cannot overtake the receipt.
+export async function transcriptCopiesAllowed(db: Db, source: { companyId: string; agentId: string; issueId: string; responsibleUserId: string | null }, lock = false) {
+  const query = db.select({ companyId: agents.companyId, adapterConfig: agents.adapterConfig, responsibleUserId: issues.responsibleUserId })
     .from(agents).innerJoin(issues, and(eq(issues.companyId, agents.companyId), eq(issues.id, source.issueId), eq(issues.assigneeAgentId, agents.id)))
     .where(and(eq(agents.id, source.agentId), eq(agents.companyId, source.companyId))).limit(1);
+  const [row] = await (lock ? query.for("share") : query);
   return Boolean(row && !ownerForbidsTranscriptCopies(row) && !ownerForbidsTranscriptCopies({ ...row, responsibleUserId: source.responsibleUserId }));
 }

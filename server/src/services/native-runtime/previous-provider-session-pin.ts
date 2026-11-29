@@ -104,13 +104,28 @@ export async function capturePinnedPreviousProviderSession(input: {
       }
     } catch { pin = { ...pin, status: "unavailable", refusalCode: "previous_session_pin_unavailable" }; }
   } else pin = { ...pin, status: "empty" };
-  await savePin(input.db, input.companyId, input.currentRunId, captureId, pin);
+  const captured = pin;
+  pin = await savePin(input.db, input.companyId, input.currentRunId, captureId, pin);
+  if (source && captured.status === "pinned" && captured.location?.kind === "link" && pin.status !== "pinned") {
+    // A policy change after link creation but before the receipt leaves no pin.
+    // This path belongs only to this run's first capture, never a shared carrier.
+    const { previousSessionPinPath } = await import("./previous-provider-session-save.js");
+    const { unlink } = await import("node:fs/promises");
+    await unlink(previousSessionPinPath(source, input.currentRunId, captured.sha256!));
+  }
   return restoreDescriptor(input.db, pin, input.currentRunId);
 }
 async function savePin(db: Db, companyId: string, runId: string, captureId: string, pin: PreviousSessionPin) {
-  await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
-    '{previousProviderSessionPin}', ${JSON.stringify(serializePin(pin))}::jsonb)` }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-    sql`${heartbeatRuns.runnerProfileJson}#>>'{previousProviderSessionPin,captureId}' = ${captureId}`));
+  return db.transaction(async tx => {
+    if (pin.status === "pinned" && (!pin.descriptor || !await transcriptCopiesAllowed(tx as unknown as Db, pin.descriptor, true))) {
+      pin = { schema: pin.schema, captureId: pin.captureId, capturedAt: pin.capturedAt, descriptor: pin.descriptor,
+        status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" };
+    }
+    await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
+      '{previousProviderSessionPin}', ${JSON.stringify(serializePin(pin))}::jsonb)` }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{previousProviderSessionPin,captureId}' = ${captureId}`));
+    return pin;
+  });
 }
 
 /** No-replacement success proves the conversation is alive. Replacement,

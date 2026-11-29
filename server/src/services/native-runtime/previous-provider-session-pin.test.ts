@@ -2,16 +2,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
-import { buildNativeHarnessBackupManifest, readPreviousProviderSessionSource, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { buildNativeHarnessBackupManifest, nativeSessionScopeKey, readPreviousProviderSessionSource, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { buildPreviousProviderSessionHandoff, capturePreviousProviderSession } from "./previous-provider-session.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { createNativeSessionHandoffLoader } from "./native-session-handoff.js";
@@ -22,6 +22,16 @@ async function pinApis() {
 }
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { secretService } from "../secrets.js";
+import * as redaction from "../run-secret-redaction.js";
+import * as saves from "./previous-provider-session-save.js";
+import * as backupStorage from "./native-harness-backup-storage.js";
+
+vi.mock("node:fs/promises", async importOriginal => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  const files = { ...original };
+  return { ...original, default: files, link: (...args: Parameters<typeof original.link>) => files.link(...args) };
+});
 
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const savedAt = "2026-11-28T23:00:00.000Z";
@@ -41,13 +51,15 @@ describe("pinned save required cells", () => {
     vi.stubEnv("PAPERCLIP_TRANSCRIPT_NO_COPY_USER_IDS", "pin-no-copy-owner");
     database = await startEmbeddedPostgresTestDatabase("handover-pin-cells-"); db = createDb(database.connectionString);
   }, 120_000);
+  afterEach(() => vi.restoreAllMocks());
   afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); });
   async function row(input: { noCopies?: boolean; companyId?: string; agentId?: string; issueId?: string; marker?: string; person?: string; chat?: boolean; skipSave?: boolean; saveProvider?: string; ownWorkPin?: boolean; deferCapture?: boolean } = {}) {
     const companyId = input.companyId ?? randomUUID(), agentId = input.agentId ?? randomUUID(), issueId = input.issueId ?? randomUUID(), oldRunId = randomUUID(), runId = randomUUID();
     const normalized = randomUUID(), runnerInstanceId = randomUUID(), providerId = `previous-${randomUUID()}`, person = input.person ?? `owner-${randomUUID()}`;
     await db.insert(companies).values({ id: companyId, name: "Pin cells", issuePrefix: `PIN${randomUUID().slice(0, 8)}` }).onConflictDoNothing();
-    await db.insert(agents).values({ id: agentId, companyId, name: "Pin owner", adapterType: "paperclip_runner",
-      adapterConfig: input.noCopies ? { env: { LANGFUSE_TRACING_ENABLED: "false" } } : {} }).onConflictDoNothing();
+    const adapterConfig = input.noCopies ? await secretService(db).normalizeAdapterConfigForPersistence(companyId,
+      { env: { LANGFUSE_TRACING_ENABLED: "false" } }) : {};
+    await db.insert(agents).values({ id: agentId, companyId, name: "Pin owner", adapterType: "paperclip_runner", adapterConfig }).onConflictDoNothing();
     await db.insert(issues).values({ id: issueId, companyId, title: "Pin task", assigneeAgentId: agentId, responsibleUserId: person,
       ...(input.chat === false ? {} : { conversationAgentId: agentId, conversationUserId: person, conversationState: "active", conversationSessionGeneration: 1 }), status: "in_progress" })
       .onConflictDoUpdate({ target: issues.id, set: { assigneeAgentId: agentId, conversationAgentId: input.chat === false ? null : agentId } });
@@ -79,7 +91,7 @@ describe("pinned save required cells", () => {
     const packet = (source = descriptor) => buildPreviousProviderSessionHandoff({ db, handoff: { descriptor: source, runId, reason: "person_retry", storage },
       maxBytes: 48_000, reader: read });
     const stored = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
-    return { companyId, agentId, issueId, oldRunId, runId, providerId, person, original, root, relative, save, capture, descriptor, read, packet, stored, execution };
+    return { companyId, agentId, issueId, oldRunId, runId, providerId, person, original, root, relative, save, capture, descriptor, read, packet, stored, execution, storage, runnerInstanceId };
   }
   it("(a) pre-marker restore and publish cannot change the delivered pinned bytes", async () => {
     const r = await row();
@@ -167,6 +179,140 @@ describe("pinned save required cells", () => {
     const r = await row({ companyId: listed.companyId });
     expect((await r.read())?.bytes).toEqual(r.original);
     expect(await r.packet()).toContain(`as of ${savedAt}, 1 saved visible turns`);
+  });
+  // R3: peer-reviewed fail-open cases; all new refusal cells must fail on 3e2a9808.
+  it.each([
+    { label: "secret ref", value: { type: "secret_ref", secretId: randomUUID() } },
+    { label: "user secret ref", value: { type: "user_secret_ref", secretName: "privacy" } },
+    { label: "number", value: 0 },
+    { label: "boolean true", value: true }, { label: "null", value: null },
+    { label: "missing value", value: { type: "plain" } },
+    { label: "nonstring plain value", value: { type: "plain", value: false } },
+    { label: "untyped object", value: { value: "false" } },
+    { label: "array", value: ["false"] },
+  ])("r3 unreadable $label refuses pin and carrier", async ({ value }) => {
+    const r = await row({ deferCapture: true });
+    await db.update(agents).set({ adapterConfig: { env: { LANGFUSE_TRACING_ENABLED: value } } }).where(eq(agents.id, r.agentId));
+    const source = (await r.capture())!;
+    expect(await r.read(source)).toBeNull();
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" });
+    expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(1);
+    expect(await r.packet(source)).toContain("previous_session_owner_forbids_copies");
+    expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+  });
+  it.each(["false", "true"])("r3 persistence road stores plain %s with the intended policy", async value => {
+    const r = await row({ deferCapture: true });
+    const adapterConfig = await secretService(db).normalizeAdapterConfigForPersistence(r.companyId, { env: { LANGFUSE_TRACING_ENABLED: value } });
+    expect(adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value } });
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, r.agentId));
+    const source = (await r.capture())!;
+    expect(Boolean(await r.read(source))).toBe(value === "true");
+    expect(await r.packet(source)).toContain(value === "true" ? "PINNED_OLD_UNRESOLVED" : "previous_session_owner_forbids_copies");
+  });
+  it.each(["secret-scan", "upload"] as const)("r3 ordinary carrier late no-copies during %s leaves no attachment or stored file", async when => {
+    const r = await row({ chat: false });
+    const forbid = async () => {
+      const adapterConfig = await secretService(db).normalizeAdapterConfigForPersistence(r.companyId, { env: { LANGFUSE_TRACING_ENABLED: "false" } });
+      await db.update(agents).set({ adapterConfig }).where(eq(agents.id, r.agentId));
+    };
+    if (when === "secret-scan") {
+      const original = redaction.createRunSecretRedactionRegistry;
+      vi.spyOn(redaction, "createRunSecretRedactionRegistry").mockImplementation(database => {
+        const registry = original(database);
+        return { ...registry, redactionValuesForRun: async (...args) => { const values = await registry.redactionValuesForRun(...args); await forbid(); return values; } };
+      });
+    }
+    let objectKey: string | undefined;
+    const put = r.storage.putFile.bind(r.storage);
+    const uploads = vi.spyOn(r.storage, "putFile").mockImplementation(async input => {
+      const stored = await put(input); objectKey = stored.objectKey;
+      if (when === "upload") await forbid();
+      return stored;
+    });
+    const packet = await r.packet();
+    expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+    if (when === "secret-scan") expect(uploads).not.toHaveBeenCalled();
+    if (objectKey) expect((await r.storage.headObject(r.companyId, objectKey)).exists).toBe(false);
+    expect(packet).toContain("previous_session_owner_forbids_copies");
+    expect(packet).not.toContain("task_attachment");
+    expect(packet).not.toContain("PINNED_OLD_UNRESOLVED");
+  });
+  it("r3 inline carrier late no-copies during secret scan delivers no bytes, said", async () => {
+    const r = await row();
+    const original = redaction.createRunSecretRedactionRegistry;
+    vi.spyOn(redaction, "createRunSecretRedactionRegistry").mockImplementation(database => {
+      const registry = original(database);
+      return { ...registry, redactionValuesForRun: async (...args) => {
+        const values = await registry.redactionValuesForRun(...args);
+        await db.update(agents).set({ adapterConfig: { env: { LANGFUSE_TRACING_ENABLED: "false" } } }).where(eq(agents.id, r.agentId));
+        return values;
+      } };
+    });
+    const packet = await r.packet();
+    expect(packet).toContain("previous_session_owner_forbids_copies");
+    expect(packet).not.toContain("PINNED_OLD_UNRESOLVED");
+    expect(packet).not.toContain('"kind":"inline"');
+  });
+  it("r3 pin receipt late no-copies removes the uncommitted link and refuses", async () => {
+    const r = await row({ deferCapture: true }), pin = saves.pinPreviousProviderSessionSave;
+    vi.spyOn(saves, "pinPreviousProviderSessionSave").mockImplementation(async input => {
+      const saved = await pin(input);
+      expect(saved?.location).toEqual({ kind: "link" });
+      await db.update(agents).set({ adapterConfig: { env: { LANGFUSE_TRACING_ENABLED: "false" } } }).where(eq(agents.id, r.agentId));
+      return saved;
+    });
+    const source = (await r.capture())!;
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_owner_forbids_copies" });
+    expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(1);
+    expect(await r.packet(source)).toContain("previous_session_owner_forbids_copies");
+    expect(await r.read(source)).toBeNull();
+  });
+  it("r3 sha mismatch immediately after link unlinks the new link (#21698)", async () => {
+    const r = await row({ deferCapture: true }), link = fs.link;
+    let destination: string | undefined;
+    vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
+      await link(source, target); destination = String(target);
+      await writeFile(target, transcript(r.providerId, "TAMPERED_AFTER_LINK"));
+    });
+    const source = (await r.capture())!;
+    expect(destination).toBeDefined();
+    await expect(stat(destination!)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await stat(join(r.root, "failover-backups", "current", r.relative))).nlink).toBe(1);
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
+  });
+  it("r3 real caller captures durable-only P, then delivers exact superseded bytes or refuses missing/wrong object", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "51".repeat(32));
+    const r = await row({ deferCapture: true }), bootId = randomUUID(), leaseOwner = randomUUID();
+    await db.insert(nativeRunFinalizations).values({ companyId: r.companyId, issueId: r.issueId, runId: r.oldRunId,
+      phase: "running", controllerBootId: bootId, controllerGeneration: 1, leaseOwner, leaseExpiresAt: new Date(Date.now() + 120_000) });
+    await db.update(issues).set({ executionRunId: r.oldRunId }).where(eq(issues.id, r.issueId));
+    const scopeDigest = hash(nativeSessionScopeKey(r.execution));
+    const persist = async () => {
+      const root = join(r.root, "failover-backups", "current");
+      await backupStorage.persistNativeHarnessBackup({ db, storage: r.storage, scopeDigest, root,
+        owner: { companyId: r.companyId, issueId: r.issueId, runId: r.oldRunId, authorityRunId: r.oldRunId, bootId, generation: 1, leaseOwner } });
+      const [current] = await db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, r.companyId),
+        eq(nativeHarnessBackups.scopeDigest, scopeDigest), eq(nativeHarnessBackups.status, "current")));
+      expect(current).toBeDefined();
+      return current!;
+    };
+    const first = await persist();
+    await r.save("NEWER_DURABLE_PROVIDER", "OTHER_DURABLE_PROVIDER");
+    await persist();
+    await rm(join(r.root, "failover-backups"), { recursive: true, force: true });
+    vi.spyOn(backupStorage, "durableNativeHarnessStorage").mockReturnValue(r.storage);
+    const source = (await r.capture())!;
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "pinned", location: { kind: "durable", backupId: first.id }, sha256: hash(r.original) });
+    expect((await r.read(source))?.bytes).toEqual(r.original);
+    const packet = await r.packet(source);
+    expect(packet).toContain("PINNED_OLD_UNRESOLVED"); expect(packet).not.toContain("NEWER_DURABLE_PROVIDER");
+    await db.update(nativeHarnessBackups).set({ manifestSha256: `sha256:${"0".repeat(64)}` }).where(eq(nativeHarnessBackups.id, first.id));
+    expect(await r.read(source)).toBeNull();
+    await db.update(nativeHarnessBackups).set({ manifestSha256: first.manifestSha256 }).where(eq(nativeHarnessBackups.id, first.id));
+    await r.storage.deleteObject(r.companyId, (first.reference as { objectKey: string }).objectKey);
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
   });
   it("(f) positive own-provider contribution refuses and records a never-OK alarm", async () => {
     const r = await row({ ownWorkPin: true });
