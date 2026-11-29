@@ -533,6 +533,15 @@ describe("ordinary task interruption", () => {
     expect(container.querySelector('button')).toBeNull();
     expect(retry).not.toHaveBeenCalled();
   });
+  it.each([false, true])("keeps the slow sentence once beside an added raw-blocker repair fact (Retry=%s)", async allowed => {
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, canRetry: allowed }} takingLonger canRetry onRetry={retry}
+      blocker={{ ...recoveredBlocker, workspaceRepairRequired: true, canRetry: allowed, savedMessageCount: 1,
+        nextAction: "Paperclip is recovering saved work before continuing. Your message is saved." }} />));
+    expect(container.textContent).toContain("Paperclip is recovering saved work before continuing. Your message is saved.");
+    expect(container.textContent?.match(/Taking longer than usual…/g)).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(allowed ? 1 : 0);
+    expect(container.textContent?.includes("Press Retry to continue from your saved work.")).toBe(allowed);
+  });
   it("keeps the server's projected repair wait above generic conversation recovery after Stop", async () => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed,
       retryWait: { reason: "workspace_repair_required", message: repairMessage } }} observedStatus="cancelled"
