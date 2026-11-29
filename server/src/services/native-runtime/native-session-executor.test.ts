@@ -15922,6 +15922,32 @@ describe("native warm session supervision", () => {
       expect(state.execute).toHaveBeenCalledTimes(2);
     });
 
+    // Keep reason: a process probe may return ESRCH before reading boot. Without the full certificate
+    // even a typed process_not_running diagnostic is NOT same-conversation retirement permission.
+    it.each(["gone", "unknown", "created", "different-allocation"] as const)("never treats a bare process diagnostic as a boot-bound retirement certificate: %s", async mode => {
+      const name = `resumed-predecessor-${mode}`, { base, next } = fixture(name);
+      const close = vi.fn<() => Promise<void>>(async () => { throw new RemoteRunnerRecoveryError({ stage: "process_verification",
+        reason: mode === "unknown" ? "process_identity_changed" : "process_not_running" }); });
+      const execute = vi.fn(async () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }));
+      const target = (resumed: boolean) => ({ kind: "remote" as const, transport: "sandbox" as const, environmentId: name,
+        remoteCwd: `/tmp/${name}`, runner: { execute }, sandboxLeaseAcquisition: {
+          outcome: resumed && mode !== "created" ? "resumed" as const : "created" as const,
+          providerLeaseId: resumed && mode === "different-allocation" ? "another-allocation" : "same-allocation",
+          ...(resumed ? { rebootedAt: "2026-11-28T23:00:00.000Z" } : {}),
+        } });
+      state.execute.mockReset().mockImplementationOnce(async options => { await options.onSession?.({ close }); return result; }).mockResolvedValue(result);
+      const run = (input: NativeExecutionInputV1, resumed: boolean) => executePaperclipNativeSession({
+        db: leaseDb(input, {}, { nativeWorkspaceSync: { snapshotId: "already-synced-before-close" } }), execution: input,
+        runnerInstanceId: "runner", runnerExecutionTarget: target(resumed) as never,
+      });
+      try {
+        await run(base, false);
+        await expect(run(next, true)).rejects.toMatchObject({ code: "native_predecessor_retirement_unproven" });
+        expect(state.execute).toHaveBeenCalledTimes(1);
+        expect(close).toHaveBeenCalledOnce();
+      } finally { close.mockResolvedValue(undefined); await closeIdleWarmNativeSessionsForRestart(); }
+    });
+
     // Staging: the follow-up on the reused sandbox failed
     // before provider work because the previous controller's journal drain
     // outlived the close grace. Nothing could ever start the task again.
@@ -20878,7 +20904,9 @@ describe("runnerd provider runtime wiring", () => {
   // Actual DB ownership is covered separately by native-controller-recovery.integration.test; native cold
   // rotation is covered separately by native-pi-own-disk-rotation.integration.test. Not installed E1/Pi proof.
   it.each(["exact", "safe-copy", "old-copy", "no-copy", "missing-receipt", "missing-id", "unknown-probe",
-    "both-proofs-absent", "reentry", "cancelled", "changed-lease"] as const)(
+    "both-proofs-absent", "reentry", "cancelled", "changed-lease", "legacy-copy", "legacy-retirement", "receipt-retirement",
+    "legacy-retirement-unknown-boot", "legacy-retirement-unequal", "legacy-retirement-pending", "legacy-retirement-same-boot",
+    "legacy-retirement-marker-changes", "legacy-retirement-collection-fails", "legacy-retirement-detach-fails", "legacy-retirement-old-capability", "legacy-retirement-local-identity"] as const)(
     "routes checked Pi recovery through main without losing any carried history: %s", async mode => {
       const first = { ...scopedNativeExecution(`pi-main-${mode}`), provider: { kind: "pi_rpc" as const, model: "fixture/model", conversationMode: true as const },
         session: { ...execution.session, normalizedSessionId: `pi-main-${mode}`, driverKind: "pi_rpc" as const,
@@ -20907,8 +20935,10 @@ describe("runnerd provider runtime wiring", () => {
       await mkdir(piRoot, { recursive: true, mode: 0o700 });
       const snapshot = { backendKind: "runner", driverKind: "pi_rpc", identity: { ...first.binding, sessionId: identity.normalizedSessionId },
         providerSessionId: "same-actual-pi-id", activeTurnId: null, pendingRuntimeRequests: [] };
+      const retainedPredecessor = mode.includes("retirement"), receiptless = mode.startsWith("legacy-");
+      const collectStopped = vi.fn(async () => undefined);
       const firstOwner = { identity: () => snapshot.identity, snapshot: async () => snapshot,
-        close: vi.fn(async () => undefined), detachControllerForRestart: vi.fn(async () => undefined) };
+        close: vi.fn<() => Promise<void>>(async () => undefined), detachControllerForRestart: vi.fn(async () => undefined) };
       const result = { result: { summary: "fixture complete" }, terminal: { runTerminalState: "succeeded" }, turnId: "accepted-provider-turn",
         normalizedSessionId: identity.normalizedSessionId, providerSessionId: snapshot.providerSessionId,
         driverKind: "pi_rpc", driverVersion: "fixture", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
@@ -20939,7 +20969,9 @@ describe("runnerd provider runtime wiring", () => {
         } finally { await session.close(); await collecting; }
       }
       const execute = vi.fn(async (request: { command: string; args: string[]; stdin?: string }) => {
-        const child = spawn(request.command, request.args, { stdio: ["pipe", "pipe", "pipe"] }); let stdout = "", stderr = "";
+        const args = [...request.args];
+        if (mode === "legacy-retirement-unknown-boot" && args[1]) args[1] = args[1].replace('fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()', '(() => { throw new Error("boot unreadable"); })()');
+        const child = spawn(request.command, args, { stdio: ["pipe", "pipe", "pipe"] }); let stdout = "", stderr = "";
         child.stdout.on("data", bytes => { stdout += bytes; }); child.stderr.on("data", bytes => { stderr += bytes; }); child.stdin.end(request.stdin);
         const exitCode = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
         return { exitCode, stdout, stderr, timedOut: false };
@@ -20967,8 +20999,18 @@ describe("runnerd provider runtime wiring", () => {
       // by detaching its cached owner. No cold/own-disk flag is supplied by the caller.
       state.execute.mockReset().mockImplementationOnce(async options => { await options.onCheckpoint?.(snapshot); await options.onSession?.(firstOwner); return result; });
       await executePaperclipNativeSession({ db: leaseDb(first), execution: first, runnerInstanceId: identity.runnerInstanceId,
-        useRunnerd: true, runnerIngressAuthorized: true, runnerRemoteProviderPackPath: pack, runnerRemoteBinaryPath: runnerBinary, runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "same-allocation" } } as never });
-      await closeIdleWarmNativeSessionsForRestart();
+        useRunnerd: true, runnerIngressAuthorized: true, runnerRemoteProviderPackPath: pack, runnerRemoteBinaryPath: runnerBinary,
+        ...(retainedPredecessor ? { instructionWorkingCopy: { runId: first.binding.runId, collectStopped,
+          hasChanges: async () => false, checkpointWarm: async () => true } } : {}),
+        runnerExecutionTarget: { ...target, ...(mode === "legacy-retirement-old-capability" ? {
+          runner: { ...target.runner, execute: async () => { throw new Error("expired predecessor capability"); } } } : {}),
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "same-allocation" } } as never });
+      if (retainedPredecessor) firstOwner.close.mockRejectedValue(new Error("old controller journal did not drain; never suspended"));
+      const initialClose = await closeIdleWarmNativeSessionsForRestart();
+      if (retainedPredecessor) expect(initialClose).toMatchObject({ closed: 0, failed: 1 });
+      if (mode === "legacy-retirement-collection-fails") collectStopped.mockRejectedValue(new Error("stopped instruction collection unconfirmed"));
+      if (mode === "legacy-retirement-detach-fails") firstOwner.detachControllerForRestart.mockRejectedValue(new Error("old local controller drain unconfirmed"));
+      if (mode === "legacy-retirement-local-identity") firstOwner.identity = () => ({ ...snapshot.identity, runId: "foreign-predecessor-run" });
       await writeRunnerAuthority(root, identity, "ready");
       const runnerState = { ...durableRunnerState(identity, "ready"), outbox: [], backpressure: false, nextSourceSeq: 10, ackedSourceSeq: 9,
         processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null, recoverableFailure: null };
@@ -20976,7 +21018,7 @@ describe("runnerd provider runtime wiring", () => {
       const provider = { schema: "paperclip.runner.codex-provider-state.v1", config: { provider: "pi_rpc", driver: "pi_rpc" },
         lifecycle: "session_open", threadId: snapshot.providerSessionId, providerSessionId: null, activeProviderTurnId: null,
         ambiguousTurnStartPending: false, completedTurnAuthoritative: true, completedProviderTurnId: result.turnId,
-        pendingEvents: [], queuedEvents: [], toolBridge: { pending: {} }, goal: null };
+        pendingEvents: [], queuedEvents: [], toolBridge: { pending: mode === "legacy-retirement-pending" ? { unknownTool: {} } : {} }, goal: null };
       await writeFile(join(directory, "codex-provider-state.json"), JSON.stringify(provider), { mode: 0o600 });
       const tracePath = join(piRoot, "session.jsonl"), receiptPath = join(piRoot, "settled.json");
       const text = actualDriverPath ? await readFile(tracePath, "utf8") : JSON.stringify({ type: "session", id: snapshot.providerSessionId, cwd: workspace }) + "\n"
@@ -21000,9 +21042,11 @@ describe("runnerd provider runtime wiring", () => {
       expect(receipt).toMatchObject({ runId: first.binding.runId, turnId: result.turnId, lastEntryId: "accepted-last-entry" });
       await writeFile(join(piRoot, "identity.json"), JSON.stringify({ sessionId: snapshot.providerSessionId, cwd: workspace, model: "fixture/model" }), { mode: 0o600 });
       await writeFile(join(piRoot, "entered-input-ids"), "accepted-input\n", { mode: 0o600 });
-      const marker = `${randomUUID()}\n${mode === "unknown-probe" ? process.pid : 2147483647}\n${new Date().toISOString()}\n${identity.runnerInstanceId}\nlinux:${randomUUID()}:123\n`;
+      const recordedBoot = mode === "legacy-retirement-same-boot" ? (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim() : randomUUID();
+      const marker = `${randomUUID()}\n${mode === "unknown-probe" ? process.pid : 2147483647}\n${new Date().toISOString()}\n${identity.runnerInstanceId}\nlinux:${recordedBoot}:123\n`;
       await writeFile(join(directory, "runner-process.identity"), marker, { mode: 0o600 });
-      const withCopy = ["safe-copy", "old-copy", "missing-receipt", "changed-lease"].includes(mode);
+      if (receiptless) await rm(receiptPath);
+      const withCopy = receiptless || ["safe-copy", "old-copy", "missing-receipt", "changed-lease"].includes(mode);
       if (withCopy) {
         const backupRoot = join(root, "failover-backups", "current"); await mkdir(backupRoot, { recursive: true, mode: 0o700 });
         await cp(directory, join(backupRoot, "runner"), { recursive: true });
@@ -21011,13 +21055,14 @@ describe("runnerd provider runtime wiring", () => {
         const manifest = await buildNativeHarnessBackupManifestStreamed({ backupRoot, execution: first, runnerInstanceId: identity.runnerInstanceId,
           providerSessionIdentity: { providerSessionId: snapshot.providerSessionId, providerBackendSessionId: null, providerSessionIdentity: null },
           sourceProviderLeaseId: "same-allocation" });
-        expect(manifest.settledTurn).toEqual({ runId: first.binding.runId, turnId: mode === "old-copy" ? "old-copy-turn" : result.turnId });
+        expect(manifest.settledTurn).toEqual(receiptless ? undefined : { runId: first.binding.runId, turnId: mode === "old-copy" ? "old-copy-turn" : result.turnId });
         await writeFile(join(backupRoot, "manifest.json"), JSON.stringify(manifest), { mode: 0o600 });
       }
       const tail = '{"type":"message","id":"unsettled-tail"}\n';
       if (["safe-copy", "old-copy", "no-copy", "unknown-probe", "changed-lease"].includes(mode)) {
         await writeFile(tracePath, text + tail); await writeFile(receiptPath, JSON.stringify({ ...receipt, turnId: "one-turn-behind" }));
       }
+      if (mode === "legacy-retirement-unequal") await writeFile(tracePath, text + tail);
       if (mode === "missing-receipt") await rm(receiptPath);
       if (mode === "missing-id") { const { lastEntryId: _last, ...withoutId } = receipt; await writeFile(receiptPath, JSON.stringify(withoutId)); }
       if (mode === "reentry") await writeFile(join(directory, "..", ".pi-own-disk-relaunch.json"), JSON.stringify({
@@ -21038,6 +21083,7 @@ describe("runnerd provider runtime wiring", () => {
         acceptedResultId: "accepted-result", acceptedTurnId: result.turnId, remote: { providerLeaseId: "same-allocation", remoteCwd: workspace },
         revalidate: async owner => {
           expect(owner).toBe(leaseOwner); validations++;
+          if (mode === "legacy-retirement-marker-changes" && validations === 1) await writeFile(join(directory, "runner-process.identity"), marker.replace(/^[^\n]+/, "changed-marker-nonce"));
           if (mode === "cancelled" || mode === "changed-lease" && copied > 0) throw new Error("fixture_current_authority_changed");
         },
       });
@@ -21050,7 +21096,7 @@ describe("runnerd provider runtime wiring", () => {
       const recover = vi.fn(async () => {
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
         const transport = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { settledOwnDiskCut?: unknown };
-        expect(Boolean(transport.settledOwnDiskCut)).toBe(mode === "exact");
+        expect(Boolean(transport.settledOwnDiskCut)).toBe(mode === "exact" || mode === "receipt-retirement");
         expect(JSON.parse(await readFile(join(directory, "runner-state.json"), "utf8")).lifecycle).toBe("suspended");
         return { recovered: true, session: recovered };
       });
@@ -21067,7 +21113,7 @@ describe("runnerd provider runtime wiring", () => {
           useRunnerd: true, runnerIngressAuthorized: true, runnerRemoteProviderPackPath: pack, runnerRemoteBinaryPath: runnerBinary, onEvent: async event => { events.push(event); }, onLog: async (_stream, text) => { logs.push(text); },
           runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-allocation",
             ...(mode === "both-proofs-absent" ? {} : { rebootedAt: "2026-11-28T20:00:00.000Z" }) } } as never });
-        const success = ["exact", "safe-copy", "missing-receipt"].includes(mode);
+        const success = ["exact", "safe-copy", "missing-receipt", "legacy-copy", "legacy-retirement", "receipt-retirement", "legacy-retirement-old-capability"].includes(mode);
         if (success) await expect(following).resolves.toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
         else if (mode === "both-proofs-absent") {
           await expect(following).rejects.toThrow("prior_owner_terminal_state_indeterminate"); expect(authority).not.toHaveBeenCalled();
@@ -21082,16 +21128,20 @@ describe("runnerd provider runtime wiring", () => {
           expect(logs.join("")).toContain(`disk tail ${Buffer.byteLength(tail)} bytes after receipt`);
           expect(spans).toContainEqual(expect.objectContaining({ span: "harness_state.restore_from_live_save", diskTailBytes: Buffer.byteLength(tail) }));
         }
-        if (success && mode !== "exact" || mode === "changed-lease") {
+        if (success && !["exact", "receipt-retirement"].includes(mode) || mode === "changed-lease") {
           const keptName = (await readdir(join(directory, ".."))).find(name => name.startsWith(".pi-kept-"))!;
           const keptTrace = join(directory, "..", keptName, "runner", "pi-sessions", sessionHash, "session.jsonl");
           expect(await readFile(keptTrace)).toEqual(before); expect((await lstat(keptTrace)).ino).toBe(inode);
           if (success) expect(await readFile(tracePath, "utf8")).toBe(text);
         } else { expect(await readFile(tracePath)).toEqual(before); expect((await lstat(tracePath)).ino).toBe(inode); }
-        expect(copied).toBe(mode === "safe-copy" || mode === "missing-receipt" || mode === "changed-lease" ? 1 : 0);
+        expect(copied).toBe(["safe-copy", "missing-receipt", "changed-lease", "legacy-copy", "legacy-retirement", "legacy-retirement-old-capability"].includes(mode) ? 1 : 0);
+        if (retainedPredecessor && success) { expect(firstOwner.detachControllerForRestart).toHaveBeenCalledOnce(); expect(collectStopped).toHaveBeenCalledOnce(); }
+        if (receiptless && success) await expect(readFile(receiptPath)).rejects.toMatchObject({ code: "ENOENT" });
         expect(recover).toHaveBeenCalledTimes(success ? 1 : 0);
         if (success) expect(validations).toBeGreaterThan(1);
       } finally {
+        firstOwner.identity = () => snapshot.identity;
+        firstOwner.close.mockResolvedValue(undefined); firstOwner.detachControllerForRestart.mockResolvedValue(undefined); collectStopped.mockResolvedValue(undefined);
         await closeIdleWarmNativeSessionsForRestart(); live.mockRestore(); authority.mockRestore();
         state.createBackend.mockReset().mockImplementation(originalBackend);
       }

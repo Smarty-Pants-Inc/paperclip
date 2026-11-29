@@ -332,7 +332,7 @@ import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeW
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { assertNativePiOwnDiskPublication, commitNativePiSavedCopy, NativePiOwnDiskRefused, prepareNativePiOwnDiskProjection,
   preserveNativePiForSavedCopy, type NativePiOwnDiskAdmission } from "./native-pi-own-disk.js";
-import { inspectNativePiRecoveryAdmission, nativePiSavedCopyMatchesAccepted, readNativePiSavedCursor,
+import { assertNativePiReceiptlessTrace, inspectNativePiRecoveryAdmission, nativePiSavedCopyMatchesAccepted, readNativePiSavedCursor,
   NativePiRecoveryRefused, NATIVE_PI_NEWEST_COPY_UNREACHABLE, NATIVE_PI_CONVERSATION_KEPT, type NativePiSavedCopyAdmission } from "./native-pi-recovery.js";
 import { inspectNativePiSettled } from "./native-pi-settled.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
@@ -823,6 +823,8 @@ type WarmNativeSession = {
   lastActivityAt: string;
 };
 
+type NativePiPredecessorRetirement = { admission: NativePiOwnDiskAdmission | NativePiSavedCopyAdmission; leaseOwner: string };
+
 const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
@@ -927,7 +929,8 @@ function sandboxProviderLeaseId(target?: AdapterExecutionTarget | null): string 
  * reports the typed pre-provider failure that sends the next attempt to a
  * fresh sandbox instead of failing the task.
  */
-async function retireInProcessWarmOwnerOnSandbox(runId: string, providerLeaseId: string | null): Promise<boolean> {
+async function retireInProcessWarmOwnerOnSandbox(runId: string, providerLeaseId: string | null,
+  target?: AdapterExecutionTarget | null, certified?: NativePiPredecessorRetirement): Promise<boolean> {
   for (const [scope, entry] of warmNativeSessions) {
     if (entry.runId !== runId || entry.released || (providerLeaseId && entry.providerLeaseId !== providerLeaseId)) continue;
     if (entry.busy || entry.preparingRunId) {
@@ -938,7 +941,7 @@ async function retireInProcessWarmOwnerOnSandbox(runId: string, providerLeaseId:
     entry.busy = true;
     entry.closeOnReleaseReason = "warm Runner held the sandbox Runner port for another session";
     try {
-      await retireWarmPredecessor(entry, entry.closeOnReleaseReason);
+      await retireWarmPredecessor(entry, entry.closeOnReleaseReason, undefined, target, certified);
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
     return true;
@@ -947,7 +950,8 @@ async function retireInProcessWarmOwnerOnSandbox(runId: string, providerLeaseId:
 }
 
 async function retireWarmPredecessor(entry: WarmNativeSession, reason: string,
-  options?: Parameters<typeof closeWarmNativeSession>[2]) {
+  options?: Parameters<typeof closeWarmNativeSession>[2], target?: AdapterExecutionTarget | null,
+  certified?: NativePiPredecessorRetirement) {
   // Chaos cell SR1U: a sandbox owner whose stop stays unconfirmed even when
   // forced. Test instrumentation only: armed only in a NODE_ENV=test server.
   if (process.env.NODE_ENV === "test" && process.env.PAPERCLIP_TEST_WARM_RETIREMENT_FAULT === "unconfirmed" && entry.providerLeaseId) {
@@ -970,6 +974,45 @@ async function retireWarmPredecessor(entry: WarmNativeSession, reason: string,
           logger.warn({ err: receiptError, runId: entry.runId }, "could not keep the predecessor's agent files for later collection");
         });
         throw new NativePredecessorRetirementDirectoryBusyError(entry.runId, error);
+      }
+      // Consume the SAME current-target boot/file certificate as the relaunch road. A stock
+      // process_not_running error alone can precede the boot read and is insufficient here.
+      const admission = certified?.admission, previous = admission?.authority.previousExecution;
+      if (admission && previous && target?.kind === "remote" && target.transport === "sandbox" && target.runner
+        && !target.runnerTask && target.sandboxLeaseAcquisition?.outcome === "resumed"
+        && entry.companyId === previous.binding.companyId && entry.agentId === previous.binding.agentId
+        && entry.runId === admission.expected.identity.runId && entry.issueId === previous.binding.issueId
+        && entry.normalizedSessionId === admission.expected.identity.normalizedSessionId
+        && entry.ownerScope === nativeSessionOwnerScope(previous, target.environmentId ?? null)
+        && entry.environmentId === target.environmentId && entry.providerLeaseId
+        && entry.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId
+        && entry.providerLeaseId === admission.authority.remote.providerLeaseId
+        && target.remoteCwd === admission.authority.remote.remoteCwd
+        && sandboxProcessRestartKey(target) === admission.expected.allocationRestartKey) {
+        try {
+          const local = entry.session.identity();
+          if (local.companyId !== previous.binding.companyId || local.agentId !== previous.binding.agentId
+            || local.issueId !== previous.binding.issueId || local.runId !== admission.expected.identity.runId
+            || local.sessionId !== admission.expected.identity.normalizedSessionId) {
+            throw new Error("native_predecessor_local_identity_mismatch");
+          }
+          if (!await warmCloseFailureProvesOwnerGone(entry, error, entry.sandboxLeaseDb, certified)) throw error;
+          if (!entry.session.detachControllerForRestart) throw new Error("native_predecessor_local_detach_unavailable");
+          await entry.session.detachControllerForRestart();
+          await entry.githubAccess?.stop();
+          await entry.instructionWorkingCopy?.collectStopped();
+          if (entry.instructionCopy?.runId !== options?.preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
+          await admission.authority.revalidate(certified!.leaseOwner);
+          await admission.verifyPredecessor();
+          entry.controllerDetachedForRestart = true;
+          logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+            providerLeaseId: entry.providerLeaseId }, "retired predecessor: bound boot change and exact conversation bytes; local controller revoked");
+          return;
+        } catch (proofOrDrainError) {
+          entry.retirementUnproven = true;
+          throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null,
+            new AggregateError([error, proofOrDrainError], "Certified predecessor retirement did not drain and collect"));
+        }
       }
       entry.retirementUnproven = true;
       throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null, error);
@@ -1318,7 +1361,15 @@ async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession):
 }
 
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
-async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb): Promise<boolean> {
+async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
+  certified?: NativePiPredecessorRetirement): Promise<boolean> {
+  if (certified) {
+    const { admission, leaseOwner } = certified;
+    await admission.authority.revalidate(leaseOwner);
+    await admission.verifyPredecessor(); // Reads BOTH boot IDs, exact marker/identity and unchanged file hashes.
+    if ("backup" in admission && !await nativePiSavedCopyMatchesAccepted(admission.backup, admission.expected.settled, admission.source, true)) return false;
+    return true;
+  }
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
@@ -2754,6 +2805,7 @@ async function retireSupersededWarmNativeSessions(
   runId: string,
   ingress?: { db: Db; claim: NativeWarmIngressClaim },
   target?: AdapterExecutionTarget | null,
+  certified?: NativePiPredecessorRetirement,
 ): Promise<void> {
   for (const [scope, entry] of warmNativeSessions) {
     if (scope === nextSessionScope) continue;
@@ -2783,7 +2835,7 @@ async function retireSupersededWarmNativeSessions(
       await retireWarmPredecessor(entry, entry.closeOnReleaseReason, {
         discardUnsettledSession: logicalOwner && entry.normalizedSessionId !== nextSessionId,
         ...(ownReservation ? { preserveInstructionsForRunId: runId } : {}),
-      });
+      }, target, certified);
       // A failed close keeps the reservation, so its release retries retirement.
       if (ownReservation) entry.preparingRunId = undefined;
       forgetWarmNativeSession(scope, entry);
@@ -11485,6 +11537,7 @@ async function executePaperclipNativeSessionAttempt(
   const restartedTarget = input.runnerExecutionTarget;
   const restartedOwnerScope = nativeSessionScopeKey(input.execution);
   const restartedOwner = warmNativeSessions.get(restartedOwnerScope);
+  let certifiedRestartOwner: WarmNativeSession | undefined;
   if (restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
     && sandboxProcessRestartKey(restartedTarget) !== undefined
     && restartedOwner && restartedOwner.sandboxProcessRestartKey !== sandboxProcessRestartKey(restartedTarget)
@@ -11496,13 +11549,19 @@ async function executePaperclipNativeSessionAttempt(
     if ((restartedOwner.busy && !ownInstructionPreparation)
       || restartedOwner.preparingRunId && restartedOwner.preparingRunId !== input.execution.binding.runId
       || restartedOwner.instructionPreparationRunId && !ownInstructionPreparation
-      || restartedOwner.closeOnReleaseReason) {
+      || (restartedOwner.closeOnReleaseReason && input.execution.provider.kind !== "pi_rpc")) {
       throw new Error("native_session_supervisor_busy");
     }
-    if (restartedOwner.idleTimer !== null) clearTimeout(restartedOwner.idleTimer);
-    await closingWarmNativeSessions.get(restartedOwnerScope);
-    try { await detachReleasedWarmNativeSession(restartedOwner); }
-    finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
+    if (input.useRunnerd && !input.backend && input.execution.provider.kind === "pi_rpc" && !input.restartRecovery
+      && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed") {
+      // Provider metadata alone cannot detach a Pi owner. Keep it fenced until current claim + certificate.
+      certifiedRestartOwner = restartedOwner;
+    } else {
+      if (restartedOwner.idleTimer !== null) clearTimeout(restartedOwner.idleTimer);
+      await closingWarmNativeSessions.get(restartedOwnerScope);
+      try { await detachReleasedWarmNativeSession(restartedOwner); }
+      finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
+    }
   }
   if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
     replayPortablePreparation ? { ...input, restartRecovery: undefined } : input));
@@ -11756,7 +11815,7 @@ async function executePaperclipNativeSessionAttempt(
   // not this chooser. A restart generation is provider evidence, never a user/agent override.
   const recoveryTarget = input.runnerExecutionTarget;
   if (!remoteWarmRecovery && !input.restartRecovery && input.useRunnerd && !input.backend
-    && !idleWarmNativeSessionOwnerRunId(input) && input.execution.provider.kind === "pi_rpc"
+    && (certifiedRestartOwner || !idleWarmNativeSessionOwnerRunId(input)) && input.execution.provider.kind === "pi_rpc"
     && input.execution.provider.conversationMode === true && input.execution.session.lifecyclePolicy.mode === "warm"
     && recoveryTarget?.kind === "remote" && recoveryTarget.transport === "sandbox" && recoveryTarget.runner
     && !recoveryTarget.runnerTask && recoveryTarget.sandboxLeaseAcquisition?.outcome === "resumed" && sandboxProcessRestartKey(recoveryTarget)) {
@@ -11774,11 +11833,14 @@ async function executePaperclipNativeSessionAttempt(
             target: recoveryTarget, identity, readControlState,
             matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume),
             loadCheckpoint: previous => loadWarmNativeCheckpoint(previous, nativeSessionConfigDigest(previous, "remote"), "remote") }),
-          findSavedCopy: (_authority, expected) => verifyNativeHarnessBackupStreamed({ root, execution: input.execution,
-            runnerInstanceId: identity.runnerInstanceId, accept: async backup =>
-              runnerdAuthorityLifecycle(backup.root, identity) === "suspended"
-              && !nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root })
-              && await nativePiSavedCopyMatchesAccepted(backup, expected) }),
+          findSavedCopy: async (_authority, expected, source) => {
+            const backup = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution,
+              runnerInstanceId: identity.runnerInstanceId, accept: async backup =>
+                runnerdAuthorityLifecycle(backup.root, identity) === "suspended"
+                && !nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root })
+                && await nativePiSavedCopyMatchesAccepted(backup, expected, source) });
+            return backup ? { ...backup, ...(!readNativePiSavedCursor(backup.root, expected.normalizedSessionId) ? { receiptless: true as const } : {}) } : null;
+          },
         });
         if (selected.kind === "own_disk") ownDiskAdmission = selected.admission;
         else if (selected.kind === "saved_copy") {
@@ -12140,13 +12202,31 @@ async function executePaperclipNativeSessionAttempt(
     // must prove its same-controller successor. Shared staging stays after
     // strict predecessor suspension; it cannot run on a failed claim/Stop.
     const ingress = nativeWarmIngressIdentity(input.execution, input.runnerExecutionTarget);
-    if (input.useRunnerd && !claimedStopCleanup) await retireSupersededWarmNativeSessions(
+    if (certifiedRestartOwner && !claimedStopCleanup) await guardPiRestore("predecessor_retirement", async () => {
+      const admission = ownDiskAdmission ?? savedCopyAdmission, entry = certifiedRestartOwner!;
+      const ownPreparation = entry.instructionPreparationRunId === input.execution.binding.runId
+        && input.instructionWorkingCopy?.runId === input.execution.binding.runId;
+      if (!admission || warmNativeSessions.get(restartedOwnerScope) !== entry || entry.busy && !ownPreparation
+        || entry.preparingRunId && entry.preparingRunId !== input.execution.binding.runId
+        || entry.instructionPreparationRunId && !ownPreparation
+        || executingRunnerdSessionScopes.get(restartedOwnerScope) !== input.execution.binding.runId || settlingNativeSessionScopes.has(restartedOwnerScope)
+        || closingWarmNativeSessions.has(restartedOwnerScope)) throw new NativePiRecoveryRefused("predecessor_retirement_unproven");
+      entry.busy = true;
+      if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+      const closing = retireWarmPredecessor(entry, "warm predecessor allocation boot changed", {
+        preserveInstructionsForRunId: input.execution.binding.runId }, input.runnerExecutionTarget, { admission, leaseOwner });
+      closingWarmNativeSessions.set(restartedOwnerScope, closing);
+      try { await closing; forgetWarmNativeSession(restartedOwnerScope, entry); }
+      finally { entry.busy = false; if (closingWarmNativeSessions.get(restartedOwnerScope) === closing) closingWarmNativeSessions.delete(restartedOwnerScope); }
+    });
+    if (input.useRunnerd && !claimedStopCleanup) await guardPiRestore("predecessor_retirement", () => retireSupersededWarmNativeSessions(
       nativeSessionOwnerScope(input.execution, input.runnerExecutionTarget?.environmentId ?? null),
       nativeSessionScopeKey(input.execution), nativeSessionKey(input.execution), input.execution.binding.runId,
       ingress ? { db: input.db, claim: { ...input.execution.binding, ingress, leaseOwner,
         controllerBootId: controller.bootId, controllerGeneration } } : undefined,
       input.runnerExecutionTarget,
-    );
+      ownDiskAdmission || savedCopyAdmission ? { admission: (ownDiskAdmission ?? savedCopyAdmission)!, leaseOwner } : undefined,
+    ));
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) {
       input = await prepareAfterClaim();
@@ -12883,7 +12963,8 @@ async function executePaperclipNativeSessionAttempt(
         entry.busy = true;
         entry.closeOnReleaseReason = "warm native session configuration changed";
         try {
-          await retireWarmPredecessor(entry, entry.closeOnReleaseReason, { preserveInstructionsForRunId: input.execution.binding.runId });
+          await guardPiRestore("predecessor_retirement", () => retireWarmPredecessor(entry, entry.closeOnReleaseReason!, { preserveInstructionsForRunId: input.execution.binding.runId }, input.runnerExecutionTarget,
+            ownDiskAdmission || savedCopyAdmission ? { admission: (ownDiskAdmission ?? savedCopyAdmission)!, leaseOwner } : undefined));
           forgetWarmNativeSession(warmSessionId, entry);
         } finally { entry.busy = false; }
         if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
@@ -13385,9 +13466,10 @@ async function executePaperclipNativeSessionAttempt(
         runId: input.execution.binding.runId, runner: portTarget.runner!, runtimeRoot,
         ownSessionRoot: posix.join(runtimeRoot, "sessions", createHash("sha256").update(nativeSessionKey(input.execution)).digest("hex")),
         providerLeaseId, adoptedRunId: remoteWarmRecovery?.identity.runId ?? null,
-        retireInProcess: holderRunId => retireInProcessWarmOwnerOnSandbox(holderRunId, providerLeaseId), onLog: input.onLog,
+        retireInProcess: holderRunId => retireInProcessWarmOwnerOnSandbox(holderRunId, providerLeaseId, input.runnerExecutionTarget,
+          ownDiskAdmission || savedCopyAdmission ? { admission: (ownDiskAdmission ?? savedCopyAdmission)!, leaseOwner } : undefined), onLog: input.onLog,
       });
-      await trace.measure("runner.port_holders.retire", () => executionContext ? executionContext.wait(retirePortHolders) : retirePortHolders());
+      await guardPiRestore("predecessor_retirement", () => trace.measure("runner.port_holders.retire", () => executionContext ? executionContext.wait(retirePortHolders) : retirePortHolders()));
     }
     // Warm owner selection is real startup work. Include it in all enclosing
     // intervals rather than emit a child predating its resume/startup parent.
@@ -19165,7 +19247,8 @@ async function createRunnerdBackendWithinSessionClaim(
       throw new NativePiRecoveryRefused("projection_mismatch", admission.source.diskTailBytes);
     }
     await check(); await admission.verifyPredecessor(); await check();
-    const copy = { attemptId: randomUUID(), backupSha256: `sha256:${nativeSha256(admission.backup.manifest)}`, source: admission.source };
+    const copy = { attemptId: randomUUID(), backupSha256: `sha256:${nativeSha256(admission.backup.manifest)}`, source: admission.source,
+      ...(admission.backup.receiptless ? { receiptless: true as const } : {}) };
     const remote = { runner: remoteCommandRunner, runnerDirectory: remoteStateDirectory, expected: admission.expected, copy };
     await preserveNativePiForSavedCopy(remote);
     await check();
@@ -20649,13 +20732,17 @@ async function createRunnerdBackendWithinSessionClaim(
             throw new NativePiOwnDiskRefused("receipt_identity_mismatch");
           }
           // Reopen is not permission to rewrite the carried conversation before the next user turn.
-          await inspectNativePiSettled({ runner: remoteCommandRunner!, runnerDirectory: remoteStateDirectory!,
+          if (savedCopyAttempt?.admission.backup.receiptless) await assertNativePiReceiptlessTrace({
+            runner: remoteCommandRunner!, runnerDirectory: remoteStateDirectory!, expected: piAttempt.admission.expected.settled,
+            source: savedCopyAttempt.admission.source });
+          else await inspectNativePiSettled({ runner: remoteCommandRunner!, runnerDirectory: remoteStateDirectory!,
             expected: piAttempt.admission.expected.settled });
           await piAttempt.admission.authority.revalidate(piAttempt.leaseOwner);
           ownDiskRecoveryPending = false;
           savedCopyRecoveryPending = false;
           await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs, endedAtMs: Date.now(),
-            attributes: { outcome: "ok", operation: "main_backend", stateSource: ownDiskAttempt ? "verified_settled_own_disk" : "verified_latest_saved_copy",
+            attributes: { outcome: "ok", operation: "main_backend", stateSource: ownDiskAttempt ? "verified_settled_own_disk"
+              : savedCopyAttempt?.admission.backup.receiptless ? "verified_equal_disk_legacy_saved_copy" : "verified_latest_saved_copy",
               bytesTransferred: savedCopyAttempt?.admission.backup.bytes ?? 0,
               ...(savedCopyAttempt?.admission.source.diskTailBytes === undefined ? {} : { diskTailBytes: savedCopyAttempt.admission.source.diskTailBytes }) } }).catch(() => undefined);
         }
@@ -20669,7 +20756,8 @@ async function createRunnerdBackendWithinSessionClaim(
           const tail = savedCopyAttempt?.admission.source.diskTailBytes;
           await input.trace?.record({ name: "harness_state.restore_from_live_save", startedAtMs: restoreStartedAtMs,
             endedAtMs: Date.now(), outcome: "refused", attributes: { operation: "main_backend",
-              stateSource: ownDiskAttempt ? "verified_settled_own_disk" : "verified_latest_saved_copy",
+              stateSource: ownDiskAttempt ? "verified_settled_own_disk"
+                : savedCopyAttempt?.admission.backup.receiptless ? "verified_equal_disk_legacy_saved_copy" : "verified_latest_saved_copy",
               reason: error instanceof NativePiOwnDiskRefused || error instanceof NativePiRecoveryRefused ? error.reason : "recovery_unproven",
               ...(tail === undefined ? {} : { diskTailBytes: tail }) } }).catch(() => undefined);
           throw error instanceof NativePiRecoveryRefused ? error : new NativePiRecoveryRefused("recovery_unproven", tail, { cause: error });
