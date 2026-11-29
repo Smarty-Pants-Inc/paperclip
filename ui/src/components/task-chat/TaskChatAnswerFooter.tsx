@@ -1,0 +1,87 @@
+import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { ChevronDown } from "lucide-react";
+import { MarkdownBody } from "@/components/MarkdownBody";
+import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
+import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-comment";
+import { humanizeSystemNotice } from "@/lib/system-notice-humanizer";
+import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
+import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
+import { Link } from "@/lib/router";
+import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
+import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
+
+export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
+
+/** Rich recovery notices retain their own wording/actions, but have one owner. */
+export const TaskChatAnswerNoticeContext = createContext<{ runId: string; content: ReactNode } | null>(null);
+
+export function formatAnswerDuration(ms: number | null): string | null {
+  if (ms == null || !Number.isFinite(ms)) return null;
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
+}
+
+export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
+  duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
+}) {
+  if (waitingLabel) return waitingLabel;
+  const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
+  return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
+}
+
+/** Authored reply/progress text is copyable; tools and reasoning are not prose. */
+export function answerCopyText(items: readonly TaskChatItem[]): string {
+  return items.flatMap(item => item.kind === "message" && item.author === "agent" ? [item.text]
+    : item.kind === "activity_phase" ? [item.interstitial?.text ?? "", answerCopyText(item.items)] : [])
+    .filter(text => text.trim()).join("\n\n");
+}
+
+/** One answer owns one end-state line, including answers with no prose. */
+export function TaskChatAnswerFooter({ runId, failed = false, state, at, timestamp, copyText = "", actions, notice, retry }: {
+  runId?: string | null;
+  failed?: boolean;
+  state: string;
+  at?: number | string | null;
+  timestamp?: ReactNode;
+  copyText?: string;
+  actions?: ReactNode;
+  notice?: TaskChatAnswerNotice;
+  retry?: ReactNode;
+}) {
+  const ownedNotice = useContext(TaskChatAnswerNoticeContext);
+  const override = failed && ownedNotice && ownedNotice.runId === runId ? ownedNotice.content : undefined;
+  const [open, setOpen] = useState(false);
+  const detailsId = useId();
+  const message = notice?.kind === "message" ? notice : undefined;
+  const marker = notice?.kind === "marker" ? notice : undefined;
+  const humanized = message ? humanizeSystemNotice({ body: message.text, presentation: message.presentation }) : undefined;
+  const label = useProviderLimitMessage(marker?.label ?? humanized?.title ?? state);
+  const detail = useProviderLimitMessage(marker?.detail ?? message?.text ?? "", open);
+  const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
+  const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
+  const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
+  return <div className="w-full min-w-0" data-testid="task-chat-answer-footer">
+    {override === undefined && open && expandable ? <div id={detailsId} className="mb-1 rounded-lg border border-border bg-muted/25 px-3 py-2 text-sm" data-testid="task-chat-answer-details">
+      {detail ? <MarkdownBody softBreaks linkIssueReferences>{detail}</MarkdownBody> : null}
+      {sections.length ? <SystemNoticeMetadataSections sections={sections} tone={humanized?.tone ?? "neutral"} /> : null}
+      {marker?.runHref ? <Link to={marker.runHref}>View run</Link> : null}
+      {marker?.planHref ? <Link to={marker.planHref}>View saved plan</Link> : null}
+    </div> : null}
+    <div className="flex w-full min-w-0 flex-nowrap items-center justify-between gap-2 whitespace-nowrap px-1 text-xs text-muted-foreground" data-testid="task-chat-answer-footer-line">
+      <div className={`flex min-w-0 flex-1 items-center gap-2${marker?.tone === "error" || humanized?.tone === "danger" ? " text-destructive" : ""}`}>
+        {override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className="flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={label}>
+          <span className="min-w-0 truncate" data-testid="task-chat-answer-end-state">{label}</span><ChevronDown className="size-3 shrink-0" aria-hidden />
+        </button> : <span className="min-w-0 truncate" title={label} data-testid="task-chat-answer-end-state">{label}</span>}
+        {override === undefined && retry ? <span className="shrink-0">{retry}</span> : null}
+      </div>
+      <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap" data-testid="task-chat-answer-footer-actions">
+        {recordedAt ? <CoordinatorRelativeTime value={recordedAt} /> : timestamp}
+        {copyText.trim() ? actions ?? <TaskChatBubbleActions copyText={copyText} /> : null}
+      </div>
+    </div>
+  </div>;
+}
