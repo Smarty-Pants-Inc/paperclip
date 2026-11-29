@@ -276,14 +276,14 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
     const message = recovering ? retryTime ? `Trying again at ${retryTime}` : "Preparing your reply…" : recoveryFailure;
     return <div className={cn(!compact && personActionRequired && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", retryRequired ? "text-destructive" : "text-muted-foreground") : personActionRequired
+      <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", !recovering ? "text-destructive" : "text-muted-foreground") : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
         {compact ? null : personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : recovering ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : <PauseCircle className="size-4 shrink-0" aria-hidden="true" />}
         <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>
-          {compact && retryRequired && <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" />}{message}</span>
+          {compact && !recovering && <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" />}{message}</span>
         {retryRequired &&
           <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
@@ -388,16 +388,16 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
     : presentation.workspaceFailure ? <>Couldn’t prepare the task folders. {presentation.workspaceFailure.message}</>
     : presentation.setupFailure ? <>Couldn’t set up the task workspace. {presentation.setupFailure.message}. Fix the command in the project’s workspace settings, then retry.</>
     : "Couldn’t finish this attempt. Your message is saved.";
-  const retryRequired = presentation.state === "failed" && canRetry && presentation.canRetry;
+  const errorTone = presentation.state === "failed";
   return (
     <div className={cn(!compact && presentation.state === "failed" && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", retryRequired ? "text-destructive" : "text-muted-foreground") : cn(
+      <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", errorTone ? "text-destructive" : "text-muted-foreground") : cn(
         "flex items-center justify-between gap-3 text-sm",
         presentation.state === "failed" ? "rounded-lg bg-destructive/10 p-4 text-foreground" : "text-muted-foreground",
       )}>
         {!compact && presentation.state === "failed" && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
         <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>
-          {compact && retryRequired && <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" />}{message}
+          {compact && errorTone && <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" />}{message}
           {!presentation.retryWait && !presentation.workspaceFailure && !presentation.setupFailure ? newSession : null}
         </span>
         {canRetry && presentation.canRetry && <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={optimistic} onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}

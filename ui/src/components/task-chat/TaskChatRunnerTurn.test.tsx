@@ -155,10 +155,10 @@ describe("TaskChatRunnerTurn", () => {
 
   it.each([
     { failed: true, waiting: false, retry: true, alert: true },
-    { failed: true, waiting: false, retry: false, alert: false },
+    { failed: true, waiting: false, retry: false, alert: true },
     { failed: false, waiting: true, retry: false, alert: false },
     { failed: true, waiting: true, retry: true, alert: false },
-  ])("alerts only for a failed footer offering Retry ($failed/$waiting/$retry)", ({ failed, waiting, retry, alert }) => {
+  ])("alerts for every error-toned footer, with or without Retry ($failed/$waiting/$retry)", ({ failed, waiting, retry, alert }) => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatAnswerFooter failed={failed} waiting={waiting} state={waiting ? "Waiting for your approval." : "Couldn't finish"}
         notice={failed && !waiting ? { id: "failure", kind: "marker", variant: "interrupted", tone: "error", label: "Run failed" } : undefined}
@@ -168,20 +168,43 @@ describe("TaskChatRunnerTurn", () => {
     const left = line.firstElementChild!;
     expect(left.classList.contains("text-destructive")).toBe(alert);
     expect(left.querySelector("svg.lucide-circle-alert") !== null).toBe(alert);
+    expect([...left.querySelectorAll("button")].some(button => button.textContent === "Retry")).toBe(retry);
     expect(left.className).not.toMatch(/bg-|rounded|border/);
   });
 
+  it.each(["marker", "message"] as const)("alerts for a non-retry %s error notice without a failed flag", kind => {
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatAnswerFooter state="Couldn't finish" notice={kind === "marker"
+        ? { id: "access", kind: "marker", variant: "interrupted", tone: "error", label: "Access denied" }
+        : { id: "credential", kind: "message", author: "system", text: "Credential access denied", presentation: { kind: "system_notice", tone: "danger", title: "Credential access denied", detailsDefaultOpen: false } }} />
+    </ThemeProvider></MemoryRouter>));
+    const left = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!.firstElementChild!;
+    expect(left.classList.contains("text-destructive")).toBe(true);
+    expect(left.querySelector("svg.lucide-circle-alert")).not.toBeNull();
+    expect(left.textContent).not.toContain("Retry");
+  });
+
+  it("alerts for a failed footer offering Retry even without an error notice", () => {
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatAnswerFooter failed state="Couldn't finish" retry={<button>Retry</button>} />
+    </ThemeProvider></MemoryRouter>));
+    const left = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!.firstElementChild!;
+    expect(left.classList.contains("text-destructive")).toBe(true);
+    expect(left.querySelector("svg.lucide-circle-alert")).not.toBeNull();
+    expect(left.querySelector("button")?.textContent).toBe("Retry");
+  });
+
   it.each([false, true].flatMap(recovery => [[false, false], [true, false], [false, true]].map(([canRetry, projectedRetry]) => ({ recovery, canRetry, projectedRetry }))))(
-    "keeps a compact failure without Retry muted ($recovery/$canRetry/$projectedRetry)", ({ recovery, canRetry, projectedRetry }) => {
+    "keeps a compact failure without Retry red ($recovery/$canRetry/$projectedRetry)", ({ recovery, canRetry, projectedRetry }) => {
     act(() => root.render(<ExecutionBlockerNotice compact
       presentation={{ state: "failed", responsibility: "system", canRetry: projectedRetry, intentId: null, nextRetryAt: null,
         userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1",
         retryWait: recovery ? undefined : { reason: "dependency_blocked", message: "Waiting for dependency." } }}
       canRetry={canRetry} onRetry={vi.fn()} />));
     const status = container.querySelector('[role="status"]')!;
-    expect(status.classList.contains("text-muted-foreground")).toBe(true);
-    expect(status.classList.contains("text-destructive")).toBe(false);
-    expect(status.querySelector("svg")).toBeNull();
+    expect(status.classList.contains("text-muted-foreground")).toBe(false);
+    expect(status.classList.contains("text-destructive")).toBe(true);
+    expect(status.querySelector("svg.lucide-circle-alert")).not.toBeNull();
     expect(status.querySelector("button")).toBeNull();
   });
 
