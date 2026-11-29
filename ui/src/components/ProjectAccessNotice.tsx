@@ -1,5 +1,5 @@
 import { describeError } from "@/api/errors";
-import { ShieldCheck, ShieldX, ArrowRight } from "lucide-react";
+import { AlertCircle, ShieldX, ArrowRight } from "lucide-react";
 import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
 import { TaskStatusCopy } from "./task-chat/TaskChatStatusContext";
@@ -20,12 +20,12 @@ export function ProjectAccessNotice({ agentName = "This agent", projectName, rea
   const title = ready ? "Project access is ready" : `${agentName} can’t access this project`;
   const message = ready ? "The agent can now access the required project. Retry to continue with your saved message."
     : `This task needs ${projectName ?? "a project"} outside the agent’s allowed projects. The agent hasn’t started. Your message is saved.`;
-  return <TaskStatusCopy text={`${title}. ${message}`}><section role={ready ? "status" : "alert"} aria-label="Project access" className={cn("space-y-4 rounded-lg border border-border p-4", className)}>
+  return <TaskStatusCopy text={`${title}. ${message}`}><section role={ready ? "status" : "alert"} aria-label="Project access" className={cn("space-y-4 rounded-lg bg-destructive/10 p-4 text-foreground", className)}>
     <div className="flex items-start gap-3">
-      {ready ? <ShieldCheck className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden /> : <ShieldX className="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden />}
+      {ready ? <AlertCircle className="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden /> : <ShieldX className="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden />}
       <div className="min-w-0 space-y-2">
         <h3 className="text-sm font-semibold">{title}</h3>
-        <p className="text-sm text-muted-foreground">{message}</p>
+        <p className="text-sm text-foreground">{message}</p>
         {!ready && !canManage && <p className="text-sm text-muted-foreground">A person with agent-management permission can add this project in the agent’s Permissions / Trust settings.</p>}
       </div>
     </div>
