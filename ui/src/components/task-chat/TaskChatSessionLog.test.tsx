@@ -2,6 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "@/lib/router";
 import { ThemeProvider } from "@/context/ThemeContext";
@@ -15,11 +16,17 @@ import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import type { TaskChatItem, TaskChatProviderActivityItem } from "./task-chat-model";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 
+vi.mock("@/context/CompanyContext", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/context/CompanyContext")>(),
+  useCompany: () => ({ selectedCompany: null }),
+}));
+
 // Keep reason: the production renderers must never repeat the current run's
 // status/clock in the transcript or draw an identity before authored content.
 describe("one current-run status surface", () => {
   let container: HTMLDivElement;
   let root: Root;
+  let client: QueryClient;
   const start = Date.parse("2026-11-25T10:00:00Z");
   const thinking: TaskChatItem = { id: "reason", kind: "thinking", lines: ["Checking the release notes before answering."], streaming: true };
   const tool: TaskChatItem = { id: "command", kind: "tool", name: "Bash", rawName: "bash", target: "git status --short", status: "in_progress" };
@@ -28,9 +35,16 @@ describe("one current-run status surface", () => {
     vi.useFakeTimers();
     vi.setSystemTime(start + 9_000);
     container = document.createElement("div"); document.body.appendChild(container);
-    root = createRoot(container);
+    const reactRoot = createRoot(container);
+    // These status-surface cases do not load identity; its dedicated suite
+    // exercises the real dependent queries. Supply the app's query boundary.
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, enabled: false } } });
+    root = {
+      render: (children) => reactRoot.render(<QueryClientProvider client={client}>{children}</QueryClientProvider>),
+      unmount: () => reactRoot.unmount(),
+    };
   });
-  afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); });
+  afterEach(() => { act(() => root.unmount()); client.clear(); container.remove(); vi.useRealTimers(); });
 
   function render(items: TaskChatItem[], label?: string, legacy = false) {
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusContext.Provider value="run-1"><TaskChatSessionLogContext.Provider value="run-1">
@@ -71,7 +85,7 @@ describe("one current-run status surface", () => {
           status: "queued", execution, items: [], stopping: false, reconnecting: false,
         })} />
       </TaskChatSessionLogContext.Provider></MemoryRouter>));
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`Starting · ${ahead} ahead9s`);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`Starting · ${ahead} ahead·Configure9s`);
       expect(container.textContent?.match(new RegExp(`${ahead} ahead`, "g"))).toHaveLength(1);
       expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
     },
