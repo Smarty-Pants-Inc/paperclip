@@ -2429,6 +2429,79 @@ describe("HISTFAIL durable-source failures", () => {
     return { issueId: "long-history", comments: [], onAdd: async () => {}, linkedRuns };
   }
 
+  // Keep reason: invalid reply attribution must not look like a failed history
+  // read, while real transport failures must retain the actionable error bar.
+  it.each([404, 410, 503, "network"] as const)("handles a reply-question read failure (%s) without hiding real history errors", async failure => {
+    const props = historyFixture();
+    const questionId = "00000000-0000-4000-8000-000000000001";
+    const fetchQuestion = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (failure === "network") throw new TypeError("Failed to fetch");
+      return new Response(JSON.stringify({ error: failure === 503 ? "Service unavailable" : "Comment not found" }), {
+        status: failure, headers: { "Content-Type": "application/json" },
+      });
+    });
+    const linkedRuns = props.linkedRuns.map((run, index) => index === 0 ? { ...run,
+      resultJson: { continuousReplies: { answer: { commentId: "saved-answer", questionCommentIds: [questionId] } } },
+    } : run);
+    render(<TaskChatThread {...props} linkedRuns={linkedRuns} />);
+    await settleThreadLayout();
+    await vi.waitFor(() => expect(queryClient.getQueryState(["issues", props.issueId, "reply-question", questionId])?.fetchStatus).toBe("idle"), { timeout: 5_000 });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(fetchQuestion).toHaveBeenCalledWith(`/api/issues/${props.issueId}/comments/${questionId}`, expect.anything());
+    expect(container.textContent).toContain("Saved response history-11.");
+    expect(container.textContent?.includes("Some task history could not be loaded.")).toBe(failure === 503 || failure === "network");
+  });
+
+  it("keeps the history error after a reply-question read times out", async () => {
+    vi.useFakeTimers();
+    try {
+      const props = historyFixture();
+      const questionId = "00000000-0000-4000-8000-000000000003";
+      vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>(() => {}));
+      const linkedRuns = props.linkedRuns.map((run, index) => index === 0 ? { ...run,
+        resultJson: { continuousReplies: { answer: { commentId: "saved-answer", questionCommentIds: [questionId] } } },
+      } : run);
+      render(<TaskChatThread {...props} linkedRuns={linkedRuns} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(14_999); });
+      expect(container.textContent).not.toContain("Some task history could not be loaded.");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(queryClient.getQueryState(["issues", props.issueId, "reply-question", questionId])?.status).toBe("error");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(container.textContent).toContain("Some task history could not be loaded.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["long-history", "another-task"])("only joins a reply question belonging to this task (%s)", async questionIssueId => {
+    const props = historyFixture();
+    const questionId = "00000000-0000-4000-8000-000000000002";
+    const questionBody = "Synthetic question from the comment endpoint.";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      if (input !== `/api/issues/${props.issueId}/comments/${questionId}`) {
+        return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+      }
+      return new Response(JSON.stringify({
+        id: questionId, issueId: questionIssueId, companyId: "fixture-company", authorType: "user",
+        authorUserId: "fixture-user", authorAgentId: null, body: questionBody,
+        createdAt: "2026-08-25T17:59:00.000Z", updatedAt: "2026-08-25T17:59:00.000Z",
+      }), { headers: { "Content-Type": "application/json" } });
+    });
+    const linkedRuns = props.linkedRuns.map((run, index) => index === 0 ? { ...run,
+      resultJson: { continuousReplies: { answer: { commentId: "saved-answer", questionCommentIds: [questionId] } } },
+    } : run);
+    render(<TaskChatThread {...props} linkedRuns={linkedRuns} />);
+    await settleThreadLayout();
+    await vi.waitFor(() => expect(queryClient.getQueryState(["issues", props.issueId, "reply-question", questionId])?.fetchStatus).toBe("idle"));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(queryClient.getQueryState(["issues", props.issueId, "reply-question", questionId])?.error).toBeNull();
+    expect(queryClient.getQueryData(["issues", props.issueId, "reply-question", questionId])).toEqual(
+      questionIssueId === props.issueId ? expect.objectContaining({ id: questionId, issueId: questionIssueId }) : null,
+    );
+    await vi.waitFor(() => expect(container.textContent?.includes(questionBody)).toBe(questionIssueId === props.issueId));
+    expect(container.textContent).not.toContain("Some task history could not be loaded.");
+  });
+
   it.each([false, true])("reveals the native thread when one settled log read fails (compact=%s)", async compactHistory => {
     const props = historyFixture();
     const failed = "history-5";
