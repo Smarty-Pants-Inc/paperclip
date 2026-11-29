@@ -3,6 +3,7 @@ import { TaskChatImageGrid } from "./TaskChatImageGrid";
 import { imageResourceSource } from "./image-resources";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
 import { isStatusNotice } from "./status-notice-presentation";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import {
   AlertTriangle,
   Bot,
@@ -159,6 +160,8 @@ function CardShell({
   testId: string;
   presentation?: "timeline" | "takeover";
 }) {
+  const currentRun = useTaskChatSessionRun();
+  const showStatus = !(currentRun && presentation === "timeline" && ["running", "in_progress"].includes(status ?? ""));
   const titleRow = (
     <div className="flex min-w-0 items-center gap-2">
       <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -219,7 +222,7 @@ function CardShell({
             <strong className="text-sm font-medium text-foreground">
               {title}
             </strong>
-            {status ? (
+            {status && showStatus ? (
               <span
                 className={cn(
                   "inline-flex items-center gap-1 text-xs capitalize",
@@ -244,12 +247,13 @@ function CardShell({
 }
 
 function PlanSteps({ steps }: { steps: TaskChatProtocolStep[] }) {
+  const currentRun = useTaskChatSessionRun();
   if (steps.length === 0) return null;
   return (
     <ol className="flex flex-col gap-1.5" aria-label="Plan steps">
       {steps.map((step) => (
         <li key={step.id} className="flex items-start gap-2 text-sm">
-          <StatusIcon status={step.status} className="mt-0.5 shrink-0" />
+          <StatusIcon status={currentRun && step.status === "in_progress" ? "informational" : step.status} className="mt-0.5 shrink-0" />
           <span
             className={cn(
               "min-w-0 flex-1",
