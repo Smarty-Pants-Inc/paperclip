@@ -129,7 +129,7 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   const normalize = (label: string) => activityLabels[clean(label)] ?? clean(label);
   if (stopping) return { label: "Stopping", working: true };
   const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
-  if (agentQueue) return { label: `Starting · ${Math.max(0, agentQueue.position - 1)} ahead`, working: false, agentQueue };
+  if (agentQueue) return { label: `Waiting in line · ${Math.max(0, agentQueue.position - 1)} ahead`, working: false, agentQueue };
   if (execution && (execution.cause || ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(execution.phase))) {
     return { label: normalize(execution.label), working: false };
   }
