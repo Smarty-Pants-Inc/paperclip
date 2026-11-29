@@ -83,9 +83,9 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     vi.mocked(executePaperclipNativeSession).mockResolvedValue({ exitCode: 0, signal: null, timedOut: false });
   });
 
-  async function fixture(native = false, provider: "codex" | "grok_bot" | "openai_dot" = "codex") {
+  async function fixture(native = false, provider: "codex" | "grok_bot" | "openai_dot" | "pi_rpc" = "codex") {
     const [company] = await db.insert(companies).values({ name: "Runtime execution", issuePrefix: "EXE" }).returning();
-    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Executing agent", status: "running", adapterType: native ? "paperclip_runner" : "process", adapterConfig: provider === "codex" ? { provider } : { provider, lifecycleMode: "per_turn", allowUnmeteredProvider: true, [provider === "grok_bot" ? "externalBindingId" : "dotBindingId"]: randomUUID() } }).returning();
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Executing agent", status: "running", adapterType: native ? "paperclip_runner" : "process", adapterConfig: provider === "codex" || provider === "pi_rpc" ? { provider } : { provider, lifecycleMode: "per_turn", allowUnmeteredProvider: true, [provider === "grok_bot" ? "externalBindingId" : "dotBindingId"]: randomUUID() } }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Complete this task", assigneeAgentId: agent.id }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, issueId: issue.id, scopeKind: "issue", status: "running", runtimeMode: native ? "native" : "legacy" }).returning();
     const state = createHeartbeatRunState(db);
@@ -633,11 +633,14 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expectCleanup(input);
   });
 
-  it("dispatches native execution with the selected session and persists its usage", async () => {
-    const { input, adapter, run } = await fixture(true);
+  it.each(["codex", "pi_rpc"] as const)("dispatches native %s execution with the selected session, final environment policy and usage", async provider => {
+    const { input, adapter, run } = await fixture(true, provider);
+    input.config.configuredTaskEnvironment = { PAPERCLIP_PI_OPEN_TURN_MS: "600000" };
+    input.config.adapterEnv = { PAPERCLIP_PI_OPEN_TURN_MS: "28800000" };
     vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async native => {
       expect(native.execution).toBe(input.runtime.nativeExecution);
       expect(native.runnerInstanceId).toBe(input.runtime.nativeRunnerInstanceId);
+      expect(native.runnerEnvironment?.PAPERCLIP_PI_OPEN_TURN_MS).toBe(provider === "pi_rpc" ? "0" : "28800000");
       await native.onUsage?.({ usage: { inputTokens: 7, outputTokens: 3 }, complete: true });
       return { exitCode: 0, signal: null, timedOut: false, usageComplete: false };
     });
