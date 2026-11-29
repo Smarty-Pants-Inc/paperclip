@@ -2901,13 +2901,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const timelineAnchors = sourceIsPaperclipRunner
         ? (steeringAnchorsByRun.get(source.id) ?? [])
         : (legacyTimelineAnchorsByRun.get(source.id) ?? []);
+      const replyPlacements = continuousReplyPlacements.get(source.id);
+      const lastUnreadSegmentIndex = timelineAnchors.findLastIndex(anchor => !Number.isFinite(anchor)) + 1;
       const segments = splitTranscriptAtAnchors(
         entries,
         startSlotMs,
         timelineAnchors,
-        continuousReplyPlacements.get(source.id)?.byItem,
+        replyPlacements?.byItem,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
-      );
+      ).map((segment, index) => {
+        if (!sourceIsPaperclipRunner || !replyPlacements?.bySegment.has(index) || index >= lastUnreadSegmentIndex) return segment;
+        // Without a later session read, new prose still lands in this saved
+        // answer's segment. Hold it until its own receipt supplies a question
+        // slot; neither an ACK nor a delta channel proves that ownership.
+        // Keep earlier prose and tools, without inventing a read for them.
+        const savedFinalIndex = segment.entries.findLastIndex(entry => entry.kind === "assistant" &&
+          entry.channel === "final" && entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
+        return { ...segment, entries: segment.entries.filter((entry, entryIndex) => entry.kind !== "assistant" ||
+          entryIndex <= savedFinalIndex || (entry.itemId && replyPlacements.byItem.get(entry.itemId) === index)) };
+      });
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
         segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
@@ -3085,8 +3097,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const finalStreaming = finalEntry?.kind === "assistant" && finalEntry.delta === true && !savedFinal;
         const runningTool = parsed.some(item => item.kind === "tool" &&
           (item.status === "in_progress" || item.status === "pending"));
-        const segmentStreaming = openSegments && (runningTool || (segmentIndex === activeSegmentIndex &&
-          (!finalResponse || finalStreaming)));
+        // Unread later work cannot reopen the earlier saved answer's footer.
+        // Its tools still keep their call owner; this is only reply grouping.
+        const segmentStreaming = openSegments && !(savedFinal && segmentIndex < lastUnreadSegmentIndex) &&
+          (runningTool || (segmentIndex === activeSegmentIndex && (!finalResponse || finalStreaming)));
         const runHealth = {
           failures: projectedSegments[segmentIndex]?.mcpStartupFailures ?? [],
           rest: partitionRunHealthItems(omitProgressRepeatedByResponseAcrossSegments(
@@ -3802,7 +3816,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const current = segment.runId === tailRunId && item.id === runnerSegmentId(tailRunId ?? "", tailSegmentIndex);
     const presentation = current ? {
       ...segment,
-      items: item.finalResponse && !tailFinalResponse ? segment.items : tailItems,
+      // A controlled answer and its activity must use the same projection.
+      // The raw tail may already contain an unplaced later answer's deltas.
+      items: item.finalResponse ? segment.items : tailItems,
       status: isTerminalRunStatus(segment.status) ? segment.status : tailStatus,
       startedAtMs: tailStartedAtMs,
       finishedAtMs: isTerminalRunStatus(segment.status) ? segment.finishedAtMs : tailFinishedAtMs,
