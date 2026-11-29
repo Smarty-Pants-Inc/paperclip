@@ -1452,6 +1452,75 @@ describe("remote controller restart adoption", () => {
 
 
 describe("remote runner launch fingerprint compatibility", () => {
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21710
+  it.each(["missing", "changed", "duplicated"] as const)("BUGS-76 A2 refuses drifted stale-state fence text: %s", async mode => {
+    const executor = await import("./native-session-executor.js") as unknown as {
+      remoteWarmBootstrapLaunchScript: (script: string) => string;
+    };
+    // The runtime helper, not a test-side replacement, must reject both a
+    // missing fence and multiple fences before dispatch.
+    expect(executor.remoteWarmBootstrapLaunchScript).toBeTypeOf("function");
+    const drifted = mode === "duplicated" ? REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT.repeat(2)
+      : mode === "changed" ? REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT.replace('state_dir="";', 'state_dir="drift";') : "exec true";
+    expect(() => executor.remoteWarmBootstrapLaunchScript(drifted))
+      .toThrow("warm_bootstrap_refused=stale_state_fence_occurrence_mismatch");
+  });
+
+  // Keep reason: N2. Exercise the real /proc scan and detached child launch;
+  // the competing process uses runnerd's argv name but never runs a provider.
+  it.each(["current-shape", "old-shape-no-marker"] as const)("BUGS-76 A2 refuses another live runner on the state folder without signalling it: %s", async mode => {
+    const root = await mkdtemp(join(tmpdir(), "bugs76-a2-holder-"));
+    const stateDirectory = join(root, "runner"), marker = join(root, "identity"), signals = join(root, "signals");
+    const binary = join(root, "paperclip-runnerd"), started = join(root, "new-runner-started");
+    await mkdir(stateDirectory);
+    if (mode === "old-shape-no-marker") {
+      await writeFile(join(stateDirectory, "runner-state.json"), JSON.stringify({
+        schema: "paperclip.runner.durable.state.v1", lifecycle: "ready", lastConnectionProtocolVersion: 3,
+      }));
+      expect((await readdir(stateDirectory))).toEqual(["runner-state.json"]);
+    }
+    await writeFile(join(root, "holder"), 'trap \'printf "TERM\\n" >> "$SIGNALS"\' TERM; printf "ready\\n"; while :; do sleep 0.05; done\n');
+    await writeFile(binary, `#!/bin/sh\nprintf started > '${started}'\n`, { mode: 0o700 });
+    await writeFile(marker, "predecessor marker\n");
+    const holder = spawn("/bin/sh", ["holder", "--state-dir", stateDirectory],
+      { argv0: binary, cwd: root, env: { ...process.env, SIGNALS: signals }, stdio: ["ignore", "pipe", "pipe"] });
+    const closed = new Promise<void>(resolve => holder.once("close", () => resolve()));
+    try {
+      await once(holder.stdout, "data");
+      const execute = vi.fn(async (request: { command: string; args?: string[]; cwd?: string; env?: Record<string, string> }) => {
+        const child = spawn(request.command, request.args ?? [], { cwd: request.cwd, env: { ...process.env, ...request.env }, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "", stderr = "";
+        child.stdout.on("data", bytes => { stdout += bytes; }); child.stderr.on("data", bytes => { stderr += bytes; });
+        const exitCode = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+        return { exitCode, timedOut: false, stdout, stderr };
+      });
+      const launcher = createRemoteRunnerProcessLauncher({ target: { kind: "remote", transport: "sandbox", remoteCwd: root } as never,
+        runner: { execute } as never, remoteBinary: binary, processIdentityPath: marker, stateDirectory,
+        diagnosticsDirectory: join(root, "diagnostics"), runnerInstanceId: "a2-new-runner",
+        proveExitedBeforeDispatch: async () => ({ kind: "proven_exited", pid: 99999999, markerSha256: "fixture" }) });
+      const launched = launcher({ command: binary, args: ["--state-dir", stateDirectory], cwd: root, environment: {} });
+      await expect(launched.completion).rejects.toThrow("warm_bootstrap_refused=state_folder_runner_alive");
+      expect(() => process.kill(holder.pid!, 0)).not.toThrow();
+      expect(holder.exitCode).toBeNull();
+      expect(existsSync(signals)).toBe(false);
+      expect(existsSync(started)).toBe(false);
+      expect(await readFile(marker, "utf8")).toBe("predecessor marker\n");
+      expect(execute.mock.calls.some(([request]) => request.args?.includes("paperclip-runner-identity-failure-cleanup")
+        || request.args?.includes("paperclip-runner-signal"))).toBe(false);
+      const receipt = { mode, holderPid: holder.pid, holderAlive: holder.exitCode === null,
+        refusal: "state_folder_runner_alive", signalsObserved: existsSync(signals), newRunnerStarted: existsSync(started),
+        predecessorMarkerUnchanged: (await readFile(marker, "utf8")) === "predecessor marker\n",
+        lineageMarkerRequired: false, fixture: "live shell process with paperclip-runnerd argv name; no provider" };
+      if (process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR) {
+        await mkdir(process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR, { recursive: true });
+        await writeFile(join(process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR, `state-holder-${mode}.json`), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+      }
+      console.log("BUGS76_STATE_HOLDER", JSON.stringify(receipt));
+    } finally {
+      holder.kill("SIGKILL"); await closed; await rm(root, { recursive: true, force: true });
+    }
+  }, 35_000);
+
   it("verifies the generation emitted by the actual launch writer", async () => {
     const root = await mkdtemp(join(tmpdir(), "runner-generation-roundtrip-"));
     const marker = join(root, "identity");
@@ -21704,6 +21773,460 @@ describe("runnerd provider runtime wiring", () => {
     expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-claim-unstarted-session")
       || request.args.some(argument => argument.includes(".continuity-break-") || argument.includes("rm -")))).toBe(false);
   });
+
+  // Keep reason: N1/N2/N3, retained failed state may never authorize another writer or an older restore.
+  it.each(["clean", "older-save", "runner-alive", "provider-alive", "provider-report-missing", "provider-report-signalled",
+    "provider-report-timeout", "provider-report-malformed", "outbox", "pending-terminal", "pending-cleanup",
+    "warm-transition", "unknown-reason", "malformed", "after-proof-state", "after-proof-outbox", "state-removed",
+    "host-state-change", "host-outbox-change", "host-cleanup-change", "host-terminal-change",
+    "identity-runId", "identity-normalizedSessionId", "identity-runnerInstanceId", "identity-environmentLeaseId", "identity-turnId", "identity-itemId",
+    "claim-change", "attempt-change", "attempt-exhausted", "prior-status-change", "prior-attempt-change", "epoch-change",
+    "lease-change", "checkpoint-change", "journal-change", "dispatch-state", "dispatch-outbox", "dispatch-identity",
+    "dispatch-claim", "dispatch-attempt", "state-schema", "attempt-missing", "attempt-invalid",
+    "provider-report-schema", "provider-report-unverified", "provider-report-journals", "provider-report-remaining",
+    "provider-report-unknown-reason", "provider-command-failed", "provider-command-rejected",
+    "provider-journal-unavailable", "provider-journal-unreadable", "provider-runner-alive",
+    "provider-process-table-unreadable", "provider-unattributed-orphan", "host-pid-change", "host-marker-change",
+    "host-failure-reason-change", "host-ready-live", "dispatch-pid-change", "dispatch-marker-change"] as const)("BUGS-76 later-run failed-box bootstrap: %s", async mode => {
+    const reasons: Record<string, string> = {
+      "runner-alive": "runner_still_alive", outbox: "outbox_unsettled", malformed: "outbox_invalid",
+      "pending-terminal": "pending_terminal_delivery", "pending-cleanup": "pending_provider_cleanup",
+      "warm-transition": "warm_transition_pending", "unknown-reason": "failure_reason_not_bootstrap",
+      "state-schema": "state_invalid", "attempt-missing": "attempt_missing", "attempt-invalid": "attempt_invalid",
+      "attempt-exhausted": "attempt_exhausted", "after-proof-state": "exit_proof_recheck_process_verification_process_not_running", "after-proof-outbox": "state_changed_after_exit",
+      "provider-alive": "provider_lineage_processes_remain", "provider-report-missing": "provider_lineage_report_missing",
+      "provider-report-signalled": "provider_lineage_signalled", "provider-report-timeout": "provider_lineage_probe_timeout",
+      "provider-report-malformed": "provider_lineage_report_invalid", "provider-report-schema": "provider_lineage_report_schema",
+      "provider-report-unverified": "provider_lineage_not_verified", "provider-report-journals": "provider_lineage_journals_invalid",
+      "provider-report-remaining": "provider_lineage_remaining_processes", "provider-report-unknown-reason": "provider_lineage_reason_unrecognized",
+      "provider-command-failed": "provider_lineage_command_failed", "provider-command-rejected": "provider_lineage_probe_failed",
+      "provider-journal-unavailable": "provider_lineage_journal_unavailable", "provider-journal-unreadable": "provider_lineage_journal_unreadable",
+      "provider-runner-alive": "provider_lineage_runner_alive", "provider-process-table-unreadable": "provider_lineage_process_table_unreadable",
+      "provider-unattributed-orphan": "provider_lineage_unattributed_orphan",
+      "host-pid-change": "retained_runner_pid_changed", "host-marker-change": "retained_exit_marker_changed",
+      "host-failure-reason-change": "retained_state_changed", "host-ready-live": "retained_runner_not_failed",
+      "dispatch-pid-change": "retained_runner_pid_changed", "dispatch-marker-change": "retained_exit_marker_changed",
+    };
+    const namedReason = reasons[mode] ? `warm_bootstrap_refused=${reasons[mode]}` : undefined;
+    const previous = scopedNativeExecution(`bugs76-${mode}`);
+    previous.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const current = { ...previous, binding: { ...previous.binding, runId: `${previous.binding.runId}-later` } };
+    const identity = { runId: previous.binding.runId, normalizedSessionId: previous.session.normalizedSessionId!,
+      runnerInstanceId: "bugs76-old-runner", environmentLeaseId: "bugs76-old-lease", turnId: "old-turn", itemId: "old-item" };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    // Direct backend construction still runs scope migration. Its old local
+    // suspension receipt admits that scope only; the box's newer failed state
+    // is the state these cells exercise and must never be overwritten.
+    await writeRunnerAuthority(root, identity, "suspended");
+    if (mode === "older-save") {
+      await mkdir(join(root, "failover-backups/current"), { recursive: true });
+      await writeFile(join(root, "failover-backups/current/manifest.json"), "{}");
+    }
+    let hostPreparation = false, dispatchPreparation = false, exited = false;
+    const savedState: Record<string, unknown> = { schema: "paperclip.runner.durable.state.v1", ...identity,
+      lifecycle: "recoverable_failure", recoverableFailure: "lease_expired_requires_bootstrap", outbox: [],
+      pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null };
+    if (mode === "state-schema") savedState.schema = "unknown";
+    if (mode === "outbox") savedState.outbox = [{ sourceSeq: 1 }];
+    if (mode === "pending-terminal") savedState.pendingTerminalDelivery = { commandId: "old-result" };
+    if (mode === "pending-cleanup") savedState.pendingProviderCleanup = { commandId: "old-cleanup" };
+    if (mode === "warm-transition") savedState.warmTransition = { transitionId: "old-transition" };
+    if (mode === "unknown-reason") savedState.recoverableFailure = "provider_failed";
+    if (mode === "malformed") savedState.outbox = null;
+    const providerState = { schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open",
+      threadId: "same-old-provider-conversation", providerSessionId: null, activeProviderTurnId: null,
+      config: { provider: "codex", driver: "codex_app_server" } };
+    const controller = await import("./native-restart-recovery.js").then(module => module.currentNativeControllerIdentity());
+    const leaseOwner = "bugs76-current-controller";
+    const snapshot = { backendKind: "runner", driverKind: previous.session.driverKind,
+      identity: { ...previous.binding, sessionId: identity.normalizedSessionId }, providerSessionId: providerState.threadId,
+      activeTurnId: null, pendingRuntimeRequests: [] };
+    const priorOwner = { phase: "committed", resultId: "prior-result", leaseOwner: null, leaseExpiresAt: null,
+      controllerPid: controller.pid, controllerProcessStartedAt: new Date(), controllerBootId: controller.bootId,
+      controllerGeneration: 1, attempt: 2, updatedAt: new Date() };
+    const priorProfile = { nativeExecutionInput: previous, sessionCheckpoint: snapshot,
+      nativeControllerRecovery: controllerRecovery.createNativeControllerRecovery(snapshot as never,
+        { configDigest: `sha256:${"a".repeat(64)}`, processConfigDigest: null }, identity) };
+    const changed = (hostMode: string, dispatchMode?: string) => hostPreparation && mode === hostMode
+      || dispatchPreparation && mode === dispatchMode;
+    const ownerProofDb = { select: (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+      const oldRun = { id: previous.binding.runId, companyId: previous.binding.companyId, agentId: previous.binding.agentId,
+        status: changed("prior-status-change") ? "running" : "succeeded", runnerProfileJson: priorProfile, finishedAt: new Date() };
+      const oldOwner = { ...priorOwner, attempt: changed("prior-attempt-change") ? 3 : priorOwner.attempt };
+      const rows = fields?.run ? [fields.issue ? { run: { status: "running", resultJson: {} },
+        owner: { leaseOwner: changed("claim-change", "dispatch-claim") ? "superseding-controller" : leaseOwner,
+          leaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: controller.bootId, controllerPid: controller.pid,
+          attempt: changed("attempt-change", "dispatch-attempt") ? 2 : 1,
+          controllerGeneration: changed("epoch-change") ? 3 : 2 },
+        issue: { status: "in_progress", executionRunId: current.binding.runId, assigneeAgentId: current.binding.agentId },
+        agent: { status: "active", lifecycleState: "ready" }, company: { status: "active" } }
+        : { run: oldRun, owner: oldOwner }]
+        : table === nativeRunFinalizations ? [oldOwner] : table === heartbeatRuns ? [oldRun]
+        : table === environmentLeases ? [{ status: "active", environmentId: "environment", provider: "daytona",
+          providerLeaseId: changed("lease-change") ? "other-box" : "sandbox", metadata: { remoteCwd: "/workspace" } }] : [];
+      const result = Promise.resolve(structuredClone(rows));
+      const query = { then: result.then.bind(result), innerJoin: () => query, where: () => query, limit: () => query };
+      return query;
+    } }) } as unknown as Db;
+    const recovery = await remoteWarmRecoveryRuntime.inspectRemoteWarmSessionRecovery({ db: ownerProofDb, execution: current,
+      target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment",
+        leaseId: "new-lease", providerKey: "daytona", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never,
+      identity, matchesExecution: () => true, canReuseProcess: () => true,
+      readControlState: () => ({ ...durableControlPlaneState(identity), commands: [{ status: changed("journal-change") ? "pending" : "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: identity }] }),
+      loadCheckpoint: () => ({ ...snapshot, activeTurnId: changed("checkpoint-change") ? "late-turn" : null }) as never });
+    expect(recovery).not.toBeNull();
+    const revalidate = vi.fn((requireAttempt?: boolean) => recovery!.revalidate(leaseOwner, requireAttempt ? 1 : undefined));
+    const execute = vi.fn(async (request: { command: string; args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (request.args[2] === "paperclip-runner-launch") {
+        // Stop at dispatch: this suite must never launch a real provider. A
+        // valid failed-box proof keeps the scan, but never the stale-holder killer.
+        expect(request.args[6]).toContain("stale_pids");
+        expect(request.args[6]).not.toContain("SIGTERM");
+        expect(request.args[6]).not.toContain("reap-lineage");
+        return { exitCode: 1, timedOut: false, stderr: "fixture stopped at dispatch", stdout: "" };
+      }
+      if (request.args[0] === "reap-lineage") {
+        expect(request.args).toEqual(expect.arrayContaining(["--grace-ms", "0", "--deadline-ms", "0"]));
+        if (mode === "provider-command-rejected") throw new Error("private fixture detail must not leak");
+        const lineageReasons: Record<string, string> = { "provider-alive": "processes_remain",
+          "provider-journal-unavailable": "journal_unavailable", "provider-journal-unreadable": "journal_unreadable",
+          "provider-runner-alive": "runner_alive", "provider-process-table-unreadable": "process_table_unreadable",
+          "provider-unattributed-orphan": "unattributed_orphan", "provider-report-unknown-reason": "private-untrusted-data" };
+        const reason = lineageReasons[mode] ?? null;
+        return { exitCode: reason || mode === "provider-command-failed" ? 1 : 0, timedOut: mode === "provider-report-timeout", stderr: "",
+          stdout: mode === "provider-report-missing" ? "" : mode === "provider-report-malformed" ? "{"
+          : JSON.stringify({ schema: mode === "provider-report-schema" ? "unknown" : "paperclip.runner.process-lineage-reap.v1",
+          verified: !reason && mode !== "provider-report-unverified", signalled: mode === "provider-report-signalled" ? 1 : 0,
+          journals: mode === "provider-report-journals" ? -1 : 1, reason,
+          remaining: mode === "provider-alive" || mode === "provider-report-remaining" ? [456] : [],
+        }) };
+      }
+      if (request.args[2] === "paperclip-runner-recovery-check") {
+        exited = true;
+        return { exitCode: mode === "runner-alive" || changed("host-ready-live") ? 0 : 45, timedOut: false, stderr: "", stdout: "" };
+      }
+      const state = { ...savedState };
+      if (exited && mode === "after-proof-state") state.lifecycle = "ready";
+      if (exited && mode === "after-proof-outbox") state.outbox = [{ sourceSeq: 2 }];
+      if (changed("host-ready-live")) state.lifecycle = "ready";
+      if (changed("host-failure-reason-change")) state.recoverableFailure = "transport_reconnect_grace_exceeded";
+      if (hostPreparation && mode === "host-state-change") state.lifecycle = "suspended";
+      if (hostPreparation && mode === "host-outbox-change") state.outbox = [{ sourceSeq: 2 }];
+      if (hostPreparation && mode === "host-cleanup-change") state.pendingProviderCleanup = { commandId: "late" };
+      if (hostPreparation && mode === "host-terminal-change") state.pendingTerminalDelivery = { commandId: "late" };
+      if (hostPreparation && mode.startsWith("identity-")) state[mode.slice("identity-".length)] = "changed";
+      if (dispatchPreparation && mode === "dispatch-state") state.lifecycle = "ready";
+      if (dispatchPreparation && mode === "dispatch-outbox") state.outbox = [{ sourceSeq: 3 }];
+      if (dispatchPreparation && mode === "dispatch-identity") state.runnerInstanceId = "late-runner";
+      if (hostPreparation && mode === "state-removed" && script.includes("base64") && script.includes("runner-state.json")) {
+        return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+      }
+      const stdout = request.args[0] === "--build-metadata" ? JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+        packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+        durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+      }) : request.args[0] === "--version" ? "codex-cli 0.170.0"
+        : script.includes("base64") && script.includes("runner-state.json") ? Buffer.from(JSON.stringify(state)).toString("base64")
+        : script.includes("base64") ? Buffer.from(JSON.stringify(providerState)).toString("base64")
+        : script.includes("cat --") ? `${changed("host-marker-change", "dispatch-marker-change") ? "changed-nonce" : "nonce"}\n${changed("host-pid-change", "dispatch-pid-change") ? 124 : 123}\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "";
+      return { exitCode: 0, timedOut: false, stderr: "", stdout };
+    });
+    const syncIn = vi.fn(async () => undefined);
+    const retainedBinding = vi.spyOn(controllerRecovery, "assertNativeRetainedSandboxBinding").mockResolvedValue({ remoteCwd: "/workspace" } as never);
+    onTestFinished(() => retainedBinding.mockRestore());
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    onTestFinished(() => restore.mockRestore());
+    const db = leaseDb(current), select = db.select.bind(db);
+    db.select = ((fields?: Record<string, unknown>) => fields?.status === heartbeatRuns.status
+      && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+      ? priorNativeRunDb(previous).select(fields as never) : select(fields as never)) as Db["select"];
+    const created = createRunnerdBackend({ db, execution: current, runnerInstanceId: identity.runnerInstanceId,
+      runnerIngressAuthorized: true,
+      controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
+      remoteWarmRecovery: { identity, previousExecution: previous, checkpoint: {} as never, reuseProcess: true,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" }, revalidate,
+        providerAttempt: mode === "attempt-exhausted" ? 4 : mode === "attempt-missing" ? undefined : mode === "attempt-invalid" ? 0 : 1 } as never,
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment",
+        leaseId: "new-lease", providerKey: "daytona", runner: { execute, syncIn }, effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never,
+    });
+    const initiallyRefused = ["runner-alive", "outbox", "pending-terminal", "pending-cleanup", "warm-transition", "unknown-reason",
+      "malformed", "after-proof-state", "after-proof-outbox", "attempt-exhausted", "state-schema", "attempt-missing", "attempt-invalid"].includes(mode);
+    if (initiallyRefused) {
+      await expect(created).rejects.toThrow(namedReason ?? "remote_warm_session_not_idle");
+    } else {
+      await created;
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+        prepareExternalRunnerState: () => Promise<void>;
+        runnerProcessLauncher: ReturnType<typeof createRemoteRunnerProcessLauncher>;
+      };
+      expect(options.prpIdentity).toEqual(identity);
+      expect(options.adoptExistingRunner).toBeUndefined();
+      hostPreparation = true;
+      if (mode !== "clean" && mode !== "older-save" && !mode.startsWith("provider-") && !mode.startsWith("dispatch-")) {
+        await expect(options.prepareExternalRunnerState()).rejects.toThrow(namedReason);
+      } else {
+        await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+        await mkdir(join(root, "codex-home"), { recursive: true });
+        await writeFile(join(root, "codex-home/config.toml"), "# fixture recovery config\n");
+        const launched = options.runnerProcessLauncher!({ command: "/controller/paperclip-runnerd", args: [], cwd: "/controller", environment: {},
+          nativeRunner: { identity } as never,
+          refreshBootstrapTicket: async () => { dispatchPreparation = true; return "fixture-ticket"; } });
+        await expect(launched.completion).rejects.toThrow(namedReason ?? (mode.startsWith("provider-") ? "provider_lineage_unproven"
+          : mode.startsWith("dispatch-") ? mode === "dispatch-claim" || mode === "dispatch-attempt" ? "current_owner_changed" : "runner_"
+          : "warm_bootstrap_refused=launch_failed_after_exit_proof"));
+      }
+    }
+    // Launch config may be staged, but no server-side history directory or
+    // session bytes may ever be copied over this box's current generation.
+    const staged = JSON.stringify(syncIn.mock.calls);
+    expect(staged).not.toContain('"kind":"directory"');
+    expect(staged).not.toContain("session.jsonl");
+    expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-claim-unstarted-session")
+      || request.args.some(arg => arg.includes(".continuity-break-") || arg.includes('rm -rf "$runner_dir"')))).toBe(false);
+  });
+
+  // Keep reason: N1/N2/N3. Real Runner/PRP/native backend and a local fake
+  // provider, never a model or deployed server; compare the provider's history leaf.
+  it.each(["append", "simultaneous-wake", "controller-loss-before-attachment", "launch-fails-after-proof"] as const)("BUGS-76 bootstraps the retained failed runner through its real session leaf without replacing history: %s", async mode => {
+    const actual = await vi.importActual<typeof import("@paperclipai/paperclip-runner/live")>("@paperclipai/paperclip-runner/live");
+    const { createNativeSessionBackend } = await vi.importActual<typeof import("@paperclipai/paperclip-runner")>("@paperclipai/paperclip-runner");
+    const binary = join(import.meta.dirname, "../../../../packages/paperclip-runner/runner/target/debug/paperclip-runnerd");
+    const fake = join(dirname(binary), "fake-codex-app-server");
+    expect(existsSync(binary), "build runnerd and fake-codex-app-server before this cell").toBe(true);
+    expect(existsSync(fake)).toBe(true);
+    const previous = scopedNativeExecution("bugs76-real-leaf");
+    previous.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const current = { ...previous, binding: { ...previous.binding, runId: `${previous.binding.runId}-later` } };
+    const identity = { runId: previous.binding.runId, normalizedSessionId: previous.session.normalizedSessionId!,
+      runnerInstanceId: "bugs76-real-runner", environmentLeaseId: "bugs76-old-lease", turnId: "old-turn", itemId: "old-item" };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    const workspace = join(isolatedStateDirectory, "bugs76-real-workspace"), runtime = join(workspace, ".paperclip-runtime/paperclip-runner");
+    const session = join(runtime, "sessions", createHash("sha256").update(identity.normalizedSessionId).digest("hex"));
+    const runnerDirectory = join(session, "runner"), filesystem = join(session, "filesystem"), remoteBinary = join(runtime, "bin/paperclip-runnerd");
+    const providerState = join(workspace, "provider-conversation"), history = `${providerState}.turns`;
+    const emptyHome = join(workspace, "empty-home"), report = join(workspace, "completion.json");
+    await mkdir(dirname(remoteBinary), { recursive: true }); await mkdir(emptyHome);
+    await mkdir(join(filesystem, "codex-home"), { recursive: true });
+    await cp(binary, remoteBinary); await chmod(remoteBinary, 0o700);
+    await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Fixture done",
+      completionClaim: { contractRevision: previous.completionContract.contract.revision, objectiveSatisfied: true,
+        criteria: previous.completionContract.contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] }));
+    const children = new Set<ReturnType<typeof spawn>>();
+    let refuseLaunch = false, failedLaunches = 0;
+    const execute = vi.fn(async (request: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string }) => {
+      if (refuseLaunch && request.args?.[2] === "paperclip-runner-launch") {
+        failedLaunches++;
+        return { exitCode: 1, timedOut: false, stdout: "", stderr: "fixture launch failure after consumed exit proof" };
+      }
+      if (request.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      const child = spawn(request.command, request.args ?? [], { cwd: request.cwd, env: { ...process.env, ...request.env }, stdio: ["pipe", "pipe", "pipe"] });
+      children.add(child); let stdout = "", stderr = "";
+      child.stdout.on("data", bytes => { stdout += bytes; }); child.stderr.on("data", bytes => { stderr += bytes; }); child.stdin.end(request.stdin);
+      const exitCode = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+      children.delete(child); return { exitCode, timedOut: false, stdout, stderr };
+    });
+    const syncIn = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+      for (const operation of operations) for (const file of operation.files) {
+        await mkdir(dirname(file.targetPath), { recursive: true }); await cp(file.sourcePath, file.targetPath, { recursive: true });
+      }
+    });
+    const runner = { execute, syncIn } as unknown as import("@paperclipai/adapter-utils/command-managed-runtime").CommandManagedRuntimeRunner;
+    const target = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: workspace, environmentId: "bugs76-environment",
+      leaseId: "bugs76-new-lease", providerKey: "fixture", runner, effectiveCapabilities: { runnerWebSocketIngress: true,
+        reusableLeases: true, nativeSyncIn: true, nativeSyncOut: false, persistentProcessSessions: false,
+        independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false },
+      sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "bugs76-same-box" } };
+    const handles: ReturnType<ReturnType<typeof createRemoteRunnerProcessLauncher>>[] = [];
+    const initialLauncher = createRemoteRunnerProcessLauncher({ target, runner: target.runner, remoteBinary,
+      processIdentityPath: join(runnerDirectory, "runner-process.identity"), stateDirectory: runnerDirectory,
+      diagnosticsDirectory: join(session, "diagnostics"), runnerInstanceId: identity.runnerInstanceId, requireProcessStartFingerprint: true });
+    let initialSpec: Parameters<ReturnType<typeof createRemoteRunnerProcessLauncher>>[0];
+    const first = actual.createCapabilityRunnerdCodexTransport({ runnerBinary: binary, runnerArtifact: actual.readRunnerdArtifactBinding(binary),
+      codexCommand: fake, codexArgs: ["--state-file", providerState, "--durable-turn-ids", "--terminal-result-file", report],
+      stateDirectory: root, runnerStateDirectory: runnerDirectory, runnerFilesystemRoot: filesystem, sourceCodexHome: emptyHome,
+      prpIdentity: identity, lifecyclePolicy: previous.session.lifecyclePolicy, runnerProcessReconnectGraceMs: 250,
+      runnerProcessLauncher: spec => { initialSpec = spec; const handle = initialLauncher(spec); handles.push(handle); return handle; } });
+    const bundles = [first];
+    let ownerSession: NativeSession | undefined;
+    let recoveredSession: NativeSession | undefined;
+    const nativeIdentity = { ...previous.binding, sessionId: identity.normalizedSessionId };
+    const readState = async () => JSON.parse(await readFile(join(runnerDirectory, "runner-state.json"), "utf8"));
+    const originalDriver = nativeExecutionDriver.createNativeRunnerExecutionDriver;
+    const authorities = new Set<DurablePrpControlPlane>();
+    let routePort: number | undefined;
+    const driver = vi.spyOn(nativeExecutionDriver, "createNativeRunnerExecutionDriver").mockImplementation(input => ({
+      ...originalDriver(input),
+      controlPlaneRegistration: async (authority, attachmentIdentity) => {
+        // The suite owns its loopback PRP route; keep the real pre-connect fence.
+        await input.beforeConnect?.(attachmentIdentity, authority);
+        await input.prepareRemote?.("listen_ws");
+        if (!authorities.has(authority)) {
+          await authority.start(routePort); authorities.add(authority);
+          routePort = Number(new URL(authority.connectUrl).port);
+        }
+        return { connectUrl: authority.connectUrl, release: async () => undefined };
+      },
+    }));
+    const retained = vi.spyOn(controllerRecovery, "assertNativeRetainedSandboxBinding").mockResolvedValue({ remoteCwd: workspace } as never);
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    let concurrentAttempt: Promise<unknown> | undefined;
+    const revalidate = vi.fn(async () => {
+      if (mode === "simultaneous-wake" && !concurrentAttempt) {
+        const other = { ...current, binding: { ...current.binding, runId: `${current.binding.runId}-racing` } };
+        concurrentAttempt = createRunnerdBackend({ db: leaseDb(other), execution: other, runnerInstanceId: "racing-runner",
+          runnerExecutionTarget: target }).then(() => "unexpected second backend", error => error);
+      }
+    });
+    try {
+      ownerSession = await createNativeSessionBackend(previous, { codexTransportFactory: () => first.transport,
+        environment: { PAPERCLIP_WORKSPACE_CWD: workspace }, dynamicTools: [] }).openSession({ identity: nativeIdentity, workingDirectory: workspace });
+      await ownerSession.startTurn({ message: { role: "user", text: "Complete the first fixture turn." } });
+      for await (const event of ownerSession.events()) if (event.eventType === "turn.completed") break;
+      const checkpoint = await ownerSession.snapshot();
+      await vi.waitFor(async () => { const saved = await readState(); expect(saved.outbox).toEqual([]); expect(saved.pendingTerminalDelivery).toBeNull(); });
+      const prefix = await readFile(history);
+      expect(prefix.toString().trim().split("\n")).toHaveLength(1);
+      await first.detachControllerForRestart();
+      await vi.waitFor(async () => {
+        const saved = await readState(); expect(saved.lifecycle).toBe("recoverable_failure");
+        expect(saved.recoverableFailure).toBe("transport_reconnect_grace_exceeded");
+      }, { timeout: 10_000 });
+      await handles[0].completion;
+      // The controller's older save must lose to the box's current generation.
+      await mkdir(join(root, "failover-backups/current"), { recursive: true });
+      await writeFile(join(root, "failover-backups/current/manifest.json"), "{}");
+      await mkdir(join(root, "runner"), { recursive: true });
+      await writeFile(join(root, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "suspended")));
+      const db = leaseDb(current), select = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => fields?.status === heartbeatRuns.status
+        && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson ? priorNativeRunDb(previous).select(fields as never) : select(fields as never)) as Db["select"];
+      const recover = async (adopt: boolean) => {
+        await createRunnerdBackend({ db, execution: current, runnerInstanceId: identity.runnerInstanceId, runnerIngressAuthorized: true,
+          runnerRemoteBinaryPath: binary, runnerRemoteCodexPath: fake, runnerExecutionTarget: target,
+          controllerPersistence: { bootId: "fixture-successor", runnerArtifact: actual.readRunnerdArtifactBinding(binary) },
+          remoteWarmRecovery: { identity, previousExecution: previous, checkpoint, reuseProcess: true,
+            remote: { providerLeaseId: "bugs76-same-box", remoteCwd: workspace }, revalidate, providerAttempt: 1 } as never });
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!({ persistedSession: {
+          driverSessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId } });
+        const options = state.createTransport.mock.calls.at(-1)![0] as NonNullable<Parameters<typeof actual.createCapabilityRunnerdCodexTransport>[0]>;
+        expect(options.prpIdentity).toEqual(identity);
+        if (adopt) expect(options.adoptExistingRunner).toBeDefined(); else expect(options.adoptExistingRunner).toBeUndefined();
+        if (mode === "launch-fails-after-proof") {
+          await options.prepareExternalRunnerState!();
+          const providerBefore = await readFile(providerState);
+          const runnerBefore = await readFile(join(runnerDirectory, "runner-state.json"));
+          const providerCheckpointBefore = await readFile(join(runnerDirectory, "codex-provider-state.json"));
+          refuseLaunch = true;
+          const launchSpec = { ...initialSpec!, refreshBootstrapTicket: async () => "fixture-failed-launch-ticket" };
+          const failed = options.runnerProcessLauncher!(launchSpec); handles.push(failed);
+          await expect(failed.completion).rejects.toThrow("warm_bootstrap_refused=launch_failed_after_exit_proof");
+          const again = options.runnerProcessLauncher!(launchSpec); handles.push(again);
+          await expect(again.completion).rejects.toThrow("warm_bootstrap_refused=provider_lineage_journal_unavailable");
+          expect(failedLaunches).toBe(1);
+          expect((await readFile(history)).equals(prefix)).toBe(true);
+          expect((await readFile(providerState)).equals(providerBefore)).toBe(true);
+          expect((await readFile(join(runnerDirectory, "runner-state.json"))).equals(runnerBefore)).toBe(true);
+          expect((await readFile(join(runnerDirectory, "codex-provider-state.json"))).equals(providerCheckpointBefore)).toBe(true);
+          const receipt = { failedLaunches, secondLaunchDispatched: false, historyBytes: prefix.length,
+            historySha256: createHash("sha256").update(prefix).digest("hex"), historyUnchanged: true,
+            providerStateUnchanged: true, runnerStateUnchanged: true, providerCheckpointUnchanged: true,
+            providerStateSha256: createHash("sha256").update(providerBefore).digest("hex"),
+            runnerStateSha256: createHash("sha256").update(runnerBefore).digest("hex"),
+            providerCheckpointSha256: createHash("sha256").update(providerCheckpointBefore).digest("hex"),
+            firstRefusal: "launch_failed_after_exit_proof", secondRefusal: "provider_lineage_journal_unavailable" };
+          if (process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR) {
+            await mkdir(process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR, { recursive: true });
+            await writeFile(join(process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR, `${mode}.json`), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+          }
+          console.log("BUGS76_FAILED_LAUNCH", JSON.stringify(receipt));
+          return undefined;
+        }
+        const resumed = actual.createCapabilityRunnerdCodexTransport({ ...options, runnerProcessLauncher: spec => {
+          if (adopt) throw new Error("duplicate source launch after controller loss");
+          const handle = options.runnerProcessLauncher!(spec); handles.push(handle); return handle;
+        } }); bundles.push(resumed);
+        const recovered = await createNativeSessionBackend(previous, { codexTransportFactory: () => resumed.transport,
+          environment: { PAPERCLIP_WORKSPACE_CWD: workspace }, dynamicTools: [] }).recoverSession!(checkpoint, { signal: new AbortController().signal });
+        expect(recovered, JSON.stringify(recovered)).toMatchObject({ recovered: true }); recoveredSession = recovered.session!;
+        return resumed;
+      };
+      const resumed = await recover(false);
+      if (mode === "launch-fails-after-proof") return;
+      if (!resumed) throw new Error("fixture recovery missing");
+      if (mode === "simultaneous-wake") {
+        expect(concurrentAttempt).toBeDefined();
+        expect(await concurrentAttempt).toMatchObject({ message: "native_session_supervisor_busy" });
+      }
+      if (mode === "controller-loss-before-attachment") {
+        const pid = Number((await readFile(join(runnerDirectory, "runner-process.identity"), "utf8")).split("\n")[1]);
+        expect(pid).toBeGreaterThan(0);
+        await vi.waitFor(async () => {
+          const saved = await readState(); expect(saved.lifecycle).toBe("ready");
+          expect(saved.outbox).toEqual([]); expect(saved.pendingTerminalDelivery).toBeNull();
+        });
+        // Detach drops only the controller, not the Runner/provider. No
+        // suspension/save or synthetic lifecycle rewrite repairs this gap.
+        await resumed.detachControllerForRestart();
+        await Promise.all([...authorities].map(authority => authority.stop())); authorities.clear();
+        // A sample may see ready or connecting during the disconnected
+        // Runner's retry. Both must preserve one writer: exact adoption, or
+        // today's named not-idle refusal. Neither may launch a replacement.
+        const again = await recover(true).then(bundle => ({ bundle, error: undefined }), error => ({ bundle: undefined, error }));
+        expect((await readFile(history)).equals(prefix)).toBe(true);
+        expect(handles).toHaveLength(2); // original exited + one fresh source, no duplicate
+        if (again.error) {
+          expect(again.error).toMatchObject({ message: "runner_state_identity_mismatch: remote_warm_session_not_idle" });
+          const receipt = { runnerPid: pid, historyBytes: prefix.length, historySha256: createHash("sha256").update(prefix).digest("hex"),
+            prefixPreserved: true, newTurns: 0, duplicateSourceLaunches: 0, outcome: "refused_not_idle" };
+          if (process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR) {
+            const out = process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR;
+            await mkdir(out, { recursive: true });
+            await writeFile(join(out, `${mode}.json`), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+          }
+          console.log("BUGS76_CONTROLLER_LOSS", JSON.stringify(receipt));
+          return;
+        }
+        expect(again.bundle!.evidence().runnerPid).toBe(pid);
+      }
+      expect(recoveredSession).toBeDefined();
+      const activeSession = recoveredSession!;
+      expect((await activeSession.snapshot()).providerSessionId).toBe(checkpoint.providerSessionId);
+      await activeSession.attachRun!({ identity: { ...nativeIdentity, runId: current.binding.runId } });
+      await activeSession.startTurn({ message: { role: "user", text: "Append exactly one fixture turn." } });
+      for await (const event of activeSession.events()) if (event.eventType === "turn.completed" && event.runId === current.binding.runId) break;
+      const after = await readFile(history);
+      expect(after.subarray(0, prefix.length).equals(prefix)).toBe(true);
+      expect(after.toString().trim().split("\n")).toHaveLength(2);
+      expect((await activeSession.snapshot()).providerSessionId).toBe(checkpoint.providerSessionId);
+      expect(execute.mock.calls.filter(([request]) => request.args?.[0] === "reap-lineage")).toHaveLength(1);
+      expect(syncIn.mock.calls.some(([operations]) => operations.some(operation => operation.files.some(file => file.sourcePath.endsWith("/runner"))))).toBe(false);
+      const receipt = { mode, providerSessionId: checkpoint.providerSessionId, prefixBytes: prefix.length,
+        afterBytes: after.length, prefixPreserved: after.subarray(0, prefix.length).equals(prefix), turnsBefore: 1, turnsAfter: 2,
+        prefixSha256: createHash("sha256").update(prefix).digest("hex"), afterSha256: createHash("sha256").update(after).digest("hex"),
+        racingWake: mode === "simultaneous-wake" ? "native_session_supervisor_busy" : null };
+      if (process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR) {
+        const out = process.env.PAPERCLIP_BUGS76_EVIDENCE_DIR;
+        await mkdir(out, { recursive: true });
+        await writeFile(join(out, `${mode}.before.turns`), prefix, { mode: 0o600 });
+        await writeFile(join(out, `${mode}.after.turns`), after, { mode: 0o600 });
+        await writeFile(join(out, `${mode}.json`), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+      }
+      console.log("BUGS76_REAL_LEAF", JSON.stringify(receipt));
+    } finally {
+      driver.mockRestore(); retained.mockRestore(); restore.mockRestore();
+      await recoveredSession?.close({ reason: "fixture complete" }).catch(() => undefined);
+      for (const bundle of bundles.reverse()) await bundle.transport.close().catch(() => undefined);
+      await Promise.allSettled([...authorities].map(authority => authority.stop()));
+      for (const handle of handles) handle.child.kill("SIGKILL");
+      await Promise.allSettled(handles.map(handle => handle.completion));
+      for (const child of children) { child.kill("SIGKILL"); await once(child, "close").catch(() => undefined); }
+    }
+  }, 45_000);
 
   it.each(["claude", "pi"] as const)("relays the assigned gateway when a deploy lands mid-run and the same ACPX %s run reattaches its surviving runner", async agent => {
     const base = scopedNativeExecution(`relay-mid-run-${agent}`);
