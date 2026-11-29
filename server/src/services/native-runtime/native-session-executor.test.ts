@@ -29,6 +29,8 @@ import * as controllerRecovery from "./native-controller-recovery.js";
 import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
+import { NATIVE_PI_CONVERSATION_KEPT, NativePiRecoveryRefused } from "./native-pi-recovery.js";
+import { continuationCauseIsSystemOwned, isPersonOwnedFailureCode } from "../continuation-cause.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
@@ -70,6 +72,7 @@ import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { inspect } from "node:util";
 import { basename, dirname, join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import {
   activityLog,
@@ -20710,7 +20713,7 @@ describe("runnerd provider runtime wiring", () => {
         // Use the production identity/settlement verifier, not an error-name stand-in.
         return verifyRemoteRunnerReattachment({
           claim: { runId: identity.runId, remote: { providerLeaseId: "same-box", remoteCwd: target.remoteCwd } },
-          target: { ...target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } },
+          target: { ...target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } } as never,
           identity, runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, requireIdle: true,
         });
       };
@@ -20869,6 +20872,200 @@ describe("runnerd provider runtime wiring", () => {
         state.createTransport.mockReset().mockImplementation(originalTransport);
       }
     });
+
+  // Keep reason: never-OK loss/rewind of an accepted conversation or two writers. Main + public backend use
+  // REAL local files and process probes; DB authority, pack preparation and native provider execution are fixtures here.
+  // Actual DB ownership is covered separately by native-controller-recovery.integration.test; native cold
+  // rotation is covered separately by native-pi-own-disk-rotation.integration.test. Not installed E1/Pi proof.
+  it.each(["exact", "safe-copy", "old-copy", "no-copy", "missing-receipt", "missing-id", "unknown-probe",
+    "both-proofs-absent", "reentry", "cancelled", "changed-lease"] as const)(
+    "routes checked Pi recovery through main without losing any carried history: %s", async mode => {
+      const first = { ...scopedNativeExecution(`pi-main-${mode}`), provider: { kind: "pi_rpc" as const, model: "fixture/model", conversationMode: true as const },
+        session: { ...execution.session, normalizedSessionId: `pi-main-${mode}`, driverKind: "pi_rpc" as const,
+          lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } };
+      const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-next` } };
+      const identity = { runnerInstanceId: `runner-${randomUUID()}`, environmentLeaseId: "original-runner-lease", runId: first.binding.runId,
+        normalizedSessionId: first.session.normalizedSessionId, turnId: "original-prp-turn", itemId: "original-prp-item" };
+      const sessionHash = createHash("sha256").update(identity.normalizedSessionId).digest("hex"), sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+      const workspace = join(isolatedStateDirectory, "carried-workspace"); await mkdir(workspace, { mode: 0o700 });
+      // Byte-verified Pi-only fixture. This row does not claim model or installed-runtime qualification.
+      const pack = join(isolatedStateDirectory, "pack"), digest = (value: string) => `sha256:${sha(value)}`;
+      await mkdir(join(pack, "dist/cli"), { recursive: true }); await mkdir(join(pack, "node_modules/node/bin"), { recursive: true });
+      await mkdir(join(pack, "pi-runtime")); await mkdir(join(pack, "pi-resources"));
+      await writeFile(join(pack, "dist/cli/pi-app-server-proxy.cjs"), "proxy\n");
+      await writeFile(join(pack, "node_modules/node/bin/node"), "node\n"); await writeFile(join(pack, "pnpm-lock.yaml"), "lock\n");
+      await writeFile(join(pack, "pi-runtime/cli.js"), "pi\n"); await writeFile(join(pack, "pi-resources/resources.json"), "{}\n");
+      const packPayload = { compatibility: { pi_rpc: (PROVIDER_PACK_COMPATIBILITY as Record<string, unknown>).pi_rpc },
+        pins: { nodeMinimum: "24.11.0" }, target: { platform: "linux", architecture: "x64" }, runnerSourceRevision: "1".repeat(40),
+        distDigest: sha256DirectoryTree(join(pack, "dist")), artifacts: {
+          nodeCommand: { path: "node_modules/node/bin/node", sha256: digest("node\n") }, productionLock: { path: "pnpm-lock.yaml", sha256: digest("lock\n") } },
+        pi_rpc: { version: "1.7.0", runtime: { path: "pi-runtime", sha256: sha256DirectoryTree(join(pack, "pi-runtime")) },
+          resources: { path: "pi-resources", sha256: sha256DirectoryTree(join(pack, "pi-resources")) } } };
+      await writeFile(join(pack, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", digest: `sha256:${nativeSha256(packPayload)}`, payload: packPayload }));
+      const runnerBinary = join(pack, "fixture-runner"); await writeFile(runnerBinary, "runner fixture\n", { mode: 0o700 });
+      const directory = join(workspace, ".paperclip-runtime", "paperclip-runner", "sessions", sessionHash, "runner"), piRoot = join(directory, "pi-sessions", sessionHash);
+      await mkdir(piRoot, { recursive: true, mode: 0o700 });
+      const snapshot = { backendKind: "runner", driverKind: "pi_rpc", identity: { ...first.binding, sessionId: identity.normalizedSessionId },
+        providerSessionId: "same-actual-pi-id", activeTurnId: null, pendingRuntimeRequests: [] };
+      const firstOwner = { identity: () => snapshot.identity, snapshot: async () => snapshot,
+        close: vi.fn(async () => undefined), detachControllerForRestart: vi.fn(async () => undefined) };
+      const result = { result: { summary: "fixture complete" }, terminal: { runTerminalState: "succeeded" }, turnId: "accepted-provider-turn",
+        normalizedSessionId: identity.normalizedSessionId, providerSessionId: snapshot.providerSessionId,
+        driverKind: "pi_rpc", driverVersion: "fixture", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+      const execute = vi.fn(async (request: { command: string; args: string[]; stdin?: string }) => {
+        const child = spawn(request.command, request.args, { stdio: ["pipe", "pipe", "pipe"] }); let stdout = "", stderr = "";
+        child.stdout.on("data", bytes => { stdout += bytes; }); child.stderr.on("data", bytes => { stderr += bytes; }); child.stdin.end(request.stdin);
+        const exitCode = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+        return { exitCode, stdout, stderr, timedOut: false };
+      });
+      let copied = 0;
+      const syncIn = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+        for (const operation of operations) for (const file of operation.files) await cp(file.sourcePath, file.targetPath, { recursive: true });
+        copied++;
+      });
+      const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: "pi-main-environment", leaseId: "current-db-lease",
+        providerKey: "daytona", remoteCwd: workspace, runner: { execute, syncIn }, effectiveCapabilities: { runnerWebSocketIngress: true } };
+      const artifactPreparation = vi.spyOn(nativeExecutionDriver, "prepareNativeRemoteRunner").mockResolvedValue(undefined);
+      const controllerProjection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+      const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+      const issueProjection = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })) } as never);
+      onTestFinished(() => { artifactPreparation.mockRestore(); controllerProjection.mockRestore(); restore.mockRestore(); issueProjection.mockRestore(); });
+      const root = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+      await writeRunnerAuthority(root, identity, "ready");
+      // Persist the supervisor checkpoint through main's ordinary event path, then simulate a server restart
+      // by detaching its cached owner. No cold/own-disk flag is supplied by the caller.
+      state.execute.mockReset().mockImplementationOnce(async options => { await options.onCheckpoint?.(snapshot); await options.onSession?.(firstOwner); return result; });
+      await executePaperclipNativeSession({ db: leaseDb(first), execution: first, runnerInstanceId: identity.runnerInstanceId,
+        useRunnerd: true, runnerIngressAuthorized: true, runnerRemoteProviderPackPath: pack, runnerRemoteBinaryPath: runnerBinary, runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "same-allocation" } } as never });
+      await closeIdleWarmNativeSessionsForRestart();
+      await writeRunnerAuthority(root, identity, "ready");
+      const runnerState = { ...durableRunnerState(identity, "ready"), outbox: [], backpressure: false, nextSourceSeq: 10, ackedSourceSeq: 9,
+        processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null, recoverableFailure: null };
+      await writeFile(join(directory, "runner-state.json"), JSON.stringify(runnerState), { mode: 0o600 });
+      const provider = { schema: "paperclip.runner.codex-provider-state.v1", config: { provider: "pi_rpc", driver: "pi_rpc" },
+        lifecycle: "session_open", threadId: snapshot.providerSessionId, providerSessionId: null, activeProviderTurnId: null,
+        ambiguousTurnStartPending: false, completedTurnAuthoritative: true, completedProviderTurnId: result.turnId,
+        pendingEvents: [], queuedEvents: [], toolBridge: { pending: {} }, goal: null };
+      await writeFile(join(directory, "codex-provider-state.json"), JSON.stringify(provider), { mode: 0o600 });
+      const tracePath = join(piRoot, "session.jsonl"), receiptPath = join(piRoot, "settled.json");
+      const text = JSON.stringify({ type: "session", id: snapshot.providerSessionId, cwd: workspace }) + "\n"
+        + JSON.stringify({ type: "message", id: "accepted-last-entry", message: { role: "assistant", content: "whole accepted history" } }) + "\n";
+      let receipt = { schema: "paperclip.pi-settled.v1", piSessionId: snapshot.providerSessionId, runnerInstanceId: identity.runnerInstanceId,
+        runId: first.binding.runId, turnId: result.turnId, sessionBytes: Buffer.byteLength(text), sessionSha256: sha(text),
+        lastEntryId: "accepted-last-entry", lastEntryType: "message", at: new Date().toISOString() };
+      // Optional exact external E1 producer, pinned and byte-verified by artifacts/fetch-e1-source.py.
+      // Default permanent rows remain standalone; setting this path exercises the ACTUAL receipt writer.
+      const exporterModule = process.env.PAPERCLIP_TEST_PI_SESSION_EXPORT
+        ? await import(/* @vite-ignore */ pathToFileURL(process.env.PAPERCLIP_TEST_PI_SESSION_EXPORT).href) : null;
+      const publishReceipt = async (root: string, turnId = result.turnId) => {
+        if (!exporterModule) return writeFile(join(root, "settled.json"), JSON.stringify({ ...receipt, turnId }), { mode: 0o600 });
+        const exporter = new exporterModule.PiSessionExporter(root, () => {}, false);
+        exporter.settled({ piSessionId: snapshot.providerSessionId, runnerInstanceId: identity.runnerInstanceId, runId: first.binding.runId, turnId }, () => true, async () => true);
+        await exporter.drained();
+        expect(JSON.parse(await readFile(join(root, "settled.json"), "utf8"))).toMatchObject({ turnId, lastEntryId: "accepted-last-entry" });
+      };
+      await writeFile(tracePath, text, { mode: 0o600 }); await publishReceipt(piRoot);
+      receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+      await writeFile(join(piRoot, "identity.json"), JSON.stringify({ sessionId: snapshot.providerSessionId, cwd: workspace, model: "fixture/model" }), { mode: 0o600 });
+      await writeFile(join(piRoot, "entered-input-ids"), "accepted-input\n", { mode: 0o600 });
+      const marker = `${randomUUID()}\n${mode === "unknown-probe" ? process.pid : 2147483647}\n${new Date().toISOString()}\n${identity.runnerInstanceId}\nlinux:${randomUUID()}:123\n`;
+      await writeFile(join(directory, "runner-process.identity"), marker, { mode: 0o600 });
+      const withCopy = ["safe-copy", "old-copy", "missing-receipt", "changed-lease"].includes(mode);
+      if (withCopy) {
+        const backupRoot = join(root, "failover-backups", "current"); await mkdir(backupRoot, { recursive: true, mode: 0o700 });
+        await cp(directory, join(backupRoot, "runner"), { recursive: true });
+        await writeFile(join(backupRoot, "runner", "runner-state.json"), JSON.stringify({ ...runnerState, lifecycle: "suspended" }));
+        if (mode === "old-copy") await publishReceipt(join(backupRoot, "runner", "pi-sessions", sessionHash), "old-copy-turn");
+        const manifest = await buildNativeHarnessBackupManifestStreamed({ backupRoot, execution: first, runnerInstanceId: identity.runnerInstanceId,
+          providerSessionIdentity: { providerSessionId: snapshot.providerSessionId, providerBackendSessionId: null, providerSessionIdentity: null },
+          sourceProviderLeaseId: "same-allocation" });
+        expect(manifest.settledTurn).toEqual({ runId: first.binding.runId, turnId: mode === "old-copy" ? "old-copy-turn" : result.turnId });
+        await writeFile(join(backupRoot, "manifest.json"), JSON.stringify(manifest), { mode: 0o600 });
+      }
+      const tail = '{"type":"message","id":"unsettled-tail"}\n';
+      if (["safe-copy", "old-copy", "no-copy", "unknown-probe", "changed-lease"].includes(mode)) {
+        await writeFile(tracePath, text + tail); await writeFile(receiptPath, JSON.stringify({ ...receipt, turnId: "one-turn-behind" }));
+      }
+      if (mode === "missing-receipt") await rm(receiptPath);
+      if (mode === "missing-id") { const { lastEntryId: _last, ...withoutId } = receipt; await writeFile(receiptPath, JSON.stringify(withoutId)); }
+      if (mode === "reentry") await writeFile(join(directory, "..", ".pi-own-disk-relaunch.json"), JSON.stringify({
+        schema: "paperclip.pi-own-disk-relaunch.v1", state: "pending", phase: "staged", proof: {} }), { mode: 0o600 });
+      const before = await readFile(tracePath), inode = (await lstat(tracePath)).ino;
+      const leaseOwner = "pi-main-current-controller", updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const db = leaseDb(next, { leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) }, {}, updates);
+      const select = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+        ? priorNativeRunDb(first).select(fields as never) : select(fields as never)) as Db["select"];
+      const live = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockResolvedValue(null);
+      let validations = 0;
+      const authority = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteSettledOwnDiskAuthority").mockImplementation(async request => ({
+        kind: "settled_own_disk", identity, previousExecution: first, checkpoint: request.loadCheckpoint(first)!,
+        acceptedResultId: "accepted-result", acceptedTurnId: result.turnId, remote: { providerLeaseId: "same-allocation", remoteCwd: workspace },
+        revalidate: async owner => {
+          expect(owner).toBe(leaseOwner); validations++;
+          if (mode === "cancelled" || mode === "changed-lease" && copied > 0) throw new Error("fixture_current_authority_changed");
+        },
+      }));
+      const originalBackend = state.createBackend.getMockImplementation()!;
+      const recovered = { ...firstOwner, identity: () => ({ ...snapshot.identity, runId: next.binding.runId }),
+        snapshot: async () => ({ ...snapshot, identity: { ...snapshot.identity, runId: next.binding.runId } }) };
+      const recover = vi.fn(async () => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transport = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { settledOwnDiskCut?: unknown };
+        expect(Boolean(transport.settledOwnDiskCut)).toBe(mode === "exact");
+        expect(JSON.parse(await readFile(join(directory, "runner-state.json"), "utf8")).lifecycle).toBe("suspended");
+        return { recovered: true, session: recovered };
+      });
+      state.createBackend.mockImplementation(() => ({ kind: "test", recoverSession: recover }) as never);
+      state.execute.mockClear();
+      state.execute.mockImplementationOnce(async options => {
+        expect(options.existingSession).toBeUndefined(); expect(options.persistedSession.providerSessionId).toBe(snapshot.providerSessionId);
+        const restored = await options.backend.recoverSession(options.persistedSession, { signal: new AbortController().signal });
+        await options.onSession?.(restored.session); await options.onCheckpoint?.(await restored.session.snapshot()); return result;
+      });
+      const events: AdapterRuntimeEvent[] = [], logs: string[] = [];
+      try {
+        const following = executePaperclipNativeSession({ db, execution: next, runnerInstanceId: "unused-fresh-runner-id", leaseOwner,
+          useRunnerd: true, runnerIngressAuthorized: true, runnerRemoteProviderPackPath: pack, runnerRemoteBinaryPath: runnerBinary, onEvent: async event => { events.push(event); }, onLog: async (_stream, text) => { logs.push(text); },
+          runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-allocation",
+            ...(mode === "both-proofs-absent" ? {} : { rebootedAt: "2026-11-28T20:00:00.000Z" }) } } as never });
+        const success = ["exact", "safe-copy", "missing-receipt"].includes(mode);
+        if (success) await expect(following).resolves.toMatchObject({ exitCode: 0, sessionId: identity.normalizedSessionId });
+        else if (mode === "both-proofs-absent") {
+          await expect(following).rejects.toThrow("prior_owner_terminal_state_indeterminate"); expect(authority).not.toHaveBeenCalled();
+        } else {
+          const error = await following.then(() => null, error => error);
+          expect(error).toMatchObject({ code: "native_pi_newest_copy_unreachable" }); expect(error.message).toContain(NATIVE_PI_CONVERSATION_KEPT);
+          expect(recover).not.toHaveBeenCalled();
+        }
+        const spans = events.filter(event => event.eventType === "run.performance.span").map(event => event.payload as Record<string, unknown>);
+        if (mode !== "both-proofs-absent") expect(spans).toContainEqual(expect.objectContaining({ span: "harness_state.restore_from_live_save", outcome: success ? "ok" : "refused" }));
+        if (["safe-copy", "old-copy", "no-copy", "changed-lease"].includes(mode)) {
+          expect(logs.join("")).toContain(`disk tail ${Buffer.byteLength(tail)} bytes after receipt`);
+          expect(spans).toContainEqual(expect.objectContaining({ span: "harness_state.restore_from_live_save", diskTailBytes: Buffer.byteLength(tail) }));
+        }
+        if (success && mode !== "exact" || mode === "changed-lease") {
+          const keptName = (await readdir(join(directory, ".."))).find(name => name.startsWith(".pi-kept-"))!;
+          const keptTrace = join(directory, "..", keptName, "runner", "pi-sessions", sessionHash, "session.jsonl");
+          expect(await readFile(keptTrace)).toEqual(before); expect((await lstat(keptTrace)).ino).toBe(inode);
+          if (success) expect(await readFile(tracePath, "utf8")).toBe(text);
+        } else { expect(await readFile(tracePath)).toEqual(before); expect((await lstat(tracePath)).ino).toBe(inode); }
+        expect(copied).toBe(mode === "safe-copy" || mode === "missing-receipt" || mode === "changed-lease" ? 1 : 0);
+        expect(recover).toHaveBeenCalledTimes(success ? 1 : 0);
+        if (success) expect(validations).toBeGreaterThan(1);
+      } finally {
+        await closeIdleWarmNativeSessionsForRestart(); live.mockRestore(); authority.mockRestore();
+        state.createBackend.mockReset().mockImplementation(originalBackend);
+      }
+    });
+
+  it("permanently preserves Pi custody refusals instead of retrying or opening a fresh conversation", () => {
+    const error = new NativePiRecoveryRefused("no_copy_at_latest_accepted_turn", 47);
+    expect(nativeSessionFailureSourceCode(error)).toBe(error.code);
+    expect(nativeSessionFailureDisposition(1, new Date(), error.code)).toEqual({ phase: "terminal_failure", failureCode: error.code, nextAttemptAt: null });
+    expect(continuationCauseIsSystemOwned({ status: "failed", errorCode: error.code })).toBe(false);
+    expect(isPersonOwnedFailureCode(error.code)).toBe(false);
+  });
 
   it("passes the run checkpoint active turn into restart recovery", async () => {
     state.createBackend.mockClear();

@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { NativePiRecoveryRefused, NATIVE_PI_CONVERSATION_KEPT } from "../native-runtime/native-pi-recovery.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { NativeTurnPromptExceedsCommandBoundError, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -871,6 +872,22 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(failed).toMatchObject({ status: "failed", errorCode: error.code, error: error.message,
       resultJson: { nativeTurnPromptRefusalCause: cause } });
     expect(runFailureMessage(failed)).toMatch(/newest message.*if you wrote it.*new short follow-up task/i);
+  });
+
+  // Keep reason: a pre-claim custody refusal must persist its honest failed-run page, not become
+  // adapter_failed, immediate recovery, or a fresh conversation. This row uses the actual Postgres boundary.
+  it.each(["execution", "setup"] as const)("keeps the Pi newest-copy refusal on the real %s failed-run row without retry", async phase => {
+    const f = await fixture({ runtimeMode: "native" }), error = new NativePiRecoveryRefused("no_copy_at_latest_accepted_turn", 47);
+    if (phase === "setup") await f.completion.failRunSetup(f.setup(error));
+    else await f.completion.failRun(f.failure(error));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: error.code, error: error.message });
+    expect(runFailureMessage(failed)).toContain(NATIVE_PI_CONVERSATION_KEPT);
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }));
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(f.deps.clearTaskSessions).not.toHaveBeenCalled();
   });
 
   it.each(["execution", "setup"] as const)("retains a provider startup cause at the outer %s settlement boundary", async phase => {

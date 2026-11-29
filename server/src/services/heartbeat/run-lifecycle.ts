@@ -274,6 +274,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "pi_model_provider_required",
+  "native_pi_newest_copy_unreachable",
   "project_access_denied",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
