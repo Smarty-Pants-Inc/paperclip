@@ -819,6 +819,20 @@ describe("ordinary task interruption", () => {
     await render(failed, { optimistic: true, takingLonger: true });
     expect(container.textContent).toContain("Taking longer than usual…");
   });
+  it.each([false, true])("suppresses only calm recovery optimism for a held request (optimistic=%s)", async optimistic => {
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: optimistic ? "failed" : "working" }}
+      requestHeld observedStatus="failed" conversationMode optimistic={optimistic} canRetry onRetry={retry} />));
+    expect(container.textContent).toBe("");
+    expect(container.querySelector("button, [role='status']")).toBeNull();
+  });
+  it("keeps a scheduled recovery Retry without promising progress for a held request", async () => {
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: "retry_scheduled" }}
+      requestHeld observedStatus="failed" conversationMode canRetry onRetry={retry} />));
+    expect(container.textContent).not.toContain("Preparing your reply");
+    expect(container.querySelector('[data-testid="task-execution-retry"]')?.textContent).toBe("Retry");
+    await act(async () => container.querySelector<HTMLButtonElement>("button")!.click());
+    expect(retry).toHaveBeenCalledOnce();
+  });
   it.each([false, true])("keeps one calm status during ordinary recovery admission (optimistic=%s)", async optimistic => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: optimistic ? "failed" : "working" }}
       observedStatus="failed" conversationMode optimistic={optimistic} canRetry onRetry={retry} />));
