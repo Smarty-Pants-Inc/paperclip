@@ -121,7 +121,7 @@ import {
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
-import { TaskChatProtocolCard } from "@/components/task-chat/TaskChatProtocolCard";
+import { TaskChatProtocolCard, TaskChatQuestionInteractionsContext } from "@/components/task-chat/TaskChatProtocolCard";
 import { TaskChatRequestHistoryContext } from "@/components/task-chat/TaskChatComposerTakeoverContext";
 import {
   interactionThreadAnchorMs,
@@ -4653,6 +4653,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <ChatTaskTrayMembershipContext.Provider value={publishTrayMembership}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
+    <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
@@ -5038,6 +5039,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>
     </McpAppIssueProvider>
+    </TaskChatQuestionInteractionsContext.Provider>
     </TaskChatRequestHistoryContext.Provider>
     </ChatTaskTrayMembershipContext.Provider>
     </TaskChatStatusContext.Provider>
