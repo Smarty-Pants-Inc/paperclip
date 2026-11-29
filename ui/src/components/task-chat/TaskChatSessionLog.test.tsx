@@ -58,6 +58,25 @@ describe("one current-run status surface", () => {
     expect(container.querySelectorAll('.shimmer-text,[data-conversation-tool-running="true"]')).toHaveLength(0);
   });
 
+  it.each([{ position: 1, ahead: 0 }, { position: 2, ahead: 1 }, { position: 3, ahead: 2 }])(
+    "shows the 1-based queue position $position as $ahead ahead only in the dock",
+    ({ position, ahead }) => {
+      const execution = { phase: "queued" as const, label: "Queued", cause: "agent_at_capacity",
+        lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 1, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+        agentQueue: { agentId: "agent-1", agentName: "Assistant", maxConcurrentRuns: 1, runningCount: 1, position, queuedCount: 4 } };
+      act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">
+        <TaskChatRunnerHeader runId="run-1" status="queued" execution={execution} startedAtMs={start} />
+        <TaskChatStatusLine clockKey="run-1" startedAtMs={start} state={taskChatLineState({
+          status: "queued", execution, items: [], stopping: false, reconnecting: false,
+        })} />
+      </TaskChatSessionLogContext.Provider></MemoryRouter>));
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`Starting · ${ahead} ahead9s`);
+      expect(container.textContent?.match(new RegExp(`${ahead} ahead`, "g"))).toHaveLength(1);
+      expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
+    },
+  );
+
   it("folds the legacy live badge into the dock too", () => {
     render([tool], undefined, true);
     expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
