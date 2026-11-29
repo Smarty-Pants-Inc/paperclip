@@ -240,7 +240,7 @@ function assertSuspendedRunnerState(
   if (
     state.schema !== "paperclip.runner.durable.state.v1" ||
     !recoveryIdentityMatches(state, expected) ||
-    state.lifecycle !== "suspended"
+    state.lifecycle !== (ownDisk ? "ready" : "suspended")
   ) {
     throw new Error("native_runner_authority_rotation_requires_settled_state");
   }

@@ -15,13 +15,13 @@ function fixture() {
     bootId: randomUUID(), runnerStateSha256: digest, runnerStateValueSha256: ownDiskRunnerValueSha256(original), controllerStateValueSha256: digest,
     providerStateSha256: digest, processMarkerSha256: digest, receiptSha256: digest, identitySha256: digest, ancillaryStateSha256: digest,
     sessionSha256: digest, sessionBytes: 100 };
-  const state: Record<string, unknown> = { ...structuredClone(original), lifecycle: "suspended", settledOwnDiskProjection: structuredClone(cut) };
+  const state: Record<string, unknown> = { ...structuredClone(original), settledOwnDiskProjection: structuredClone(cut) };
   const input = { state, source, targetRunId: cut.targetRunId, provider: "pi_rpc", cut };
   return { original, input };
 }
 
 describe("checked own-disk projection at PRP authority rotation", () => {
-  it("accepts only the exact Pi cut and a lifecycle-only derivation of its source, without changing either", () => {
+  it("accepts only the exact Pi cut without rewriting any source value or its ready lifecycle", () => {
     const { original, input } = fixture(); const before = structuredClone(input);
     expect(() => assertSettledOwnDiskProjection(input)).not.toThrow();
     expect(input).toEqual(before); expect(original.lifecycle).toBe("ready");
@@ -35,10 +35,10 @@ describe("checked own-disk projection at PRP authority rotation", () => {
     expect(() => assertSettledOwnDiskControllerState(controller, undefined)).not.toThrow();
   });
   it("does not change the stock suspended path when no projection/cut exists", () => {
-    const { input } = fixture(); delete input.state.settledOwnDiskProjection;
+    const { input } = fixture(); delete input.state.settledOwnDiskProjection; input.state.lifecycle = "suspended";
     expect(() => assertSettledOwnDiskProjection({ ...input, provider: "codex", cut: undefined })).not.toThrow();
   });
-  it.each(["no-cut", "no-projection", "wrong-provider", "wrong-target", "same-run", "foreign-source", "foreign-state", "extra-key", "bad-digest", "bad-size", "wrong-schema", "not-suspended"])(
+  it.each(["no-cut", "no-projection", "wrong-provider", "wrong-target", "same-run", "foreign-source", "foreign-state", "extra-key", "bad-digest", "bad-size", "wrong-schema", "faked-suspension"])(
     "refuses an unproven projection: %s", mode => {
       const { input } = fixture();
       if (mode === "no-cut") input.cut = undefined as never;
@@ -52,7 +52,7 @@ describe("checked own-disk projection at PRP authority rotation", () => {
       if (mode === "bad-digest") input.cut.receiptSha256 = "not-a-sha";
       if (mode === "bad-size") input.cut.sessionBytes = -1;
       if (mode === "wrong-schema") input.state.schema = "paperclip.runner.durable.state.v0";
-      if (mode === "not-suspended") input.state.lifecycle = "ready";
+      if (mode === "faked-suspension") input.state.lifecycle = "suspended";
       expect(() => assertSettledOwnDiskProjection(input)).toThrow("native_runner_own_disk_projection_unproven");
     });
   it.each(["outbox", "nextSourceSeq", "processedCommands", "pendingTerminalDelivery", "activeProviderTurnId"])(
@@ -74,6 +74,6 @@ describe("checked own-disk projection at PRP authority rotation", () => {
   it("never passes a derived projection off as an actual released-runner cut", () => {
     const { input } = fixture();
     expect(isSettledReleasedRunnerCut(input.state, input.source)).toBe(false);
-    expect(isSettledReleasedRunnerCut({ ...input.state, lifecycle: "ready" }, input.source)).toBe(false);
+    expect(isSettledReleasedRunnerCut({ ...input.state, lifecycle: "suspended" }, input.source)).toBe(false);
   });
 });
