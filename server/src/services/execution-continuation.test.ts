@@ -197,6 +197,99 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         await db.update(heartbeatRuns).set({ contextSnapshot: prior!.contextSnapshot }).where(eq(heartbeatRuns.id, runId));
       }
     });
+    // Keep reason: BUGS-20 / SMA-2066 lost accepted reads after a pre-acceptance refusal.
+    const refusedTurnWithReadHistory = async (changeAfterAcceptance = false, savedState = "intact") => {
+      const taskId = randomUUID(), sessionId = randomUUID(), acceptedRunId = randomUUID(), refusedRunId = randomUUID();
+      const providerSessionId = "bug20-retained-provider";
+      const oldAt = new Date("2026-01-01T00:00:00Z"), acceptedAt = new Date("2026-01-02T00:00:00Z");
+      const changedAt = new Date("2026-01-02T12:00:00Z"), refusedAt = new Date("2026-01-03T00:00:00Z");
+      await db.insert(issues).values({ id: taskId, companyId, title: "BUGS-20 retained reads", status: "in_progress", assigneeAgentId: agentId });
+      const history = Array.from({ length: 30 }, (_, index) => ({ id: randomUUID(), companyId, issueId: taskId,
+        authorType: "user" as const, authorUserId: "local-board", body: `Accepted history ${index}`,
+        createdAt: oldAt, updatedAt: oldAt }));
+      await db.insert(issueComments).values(history);
+      const delivered = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId,
+        context: {}, summary: null, exposeLowTrustRaw: false });
+      if (savedState === "bounded") {
+        Object.assign(delivered.coverage, { nativeSessionId: sessionId, providerSessionId,
+          omitted: delivered.messages.slice(0, 26).map(message => ({ id: message.id, updatedAt: message.updatedAt })) });
+        delivered.messages = delivered.messages.slice(26);
+      }
+      await db.insert(heartbeatRuns).values({ id: acceptedRunId, companyId, agentId, nativeSessionId: savedState === "checkpoint" ? null : sessionId,
+        runnerProfileJson: savedState === "checkpoint" ? { sessionCheckpoint: { sessionId, providerSessionId } } : {},
+        status: "succeeded", createdAt: acceptedAt, startedAt: acceptedAt, finishedAt: new Date("2026-01-02T01:00:00Z"),
+        contextSnapshot: { issueId: taskId, executionContinuation: delivered } });
+      await db.insert(heartbeatRunEvents).values([
+        { companyId, agentId, runId: acceptedRunId, seq: 0, eventType: "session.started",
+          payload: { prpEvent: { payload: { providerSessionId } } } },
+        { companyId, agentId, runId: acceptedRunId, seq: 1, eventType: "turn.accepted" },
+        { companyId, agentId, runId: acceptedRunId, seq: 2, eventType: "task_history.read",
+          payload: { comments: Object.fromEntries(history.slice(0, 2).map(comment => [comment.id, oldAt.toISOString()])) } },
+      ]);
+      const newId = randomUUID(), editedId = savedState === "bounded"
+        ? history.slice(2).find(comment => !delivered.messages.some(message => message.id === comment.id))!.id : history[4]!.id;
+      if (changeAfterAcceptance) {
+        await db.update(issueComments).set({ body: "Changed after accepted turn", updatedAt: changedAt }).where(eq(issueComments.id, editedId));
+        await db.insert(issueComments).values({ id: newId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board",
+          body: "New after accepted turn", createdAt: changedAt, updatedAt: changedAt });
+      }
+      let before: NativeContinuationReadState | undefined;
+      const prepared = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: refusedRunId,
+        previousContextRunId: acceptedRunId, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId,
+        context: {}, summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { before = state; } });
+      // Exercise the actual size refusal, then persist its prepared-but-unaccepted input.
+      expect(() => buildNativeExecutionInput({ companyId, runId: refusedRunId, agentId, provider: "pi_rpc",
+        normalizedSessionId: sessionId, resumedSession: true, continuationProviderSessionId: providerSessionId,
+        issue: { id: taskId, identifier: null, title: "BUGS-20", description: null, workMode: "standard" },
+        taskPrompt: "x".repeat(400000), wakePayload: { executionContinuation: prepared }, boundCommandBytes: true,
+        continuationReadState: before, workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64),
+          schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } },
+      })).toThrow("native_turn_prompt_exceeds_command_bound");
+      await db.insert(heartbeatRuns).values({ id: refusedRunId, companyId, agentId, nativeSessionId: sessionId,
+        status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", createdAt: refusedAt, startedAt: refusedAt, finishedAt: refusedAt,
+        contextSnapshot: { issueId: taskId, executionContinuation: prepared,
+          ...(savedState === "missing" ? {} : { nativeContinuationReadState: savedState === "collapsed"
+            ? { ...before, readCommentIds: history.slice(0, 2).map(comment => comment.id) } : before }) } });
+      const readNext = async (nativeSessionId: string | null = sessionId, nativeProviderSessionId: string | null = providerSessionId) => {
+        let after: NativeContinuationReadState | undefined;
+        await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: randomUUID(), previousContextRunId: refusedRunId,
+          nativeSessionId, nativeProviderSessionId, context: {}, summary: null, exposeLowTrustRaw: false,
+          onNativeReadState: state => { after = state; } });
+        return after!;
+      };
+      return { taskId, acceptedRunId, refusedRunId, sessionId, providerSessionId, history, before: before!, newId, editedId, readNext };
+    };
+    it.each(["intact", "missing", "collapsed", "bounded", "checkpoint"])("BUGS-20 preserves accepted reads after a refused turn (%s saved state)", async savedState => {
+      const row = await refusedTurnWithReadHistory(false, savedState);
+      const after = await row.readNext();
+      console.log("BUG20_READ_ROW " + JSON.stringify({ taskId: row.taskId, acceptedRunId: row.acceptedRunId, refusedRunId: row.refusedRunId,
+        savedState, before: row.before.readCommentIds.length, after: after.readCommentIds.length }));
+      expect(row.before.readCommentIds).toHaveLength(30);
+      expect([...after.readCommentIds].sort()).toEqual([...row.before.readCommentIds].sort());
+    });
+    it.each(["intact", "bounded"])("BUGS-20 keeps comments created or updated after acceptance unread across a refusal (%s)", async savedState => {
+      const row = await refusedTurnWithReadHistory(true, savedState);
+      const after = await row.readNext();
+      expect(row.before.readCommentIds).toHaveLength(29);
+      expect([...after.readCommentIds].sort()).toEqual([...row.before.readCommentIds].sort());
+      expect(after.readCommentIds).not.toContain(row.newId);
+      expect(after.readCommentIds).not.toContain(row.editedId);
+      // An edit after even the refused snapshot was saved revokes that exact revision too.
+      const laterEditId = row.history.slice(2).find(comment => comment.id !== row.editedId)!.id;
+      await db.update(issueComments).set({ body: "Edited after refusal", updatedAt: new Date("2026-01-04T00:00:00Z") }).where(eq(issueComments.id, laterEditId));
+      expect((await row.readNext()).readCommentIds).not.toContain(laterEditId);
+    });
+    it("BUGS-20 never carries accepted reads into a fresh or different generation", async () => {
+      const row = await refusedTurnWithReadHistory();
+      // A later provider event cannot re-label the initial snapshot's acceptance.
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: row.acceptedRunId, seq: 3, eventType: "session.started",
+        payload: { prpEvent: { payload: { providerSessionId: "replacement-provider" } } } });
+      expect((await row.readNext()).readCommentIds).toHaveLength(30);
+      for (const [sessionId, providerSessionId] of [[null, null], [randomUUID(), row.providerSessionId], [row.sessionId, "replacement-provider"], [row.sessionId, null]] as const) {
+        expect((await row.readNext(sessionId, providerSessionId)).readCommentIds).toEqual([]);
+      }
+    });
     it("C31 saves the read event's generation, not a later replacement's generation", async () => {
       const taskId = randomUUID(), nativeSessionId = randomUUID(), readerRunId = randomUUID(), commentId = randomUUID();
       const at = new Date("2026-01-01T00:00:00Z");
