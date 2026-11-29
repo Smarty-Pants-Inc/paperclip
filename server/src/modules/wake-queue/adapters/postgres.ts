@@ -1,5 +1,6 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { notifySavedPersonExecutionDisposition } from "../../../services/execution-control-notifications.js";
 import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -1384,6 +1385,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             }, condition, { replace: true, publications });
           },
           async insertDeferred(request) {
+            await notifySavedPersonExecutionDisposition(tx, { companyId, issueId, actorType: request.requestedByActorType });
             await notifyDeferredExecutionWork(tx, { companyId });
             await tx.insert(agentWakeupRequests).values({ ...request, companyId, status: DEFERRED_WAKE_STATUS });
           },
