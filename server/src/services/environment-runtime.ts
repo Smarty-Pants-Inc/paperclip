@@ -1958,7 +1958,7 @@ function createSandboxEnvironmentDriver(
                     companyId: input.companyId,
                     environmentId: input.environment.id,
                     issueId: input.issueId,
-                    runId: input.heartbeatRunId,
+                    runId: input.heartbeatRunId ?? undefined,
                     config: workerConfig,
                     providerLeaseId: reusableLease.providerLeaseId,
                     leaseMetadata: reusableLease.metadata ?? undefined,
