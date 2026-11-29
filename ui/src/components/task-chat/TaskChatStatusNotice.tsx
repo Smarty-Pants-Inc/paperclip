@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 import type { TaskChatProviderActivityItem } from "./task-chat-model";
 import { statusNoticePresentation, type StatusNoticeTone } from "./status-notice-presentation";
 import { DetailList } from "./TaskChatProtocolActivityRow";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 /** Payload keys already reflected by the chip itself. */
 const HIDDEN_DETAILS = new Set(["Severity", "Category", "Scope", "Recoverable", "User Actionable", "Summary", "Phase"]);
@@ -29,6 +30,7 @@ export function TaskChatStatusNotice({
   resolved?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const dockRunId = useTaskChatSessionRun();
   const detailId = `task-chat-status-notice-${useId().replaceAll(":", "")}`;
   const presentation = statusNoticePresentation(item, { resolved });
   if (!presentation) return null;
@@ -58,15 +60,18 @@ export function TaskChatStatusNotice({
 
   // Any message can be truncated on a narrow screen, so it stays reachable.
   const expandable = extra.length > 0 || Boolean(presentation.detail) || expandedText !== presentation.detail;
+  const activeInDock = Boolean(dockRunId && presentation.active);
+  // Keep the reason inspectable without a second current-status label or motion.
+  if (activeInDock && !presentation.detail && !extra.length && !expandedText) return null;
   const chip = (
     <>
       <Icon
-        className={cn("size-(--sz-protocol-notice-icon) shrink-0", presentation.active && presentation.tone === "progress" && "animate-spin")}
+        className={cn("size-(--sz-protocol-notice-icon) shrink-0", !activeInDock && presentation.active && presentation.tone === "progress" && "animate-spin")}
         aria-hidden
       />
-      <span className={cn("shrink-0 font-medium", presentation.active && presentation.tone === "progress" && "shimmer-text shimmer-text-muted")}>
+      {!activeInDock ? <span className={cn("shrink-0 font-medium", presentation.active && presentation.tone === "progress" && "shimmer-text shimmer-text-muted")}>
         {presentation.label}{presentation.active && presentation.tone === "progress" ? "…" : ""}
-      </span>
+      </span> : null}
       {presentation.detail ? (
         <span className="min-w-0 truncate opacity-80">{presentation.detail}</span>
       ) : null}

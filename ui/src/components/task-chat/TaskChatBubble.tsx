@@ -19,6 +19,7 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
   ImageGalleryModal,
@@ -175,6 +176,7 @@ function TaskChatBubbleContent({
 }: TaskChatBubbleProps) {
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
+  const currentRunId = useTaskChatSessionRun();
   const coordinator = useCoordinatorPresentation();
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
@@ -254,6 +256,8 @@ function TaskChatBubbleContent({
     lightboxSrc === null
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
+  if (currentRunId && (!item.sourceRunId || item.sourceRunId === currentRunId) && item.author === "agent" &&
+      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn) return null;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
