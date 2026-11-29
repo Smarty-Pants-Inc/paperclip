@@ -7281,6 +7281,8 @@ it.each(["RPC failed: Private provider explanation.", "failed to start ACPX prov
   expect(failure).toHaveProperty("runnerCommandResult.result.message", message);
   expect((failure as Error).message).not.toContain(providerFailure.message);
   expect(JSON.stringify(failure)).not.toContain(providerFailure.message);
+  // The validated codes stay in the record so a break's source can be read afterwards (BUGS-1129 37).
+  expect((failure as Error).message).toContain('"failure":{"provider":"anthropic","phase":"startup","category":"unknown","retryability":"unknown"}');
   // Runner composes the ACPX rejection from closed codes, so its classification stays reportable.
   if (message.startsWith("failed to start ACPX provider")) expect((failure as Error).message).toContain(message);
   else expect((failure as Error).message).toContain('"message":"Provider request failed"');
