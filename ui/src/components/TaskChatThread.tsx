@@ -4,6 +4,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { TaskChatAnswerPlacementProvider, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
@@ -1749,6 +1750,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return result;
   }, [comments, commentsById, requestCommentByRun]);
+
+  // Explicit saved question slots affect drawing only. In particular they do
+  // not alter segment ownership, response selection, clocks or live controls.
+  const savedAnswerPlacements = useMemo<SavedAnswerPlacement[]>(() => {
+    const answers: SavedAnswerPlacement[] = [];
+    for (const comment of comments) {
+      if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      const key = nativeReplyKeysByCommentId.get(comment.id);
+      if (!key?.questionIds.length) continue;
+      const questions = key.questionIds.map(id => commentsById.get(id));
+      // Missing/unknown slots retain the baseline rendering, without guessing
+      // from an ACK, a read cursor or the time the answer was saved.
+      if (questions.some(question => !question || question.deletedAt)) continue;
+      const question = questions.reduce((latest, candidate) =>
+        toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
+        (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
+      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:` });
+    }
+    return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
+  }, [comments, commentsById, nativeReplyKeysByCommentId]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
@@ -4531,6 +4552,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   };
 
   return (
+    <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <ChatTaskTrayMembershipContext.Provider value={publishTrayMembership}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
@@ -4930,5 +4952,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatRequestHistoryContext.Provider>
     </ChatTaskTrayMembershipContext.Provider>
     </TaskChatStatusContext.Provider>
+    </TaskChatAnswerPlacementProvider>
   );
 }
