@@ -78,10 +78,13 @@ describe.runIf(process.platform === "linux")("bounded real seed scanner", { time
     f.input.localRoot = local;
     expect(await f.verify()).toMatchObject({ verified: true, reason: "exact" });
   });
-  it.each(["root-plus-managed", "container-managed"])("verifies the actual %s repository shape and its metadata modes", async shape => {
-    const f = await fixture(), staging = path.join(f.root, "managed-copy"), repoPath = ".paperclip-repositories/child";
+  it.each([
+    ["root-plus-managed", "repositories"], ["container-managed", "repositories"],
+    ["root-plus-managed", ".paperclip-repositories"], ["container-managed", ".paperclip-repositories"],
+  ])("checks the %s repository shape under %s without waiving protected names", async (shape, container) => {
+    const f = await fixture(), staging = path.join(f.root, "managed-copy"), repoPath = `${container}/child`;
     await fs.cp(f.local, staging, { recursive: true });
-    await fs.mkdir(path.join(f.local, ".paperclip-repositories"));
+    await fs.mkdir(path.join(f.local, container));
     await fs.cp(staging, path.join(f.local, repoPath), { recursive: true });
     if (shape === "container-managed") await fs.rm(path.join(f.local, ".git"), { recursive: true });
     await fs.rm(f.remote, { recursive: true }); await fs.cp(f.local, f.remote, { recursive: true });
@@ -93,6 +96,15 @@ describe.runIf(process.platform === "linux")("bounded real seed scanner", { time
       { path: repoPath, headCommit: child.headCommit, branchName: child.branchName, originUrl: null, gitSha256: await reference(path.join(f.local, repoPath, ".git")) },
     ];
     const input = { ...f.input, baseline, gitSnapshot: shape === "root-plus-managed" ? { ...f.input.gitSnapshot, repositories } : null, repositories };
+    if (container === ".paperclip-repositories") {
+      // Literal .paperclip* includes managed checkout names too. Keep the
+      // original layout trigger, but it cannot be a seed-admission exception.
+      let executions = 0;
+      input.target.runner = { execute: async command => { executions++; return runner.execute(command); } };
+      await expect(verifyNativeWorkspaceSeed(input)).rejects.toThrow("native_workspace_seed_expectation_invalid");
+      expect(executions).toBe(0);
+      return;
+    }
     expect(await verifyNativeWorkspaceSeed(input)).toMatchObject({ verified: true });
     await fs.chmod(path.join(f.remote, repoPath, ".git"), 0o700);
     expect(await verifyNativeWorkspaceSeed(input)).toMatchObject({ verified: false, reason: "content" });
@@ -136,7 +148,9 @@ describe.runIf(process.platform === "linux")("bounded real seed scanner", { time
     expect(await f.verify()).toMatchObject({ verified: false });
     await expect(fs.stat(path.join(f.root, "hook-executed"))).rejects.toMatchObject({ code: "ENOENT" });
   });
-  it.each([".env", ".codex/sessions/retained.jsonl", ".claude/settings.json", ".pi/agent/auth.json", ".config/gh/hosts.yml", "sessions/retained.jsonl", ".ssh/id_ed25519", ".aws/credentials", ".netrc", ".git-credentials"])("does not authorize protected %s even when selected in the baseline", async relative => {
+  it.each([".env", ".codex/sessions/retained.jsonl", ".claude/settings.json", ".pi/agent/auth.json", ".config/gh/hosts.yml", "sessions/retained.jsonl", ".ssh/id_ed25519", ".aws/credentials", ".netrc", ".git-credentials",
+    ".paperclip-native-config-before", ".paperclip.json", ".paperclipfoo", "sub/.paperclip-x", ".paperclipXconfig",
+  ])("does not authorize protected %s even when selected in the baseline", async relative => {
     const f = await fixture();
     const entries = new Map(f.input.baseline.entries);
     // No source file exists: refusal must be name-based, not a successful

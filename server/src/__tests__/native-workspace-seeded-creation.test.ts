@@ -1,5 +1,5 @@
 // Keep reason: never-OK real-transfer confinement and session/conversation/lease invariance.
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -260,34 +260,70 @@ suite("created seed admission through the real command-managed transport", { tim
     [".gitconfig", ".gitconfig"], ["session_index.jsonl", "session_index.jsonl"],
     ["history.jsonl", "history.jsonl"], ["state_5.sqlite-wal", "state_5.sqlite-wal"],
     ["thread_history_1.sqlite-shm", "thread_history_1.sqlite-shm"],
-  ])("NEVER-OK: refuses inherited %s before open or fallback deletion", async (relative, protectedName) => {
+    // Literal .paperclip* is a never-OK namespace, not three finite forms.
+    ...["extra", "selected"].flatMap(placement => [
+      [".paperclip-native-config-before", ".paperclip-native-config-before", placement],
+      [".paperclip.json", ".paperclip.json", placement],
+      [".paperclipfoo", ".paperclipfoo", placement],
+      ["sub/.paperclip-x/retained.txt", ".paperclip-x", placement],
+      [".paperclipXconfig", ".paperclipXconfig", placement],
+      [".paperclip-link", ".paperclip-link", placement, "symlink"],
+    ]),
+  ].map(([relative, protectedName, placement = "extra", kind = "file"]) => [relative, protectedName, placement, kind] as const))(
+    "NEVER-OK: refuses inherited %s before entry access or fallback deletion (%s, %s, %s)", async (relative, protectedName, placement, kind) => {
     const f = await fixture(), sensitive = path.join(f.remote, relative);
+    const dummy = "DUMMY-NOT-A-REAL-SECRET-OR-CONVERSATION\\n";
     await fs.mkdir(path.dirname(sensitive), { recursive: true });
-    await fs.writeFile(sensitive, "DUMMY-NOT-A-REAL-SECRET-OR-CONVERSATION\\n", { mode: 0o600 });
-    const held = await fs.open(sensitive, "r");
+    if (kind === "symlink") await fs.symlink("work.txt", sensitive);
+    else await fs.writeFile(sensitive, dummy, { mode: 0o600 });
+    if (placement === "selected") {
+      const selected = path.join(f.local, relative);
+      await fs.mkdir(path.dirname(selected), { recursive: true });
+      if (kind === "symlink") await fs.symlink("work.txt", selected);
+      else await fs.writeFile(selected, dummy, { mode: 0o600 });
+    }
+    // Linux O_PATH|O_NOFOLLOW holds the symlink itself, not its target, so
+    // staging cannot replace it without the original's link count revealing it.
+    const held = await fs.open(sensitive, kind === "symlink" ? 0x200000 | constants.O_NOFOLLOW : "r");
     let prepared: Awaited<ReturnType<typeof f.prepare>> | undefined;
     try {
       const before = await held.stat();
       const evidenceDir = process.env.PAPERCLIP_SEED_TEST_EVIDENCE_DIR ?? f.root;
       await fs.mkdir(evidenceDir, { recursive: true, mode: 0o700 });
-      const prefix = path.join(evidenceDir, `sensitive-${relative.replace(/[^a-zA-Z0-9.-]/g, "_")}`);
+      const prefix = path.join(evidenceDir, `sensitive-${relative.replace(/[^a-zA-Z0-9.-]/g, "_")}${placement === "selected" ? "-selected" : ""}`);
       f.trace(prefix);
       let error: unknown;
       try { prepared = await f.prepare(); } catch (caught) { error = caught; }
-      const trace = await fs.readFile(`${prefix}.strace`, "utf8");
+      const verifierCommands = f.commands.filter(command => command.command === "/usr/bin/env").length;
+      // A selected protected entry must stop in the controller, before there
+      // is any scanner process to trace. Extra entries require an actual trace.
+      const trace = placement === "selected" && verifierCommands === 0 ? "" : await fs.readFile(`${prefix}.strace`, "utf8");
       const parts = relative.split("/");
       const protectedRoot = path.join(f.remote, ...parts.slice(0, parts.indexOf(protectedName) + 1));
-      const opens = trace.split("\n").filter(line => /\bopen(?:at2?)?\(/.test(line)
-        && (line.includes(`<${protectedRoot}>`) || line.includes(JSON.stringify(protectedRoot))
-          || (line.includes(`<${path.dirname(protectedRoot)}>`) && line.includes(JSON.stringify(protectedName)))));
+      const atProtectedEntry = (line: string) => line.includes(`<${protectedRoot}>`) || line.includes(`<${protectedRoot}/`)
+        || line.includes(JSON.stringify(protectedRoot)) || line.includes(`"${protectedRoot}/`)
+        || (line.includes(`<${path.dirname(protectedRoot)}>`) && line.includes(JSON.stringify(protectedName)));
+      const lines = trace.split("\n").filter(atProtectedEntry);
+      const opens = lines.filter(line => /\bopen(?:at2?)?\(/.test(line));
+      const stats = lines.filter(line => /\b(?:newfstatat|(?:f|l)?stat(?:64)?|fstatat64|statx)\(/.test(line));
+      const readlinks = lines.filter(line => /\breadlink(?:at)?\(/.test(line));
+      const descents = lines.filter(line => /\bgetdents(?:64)?\(/.test(line));
       const reads = trace.split("\n").filter(line => /\b(?:read|readv|pread64)\(/.test(line) && line.includes(sensitive));
       const after = await held.stat();
-      await fs.writeFile(`${prefix}.json`, JSON.stringify({ relative, stopped: error instanceof Error,
-        mode: prepared?.mode ?? null, protectedOpens: opens.length, sensitiveReads: reads.length,
+      await fs.writeFile(`${prefix}.json`, JSON.stringify({ relative, placement, kind, stopped: error instanceof Error,
+        error: error instanceof Error ? error.message : null, mode: prepared?.mode ?? null,
+        verifierCommands, protectedRoot, protectedOpens: opens.length, protectedStats: stats.length,
+        protectedReadlinks: readlinks.length, protectedDescents: descents.length, sensitiveReads: reads.length,
+        protectedAccesses: [...opens, ...stats, ...readlinks, ...descents],
         beforeLinks: before.nlink, afterLinks: after.nlink,
         uploadCommands: f.commands.filter(command => command.command !== "/usr/bin/env").length,
         admissionEvents: f.events.filter(event => event.eventType === "run.workspace.seed_admission").length }, null, 2), { mode: 0o600 });
       expect.soft(opens, "protected root must never be opened/entered").toEqual([]);
+      expect.soft(stats, "protected root must never be statted").toEqual([]);
+      expect.soft(readlinks, "protected root must never be readlinked").toEqual([]);
+      expect.soft(descents, "protected root must never be enumerated").toEqual([]);
+      expect.soft(verifierCommands).toBe(placement === "selected" ? 0 : 1);
+      if (placement === "selected") expect.soft(error).toMatchObject({ message: "native_workspace_seed_expectation_invalid" });
       expect.soft(reads, "sensitive bytes must never be read").toEqual([]);
       expect.soft(after.nlink, "the held original must never be unlinked").toBe(before.nlink);
       expect.soft(error).toBeInstanceOf(Error);

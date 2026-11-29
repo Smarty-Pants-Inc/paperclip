@@ -79,7 +79,9 @@ describe.runIf(process.platform === "linux")("operator-only seed registry", () =
     const f = await fixture(); expect(await readTrustedProjectSeeds(f.root)).toEqual([f.entry]);
     await fs.rm(f.file); expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
   });
-  it.each([".codex", ".claude", ".pi", ".config/gh", ".ssh", ".aws", "sessions", "nested/.env.production"])("cannot publish protected repository/root expectations at %s", async relative => {
+  it.each([".codex", ".claude", ".pi", ".config/gh", ".ssh", ".aws", "sessions", "nested/.env.production",
+    ".paperclip-native-config-before", ".paperclip.json", ".paperclipfoo", "sub/.paperclip-x", ".paperclipXconfig", ".paperclip-repositories/child",
+  ])("cannot publish protected repository/root expectations at %s", async relative => {
     const f = await fixture();
     f.entry.repositories[0].path = relative; await f.publish();
     expect(await readTrustedProjectSeeds(f.root)).toEqual([]);
