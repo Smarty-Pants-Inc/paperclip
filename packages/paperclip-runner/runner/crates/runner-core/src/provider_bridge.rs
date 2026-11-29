@@ -19,8 +19,8 @@ const MAX_TOOL_SET_BYTES: usize = 768 * 1024;
 const MAX_TOOL_VALUE_BYTES: usize = 768 * 1024;
 const MAX_ACCEPTED_TOOL_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RETAINED_TOOL_VALUE_BYTES: usize = 8 * 1024 * 1024;
-// Exact settled receipts are authoritative for the durable run. Bound their
-// complete encoded representation independently of the raw-value budget so a
+// Settled identities and result digests are authoritative for the durable run.
+// Bound their complete encoded representation independently of the raw-value budget so a
 // long sequence of tiny results cannot accumulate unbounded identity and JSON
 // envelope overhead.
 const MAX_SETTLED_RESULT_BYTES: usize = 8 * 1024 * 1024;
@@ -92,6 +92,25 @@ pub struct ToolResult {
 struct CompletedToolCall {
     call: PendingToolCall,
     result: ToolResult,
+    // Absent in old state and while the exact body is retained. Once released,
+    // result is an explicit non-retryable error; this digest still binds late
+    // authoritative deliveries to the original result, not that error body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    released_result_digest: Option<String>,
+}
+
+impl CompletedToolCall {
+    fn apply_duplicate(&self, result: &ToolResult) -> Result<Value, ProviderBridgeError> {
+        let matches = match &self.released_result_digest {
+            Some(digest) => *digest == retained_tool_result_digest(result),
+            None => self.result == *result,
+        };
+        if matches {
+            Ok(self.result.result.clone())
+        } else {
+            Err(conflicting_tool_result(self, result))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -206,8 +225,9 @@ pub struct ProviderToolBridge {
     turn_closed: bool,
     #[serde(deserialize_with = "deserialize_retained_results")]
     completed: BTreeMap<String, CompletedToolCall>,
-    // Keep authoritative result bodies through the provider's replay window;
-    // prepare_turn releases them after settlement.
+    // Keep result bodies through the replay window while they fit. Admission
+    // can replace the largest bodies with explicit errors and original digests;
+    // prepare_turn clears those receipts after settlement, retaining identities.
     #[serde(default, deserialize_with = "deserialize_retained_results")]
     settled_results: BTreeMap<String, CompletedToolCall>,
     // Derived from completed + settled results. It is intentionally omitted
@@ -482,6 +502,7 @@ impl ProviderToolBridge {
             )?;
         }
         for (call_id, completed) in &self.completed {
+            validate_retained_result(completed)?;
             if call_id != &completed.call.call_id
                 || call_id != &completed.result.call_id
                 || completed.call.operation_id != completed.result.operation_id
@@ -501,6 +522,7 @@ impl ProviderToolBridge {
             completed_validator.apply_result(completed.result.clone())?;
         }
         for (call_id, settled) in &self.settled_results {
+            validate_retained_result(settled)?;
             if call_id != &settled.call.call_id
                 || call_id != &settled.result.call_id
                 || settled.call.operation_id != settled.result.operation_id
@@ -779,6 +801,10 @@ impl ProviderToolBridge {
             .saturating_add(1)
             .checked_mul(MAX_TOOL_VALUE_BYTES)
             .ok_or_else(|| ProviderBridgeError::invalid("provider tool result reserve overflow"))?;
+        // Release finished bodies before either the single-call byte limit or
+        // the concurrent result reserve can refuse this call. Pending effects,
+        // exact inputs and all completed identities are never evicted.
+        self.release_completed_bodies_for_call(&call, input_bytes, result_reserve)?;
         let retained_value_bytes = self.retained_value_bytes()?;
         if retained_value_bytes
             .checked_add(input_bytes)
@@ -815,19 +841,12 @@ impl ProviderToolBridge {
         validate_stable_id(&result.call_id, "tool result call id")?;
         validate_operation_id(&result.operation_id)?;
         bounded_json(&result.result, MAX_TOOL_VALUE_BYTES, "provider tool result")?;
-        if let Some(existing) = self.completed.get(&result.call_id) {
-            return if existing.result == result {
-                Ok(existing.result.result.clone())
-            } else {
-                Err(conflicting_tool_result(&existing.result, &result))
-            };
-        }
-        if let Some(existing) = self.settled_results.get(&result.call_id) {
-            return if existing.result == result {
-                Ok(existing.result.result.clone())
-            } else {
-                Err(conflicting_tool_result(&existing.result, &result))
-            };
+        if let Some(existing) = self
+            .completed
+            .get(&result.call_id)
+            .or_else(|| self.settled_results.get(&result.call_id))
+        {
+            return existing.apply_duplicate(&result);
         }
         if self.has_settled_call_id(&result.call_id) {
             return Err(ProviderBridgeError::invalid(
@@ -879,6 +898,7 @@ impl ProviderToolBridge {
         let completed = CompletedToolCall {
             call: pending,
             result: result.clone(),
+            released_result_digest: None,
         };
         let receipt_bytes = retained_result_entry_bytes(&result.call_id, &completed)?;
         let next_retained_bytes = self
@@ -946,7 +966,9 @@ impl ProviderToolBridge {
                 let error = &entry.result.result["error"];
                 entry.result.is_error
                     && entry.result.operation_id == result.operation_id
-                    && error["code"] == UNDELIVERABLE_RESULT_CODE
+                    && (error["code"] == UNDELIVERABLE_RESULT_CODE
+                        || (entry.released_result_digest.is_some()
+                            && error["code"] == RELEASED_RESULT_CODE))
                     && error["rejectedResultDigest"]
                         == Value::String(rejected_result_digest(result))
             })
@@ -1021,6 +1043,80 @@ impl ProviderToolBridge {
         // Pending effects survive both normal turn termination and process
         // loss. They block the next turn/checkpoint, but accept a late result.
         Ok(Vec::new())
+    }
+
+    fn release_completed_bodies_for_call(
+        &mut self,
+        call: &PendingToolCall,
+        input_bytes: usize,
+        result_reserve: usize,
+    ) -> Result<(), ProviderBridgeError> {
+        let fits = |bridge: &Self| -> Result<bool, ProviderBridgeError> {
+            Ok(bridge
+                .retained_value_bytes()?
+                .checked_add(input_bytes)
+                .and_then(|bytes| bytes.checked_add(result_reserve))
+                .is_some_and(|bytes| bytes <= MAX_RETAINED_TOOL_VALUE_BYTES)
+                && bridge.ensure_settled_result_capacity(Some(call)).is_ok())
+        };
+        if fits(self)? {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        for (settled, entries) in [(false, &self.completed), (true, &self.settled_results)] {
+            for (call_id, entry) in entries {
+                if entry.released_result_digest.is_none() {
+                    candidates.push((
+                        json_size(&entry.result.result, "provider tool result")?,
+                        call_id.clone(),
+                        settled,
+                    ));
+                }
+            }
+        }
+        // Biggest bodies first; call ID breaks ties deterministically across
+        // recovery. A newly arriving result is not in this candidate set.
+        candidates.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+        for (body_bytes, call_id, settled) in candidates {
+            let entries = if settled {
+                &mut self.settled_results
+            } else {
+                &mut self.completed
+            };
+            let entry = entries.get_mut(&call_id).expect("release candidate exists");
+            let released = CompletedToolCall {
+                call: entry.call.clone(),
+                result: released_tool_result(
+                    &entry.call,
+                    (entry.result.result["error"]["code"] == UNDELIVERABLE_RESULT_CODE)
+                        .then(|| entry.result.result["error"]["rejectedResultDigest"].as_str())
+                        .flatten(),
+                ),
+                released_result_digest: Some(retained_tool_result_digest(&entry.result)),
+            };
+            let old_bytes = retained_result_entry_bytes(&call_id, entry)?;
+            let new_bytes = retained_result_entry_bytes(&call_id, &released)?;
+            // Replacing a tiny body can cost more than it frees. Never grow
+            // either envelope, and never drop an input or a receipt to fit.
+            if new_bytes >= old_bytes
+                || json_size(&released.result.result, "released provider tool result")?
+                    >= body_bytes
+            {
+                continue;
+            }
+            self.retained_result_bytes = self
+                .retained_result_bytes
+                .checked_sub(old_bytes)
+                .and_then(|bytes| bytes.checked_add(new_bytes))
+                .ok_or_else(|| {
+                    ProviderBridgeError::invalid("durable provider result size overflow")
+                })?;
+            *entry = released;
+            if fits(self)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn retained_value_bytes(&self) -> Result<usize, ProviderBridgeError> {
@@ -1116,6 +1212,17 @@ fn validate_retained_result(entry: &CompletedToolCall) -> Result<(), ProviderBri
         return Err(ProviderBridgeError::invalid(
             "retained provider tool receipt identity is inconsistent",
         ));
+    }
+    if let Some(digest) = &entry.released_result_digest {
+        let rejected_digest = entry.result.result["error"]["rejectedResultDigest"].as_str();
+        if !is_sha256_digest(digest)
+            || rejected_digest.is_some_and(|digest| !is_sha256_digest(digest))
+            || entry.result != released_tool_result(&entry.call, rejected_digest)
+        {
+            return Err(ProviderBridgeError::invalid(
+                "retained released tool result has an invalid digest or error contract",
+            ));
+        }
     }
     bounded_json(
         &entry.call.input,
@@ -1294,6 +1401,7 @@ fn pending_result_reserve_bytes(call: &PendingToolCall) -> Result<usize, Provide
             result: Value::Null,
             is_error: false,
         },
+        released_result_digest: None,
     };
     retained_result_entry_bytes(&call.call_id, &placeholder)?
         .checked_sub(json_size(&Value::Null, "provider tool result reserve")?)
@@ -1389,6 +1497,29 @@ where
 
 pub const UNDELIVERABLE_RESULT_CODE: &str = "semantic_tool_result_undeliverable";
 pub const EXPIRED_RESULT_CODE: &str = "semantic_tool_result_expired";
+const RELEASED_RESULT_CODE: &str = "tool_result_released";
+
+fn released_tool_result(call: &PendingToolCall, rejected_digest: Option<&str>) -> ToolResult {
+    let mut result = runner_tool_failure(
+        call,
+        RELEASED_RESULT_CODE,
+        "Paperclip ran this tool, but released its result body to keep this turn within its retained-value limit. Do not repeat the action. Read the current state instead.",
+    );
+    if let Some(digest) = rejected_digest {
+        result.result["error"]["rejectedResultDigest"] = Value::String(digest.to_owned());
+    }
+    result
+}
+
+fn retained_tool_result_digest(result: &ToolResult) -> String {
+    // serde_json's sorted Value maps make this order-independent for objects.
+    // Unlike the schema's JS-canonical digest, preserve number representations
+    // (1 versus 1.0) to retain the existing exact duplicate-result contract.
+    let bytes =
+        serde_json::to_vec(result).expect("serializing an in-memory tool result cannot fail");
+    let digest = Sha256::digest(bytes);
+    format!("sha256:{digest:x}")
+}
 
 fn rejected_result_digest(result: &ToolResult) -> String {
     semantic_value_digest(&serde_json::json!({
@@ -1407,17 +1538,19 @@ fn runner_tool_failure(pending: &PendingToolCall, code: &str, message: &str) -> 
     }
 }
 
-fn conflicting_tool_result(existing: &ToolResult, incoming: &ToolResult) -> ProviderBridgeError {
-    // Correlate both receipts without leaking arguments or result content into
-    // a user-visible error or diagnostic stream.
-    let digest = |result: &ToolResult| {
-        semantic_value_digest(&serde_json::json!({
-            "operationId": result.operation_id, "isError": result.is_error, "result": result.result,
-        }))
-    };
+fn conflicting_tool_result(
+    existing: &CompletedToolCall,
+    incoming: &ToolResult,
+) -> ProviderBridgeError {
+    // Correlate the original receipt (not the release error) without leaking
+    // arguments or result content into a user-visible diagnostic stream.
+    let existing_digest = existing
+        .released_result_digest
+        .clone()
+        .unwrap_or_else(|| retained_tool_result_digest(&existing.result));
     ProviderBridgeError::invalid(format!(
         "conflicting duplicate tool result: callId={} operationId={} existingDigest={} incomingDigest={}",
-        incoming.call_id, incoming.operation_id, digest(existing), digest(incoming),
+        incoming.call_id, incoming.operation_id, existing_digest, retained_tool_result_digest(incoming),
     ))
 }
 
@@ -1709,7 +1842,7 @@ mod tests {
     fn parallel_calls_over_the_result_reserve_reject_only_the_overflow_call() {
         let mut bridge = get_task_bridge();
         settle_get_task(&mut bridge, "settled", 600 * 1024);
-        for index in 0..9 {
+        for index in 0..10 {
             bridge
                 .begin_call(
                     format!("parallel-{index}"),
@@ -1718,9 +1851,13 @@ mod tests {
                 )
                 .expect("calls within the result reserve are admitted");
         }
+        assert_eq!(
+            bridge.completed["settled"].result.result["error"]["code"],
+            RELEASED_RESULT_CODE
+        );
         let error = bridge
-            .begin_call("parallel-9".to_owned(), "get_task".to_owned(), json!({}))
-            .expect_err("the call that overflows the reserve is rejected");
+            .begin_call("parallel-10".to_owned(), "get_task".to_owned(), json!({}))
+            .expect_err("only unreclaimable pending-result pressure rejects the call");
         assert!(!error.is_active_turn_receipt_limit());
         assert!(error.is_retryable());
         assert_eq!(
@@ -1728,8 +1865,8 @@ mod tests {
             Some(TOOL_CALLS_IN_FLIGHT_HINT)
         );
         assert!(!bridge.durable_run_receipt_limit_reached());
-        assert!(!bridge.has_call_receipt("parallel-9"));
-        assert_eq!(bridge.pending_calls().count(), 9);
+        assert!(!bridge.has_call_receipt("parallel-10"));
+        assert_eq!(bridge.pending_calls().count(), 10);
 
         bridge
             .apply_result(ToolResult {
@@ -1740,36 +1877,121 @@ mod tests {
             })
             .unwrap();
         bridge
-            .begin_call("parallel-9".to_owned(), "get_task".to_owned(), json!({}))
+            .begin_call("parallel-10".to_owned(), "get_task".to_owned(), json!({}))
             .expect("the rejected call is admitted once a pending result settles");
         assert!(!bridge.durable_run_receipt_limit_reached());
     }
 
     #[test]
-    fn held_result_bytes_over_the_limit_still_stop_the_turn() {
+    fn held_result_bytes_at_the_value_boundary_release_bodies_not_identities() {
         let mut bridge = get_task_bridge();
-        let mut settled = 0;
-        let error = loop {
-            match bridge.begin_call(format!("held-{settled}"), "get_task".to_owned(), json!({})) {
-                Ok(_) => {
-                    bridge
-                        .apply_result(ToolResult {
-                            call_id: format!("held-{settled}"),
-                            operation_id: "get_task".to_owned(),
-                            result: json!({"body": "x".repeat(760 * 1024)}),
-                            is_error: false,
-                        })
-                        .unwrap();
-                    settled += 1;
-                }
-                Err(error) => break error,
-            }
-        };
-        assert!(settled >= 9);
+        for index in 0..40 {
+            settle_get_task(&mut bridge, &format!("held-{index:02}"), 760 * 1024);
+            assert!(bridge.retained_value_bytes().unwrap() <= MAX_RETAINED_TOOL_VALUE_BYTES);
+            assert!(bridge.retained_result_bytes <= MAX_SETTLED_RESULT_BYTES);
+        }
         assert_eq!(bridge.pending_calls().count(), 0);
-        assert!(error.is_active_turn_receipt_limit());
-        assert!(!error.is_retryable());
-        assert!(bridge.durable_run_receipt_limit_reached());
+        assert_eq!(bridge.completed.len(), 40);
+        assert!(bridge.completed["held-00"].released_result_digest.is_some());
+        assert!(bridge.completed["held-39"].released_result_digest.is_none());
+        assert!(!bridge.durable_run_receipt_limit_reached());
+        assert!(bridge
+            .begin_call("held-00".into(), "get_task".into(), json!({}))
+            .is_err());
+        assert_eq!(
+            bridge.retained_result_bytes,
+            retained_result_bytes(bridge.completed.iter()).unwrap()
+        );
+    }
+
+    #[test]
+    fn receipt_envelope_pressure_releases_bodies_even_when_raw_values_fit() {
+        let mut bridge = get_task_bridge();
+        let body_bytes = (MAX_RETAINED_TOOL_VALUE_BYTES - MAX_TOOL_VALUE_BYTES) / 10 - 20;
+        for index in 0..10 {
+            settle_get_task(&mut bridge, &format!("receipt-{index:02}"), body_bytes);
+        }
+        let next = PendingToolCall {
+            call_id: "next-receipt".into(),
+            operation_id: "get_task".into(),
+            input: json!({}),
+        };
+        assert!(
+            bridge.retained_value_bytes().unwrap() + 2 + MAX_TOOL_VALUE_BYTES
+                <= MAX_RETAINED_TOOL_VALUE_BYTES
+        );
+        assert!(bridge.ensure_settled_result_capacity(Some(&next)).is_err());
+        bridge
+            .begin_call(next.call_id, next.operation_id, next.input)
+            .unwrap();
+        assert!(bridge.completed["receipt-00"]
+            .released_result_digest
+            .is_some());
+        bridge.ensure_settled_result_capacity(None).unwrap();
+        bridge.validate_recovered().unwrap();
+    }
+
+    #[test]
+    fn released_receipts_validate_and_preserve_exact_duplicate_and_rejection_digests() {
+        let mut bridge = get_task_bridge();
+        bridge
+            .begin_call("numeric".into(), "get_task".into(), json!({}))
+            .unwrap();
+        let original = ToolResult {
+            call_id: "numeric".into(),
+            operation_id: "get_task".into(),
+            result: json!({"number": 1.0, "padding": "x".repeat(700 * 1024)}),
+            is_error: false,
+        };
+        bridge.apply_result(original.clone()).unwrap();
+        let mut released = bridge.completed["numeric"].clone();
+        released.released_result_digest = Some(retained_tool_result_digest(&original));
+        released.result = released_tool_result(&released.call, None);
+        validate_retained_result(&released).unwrap();
+        released.apply_duplicate(&original).unwrap();
+        let mut different = original.clone();
+        different.result["number"] = json!(1);
+        assert!(released.apply_duplicate(&different).is_err());
+        let mut reordered = original.clone();
+        reordered.result = serde_json::from_str(&format!(
+            "{{\"padding\":{},\"number\":1.0}}",
+            serde_json::to_string(&original.result["padding"]).unwrap()
+        ))
+        .unwrap();
+        released.apply_duplicate(&reordered).unwrap();
+        let mut invalid_digest = released.clone();
+        invalid_digest.released_result_digest = Some("invalid".into());
+        assert!(validate_retained_result(&invalid_digest).is_err());
+        let mut invalid_error = released.clone();
+        invalid_error.result.is_error = false;
+        assert!(validate_retained_result(&invalid_error).is_err());
+        let mut retryable = released;
+        retryable.result.result["error"]["retryable"] = json!(true);
+        assert!(validate_retained_result(&retryable).is_err());
+
+        // An undeliverable result has its own duplicate-delivery contract. Its
+        // rejected-result digest must survive release of the settlement body.
+        bridge
+            .begin_call("rejected".into(), "get_task".into(), json!({}))
+            .unwrap();
+        let rejected = ToolResult {
+            call_id: "rejected".into(),
+            operation_id: "get_task".into(),
+            result: json!({"body": "x".repeat(MAX_TOOL_VALUE_BYTES)}),
+            is_error: false,
+        };
+        bridge.settle_undeliverable_result(&rejected).unwrap();
+        let entry = bridge.completed.get_mut("rejected").unwrap();
+        entry.released_result_digest = Some(retained_tool_result_digest(&entry.result));
+        entry.result = released_tool_result(&entry.call, Some(&rejected_result_digest(&rejected)));
+        assert!(bridge.is_settled_undeliverable_replay(&rejected));
+        let mut recovered: ProviderToolBridge =
+            serde_json::from_str(&serde_json::to_string(&bridge).unwrap()).unwrap();
+        recovered.attach_existing_run().unwrap();
+        assert!(recovered.is_settled_undeliverable_replay(&rejected));
+        let mut different_rejected = rejected;
+        different_rejected.result = json!({"changed": true});
+        assert!(!recovered.is_settled_undeliverable_replay(&different_rejected));
     }
 
     #[test]
@@ -1991,6 +2213,7 @@ mod tests {
                 result: Value::String("x".repeat(MAX_TOOL_VALUE_BYTES - 2)),
                 is_error: false,
             },
+            released_result_digest: None,
         };
 
         assert_eq!(
@@ -2092,6 +2315,7 @@ mod tests {
                         result: json!({"ok": true}),
                         is_error: false,
                     },
+                    released_result_digest: None,
                 },
             );
         }
