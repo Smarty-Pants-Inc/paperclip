@@ -527,7 +527,223 @@ fn turn_settlement_cannot_be_blocked_by_completed_value_pressure() {
 }
 
 #[test]
-fn recovered_turn_preserves_exact_results_at_the_value_boundary() {
+fn releases_the_largest_completed_body_first() {
+    let mut bridge = ProviderToolBridge::default();
+    bridge.prepare(tools("computed")).unwrap();
+    for index in 0..11 {
+        let call_id = format!("largest-call-{index:02}");
+        bridge
+            .begin_call(call_id.clone(), "get_task_context".into(), json!({}))
+            .unwrap();
+        bridge.apply_result(ToolResult {
+            call_id,
+            operation_id: "get_task_context".into(),
+            result: json!({"value": "x".repeat(if index == 5 { 750 * 1024 } else { 700 * 1024 })}),
+            is_error: false,
+        }).unwrap();
+    }
+    bridge
+        .begin_call(
+            "trigger-release".into(),
+            "get_task_context".into(),
+            json!({}),
+        )
+        .unwrap();
+    for index in 0..11 {
+        let result = bridge
+            .replay_result(
+                &format!("largest-call-{index:02}"),
+                "get_task_context",
+                &json!({}),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.is_error,
+            index == 5,
+            "only the largest completed body is released"
+        );
+    }
+}
+
+#[test]
+fn previous_release_state_with_a_pending_call_still_loads() {
+    let mut bridge = ProviderToolBridge::default();
+    bridge.prepare(tools("computed")).unwrap();
+    bridge
+        .begin_call("old-completed".into(), "get_task_context".into(), json!({}))
+        .unwrap();
+    bridge
+        .apply_result(ToolResult {
+            call_id: "old-completed".into(),
+            operation_id: "get_task_context".into(),
+            result: json!({"old": true}),
+            is_error: false,
+        })
+        .unwrap();
+    bridge
+        .begin_call("old-pending".into(), "get_task_context".into(), json!({}))
+        .unwrap();
+    let encoded = serde_json::to_value(&bridge).unwrap();
+    assert!(encoded["completed"]["old-completed"]
+        .get("releasedResultDigest")
+        .is_none());
+    let mut recovered: ProviderToolBridge = serde_json::from_value(encoded).unwrap();
+    recovered.attach_existing_run().unwrap();
+    assert_eq!(
+        recovered
+            .replay_result("old-completed", "get_task_context", &json!({}))
+            .unwrap()
+            .unwrap()
+            .result,
+        json!({"old": true})
+    );
+    recovered
+        .apply_result(ToolResult {
+            call_id: "old-pending".into(),
+            operation_id: "get_task_context".into(),
+            result: json!({"resumed": true}),
+            is_error: false,
+        })
+        .unwrap();
+    assert!(recovered
+        .begin_call("old-completed".into(), "get_task_context".into(), json!({}))
+        .is_err());
+}
+
+// Regression for upstream paperclipai/paperclip#20870: release bridge replay
+// bodies in long turns, never the identities that prevent executing twice.
+#[test]
+fn forty_large_results_release_bodies_and_recover_without_reexecuting() {
+    let mut bridge = ProviderToolBridge::default();
+    bridge.prepare(tools("computed")).unwrap();
+    let large = json!({"value": "x".repeat(700 * 1024)});
+    for index in 0..40 {
+        let call_id = format!("long-call-{index:02}");
+        bridge
+            .begin_call(call_id.clone(), "get_task_context".into(), json!({}))
+            .expect("40 large results must fit by releasing finished bodies");
+        let result = ToolResult {
+            call_id: call_id.clone(),
+            operation_id: "get_task_context".into(),
+            result: large.clone(),
+            is_error: false,
+        };
+        assert_eq!(bridge.apply_result(result.clone()).unwrap(), large);
+        assert_eq!(
+            bridge
+                .replay_result(&call_id, "get_task_context", &json!({}))
+                .unwrap(),
+            Some(result),
+            "the newest body is always retained"
+        );
+        if index == 9 {
+            for previous in 0..10 {
+                assert_eq!(
+                    bridge
+                        .replay_result(
+                            &format!("long-call-{previous:02}"),
+                            "get_task_context",
+                            &json!({})
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .result,
+                    large,
+                    "nothing is released while the turn fits"
+                );
+            }
+        }
+        if index == 19 {
+            bridge = serde_json::from_str(&serde_json::to_string(&bridge).unwrap()).unwrap();
+            bridge
+                .attach_existing_run()
+                .expect("resume in the middle of the large turn");
+        }
+    }
+    assert!(!bridge.durable_run_receipt_limit_reached());
+    let released = bridge
+        .replay_result("long-call-00", "get_task_context", &json!({}))
+        .unwrap()
+        .unwrap();
+    assert!(released.is_error);
+    assert_eq!(released.result["error"]["code"], "tool_result_released");
+    assert_eq!(released.result["error"]["retryable"], false);
+    assert!(bridge
+        .begin_call("long-call-00".into(), "get_task_context".into(), json!({}))
+        .is_err());
+    assert!(bridge
+        .replay_result(
+            "long-call-00",
+            "get_task_context",
+            &json!({"changed": true})
+        )
+        .is_err());
+    let original = ToolResult {
+        call_id: "long-call-00".into(),
+        operation_id: "get_task_context".into(),
+        result: large.clone(),
+        is_error: false,
+    };
+    assert_eq!(
+        bridge.apply_result(original.clone()).unwrap(),
+        released.result
+    );
+    for different in [
+        ToolResult {
+            result: json!({"value": "different"}),
+            ..original.clone()
+        },
+        ToolResult {
+            is_error: true,
+            ..original.clone()
+        },
+        ToolResult {
+            operation_id: "another_tool".into(),
+            ..original.clone()
+        },
+        released.clone(),
+    ] {
+        let error = bridge
+            .apply_result(different)
+            .expect_err("a released receipt must still reject conflicting results");
+        assert!(error
+            .to_string()
+            .contains("conflicting duplicate tool result"));
+    }
+    bridge.settle_turn("provider_turn_terminated").unwrap();
+    let mut recovered: ProviderToolBridge =
+        serde_json::from_str(&serde_json::to_string(&bridge).unwrap()).unwrap();
+    recovered.attach_existing_run().unwrap();
+    assert_eq!(
+        recovered
+            .replay_result("long-call-00", "get_task_context", &json!({}))
+            .unwrap(),
+        Some(released.clone())
+    );
+    assert_eq!(recovered.apply_result(original).unwrap(), released.result);
+    assert_eq!(
+        recovered
+            .replay_result("long-call-39", "get_task_context", &json!({}))
+            .unwrap()
+            .unwrap()
+            .result,
+        large
+    );
+    assert!(recovered
+        .begin_call("long-call-00".into(), "get_task_context".into(), json!({}))
+        .is_err());
+    recovered.prepare_turn().unwrap();
+    assert!(recovered
+        .begin_call("long-call-00".into(), "get_task_context".into(), json!({}))
+        .is_err());
+    recovered
+        .begin_call("next-turn".into(), "get_task_context".into(), json!({}))
+        .unwrap();
+}
+
+#[test]
+fn recovered_turn_releases_results_at_the_value_boundary_without_reusing_ids() {
     let mut bridge = ProviderToolBridge::default();
     bridge.prepare(tools("computed")).unwrap();
     let large = json!({"value": "x".repeat(700 * 1024)});
@@ -551,17 +767,27 @@ fn recovered_turn_preserves_exact_results_at_the_value_boundary() {
             .unwrap();
     }
 
-    let error = bridge
+    bridge
         .begin_call("call-next".into(), "get_task_context".into(), large.clone())
-        .expect_err("exact replay values must not be discarded for later work");
-    assert!(error.is_active_turn_receipt_limit());
+        .expect("release a completed body rather than refuse later work");
+    assert!(!bridge.durable_run_receipt_limit_reached());
+    let released = bridge
+        .replay_result("call-0", "get_task_context", &large)
+        .unwrap()
+        .unwrap();
+    assert!(released.is_error);
+    assert_eq!(released.result["error"]["code"], "tool_result_released");
+    assert_eq!(released.result["error"]["retryable"], false);
+    assert!(bridge
+        .begin_call("call-0".into(), "get_task_context".into(), large.clone())
+        .is_err());
     assert_eq!(
         bridge
-            .replay_result("call-0", "get_task_context", &large)
+            .replay_result("call-4", "get_task_context", &large)
             .unwrap()
             .unwrap()
             .result,
-        large,
+        large
     );
     bridge
         .apply_result(ToolResult {
@@ -570,7 +796,7 @@ fn recovered_turn_preserves_exact_results_at_the_value_boundary() {
             result: large.clone(),
             is_error: false,
         })
-        .expect("a matching exact result receipt remains idempotent");
+        .expect("a matching released result receipt remains idempotent by digest");
     assert!(bridge
         .apply_result(ToolResult {
             call_id: "call-0".into(),
@@ -996,20 +1222,15 @@ fn settled_result_byte_exhaustion_recovers_after_turn_cleanup() {
 }
 
 #[test]
-fn reserves_settled_result_bytes_before_accepting_a_call() {
+fn reserves_settled_result_bytes_by_releasing_completed_bodies_before_admission() {
     let mut bridge = ProviderToolBridge::default();
     bridge.prepare(tools("computed")).unwrap();
     let large_result = json!({"value": "x".repeat(700 * 1024)});
-    let mut completed = 0;
-
-    for index in 0..20 {
-        let call_id = format!("large-call-{index}");
-        if bridge
+    for index in 0..40 {
+        let call_id = format!("large-call-{index:02}");
+        bridge
             .begin_call(call_id.clone(), "get_task_context".into(), json!({}))
-            .is_err()
-        {
-            break;
-        }
+            .expect("finished bodies release capacity for new receipts");
         bridge
             .apply_result(ToolResult {
                 call_id,
@@ -1018,30 +1239,29 @@ fn reserves_settled_result_bytes_before_accepting_a_call() {
                 is_error: false,
             })
             .expect("an admitted call has reserved its maximum durable result");
-        completed += 1;
     }
-
-    assert!((2..20).contains(&completed));
-    assert!(bridge
-        .begin_call(
-            "over-byte-limit".into(),
-            "get_task_context".into(),
-            json!({})
-        )
-        .is_err());
     bridge
         .settle_turn("provider_turn_terminated")
         .expect("settlement cannot strand results whose bytes were reserved at admission");
+    let duplicate = bridge
+        .apply_result(ToolResult {
+            call_id: "large-call-00".into(),
+            operation_id: "get_task_context".into(),
+            result: large_result,
+            is_error: false,
+        })
+        .unwrap();
+    assert_eq!(duplicate["error"]["code"], "tool_result_released");
+    let mut recovered: ProviderToolBridge =
+        serde_json::from_str(&serde_json::to_string(&bridge).unwrap()).unwrap();
+    recovered.attach_existing_run().unwrap();
     assert_eq!(
-        bridge
-            .apply_result(ToolResult {
-                call_id: "large-call-0".into(),
-                operation_id: "get_task_context".into(),
-                result: large_result,
-                is_error: false,
-            })
-            .unwrap(),
-        json!({"value": "x".repeat(700 * 1024)})
+        recovered
+            .replay_result("large-call-00", "get_task_context", &json!({}))
+            .unwrap()
+            .unwrap()
+            .result,
+        duplicate
     );
 }
 
