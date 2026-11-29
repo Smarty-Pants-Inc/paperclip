@@ -341,7 +341,7 @@ export function TaskChatRunnerTurn({
       if (row.items.length) parts.push({ key: row.id, timeline: true, content: renderRow({ ...row, interstitial: undefined }) });
     } else parts.push({ key: row.id, stay: row.kind !== "activity_phase", timeline: true, content: renderRow(row) });
   }
-  const footer = terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped}
+  const footer = terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
     state={answerEndState({ duration: formatCompactDuration(startedAtMs == null || finishedAtMs == null ? null : finishedAtMs - startedAtMs), failed: terminalStatusFailed(status), personStopped,
       waitingLabel: awaitingContinuation ? waitSummary : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
