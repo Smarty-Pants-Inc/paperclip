@@ -1,7 +1,7 @@
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { writeExecutionControl } from "./execution-control-notifications.js";
+import { notifySavedPersonExecutionDisposition, writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { z } from "zod";
 import { userStopBoundaryAt } from "./run-cancellation.js";
@@ -458,6 +458,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       throw conflict("This saved message can't be repeated exactly as it was sent. Retry continues the task from its saved work instead.",
         { code: "chat_failed_run_retry_not_authorized", reason: "saved_board_message_not_replayable" });
     }
+    if (!input.initiatedBy) await notifySavedPersonExecutionDisposition(tx, {
+      companyId: issue.companyId, issueId: issue.id, actorType: "user",
+    });
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,
