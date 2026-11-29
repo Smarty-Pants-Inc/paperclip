@@ -7927,6 +7927,87 @@ describe("native opening placement and segment order", () => {
         }
       });
     }
+    // Keep reason: a later unread delivery must not change a read segment's header or clock.
+    for (const compactHistory of [false, true]) for (const ack of [false, true])
+      for (const stage of ["tool", "stream", "saved", "succeeded", "failed", "cancelled", "timed_out"] as const) {
+      it(`preserves read segment headers with a later unread slot (${stage}, compact=${compactHistory}, ack=${ack})`, async () => {
+        const data = fixture(false);
+        const [m1, a1, second, a2, third, a3] = data.props.comments;
+        const m2 = { ...second!, createdAt: new Date(at(11)) };
+        const m3 = { ...third!, createdAt: new Date(at(20)) };
+        const ended = !["tool", "stream", "saved"].includes(stage);
+        data.props.comments = [m1!, { ...a1!, createdAt: new Date(at(8)) }, m2, m3];
+        data.entries = [
+          { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+          { kind: "assistant", channel: "final", text: a1!.body, itemId: a1!.id, ts: at(8), eventSeq: 2, delta: false },
+          { kind: "system", text: "", ts: at(18), eventSeq: 3, steeringEvent: { kind: "ack", turnId: "turn", commentId: m2.id } },
+          { kind: "system", text: "", ts: at(19), eventSeq: 4, steeringEvent: { kind: "input", turnId: "turn" } },
+          { kind: "tool_call", name: "Bash", toolUseId: "mixed-tool", input: { command: "inspect second request" }, ts: at(19), eventSeq: 5 },
+          ...(ack ? [{ kind: "system", text: "", ts: at(20), eventSeq: 6, steeringEvent: { kind: "ack", turnId: "turn", commentId: m3.id } }] : []),
+          ...(stage === "tool" ? [] : [
+            { kind: "tool_result", name: "Bash", toolUseId: "mixed-tool", content: "inspected", ts: at(21), eventSeq: 7 },
+            { kind: "assistant", channel: "final", text: a2!.body, itemId: a2!.id, ts: at(stage === "stream" ? 22 : 23), eventSeq: 8, delta: stage === "stream" },
+            ...(ended ? [{ kind: "assistant", channel: "final", text: a3!.body, itemId: a3!.id, ts: at(33), eventSeq: 9, delta: false }] : []),
+          ]),
+          ...(ended ? [{ kind: "run_terminal", runState: stage, turnState: stage, disposition: stage === "succeeded" ? "completed" : "failed", stopReason: null, ts: at(33), eventSeq: 9 }] : []),
+        ] as never;
+        if (stage === "saved" || ended) data.props.comments.push({ ...a2!, createdAt: new Date(at(23)) });
+        if (ended) data.props.comments.push({ ...a3!, createdAt: new Date(at(33)) });
+        const status = ended ? stage : "running";
+        for (let reload = 0; reload < 2; reload++) {
+          if (reload) render(<div />);
+          nativeTranscriptState.hydratedRunIds = new Set([runId]);
+          nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
+            activeRun={ended ? null : data.props.activeRun}
+            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: ended ? at(33) : null,
+              ...(stage === "cancelled" ? { resultJson: { personStop: { requestedAt: at(33) } } } : {}) }]} />);
+          await settleThreadLayout();
+          const labels = [...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent);
+          expect(labels).toEqual(["Worked for 8s", stage === "tool" || stage === "stream" ? "Working"
+            : stage === "saved" ? "Worked for 4s"
+            : `${stage === "succeeded" ? "Worked for" : stage === "cancelled" ? "Stopped after" : "Couldn't finish after"} 14s`]);
+        }
+      });
+    }
+    it.each([false, true])("preserves the execution clock without an unread reservation (ack=%s)", async ack => {
+      const data = fixture(false, true);
+      data.entries[0] = { ...data.entries[0]!, firstSeenAt: at(8) } as never;
+      data.entries.push({ kind: "assistant", channel: "progress", text: "One more detail after the answer.",
+        itemId: "post", firstSeenAt: at(11), ts: at(12), eventSeq: 9, delta: true } as never);
+      if (ack) data.entries.unshift({ kind: "system", text: "", ts: at(0), eventSeq: 0,
+        steeringEvent: { kind: "ack", turnId: "turn", commentId: "m1" } } as never);
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} activeRun={{ ...data.props.activeRun, startedAt: at(2) }}
+        linkedRuns={[{ ...data.props.linkedRuns[0]!, startedAt: at(2) }]} />);
+      await settleThreadLayout();
+      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
+        .toEqual(["Worked for 6s"]);
+    });
+    it.each(["running", "failed"])("preserves the opening read header when every later question is unread (%s)", async status => {
+      const data = fixture(false);
+      data.entries.unshift({ kind: "system", text: "", ts: at(0), eventSeq: 0,
+        steeringEvent: { kind: "input", turnId: "turn" } } as never);
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} activeRun={status === "running" ? data.props.activeRun : null}
+        linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: status === "running" ? null : at(15) }]} />);
+      await settleThreadLayout();
+      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
+        .toEqual([status === "running" ? "Worked for 14s" : "Couldn't finish after 14s"]);
+    });
+    it.each(["succeeded", "failed"])("preserves three saved-answer headers with an empty loaded log (%s)", async status => {
+      const data = fixture(false);
+      data.entries = [];
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, []);
+      render(<TaskChatThread {...data.props} activeRun={null}
+        linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15) }]} />);
+      await settleThreadLayout();
+      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
+        .toEqual(["Worked for 10s", "Worked", status === "failed" ? "Couldn't finish" : "Worked"]);
+    });
     it("keeps the original admission clock when execution starts later", async () => {
       const data = fixture(false);
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
@@ -7937,23 +8018,25 @@ describe("native opening placement and segment order", () => {
       expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
         .toEqual(["Worked for 14s"]);
     });
-    // Keep reason: one run-end receipt follows its prose, never an empty later question slot.
+    // Keep reason: a run-end receipt follows every input sent before that run ended.
     it.each(["failed", "timed_out"])("keeps one %s notice after the last authored turn", async status => {
       const data = fixture(false);
       const [m1, a1, m2, , m3] = data.props.comments;
       const partial = "Part-written answer before the third send.";
+      const m4 = comment("m4", "Another message sent before the run ended.", 14);
       data.props.comments = [m1!, a1!, m2!, m3!];
       data.entries = [data.entries[0]!, { kind: "assistant", channel: "final", text: partial,
         itemId: "partial-second", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
       nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} activeRun={null}
+      render(<TaskChatThread {...data.props} comments={[...data.props.comments, m4]} activeRun={null}
         linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15) }]} />);
       await settleThreadLayout();
       const label = status === "failed" ? "Run failed" : "Run timed out";
       expect(container.textContent!.split(label)).toHaveLength(2);
       assertBefore(partial, label);
-      assertBefore(label, m3!.body);
+      assertBefore(m3!.body, label);
+      assertBefore(m4.body, label);
       const owner = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
         .find(node => node.textContent?.includes(partial));
       expect(owner).not.toBeUndefined();
