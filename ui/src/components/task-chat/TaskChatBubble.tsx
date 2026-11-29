@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { TaskChatPlacedGroupContent, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { Link } from "@/lib/router";
@@ -148,6 +150,13 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
 
 export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
+  const target = useTaskChatAnswerTarget(props.item.id);
+  if (target) return createPortal(<TaskChatPlacedGroupContent>
+    {email ? <>
+      {props.beforeTurn ? <div className="w-full pb-1">{props.beforeTurn}</div> : null}
+      {email}
+    </> : <TaskChatBubbleContent {...props} />}
+  </TaskChatPlacedGroupContent>, target, props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
 }
 function TaskChatBubbleContent({

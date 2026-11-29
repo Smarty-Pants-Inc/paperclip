@@ -1,11 +1,12 @@
 import { groupImageResources } from "./image-resources";
+import { TaskChatPlacedGroup, useTaskChatAnswerLookup, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-import { useRef, type ReactNode } from "react";
+import { Fragment, useRef, type ReactNode } from "react";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { useTaskChatStatusLine } from "./TaskChatStatusLine";
@@ -197,6 +198,7 @@ export function TaskChatRunnerTurn({
   waitSummary = null,
   continuedAfterSteering = false,
   showHeader = true,
+  header,
   onRuntimeRequestDecision,
 }: {
   /** Stable identity used to clear replay-latched final text for the next turn. */
@@ -228,11 +230,14 @@ export function TaskChatRunnerTurn({
   continuedAfterSteering?: boolean;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
+  /** The page's already-computed shared header travels with group content. */
+  header?: ReactNode;
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const answerFor = useTaskChatAnswerLookup();
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
@@ -296,79 +301,81 @@ export function TaskChatRunnerTurn({
     Boolean(final),
   ));
 
+  const renderRow = (row: (typeof timelineRows)[number]) => <div
+    key={`${runId ?? "run"}:${row.id}`}
+    className="min-w-0"
+    data-testid="task-chat-turn-timeline-row"
+    data-timeline-row-id={row.id}
+    data-thread-anchor={row.id}
+  >
+    {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row} />
+      : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
+        testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
+      : row.kind === "marker" ? <TaskChatMarker item={row} />
+      : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
+      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
+  </div>;
+  const finalId = final ? readReceipt?.id ?? final.id : undefined;
+  const ownsSavedAnswer = Boolean((finalId && answerFor(finalId)) || timelineRows.some(row =>
+    row.kind === "activity_phase" && row.interstitial && answerFor(row.interstitial.id)));
+  const parts: AnswerGroupPart[] = [];
+  if (mcpStartupFailures.length || activityUnavailable) parts.push({ key: "health", stay: true, content: <>
+    <TaskChatRunHealthBanner failures={mcpStartupFailures} />
+    {activityUnavailable ? <div className="px-1 py-1 text-xs text-muted-foreground" role="status" data-testid="task-chat-activity-unavailable">
+      Live runner activity is temporarily unavailable. Retrying…
+    </div> : null}
+  </> });
+  for (const row of timelineRows) {
+    // An activity phase starts with prose and holds the work AFTER that prose.
+    // A saved answer takes preceding phases, never the following phase's work.
+    if (row.kind === "activity_phase" && row.interstitial && ownsSavedAnswer) {
+      const answer = row.interstitial.channel === "final" || Boolean(answerFor(row.interstitial.id));
+      parts.push({ key: row.interstitial.id, answerId: answer ? row.interstitial.id : undefined, stay: !answer, timeline: true,
+        content: renderRow({ ...row, items: [] }) });
+      if (row.items.length) parts.push({ key: row.id, timeline: true, content: renderRow({ ...row, interstitial: undefined }) });
+    } else parts.push({ key: row.id, stay: row.kind !== "activity_phase", timeline: true, content: renderRow(row) });
+  }
+  if (final) parts.push({ key: finalId!, answerId: finalId, content: <div className="w-full" data-testid="task-chat-final-response">
+    <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
+    <TaskChatBubble
+      item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
+      animateEntry={false} hideAgentIdentity actions={<TaskChatBubbleActions copyText={final.text} />}
+    />
+  </div> });
+  if ((!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
+    parts.push({ key: "current-activity", stay: true, content: <>
+      {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
+      <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel} />
+    </> });
+
+  const renderParts = (parts: readonly AnswerGroupPart[]) => {
+    const groups: AnswerGroupPart[][] = [];
+    for (const part of parts) {
+      if (part.timeline && groups.at(-1)?.at(-1)?.timeline) groups.at(-1)!.push(part);
+      else groups.push([part]);
+    }
+    return groups.map(group => group[0]!.timeline
+      ? <div key={group[0]!.key} className="flex min-w-0 flex-col gap-2 py-1" data-testid="task-chat-turn-timeline">
+        {group.map(part => <Fragment key={part.key}>{part.content}</Fragment>)}
+      </div>
+      : <Fragment key={group[0]!.key}>{group[0]!.content}</Fragment>);
+  };
+
   return (
     <RunnerReasoningDisplay><TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
       className="flex min-w-0 flex-col"
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}
     >
-      {showHeader ? <TaskChatRunnerHeader runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
-        status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
-        finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null}
-      <TaskChatRunHealthBanner failures={mcpStartupFailures} />
-      {activityUnavailable ? (
-        <div
-          className="px-1 py-1 text-xs text-muted-foreground"
-          role="status"
-          data-testid="task-chat-activity-unavailable"
-        >
-          Live runner activity is temporarily unavailable. Retrying…
-        </div>
-      ) : null}
-      {timelineRows.length > 0 ? (
-        <div
-          className="flex min-w-0 flex-col gap-2 py-1"
-          data-testid="task-chat-turn-timeline"
-        >
-          {timelineRows.map((row) => (
-            <div
-              className="min-w-0"
-              key={`${runId ?? "run"}:${row.id}`}
-              data-testid="task-chat-turn-timeline-row"
-              data-timeline-row-id={row.id}
-              data-thread-anchor={row.id}
-            >
-              {row.kind === "activity_phase" ? (
-                <TaskChatRunnerActivityGroup item={row} />
-              ) : row.kind === "plan_document" ? (
-                <TaskChatPlanPreviewCard
-                  source={{ kind: "saved", document: row.document }}
-                  testId={
-                    row.placement === "fallback"
-                      ? "task-chat-plan-preview-fallback"
-                      : "task-chat-plan-preview"
-                  }
-                />
-              ) : row.kind === "marker" ? (
-                <TaskChatMarker item={row} />
-              ) : row.kind === "subagent_group" ? (
-                <TaskChatSubagentTree subagents={row.subagents} />
-              ) : row.kind === "protocol" ? (
-                <TaskChatProtocolCard
-                  item={row}
-                  onRuntimeRequestDecision={onRuntimeRequestDecision}
-                />
-              ) : null}
-            </div>
-          ))}
-        </div>
-      ) : null}
-      <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
-      {final ? (
-        <div
-          className="w-full"
-          data-testid="task-chat-final-response"
-        >
-          <TaskChatBubble
-            item={{ ...final, id: readReceipt?.id ?? final.id, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
-            animateEntry={false}
-            hideAgentIdentity
-            actions={<TaskChatBubbleActions copyText={final.text} />}
-          />
-        </div>
-      ) : null}
-      {(!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution })
-        ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel} /> : null}
+      <TaskChatPlacedGroup
+        header={header ?? (showHeader ? <TaskChatRunnerHeader runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
+          status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
+          finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null)}
+        identity={<TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} />}
+        parts={parts} renderParts={renderParts}
+      />
+      {!final && !parts.some(part => part.key === "current-activity")
+        ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>
   );
 }

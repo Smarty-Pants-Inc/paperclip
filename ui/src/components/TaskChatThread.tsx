@@ -4,6 +4,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { TaskChatAnswerPlacementProvider, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
@@ -1749,6 +1750,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return result;
   }, [comments, commentsById, requestCommentByRun]);
+
+  // Explicit saved question slots affect drawing only. In particular they do
+  // not alter segment ownership, response selection, clocks or live controls.
+  const savedAnswerPlacements = useMemo<SavedAnswerPlacement[]>(() => {
+    const answers: SavedAnswerPlacement[] = [];
+    for (const comment of comments) {
+      if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      const key = nativeReplyKeysByCommentId.get(comment.id);
+      if (!key?.questionIds.length) continue;
+      const questions = key.questionIds.map(id => commentsById.get(id));
+      // Missing/unknown slots retain the baseline rendering, without guessing
+      // from an ACK, a read cursor or the time the answer was saved.
+      if (questions.some(question => !question || question.deletedAt)) continue;
+      const question = questions.reduce((latest, candidate) =>
+        toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
+        (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
+      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:` });
+    }
+    return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
+  }, [comments, commentsById, nativeReplyKeysByCommentId]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
@@ -3804,11 +3825,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     } : segment;
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatShimmerScope items={presentation.items}>
-      <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        personStopped={item.summary.personStopped === true} />
       {presentation.items.length > 0 || !presentation.preparationLabel ?
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> : null}
+          header={<TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+            personStopped={item.summary.personStopped === true} />}
+          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> :
+        <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+          personStopped={item.summary.personStopped === true} />}
       </TaskChatShimmerScope>
     </div>;
   };
@@ -4530,7 +4553,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     void retryPlan();
   };
 
+  const tailUsesRunner = tailRunSource?.adapterType === "paperclip_runner" || optimisticRunnerStartup || tailBeforeTurn;
+  const tailHeader = <TaskChatRunnerHeader
+    runId={tailRunId}
+    agentName={visibleTailAgentName}
+    agentIcon={visibleTailAgentIcon}
+    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+    status={optimisticRunnerStartup ? "queued" : tailStatus}
+    personStopped={isUserStop(tailRunId ?? "")}
+    working={optimisticRunnerStartup ? requestWorking : undefined}
+    execution={!optimisticRunnerStartup && !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
+    preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : liveRun && tailHasFinalResponse && (liveExecution?.phase === "finishing" || tailEntries.some((entry) => entry.kind === "run_terminal" && entry.runState === "succeeded")) ? "Answer ready · Saving…" : undefined)}
+    startedAtMs={tailStartedAtMs}
+    finishedAtMs={tailFinishedAtMs}
+    continuedAfterSteering={tailContinued}
+    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup && !tailProgressLabel && !tailPreparationLabel && !stoppingReply && !isTerminalRunStatus(tailStatus) ? (
+      <TaskChatLiveRunPill runId={tailRunId} status={tailStatus} execution={!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
+        startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
+    ) : undefined}
+  />;
+
   return (
+    <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <ChatTaskTrayMembershipContext.Provider value={publishTrayMembership}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
@@ -4658,29 +4702,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   {tailRunId && tailEntries.length > 0 && cutLogRunIds.has(tailRunId) && !cutLogNoteRunIds.has(tailRunId)
                                     ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
                                   <TaskChatShimmerScope items={tailItems}>
-                                  <TaskChatRunnerHeader
-                                    runId={tailRunId}
-                                    agentName={visibleTailAgentName}
-                                    agentIcon={visibleTailAgentIcon}
-                                    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
-                                    status={optimisticRunnerStartup ? "queued" : tailStatus}
-                                    personStopped={isUserStop(tailRunId ?? "")}
-                                    working={optimisticRunnerStartup ? requestWorking : undefined}
-                                    execution={!optimisticRunnerStartup && !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
-                                    preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : liveRun && tailHasFinalResponse && (liveExecution?.phase === "finishing" || tailEntries.some((entry) => entry.kind === "run_terminal" && entry.runState === "succeeded")) ? "Answer ready · Saving…" : undefined)}
-                                    startedAtMs={tailStartedAtMs}
-                                    finishedAtMs={tailFinishedAtMs}
-                                    continuedAfterSteering={tailContinued}
-                                    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup && !tailProgressLabel && !tailPreparationLabel && !stoppingReply && !isTerminalRunStatus(tailStatus) ? (
-                                      <TaskChatLiveRunPill runId={tailRunId} status={tailStatus} execution={!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
-                                        startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
-                                    ) : undefined}
-                                  />
-                                  {tailRunSource?.adapterType === "paperclip_runner" ||
-                                  optimisticRunnerStartup || tailBeforeTurn ? (
+                                  {!tailUsesRunner ? tailHeader : null}
+                                  {tailUsesRunner ? (
                                     <TaskChatRunnerTurn
                                       key={tailSegmentKey}
                                       showHeader={false}
+                                      header={tailHeader}
                                       preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : undefined)}
                                       runId={tailRunId}
                                       execution={
@@ -4930,5 +4957,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatRequestHistoryContext.Provider>
     </ChatTaskTrayMembershipContext.Provider>
     </TaskChatStatusContext.Provider>
+    </TaskChatAnswerPlacementProvider>
   );
 }
