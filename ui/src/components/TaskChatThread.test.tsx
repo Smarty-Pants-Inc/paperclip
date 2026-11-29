@@ -8315,6 +8315,103 @@ describe("native opening placement and segment order", () => {
         });
       }
     }
+    // Keep reason: post-answer commentary still belongs to the answered turn, even without another send.
+    for (const compactHistory of [false, true]) for (const mark of ["none", "ack"] as const)
+      for (const channel of ["progress", undefined] as const) for (const laterSend of [false, true])
+      for (const savedCount of [1, 2]) for (const status of ["running", "succeeded", "failed", "cancelled", "timed_out"] as const) {
+      it(`shows post-answer commentary immediately (compact=${compactHistory}, mark=${mark}, channel=${channel ?? "unknown"}, laterSend=${laterSend}, saved=${savedCount}, status=${status})`, async () => {
+        const data = fixture(false);
+        const answer = data.props.comments[savedCount * 2 - 1]!;
+        const next = data.props.comments[savedCount * 2]!;
+        const prose = "I am checking one more detail after answering.";
+        const startedAt = savedCount === 1 ? 10 : 12;
+        data.props.comments = data.props.comments.slice(0, savedCount * 2 + (laterSend ? 1 : 0));
+        data.entries = [...data.entries.slice(0, savedCount), ...(mark === "ack" ? [{ kind: "system", text: "", ts: at(2), eventSeq: 1,
+          steeringEvent: { kind: "ack", turnId: "turn", commentId: "m1" } }] : []),
+          { kind: "assistant", channel, text: prose, itemId: "after-answer", ts: at(startedAt + 2), firstSeenAt: at(startedAt), eventSeq: 9, delta: true }] as never;
+        nativeTranscriptState.hydratedRunIds = new Set([runId]);
+        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+        for (let reload = 0; reload < 2; reload++) {
+          if (reload) render(<div />);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
+            activeRun={status === "running" ? data.props.activeRun : null}
+            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: status === "running" ? null : at(15),
+              ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) }]} />);
+          await settleThreadLayout();
+          assertBefore(answer.body, prose);
+          if (laterSend) assertBefore(prose, next.body);
+          for (const text of [answer.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
+          const footer = container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent;
+          expect(footer).toContain("10s");
+          if (status === "running" || status === "succeeded" || savedCount > 1) expect(footer).toBe("Worked for 10s");
+        }
+      });
+    }
+    // Keep reason: a joint saved reply can own a later segment while new unread prose still arrives in the opening one.
+    for (const compactHistory of [false, true]) for (const mark of ["none", "ack"] as const)
+      for (const channel of ["final", "progress"] as const)
+      for (const status of ["running", "succeeded", "failed", "cancelled", "timed_out"] as const) {
+      it(`keeps joint-answer follow-up prose in its turn (compact=${compactHistory}, mark=${mark}, channel=${channel}, status=${status})`, async () => {
+        const data = fixture(false);
+        const [m1, first, m2, , m3] = data.props.comments;
+        const joint = { ...comment("joint-input", "Also include this in the first answer.", 2),
+          consumedByRunId: runId, steeredIntoRunId: runId };
+        const a1 = { ...first!, clientRequestId: `native-final:${runId}:${first!.id}:m1,joint-input` };
+        const post = "One more detail after the joint answer.";
+        data.props.comments = [m1!, joint, a1];
+        data.entries = [data.entries[0]!, { kind: "assistant", channel: "progress", text: post,
+          itemId: "post-joint", ts: at(10), eventSeq: 4, delta: true }] as never;
+        await paint(data);
+        assertBefore(a1.body, post);
+        const partial = "Partial answer to the next question after the joint reply.";
+        data.props.comments = [...data.props.comments, m2!, m3!];
+        if (mark === "ack") data.entries.push({ kind: "system", text: "", ts: at(11), eventSeq: 5,
+          steeringEvent: { kind: "ack", turnId: "turn", commentId: m2!.id } } as never);
+        data.entries.push({ kind: "assistant", channel, text: partial, itemId: "joint-follow-up",
+          firstSeenAt: at(12), ts: at(14), eventSeq: 6, delta: true } as never);
+        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+        for (let reload = 0; reload < 2; reload++) {
+          if (reload) render(<div />);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
+            activeRun={status === "running" ? data.props.activeRun : null}
+            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: status === "running" ? null : at(15),
+              ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) }]} />);
+          await settleThreadLayout();
+          assertBefore(a1.body, post);
+          assertBefore(post, m2!.body);
+          for (const text of [a1.body, post]) expect(container.textContent!.split(text)).toHaveLength(2);
+          if (status === "running" && channel === "final") expect(container.textContent).not.toContain(partial);
+          else { assertBefore(m2!.body, partial); assertBefore(partial, m3!.body); expect(container.textContent!.split(partial)).toHaveLength(2); }
+          const prefix = container.textContent!.slice(0, container.textContent!.indexOf(joint.body));
+          expect(prefix).not.toContain("Worked");
+        }
+      });
+    }
+    // Keep reason: ending releases a final by its start, not by the latest send or last delta.
+    for (const compactHistory of [false, true]) for (const mark of ["none", "ack"] as const)
+      for (const status of ["succeeded", "failed", "cancelled", "timed_out"] as const) {
+      it(`releases a final under the question at its start (${status}, compact=${compactHistory}, mark=${mark})`, async () => {
+        const data = fixture(false);
+        const [m1, a1, m2, , m3] = data.props.comments;
+        const prose = "Part-written answer to the second question.";
+        data.props.comments = [m1!, a1!, m2!, m3!];
+        data.entries = [data.entries[0]!, ...(mark === "ack" ? [{ kind: "system", text: "", ts: at(11), eventSeq: 3,
+          steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } }] : []),
+          { kind: "assistant", channel: "final", text: prose, itemId: "partial-second", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
+        nativeTranscriptState.hydratedRunIds = new Set([runId]);
+        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+        for (let reload = 0; reload < 2; reload++) {
+          if (reload) render(<div />);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null}
+            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15),
+              ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) }]} />);
+          await settleThreadLayout();
+          assertBefore(m2!.body, prose);
+          assertBefore(prose, m3!.body);
+          for (const text of [a1!.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
+        }
+      });
+    }
     // Keep reason: authored commentary must survive every delivery/persistence stage.
     for (const compactHistory of [false, true]) for (const mark of ["none", "ack", "read"] as const)
       for (const channel of ["progress", undefined] as const)
@@ -8373,8 +8470,11 @@ describe("native opening placement and segment order", () => {
           await settleThreadLayout();
           assertBefore("m2 — second request", prose);
           expect(container.textContent!.split(prose)).toHaveLength(2);
-          const turn = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].find(node => node.textContent?.includes(prose));
+          // Post-answer prose shares the saved answer's segment and footer,
+          // but follows its answer rather than entering its pre-answer work.
+          const turn = [...container.querySelectorAll('[data-runner-segment]')].find(node => node.textContent?.includes(prose));
           expect(turn?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked");
+          if (alreadySaved) assertBefore("PAGEONE", prose);
         }
       });
     }
