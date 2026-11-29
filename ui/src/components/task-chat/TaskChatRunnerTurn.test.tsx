@@ -13,6 +13,7 @@ import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatSessionLogContext } from "./TaskChatSessionLog";
 import { TaskChatThreadView } from "./TaskChatThreadView";
 import { TaskChatAnswerNoticeContext } from "./TaskChatAnswerFooter";
+import { ExecutionBlockerNotice } from "../ExecutionBlockerNotice";
 import { TaskChatRequestHistoryContext } from "./TaskChatComposerTakeoverContext";
 import { transcriptToTaskChatItems } from "./transcript-adapter";
 import type {
@@ -105,9 +106,79 @@ describe("TaskChatRunnerTurn", () => {
     expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 1h 12m");
     expect(container.querySelector('[aria-label="Copy message"]')).toBeNull();
     paint("succeeded", true);
-    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Waiting for your approval.");
+    const waiting = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    expect(waiting.textContent).toBe("Waiting for your approval.");
+    expect(waiting.classList.contains("truncate")).toBe(false);
+    expect(waiting.classList.contains("whitespace-normal")).toBe(true);
+    expect(waiting.hasAttribute("title")).toBe(false);
     paint("running");
     expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
+  });
+
+  it.each([false, true])("wraps the complete compact failure with Retry at phone width (recovery=%s)", recovery => {
+    container.style.width = "358px";
+    const retry = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const message = recovery
+      ? "This conversation paused after a problem on our side. Press Retry to continue."
+      : "Couldn’t finish this attempt. Your message is saved.";
+    act(() => root.render(<MemoryRouter><ThemeProvider><QueryClientProvider client={client}>
+      <TaskChatAnswerNoticeContext.Provider value={{ runId: "run-1", content: <ExecutionBlockerNotice compact
+        presentation={{ state: "failed", responsibility: "system", canRetry: true, intentId: null, nextRetryAt: null,
+          userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1" }}
+        savedMessageBlocked={!recovery} canRetry onRetry={retry} /> }}>
+        <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status="failed" startedAtMs={0} finishedAtMs={218_000}
+          items={[{ id: "partial", kind: "message", author: "agent", text: "The first part is ready.", channel: "final" }]} />
+      </TaskChatAnswerNoticeContext.Provider>
+    </QueryClientProvider></ThemeProvider></MemoryRouter>));
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
+    const status = footer.querySelector('[role="status"]')!;
+    const text = status.querySelector("span")!;
+    expect(text.textContent).toBe(message);
+    expect(text.classList.contains("truncate")).toBe(false);
+    expect(text.classList.contains("whitespace-normal")).toBe(true);
+    expect(text.hasAttribute("title")).toBe(false);
+    expect(status.classList.contains("flex-wrap")).toBe(true);
+    expect(footer.querySelector('[data-testid="task-chat-answer-footer-line"]')?.classList.contains("whitespace-nowrap")).toBe(false);
+    expect(footer.querySelector("time")).not.toBeNull();
+    expect(footer.querySelector('[aria-label="Copy message"]')).not.toBeNull();
+    const button = footer.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!;
+    expect(button.textContent).toBe("Retry");
+    act(() => button.click());
+    expect(retry).toHaveBeenCalledOnce();
+    client.clear();
+  });
+
+  it.each([
+    { status: "succeeded", personStopped: false, label: "Worked for 1h 12m" },
+    { status: "cancelled", personStopped: true, label: "Stopped after 1h 12m" },
+  ])("preserves the one-line $status footer", ({ status, personStopped, label }) => {
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
+        startedAtMs={0} finishedAtMs={4_320_000} items={[]} />
+    </ThemeProvider></MemoryRouter>));
+    const state = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    expect(state.textContent).toBe(label);
+    expect(state.className).toBe("min-w-0 truncate");
+    expect(state.getAttribute("title")).toBe(label);
+    expect(container.querySelector('[data-testid="task-chat-answer-footer-line"]')?.className).toBe(
+      "flex w-full min-w-0 flex-nowrap items-center justify-between gap-2 whitespace-nowrap px-1 text-xs text-muted-foreground");
+  });
+
+  it.each([false, true])("wraps a saved waiting answer's label (attached=%s)", attached => {
+    container.style.width = "358px";
+    const turn = { id: "run-1:turn:0", kind: "turn" as const, standaloneHeader: true, settled: true,
+      waitingLabel: "Respond to the pending question to continue. Your message is saved.",
+      items: [], summary: { durationLabel: "1h 12m", toolCount: 0, added: 0, removed: 0 } };
+    const items: TaskChatItem[] = attached
+      ? [{ id: "answer", kind: "message", author: "agent", text: "I need your decision.", attachedTurn: turn }]
+      : [turn];
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} items={items} /></ThemeProvider></MemoryRouter>));
+    const label = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    expect(label.textContent).toBe(turn.waitingLabel);
+    expect(label.classList.contains("truncate")).toBe(false);
+    expect(label.classList.contains("whitespace-normal")).toBe(true);
+    expect(label.hasAttribute("title")).toBe(false);
   });
 
   it("moves a failed run's existing notice and Retry into its one footer", () => {
@@ -118,7 +189,11 @@ describe("TaskChatRunnerTurn", () => {
       { id: "run-1:failure", kind: "marker", runId: "run-1", variant: "interrupted", tone: "error", label: "Run failed", detail: "The provider stopped before it could finish.", retryable: true, collapsible: true },
     ]} /></ThemeProvider></MemoryRouter>));
     const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
-    expect(footer.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Run failed");
+    const label = footer.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    expect(label.textContent).toBe("Run failed");
+    expect(label.classList.contains("truncate")).toBe(false);
+    expect(label.classList.contains("whitespace-normal")).toBe(true);
+    expect(label.parentElement?.hasAttribute("title")).toBe(false);
     expect(container.textContent?.split("Run failed")).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't finish");
     act(() => (footer.querySelector('[data-testid="task-chat-run-failed-try-again"]') as HTMLButtonElement).click());
