@@ -184,7 +184,7 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   const dockOwnsStatus = Boolean(dockRunId && !terminalStatusFailed(props.status) && (!props.runId || dockRunId === props.runId || dockRunId === "pending"));
   if (dockOwnsStatus && !props.hasContent) return null;
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">
-    {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
+    {props.agentName && (props.hasContent || dockRunId === undefined || isTerminalRunStatus(props.status)) ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
     {dockOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
       continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} working={props.working === true} personStopped={props.personStopped} />}
   </div>;

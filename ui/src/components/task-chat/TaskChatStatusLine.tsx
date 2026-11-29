@@ -3,6 +3,7 @@ import type { ExecutionProjection } from "@paperclipai/shared";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { cn } from "@/lib/utils";
+import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import type { TaskChatItem } from "./task-chat-model";
 import { toolActivityPresentation } from "./tool-taxonomy";
 
@@ -120,6 +121,8 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   const clean = (label: string) => label.replace(/[.…]+$/, "");
   const normalize = (label: string) => activityLabels[clean(label)] ?? clean(label);
   if (stopping) return { label: "Stopping", working: true };
+  const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
+  if (agentQueue) return { label: `Starting · ${Math.max(0, agentQueue.position - 1)} ahead`, working: false };
   if (execution && (execution.cause || ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(execution.phase))) {
     return { label: normalize(execution.label), working: false };
   }
