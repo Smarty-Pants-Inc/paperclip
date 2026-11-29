@@ -1,3 +1,4 @@
+import { TaskChatAnswerSlot, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -345,6 +346,7 @@ export function TaskChatThreadView({
   onOpenBrowser,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
+  const answerQuestions = useTaskChatAnswerQuestions();
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
   const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
   const retryableMarkerId =
@@ -377,6 +379,19 @@ export function TaskChatThreadView({
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
       );
     };
+    const questionGroupEnds = new Map<string, string>();
+    let questionId: string | undefined;
+    visibleItems.forEach((item, index) => {
+      if (item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id))) questionId = item.id;
+      const next = visibleItems[index + 1];
+      if (questionId && (!next || (next.kind === "message" && (next.author === "human" || answerQuestions?.has(next.id))))) {
+        questionGroupEnds.set(item.id, questionId);
+      }
+    });
+    const answerSlot = (item: TaskChatItem) => {
+      const id = questionGroupEnds.get(item.id);
+      return id ? <TaskChatAnswerSlot questionId={id} /> : null;
+    };
     const renderedItems = streamlined
       ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
           .filter((entry) => entry.content !== null)
@@ -403,6 +418,7 @@ export function TaskChatThreadView({
                 }
               >
                 {content}
+                {answerSlot(item)}
               </div>
             ))
           : visibleItems.map((item, index) => (
@@ -423,12 +439,13 @@ export function TaskChatThreadView({
                 )}
               >
                 {renderVisibleItem(item)}
+                {answerSlot(item)}
               </div>
             ))}
       </>
     );
   }, [
-    visibleItems, retryMarkers, streamlined, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
