@@ -5,11 +5,11 @@
  */
 export const NATIVE_WORKSPACE_SEED_PATH_POLICY = Object.freeze({
   names: [
-    ".paperclip", ".paperclip-runtime", ".codex", ".claude", ".claude.json", ".pi", ".acpx",
+    ".codex", ".claude", ".claude.json", ".pi", ".acpx",
     ".ssh", ".aws", ".netrc", ".gitconfig", ".git-credentials", ".npmrc", ".pypirc", "kubeconfig", "id_rsa", "id_ed25519",
     "sessions", "archived_sessions", "durable-sessions", "pi-sessions", "session_index.jsonl", "history.jsonl",
   ],
-  prefixes: [".env", ".paperclip-upload-"],
+  prefixes: [".env", ".paperclip"],
   suffixes: [".pem", ".key", ".p12", ".pfx"],
   pairs: [[".config", "gh"], [".config", "git"], [".docker", "config.json"], [".kube", "config"]],
   patterns: ["^(?:state|thread_history)_.*\\.sqlite(?:-.*)?$"],
