@@ -8254,6 +8254,101 @@ describe("native opening placement and segment order", () => {
         for (const answer of ["OK", "PAGEONE", "SECONDPAGE"]) expect(container.textContent!.split(answer)).toHaveLength(2);
       }
     });
+    // Keep reason: a held-open run can stream a later answer before its saved
+    // native-final receipt supplies question ownership. ACK is not a read.
+    for (const compactHistory of [false, true]) for (const mark of ["none", "ack", "read"] as const) {
+      for (const channel of ["final", "progress", undefined] as const) for (const toolPending of [false, true]) {
+        it(`keeps an unowned later stream below its question without replaying the first answer (compact=${compactHistory}, mark=${mark}, channel=${channel ?? "unknown"}, toolPending=${toolPending})`, async () => {
+          const data = fixture(false);
+          const [m1, a1, m2, a2] = data.props.comments;
+          data.props.comments = [m1!, a1!];
+          data.entries = data.entries.slice(0, 1);
+          if (mark === "read") data.entries.unshift({ kind: "system", text: "", ts: at(1), eventSeq: 1,
+            steeringEvent: { kind: "input", turnId: "turn" } } as never);
+          const firstFooter = mark === "read" ? "Worked for 9s" : "Worked for 10s";
+          const props = () => ({ ...data.props, compactHistory });
+          nativeTranscriptState.hydratedRunIds = new Set([runId]);
+          const paintStream = async () => {
+            nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
+            render(<TaskChatThread {...props()} />);
+            await settleThreadLayout();
+          };
+          await paintStream();
+          data.props.comments = [...data.props.comments, m2!];
+          if (mark !== "none") data.entries.push({ kind: "system", text: "", ts: at(11), eventSeq: 3,
+            steeringEvent: { kind: "ack", turnId: "turn", commentId: m2!.id } } as never);
+          if (mark === "read") data.entries.push({ kind: "system", text: "", ts: at(11), eventSeq: 4,
+            steeringEvent: { kind: "input", turnId: "turn" } } as never);
+          data.entries.push({ kind: "tool_call", name: "Bash", toolUseId: "later-tool", input: { command: "inspect follow-up" },
+            ts: at(11), eventSeq: 5 } as never);
+          await paintStream();
+          const firstTurn = () => [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
+            .find(node => node.textContent?.includes(a1!.body));
+          if (!toolPending) data.entries.push({ kind: "tool_result", name: "Bash", toolUseId: "later-tool", content: "inspected", ts: at(12), eventSeq: 6 } as never);
+          data.entries.push({ kind: "assistant", channel, text: "Later answer so far", itemId: a2!.id, ts: at(12), eventSeq: 7, delta: true } as never);
+          await paintStream();
+          const check = () => {
+            assertBefore(m1!.body, a1!.body);
+            assertBefore(a1!.body, m2!.body);
+            expect(container.textContent!.split(a1!.body)).toHaveLength(2);
+            if (container.textContent?.includes("Later answer so far")) assertBefore(m2!.body, "Later answer so far");
+            expect(firstTurn()?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(firstFooter);
+          };
+          check();
+          render(<div />);
+          await paintStream();
+          check();
+          // Completion can beat the comment poll too. It still has no proven
+          // question slot without a read or saved native-final receipt.
+          data.entries[data.entries.length - 1] = { ...data.entries[data.entries.length - 1]!, delta: false } as never;
+          await paintStream();
+          check();
+          // The saved receipt, not the ACK or send time, owns the later answer.
+          data.props.comments = [...data.props.comments, a2!];
+          data.entries[data.entries.length - 1] = { kind: "assistant", channel: "final", text: a2!.body,
+            itemId: a2!.id, ts: at(12), eventSeq: 8, delta: false } as never;
+          await paintStream();
+          assertBefore(m2!.body, a2!.body);
+          expect(container.textContent!.split(a1!.body)).toHaveLength(2);
+          expect(container.textContent!.split(a2!.body)).toHaveLength(2);
+          expect(firstTurn()?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(firstFooter);
+        });
+      }
+    }
+    it.each([false, true])("holds a third unread answer without replaying either saved answer (compact=%s)", async compactHistory => {
+      const data = fixture(false);
+      const lastAnswer = data.props.comments[5]!;
+      data.props.comments = data.props.comments.slice(0, 5);
+      data.entries[data.entries.length - 1] = { ...data.entries[data.entries.length - 1]!, text: "Third answer so far", delta: true };
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
+      await settleThreadLayout();
+      assertBefore("OK", "m2 — second request");
+      assertBefore("m2 — second request", "PAGEONE");
+      assertBefore("PAGEONE", "m3 — third request");
+      if (container.textContent?.includes("Third answer so far")) assertBefore("m3 — third request", "Third answer so far");
+      for (const answer of ["OK", "PAGEONE"]) expect(container.textContent!.split(answer)).toHaveLength(2);
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries.slice(0, -1),
+        { ...data.entries[data.entries.length - 1]!, text: lastAnswer.body, delta: false }]);
+      render(<TaskChatThread {...data.props} compactHistory={compactHistory} comments={[...data.props.comments, lastAnswer]} />);
+      await settleThreadLayout();
+      assertBefore("m3 — third request", lastAnswer.body);
+      for (const answer of ["OK", "PAGEONE", lastAnswer.body]) expect(container.textContent!.split(answer)).toHaveLength(2);
+    });
+    it.each([false, true])("keeps the first saved answer's footer during later unread tool work (compact=%s)", async compactHistory => {
+      const data = fixture(false);
+      data.props.comments = data.props.comments.slice(0, 3);
+      data.entries = data.entries.slice(0, 1);
+      data.entries.push({ kind: "tool_call", name: "Bash", toolUseId: "later-tool", input: { command: "inspect follow-up" },
+        ts: at(11), eventSeq: 5 } as never);
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
+      await settleThreadLayout();
+      const first = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].find(node => node.textContent?.includes("OK"));
+      expect(first?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 10s");
+    });
     it("orders equal placement clocks by question then authored time, not comment ID", async () => {
       const data = fixture(false);
       // No native history: earlier saved replies share the opening slot.
