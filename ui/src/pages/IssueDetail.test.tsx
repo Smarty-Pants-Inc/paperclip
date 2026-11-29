@@ -4213,6 +4213,21 @@ describe("IssueDetail", () => {
     mockHeartbeatsApi.get.mockReset();
   });
 
+  it("does not promise reply preparation while the queue holds a message without a run", async () => {
+    const interruption: NonNullable<Issue["interruption"]> = { intentId: "older-recovery", responsibility: "system", state: "working",
+      recoveryStep: "checking_previous_run", nextRetryAt: null, canRetry: false, userAction: null,
+      sourceRunIds: ["previous-run"], observedRunId: "previous-run" };
+    const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", conversationAgentId: "agent-1", interruption });
+    mockIssuesApi.get.mockResolvedValue(issue);
+    const queue = createQueuedCommentQueue({ targetRunId: null, executionWait: { reason: "previous_execution_unverified",
+      message: "The previous attempt could not be verified. Your message is saved." } });
+    mockIssuesApi.getQueuedComments.mockResolvedValue(queue);
+    queryClient.setQueryData(queryKeys.issues.queuedComments(issue.id), queue);
+    await act(async () => renderIssueView());
+    await waitForAssertion(() => expect(mockIssueChatThreadRender).toHaveBeenCalled());
+    expect(container.textContent).not.toContain("Preparing your reply");
+  });
+
   it("wires the owed-message Retry to the guarded task endpoint rather than resource settlement", async () => {
     const interruption: NonNullable<Issue["interruption"]> = { intentId: null, responsibility: "system", state: "failed",
       nextRetryAt: null, canRetry: true, userAction: null, sourceRunIds: ["owed-run"], observedRunId: "owed-run",
