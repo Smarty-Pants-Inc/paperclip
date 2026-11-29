@@ -34,6 +34,19 @@ describe("C31 standalone refusal", () => {
       <ExecutionBlockerNotice presentation={refusal} canRetry onRetry={retry} conversationMode onNewSession={newSession} {...options} />
     </QueryClientProvider>));
   }
+  it.each([
+    { state: "working" as const, responsibility: "system" as const, canRetry: false, userAction: null, preparing: true, retryVisible: false },
+    { state: "failed" as const, responsibility: "system" as const, canRetry: true, userAction: null, preparing: false, retryVisible: true },
+    { state: "waiting_for_user" as const, responsibility: "user" as const, canRetry: false, userAction: "resume" as const, preparing: false, retryVisible: false },
+  ])("BUGS-80 follows the server's $responsibility/$state gate after saved-work recovery", async cell => {
+    await mount({ presentation: { ...failed, state: cell.state, responsibility: cell.responsibility,
+      canRetry: cell.canRetry, userAction: cell.userAction }, observedStatus: "failed", observedErrorCode: "native_session_interrupted",
+      blocker: { canRetry: true, workspaceRecovery: { status: "recovered" } } as never });
+    expect(container.textContent?.includes("Preparing your reply")).toBe(cell.preparing);
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]');
+    expect(Boolean(button)).toBe(cell.retryVisible);
+    if (button) { await act(async () => button.click()); expect(retry).toHaveBeenCalledOnce(); }
+  });
   it("wraps the complete compact refusal instead of hiding it in a title", async () => {
     container.style.width = "250px";
     await mount({ compact: true });

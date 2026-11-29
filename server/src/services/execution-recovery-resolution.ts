@@ -730,8 +730,15 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
         sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
-        // A fresh continuation that backed off is checked again when due.
-        freshContinuationCheckDue(new Date()),
+        // Also rediscover the exact terminal refusal older releases stranded
+        // with a null deadline. The existing batch bound and locked settlement
+        // apply; this is not permission to retry its work.
+        or(freshContinuationCheckDue(new Date()), and(
+          eq(issueRecoveryActions.cause, "native_session_interrupted"), nativeInterruptionHold(),
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'not_applicable'`,
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'retained_chat_session_cannot_resume'`,
+          sql`${issueRecoveryActions.evidence}#>'{freshContinuationCheck,nextCheckAt}' = 'null'::jsonb`,
+        )),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
           eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativePhase, "terminal_failure"),
           eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.nextAttemptAt),
@@ -872,9 +879,17 @@ export async function settleUnrecoverableExecutions(
           .from(issueRecoveryActions)
           .where(eq(issueRecoveryActions.id, candidate.id))
           .for("update");
-        const retainedSessionBlocked = task && run && action && await retainedChatSessionRecoveryBlocked(tx as unknown as Db, {
+        const check = parseObject(action?.evidence.freshContinuationCheck);
+        // A recorded terminal refusal stays no-replay even if configuration or
+        // the retained-session pointer changed before rediscovery acquired locks.
+        const strandedRetainedSession = action?.cause === "native_session_interrupted"
+          && run?.runtimeMode === "native" && run.nativePhase === "terminal_failure"
+          && coordinator?.phase === "terminal_failure" && !coordinator.nextAttemptAt
+          && check.kind === "not_applicable" && check.reason === "retained_chat_session_cannot_resume"
+          && check.nextCheckAt === null;
+        const retainedSessionBlocked = strandedRetainedSession || (task && run && action && await retainedChatSessionRecoveryBlocked(tx as unknown as Db, {
           companyId: candidate.companyId, issueId: task.id, runId: run.id,
-        });
+        }));
         const stoppedRestoration = options.restoredAction && retainedSessionBlocked && action?.status === "resolved" &&
           action.outcome === "restored" && action.evidence.continuationDelivery === "pending";
         if (options.restoredAction && !stoppedRestoration) return;
@@ -882,6 +897,7 @@ export async function settleUnrecoverableExecutions(
           !task ||
           !run ||
           !action ||
+          action.companyId !== candidate.companyId || action.sourceIssueId !== task.id ||
           (options.restoredAction ? parseObject(action.evidence.executionReconciliation).runId : action.evidence.runId) !== runId ||
           (!["active", "escalated"].includes(action.status) && !stoppedRestoration) ||
           (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
@@ -890,7 +906,7 @@ export async function settleUnrecoverableExecutions(
           )
         )
           return;
-        if (!stoppedRestoration && !EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number])) {
+        if (!stoppedRestoration && !retainedSessionBlocked && !EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number])) {
           const resumeHold = run.runtimeMode === "native" && run.nativePhase === "terminal_failure"
             && coordinator?.phase === "terminal_failure" && !coordinator.leaseOwner && !coordinator.resultId
             && !coordinator.nextAttemptAt && !coordinator.failureDetail?.successorRunId
@@ -1064,6 +1080,19 @@ export async function settleUnrecoverableExecutions(
           },
         });
         if (retainedSessionBlocked) {
+          // The saved-work sibling is already resolved/blocked, but its missing
+          // check otherwise means "continuing" to the presentation reader. End
+          // that obligation for this exact company/task/run without changing
+          // its file-recovery evidence or claiming any unknown action outcome.
+          const holds = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+            sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${run.id}`,
+            eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+            sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+          )).for("update");
+          for (const hold of holds) await recordFreshContinuationCheck(tx as unknown as Db,
+            { companyId: action.companyId, actionId: hold.id },
+            { kind: "not_applicable", reason: "retained_chat_session_cannot_resume" }, now);
           // Withdraw only this undelivered automatic intent, never a person's
           // saved Retry/message or an already-admitted run.
           await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: now, updatedAt: now,

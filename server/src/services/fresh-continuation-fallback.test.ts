@@ -6,7 +6,7 @@ import {
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships, instanceSettings,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions, unresolvedExecutionDispositions } from "./execution-recovery-resolution.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import {
@@ -41,6 +41,7 @@ import { requeueContinuousUnanswered } from "./native-runtime/native-continuous-
 import { notifySavedPersonExecutionDisposition } from "./execution-control-notifications.js";
 import { interruptionEligibility } from "./fresh-continuation-eligibility.js";
 import { isPersonOwnWake, isPersonOwnWakeSql } from "./person-own-wake.js";
+import { recoveryService } from "./recovery/service.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -243,6 +244,172 @@ suite("fresh-continuation fallback", () => {
       await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId));
     }
   });
+
+  // BUGS-80: the retained-session refusal is terminal, including the active
+  // ambiguous-state watchdog and its separately resolved saved-work sibling.
+  it.each(["terminal", "stranded", "saved-work sibling"] as const)(
+    "BUGS-80 settles retained native interruption without replay: %s", async shape => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
+    const sessionId = randomUUID();
+    const refusal = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+    const check = { kind: "not_applicable", reason: "retained_chat_session_cannot_resume", nextCheckAt: null };
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      await db.insert(instanceSettings).values({ singletonKey: "default", experimental: {} })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental: {} } });
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId, error: refusal,
+        resultJson: { nativeExactResumeRefusal: { refusal } },
+      }).where(eq(heartbeatRuns.id, f.runId));
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+        sessionDisplayId: sessionId, sessionParamsJson: { sessionId }, lastRunId: f.runId });
+      await db.update(issueRecoveryActions).set({ cause: "native_session_interrupted",
+        wakePolicy: { kind: "resume_native_run", runId: f.runId }, monitorPolicy: { kind: "run_status", runId: f.runId },
+        evidence: { runId: f.runId, recoveryMode: "ambiguous_state", recoveryDisposition: "native_session_interrupted",
+          nativeFailureBlock: { runId: f.runId, statusVersion: 4 },
+          ...(shape !== "terminal" ? { freshContinuationCheck: check } : {}) },
+      }).where(eq(issueRecoveryActions.id, f.actionId!));
+      let siblingId: string | null = null;
+      if (shape === "saved-work sibling") {
+        const [sibling] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId,
+          kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board",
+          cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${f.runId}`,
+          nextAction: "Saved files recovered.", resolvedAt: new Date(), evidence: { runId: f.runId,
+            continuationDelivery: "invalidated", workspaceRecovery: { status: "recovered" },
+            systemRecovery: { ...createSystemRecovery(f.runId), state: "complete", phase: "reconcile_effects", nextAttemptAt: null },
+            automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "blocked", actionOutcome: "unknown" },
+          } }).returning();
+        siblingId = sibling.id;
+      }
+      // No wake or live run contributes to this projection: only the separate
+      // saved-work sibling defaults its missing check to exact_recovery_pending.
+      const before = await taskInterruptionPresentation(db, await issue(f.issueId));
+      if (siblingId) {
+        expect(before).toMatchObject({ responsibility: "system", state: "working", canRetry: false });
+        expect(await runsAwaitingSystemContinuation(db, companyId, [f.issueId], [f.runId]))
+          .toEqual(new Set([`${f.issueId}:${f.runId}`]));
+      }
+      const [automatic] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+        triggerDetail: "system", reason: "issue_recovery_action_restored", status: "queued",
+        requestedByActorType: "system", requestedByActorId: "execution-recovery",
+        payload: { issueId: f.issueId, recoveryActionId: f.actionId },
+      }).returning();
+      // These receipts are NOT the failed automatic intent: preserve each one.
+      const controls = await db.insert(agentWakeupRequests).values([
+        { companyId, agentId, source: "on_demand", reason: "task_retry", status: "deferred_issue_execution",
+          requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: f.issueId, recoveryActionId: f.actionId } },
+        { companyId, agentId, source: "automation", reason: "issue_recovery_action_restored", status: "queued",
+          requestedByActorType: "system", requestedByActorId: "execution-recovery", payload: { issueId: f.issueId, recoveryActionId: randomUUID() } },
+        { companyId, agentId, source: "automation", reason: "issue_recovery_action_restored", status: "queued", runId: f.runId,
+          requestedByActorType: "system", requestedByActorId: "execution-recovery", payload: { issueId: f.issueId, recoveryActionId: f.actionId } },
+      ]).returning();
+      expect.soft((await unresolvedExecutionDispositions(db, 25)).map(row => row.action.id)).toContain(f.actionId);
+      expect.soft(await executionControlSchedule(db).disposition()).not.toBeNull();
+      let committedSiblingCheck: unknown;
+      // Observe the real DB immediately after the watchdog's settlement commits,
+      // before the separate (paced) held-run sweep can repair the sibling later.
+      // No transaction, SQL result, or recovery decision is mocked here.
+      const observedDb = siblingId ? new Proxy(db, { get(target, key, receiver) {
+        if (key !== "transaction") return Reflect.get(target, key, receiver);
+        return async (callback: Parameters<typeof db.transaction>[0]) => {
+          const result = await target.transaction(callback);
+          const [committed] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+          if (committed.status === "resolved" && committedSiblingCheck === undefined) {
+            const [sibling] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, siblingId!));
+            committedSiblingCheck = sibling.evidence.freshContinuationCheck ?? null;
+          }
+          return result;
+        };
+      } }) : db;
+      await settleUnrecoverableExecutions(observedDb);
+      if (siblingId) expect.soft(committedSiblingCheck).toMatchObject(check);
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+      expect.soft(action).toMatchObject({ status: "resolved", outcome: "blocked", wakePolicy: null, monitorPolicy: null,
+        evidence: { runId: f.runId, recoveryMode: "ambiguous_state", continuationDelivery: "invalidated",
+          automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" } } });
+      expect.soft((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, automatic.id)))[0])
+        .toMatchObject({ status: "skipped", error: "retained_chat_session_cannot_resume", runId: null });
+      expect.soft(await db.select().from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, controls.map(row => row.id))))
+        .toEqual(controls);
+      // Remove unrelated intent controls before exercising later recovery scans.
+      await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.id, controls.map(row => row.id)));
+      const after = await taskInterruptionPresentation(db, await issue(f.issueId));
+      expect.soft(after).toMatchObject({ responsibility: "system", state: "failed", canRetry: true, observedRunId: f.runId });
+      await db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, agentId));
+      expect.soft(await taskInterruptionPresentation(db, await issue(f.issueId)))
+        .toMatchObject({ responsibility: "user", state: "waiting_for_user", userAction: "resume", canRetry: false });
+      await db.update(agents).set({ status: "idle", pauseReason: null }).where(eq(agents.id, agentId));
+      const settled = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+      expect.soft(settled.every(row => row.status === "resolved" && row.outcome === "blocked")).toBe(true);
+      if (siblingId) expect.soft(settled.find(row => row.id === siblingId)?.evidence).toMatchObject({
+        freshContinuationCheck: check, automaticRecovery: { actionOutcome: "unknown", replay: "blocked" } });
+      expect.soft((await unresolvedExecutionDispositions(db, 25)).map(row => row.action.id)).not.toContain(f.actionId);
+      expect.soft(await runsAwaitingSystemContinuation(db, companyId, [f.issueId], [f.runId])).toEqual(new Set());
+      // Revisit through both task-recovery sweeps (the hourly backstop owners)
+      // as well as the native restart/orphan pair; no scan grants new intent.
+      const heartbeat = heartbeatService(db);
+      const recovery = recoveryService(db, { enqueueWakeup: heartbeat.wakeup });
+      for (const offset of [0, 3_600_001]) {
+        await recovery.reconcileStrandedAssignedIssues({ companyId, issueId: f.issueId });
+        await recovery.reconcileActiveRecoveryActions({ companyId });
+        await heartbeat.recoverNativeRunsAfterRestart(new Date(Date.now() + offset));
+        await heartbeat.reapOrphanedRuns();
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + offset));
+        await continueHeldExecutions(db, new Date(Date.now() + offset));
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }
+      expect.soft(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toEqual(settled);
+      expect.soft(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId))).toHaveLength(1);
+      expect.soft(await successors(f.runId)).toHaveLength(0);
+      expect.soft(await nextFreshContinuationCheckAt(db)).toBeNull();
+      expect.soft(await executionControlSchedule(db).disposition()).toBeNull();
+      expect.soft(await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
+        eq(activityLog.action, "issue.execution_recovery_settled")))).toHaveLength(1);
+      process.stdout.write(`BUGS-80 ${JSON.stringify({ shape, issueId: f.issueId, runId: f.runId, actionId: f.actionId,
+        siblingId, before, after, status: action.status, outcome: action.outcome, settledActions: settled.length })}\n`);
+    } finally {
+      await db.update(agents).set({ adapterConfig: {}, status: "idle", pauseReason: null }).where(eq(agents.id, agentId));
+    }
+  }, 60_000);
+
+  it("BUGS-80 rediscovers only the exact stranded identity and never converts its recorded refusal into work", async () => {
+    const check = { kind: "not_applicable", reason: "retained_chat_session_cannot_resume", nextCheckAt: null };
+    const controls = [];
+    for (const variant of ["matching", "wrong issue", "wrong run", "non-native", "other reason", "missing deadline", "other cause"]) {
+      const f = await unfinishedRun({ runtime: variant === "non-native" ? "legacy" : "native", errorCode: "native_session_interrupted" });
+      const other = variant === "wrong issue" ? await unfinishedRun({ runtime: "native", errorCode: "other", hold: "none" }) : null;
+      await db.update(issueRecoveryActions).set({ cause: variant === "other cause" ? "native_restart_recovery_blocked" : "native_session_interrupted",
+        ...(other ? { sourceIssueId: other.issueId } : {}),
+        evidence: { runId: variant === "wrong run" ? randomUUID() : f.runId,
+          freshContinuationCheck: variant === "missing deadline" ? { kind: check.kind, reason: check.reason }
+            : { ...check, ...(variant === "other reason" ? { reason: "another_refusal" } : {}) } },
+      }).where(eq(issueRecoveryActions.id, f.actionId!));
+      controls.push({ variant, ...f, before: (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!)))[0] });
+    }
+    const matching = controls[0];
+    expect((await unresolvedExecutionDispositions(db, 1)).map(row => row.action.id)).toEqual([matching.actionId]);
+    // No retained session exists now. Rediscovery must honor the terminal
+    // decision already recorded, not retry because today's gate changed.
+    await settleUnrecoverableExecutions(db);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, matching.actionId!)))[0])
+      .toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { actionOutcome: "unknown", replay: "blocked" } } });
+    expect(await successors(matching.runId)).toHaveLength(0);
+    for (const control of controls.slice(1)) expect((await db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, control.actionId!)))[0]).toEqual(control.before);
+    expect(await unresolvedExecutionDispositions(db, 25)).toEqual([]);
+  }, 60_000);
+
+  it("BUGS-80 keeps an ordinary native interruption continuable and a non-native interruption untouched", async () => {
+    const native = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
+    const legacy = await unfinishedRun({ runtime: "legacy", errorCode: "native_session_interrupted" });
+    await db.update(issueRecoveryActions).set({ cause: "native_session_interrupted" })
+      .where(inArray(issueRecoveryActions.id, [native.actionId!, legacy.actionId!]));
+    const [legacyBefore] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, legacy.actionId!));
+    expect((await unresolvedExecutionDispositions(db, 25)).map(row => row.action.id)).toEqual([native.actionId]);
+    await settleUnrecoverableExecutions(db);
+    await expectOneFreshSuccessor(native);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, legacy.actionId!)))[0]).toEqual(legacyBefore);
+    expect(await successors(legacy.runId)).toHaveLength(0);
+  }, 60_000);
 
   it.each([
     { name: "another missing-evidence suffix", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure" },
