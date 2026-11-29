@@ -737,7 +737,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
-              runnerEnvironment: {
+              // Enforce the no-hold policy after adapter/bootstrap values have been merged too.
+              runnerEnvironment: withPiOpenTurnDefault(nativeExecution.provider.kind, resolvedConfig.sessionContinuity, {
                 ...configuredEnvironmentProjection(
                   withPiOpenTurnDefault(nativeExecution.provider.kind, resolvedConfig.sessionContinuity, configuredTaskEnvironment),
                   secretKeys ?? [],
@@ -765,7 +766,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                       ),
                     }
                   : {}),
-              },
+              }),
               onTaskDispatched: markDispatchStarted,
               runnerExecutionTarget: executionTarget,
               runnerIngressAuthorized: isRunnerIngressAuthorized(
