@@ -400,7 +400,7 @@ describe("IssueChatThread", () => {
   let container: HTMLDivElement;
 
   it.each([true, false])("leaves the page's one current recovery notice in Classic only for the exact refusal: %s", async retained => {
-    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Your messages are kept. Retry tries again: it may continue this conversation or start a new one; work the sandbox had not saved may not come with it.";
     const operatorNote = "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
     const presentation = retainedSandboxInterruption({ intentId: null, responsibility: "system", state: "failed", canRetry: true,
       nextRetryAt: null, userAction: null, sourceRunIds: ["current"], observedRunId: "current" }, "blocked", {

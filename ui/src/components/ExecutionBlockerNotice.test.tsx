@@ -245,7 +245,7 @@ describe("ordinary task interruption", () => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={presentation} canRetry onRetry={retry} {...options} />));
   };
   it.each([false, true])("explains stopped retained-sandbox recovery once with one existing Retry (chat=%s)", async conversationMode => {
-    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Your messages are kept. Retry tries again: it may continue this conversation or start a new one; work the sandbox had not saved may not come with it.";
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, failure: {
       code: "native_controller_recovery_missing_evidence:retained_sandbox_binding", title: "Automatic recovery stopped", detail,
     } }} observedStatus="failed" conversationMode={conversationMode} blocker={{

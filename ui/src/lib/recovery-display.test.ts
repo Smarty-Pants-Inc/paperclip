@@ -17,7 +17,7 @@ describe("retainedSandboxInterruption", () => {
   it("classifies only the current failed source's exact structured refusal without changing Retry permission", () => {
     const result = retainedSandboxInterruption(presentation, "blocked", run);
     expect(isRetainedSandboxRecoveryStopped(result)).toBe(true);
-    expect(result?.failure?.detail).toBe("Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.");
+    expect(result?.failure?.detail).toBe("Automatic recovery stopped: this conversation's sandbox could not be resumed. Your messages are kept. Retry tries again: it may continue this conversation or start a new one; work the sandbox had not saved may not come with it.");
     expect(result?.canRetry).toBe(presentation.canRetry);
   });
   it.each([undefined, null, [], {}, { refusal: 7 }, { refusal: "remote_warm_session_not_idle" },

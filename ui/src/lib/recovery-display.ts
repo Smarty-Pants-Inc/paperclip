@@ -7,7 +7,7 @@ import {
 } from "./recovery-lineage";
 
 const RETAINED_SANDBOX_REFUSAL = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
-export const RETAINED_SANDBOX_RECOVERY_STOPPED = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+export const RETAINED_SANDBOX_RECOVERY_STOPPED = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Your messages are kept. Retry tries again: it may continue this conversation or start a new one; work the sandbox had not saved may not come with it.";
 
 /** The bounded task run window omits this field; only the named run's detail
  * payload can classify it. A historical error string or generic no-replay hold

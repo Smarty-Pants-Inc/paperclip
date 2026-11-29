@@ -4171,7 +4171,7 @@ describe("IssueDetail", () => {
     const retained = signal.startsWith("retained");
     const retryPermitted = signal !== "retained-no-retry";
     coordinatorPreference.enabled = true;
-    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Your messages are kept. Retry tries again: it may continue this conversation or start a new one; work the sandbox had not saved may not come with it.";
     const operatorNote = "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
     const interruption: NonNullable<Issue["interruption"]> = { intentId: null, responsibility: "system", state: "failed",
       nextRetryAt: null, canRetry: true, userAction: null, sourceRunIds: ["loopstop-source"], observedRunId: "loopstop-source" };
