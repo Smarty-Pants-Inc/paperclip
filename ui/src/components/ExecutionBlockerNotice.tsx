@@ -7,6 +7,7 @@ import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
+import { isRetainedSandboxRecoveryStopped, RETAINED_SANDBOX_RECOVERY_STOPPED } from "../lib/recovery-display";
 import { TaskProjectAccessNotice } from "./TaskProjectAccessNotice";
 import { ProviderFailureNotice } from "./ProviderFailureNotice";
 import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
@@ -249,7 +250,9 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
   // Recovered files do not prove an unanswered person message is saved.
   const savedPersonInput = heldMessageCount === 1 ? " Your message is saved."
     : heldMessageCount > 1 ? ` Your ${heldMessageCount} messages are saved.` : "";
-  const recoveryFailure = blocker?.nextAction?.trim()
+  const recoveryFailure = isRetainedSandboxRecoveryStopped(presentation)
+    ? RETAINED_SANDBOX_RECOVERY_STOPPED
+    : blocker?.nextAction?.trim()
     ? blocker.nextAction
     : recoveryRetryAllowed
       ? `This conversation paused after a problem on our side.${savedPersonInput} Press Retry to continue.`

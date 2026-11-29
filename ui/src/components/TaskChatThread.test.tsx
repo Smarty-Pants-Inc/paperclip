@@ -225,6 +225,46 @@ describe("C31 standalone thread", () => {
     body: "An old generic failed-run explanation.",
     presentation: { kind: "system_notice" as const, tone: "danger" as const, title: "Run failed", detailsDefaultOpen: false },
     createdAt: new Date("2026-11-26T10:00:04Z"), updatedAt: new Date("2026-11-26T10:00:04Z") };
+  it.each([true, false])("uses the existing receipt for stopped retained-sandbox recovery, with one task Retry (chat=%s)", async conversationMode => {
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const retry = vi.fn(), perRunRetry = vi.fn();
+    const owner = vi.fn();
+    render(<TaskChatThread issueId="issue" companyId="company" issueStatus="blocked" conversationMode={conversationMode}
+      comments={[person, receipt]} linkedRuns={[{ ...run, errorCode: "native_continuation_requires_reconciliation", resultJson: null }]}
+      interruption={{ ...interruption, canRetry: true, failure: {
+        code: "native_controller_recovery_missing_evidence:retained_sandbox_binding", title: "Automatic recovery stopped", detail,
+      } }} onAdd={async () => {}} onRetryFailedRun={perRunRetry} onTryAgainNoLiveExecutionPath={retry} onFailureNoticeChange={owner} />);
+    await settleThreadLayout();
+    expect(owner).toHaveBeenLastCalledWith(run.runId);
+    expect(container.textContent?.split(detail)).toHaveLength(2);
+    expect(container.textContent).not.toContain(receipt.body);
+    expect(container.textContent).not.toContain("actions with unverified outcomes will not be repeated");
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "Retry");
+    expect(buttons).toHaveLength(1);
+    await act(async () => buttons[0].click());
+    expect(retry).toHaveBeenCalledOnce();
+    expect(perRunRetry).not.toHaveBeenCalled();
+  });
+  it.each(["receipt", "system", "none"] as const)("owns an unanswered stopped-sandbox message once with one Retry (%s receipt)", async source => {
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const retry = vi.fn(), owner = vi.fn();
+    const currentReceipt = source === "system" ? { ...receipt, metadata: { version: 1 as const, sections: [],
+      recoveryResponsibility: "system" as const, sourceRunId: run.runId } } : receipt;
+    render(<TaskChatThread issueId="issue" companyId="company" issueStatus="blocked" conversationMode
+      comments={source === "none" ? [person] : [person, currentReceipt]}
+      linkedRuns={[{ ...run, errorCode: "native_continuation_requires_reconciliation", resultJson: null }]}
+      interruption={{ ...interruption, canRetry: true, unansweredCommentId: person.id, failure: {
+        code: "native_controller_recovery_missing_evidence:retained_sandbox_binding", title: "Automatic recovery stopped", detail,
+      } }} onAdd={async () => {}} onTryAgainNoLiveExecutionPath={retry} onFailureNoticeChange={owner} />);
+    await settleThreadLayout();
+    expect(owner).toHaveBeenLastCalledWith(run.runId);
+    expect(container.textContent?.split(detail)).toHaveLength(2);
+    expect(container.textContent).not.toContain(receipt.body);
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "Retry");
+    expect(buttons).toHaveLength(1);
+    await act(async () => buttons[0].click());
+    expect(retry).toHaveBeenCalledOnce();
+  });
   it.each([true, false])("keeps the receipt title/detail/bytes expanded and removes all Retry routes (chat=%s)", async conversationMode => {
     const retry = vi.fn(), retryTask = vi.fn();
     render(<TaskChatThread issueId="issue" companyId="company" issueStatus="blocked" conversationMode={conversationMode}

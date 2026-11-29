@@ -1,10 +1,35 @@
-import type { IssueRecoveryAction, IssueRecoveryActionKind } from "@paperclipai/shared";
+import type { HeartbeatRun, IssueRecoveryAction, IssueRecoveryActionKind, TaskInterruptionPresentation } from "@paperclipai/shared";
 import { Eye, OctagonAlert, RefreshCw, TriangleAlert } from "lucide-react";
 import {
   readRecoveryRetryLineage,
   type RecoveryLivenessContext,
   type RecoveryRetryLineage,
 } from "./recovery-lineage";
+
+const RETAINED_SANDBOX_REFUSAL = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+export const RETAINED_SANDBOX_RECOVERY_STOPPED = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+
+/** The bounded task run window omits this field; only the named run's detail
+ * payload can classify it. A historical error string or generic no-replay hold
+ * is not evidence that this conversation's retained sandbox was refused. */
+export function retainedSandboxInterruption(
+  presentation: TaskInterruptionPresentation | null | undefined,
+  taskStatus: string | undefined,
+  run: Pick<HeartbeatRun, "id" | "status" | "resultJson"> | undefined,
+) {
+  const refusal = run?.resultJson?.nativeExactResumeRefusal;
+  if (taskStatus !== "blocked" || presentation?.responsibility !== "system" || presentation.state !== "failed"
+    || !presentation.observedRunId || presentation.observedRunId !== run?.id || run.status !== "failed"
+    || !refusal || typeof refusal !== "object" || Array.isArray(refusal)
+    || (refusal as Record<string, unknown>).refusal !== RETAINED_SANDBOX_REFUSAL) return presentation;
+  return { ...presentation, failure: { code: RETAINED_SANDBOX_REFUSAL,
+    title: "Automatic recovery stopped", detail: RETAINED_SANDBOX_RECOVERY_STOPPED } };
+}
+
+export function isRetainedSandboxRecoveryStopped(presentation: TaskInterruptionPresentation | null | undefined) {
+  return presentation?.responsibility === "system" && presentation.state === "failed"
+    && presentation.failure?.code === RETAINED_SANDBOX_REFUSAL;
+}
 
 export type RecoveryDisplayState =
   | "needed"

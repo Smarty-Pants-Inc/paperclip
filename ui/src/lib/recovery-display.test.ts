@@ -3,8 +3,43 @@ import {
   deriveActiveRecoveryDisplayState,
   deriveRecoveryDisplayState,
   recoveryChipLabel,
+  retainedSandboxInterruption,
+  isRetainedSandboxRecoveryStopped,
 } from "./recovery-display";
+import type { TaskInterruptionPresentation } from "@paperclipai/shared";
 import { readRecoveryRetryLineage } from "./recovery-lineage";
+
+describe("retainedSandboxInterruption", () => {
+  const presentation: TaskInterruptionPresentation = { intentId: null, responsibility: "system", state: "failed", canRetry: true,
+    nextRetryAt: null, userAction: null, sourceRunIds: ["source"], observedRunId: "source" };
+  const refusal = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+  const run = { id: "source", status: "failed" as const, resultJson: { nativeExactResumeRefusal: { refusal } } };
+  it("classifies only the current failed source's exact structured refusal without changing Retry permission", () => {
+    const result = retainedSandboxInterruption(presentation, "blocked", run);
+    expect(isRetainedSandboxRecoveryStopped(result)).toBe(true);
+    expect(result?.failure?.detail).toBe("Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.");
+    expect(result?.canRetry).toBe(presentation.canRetry);
+  });
+  it.each([undefined, null, [], {}, { refusal: 7 }, { refusal: "remote_warm_session_not_idle" },
+    { refusal: "native_controller_recovery_missing_evidence:runner_not_settled" }])("leaves absent or another signal unchanged (%j)", nativeExactResumeRefusal => {
+    expect(retainedSandboxInterruption(presentation, "blocked", { ...run, resultJson: { nativeExactResumeRefusal,
+      error: refusal, automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked" } } })).toBe(presentation);
+  });
+  it.each(["todo", "in_progress", "done", "cancelled"])("leaves a %s task unchanged", status => {
+    expect(retainedSandboxInterruption(presentation, status, run)).toBe(presentation);
+  });
+  it("does not borrow another run's refusal or announce recovery while it still works", () => {
+    expect(retainedSandboxInterruption(presentation, "blocked", undefined)).toBe(presentation);
+    expect(retainedSandboxInterruption(presentation, "blocked", { ...run, id: "another" })).toBe(presentation);
+    expect(retainedSandboxInterruption(presentation, "blocked", { ...run, status: "running" })).toBe(presentation);
+    for (const state of ["working", "retry_scheduled", "resolved"] as const) {
+      const current = { ...presentation, state };
+      expect(retainedSandboxInterruption(current, "blocked", run)).toBe(current);
+    }
+    const user = { ...presentation, responsibility: "user" as const };
+    expect(retainedSandboxInterruption(user, "blocked", run)).toBe(user);
+  });
+});
 
 describe("recoveryChipLabel", () => {
   it("returns the workspace-specific label when kind is workspace_validation and state is needed", () => {

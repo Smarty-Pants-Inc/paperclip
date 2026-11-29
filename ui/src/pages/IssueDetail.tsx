@@ -33,6 +33,7 @@ import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice, isConversationRecovery } from "../components/ExecutionBlockerNotice";
+import { isRetainedSandboxRecoveryStopped, retainedSandboxInterruption } from "../lib/recovery-display";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -3817,6 +3818,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: false, // Observe the thread's existing run window; do not add another poll.
     select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
   });
+  // The compact run window deliberately omits exact-resume diagnostics. Read
+  // only the failed source named by the current blocked task, without polling.
+  const stoppedRecoveryRunId = issue?.status === "blocked" && issue.interruption?.responsibility === "system"
+    && issue.interruption.state === "failed" ? issue.interruption.observedRunId : null;
+  const { data: stoppedRecoveryRun, isPending: stoppedRecoveryPending } = useQuery({
+    queryKey: queryKeys.runDetail(stoppedRecoveryRunId ?? ""),
+    queryFn: () => heartbeatsApi.get(stoppedRecoveryRunId!),
+    enabled: !!stoppedRecoveryRunId,
+  });
+  const displayInterruption = useMemo(() => retainedSandboxInterruption(issue?.interruption, issue?.status, stoppedRecoveryRun),
+    [issue?.interruption, issue?.status, stoppedRecoveryRun]);
   const { data: queuedMessageWait } = useQuery<IssueQueuedCommentQueue, Error, IssueQueuedCommentQueue["executionWait"]>({
     queryKey: queryKeys.issues.queuedComments(issue?.id ?? issueId ?? ""),
     queryFn: () => issuesApi.getQueuedComments(issue?.id ?? issueId!),
@@ -8561,12 +8573,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !(failureNoticeRunId && failureNoticeRunId === interruptionRunId &&
-            !issue.executionBlocker?.workspaceRepairRequired && !issue.executionBlocker?.savedMessageCount &&
+          {resolvedDetailTab === "chat" && (!stoppedRecoveryRunId || !stoppedRecoveryPending) && !(failureNoticeRunId && failureNoticeRunId === interruptionRunId &&
+            !issue.executionBlocker?.workspaceRepairRequired && (!issue.executionBlocker?.savedMessageCount || isRetainedSandboxRecoveryStopped(displayInterruption)) &&
             queuedMessageWait?.reason !== "workspace_repair_required" &&
             issue.interruption?.retryWait?.reason !== "workspace_repair_required" &&
             issue.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status)) && (
-            <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
+            <ExecutionBlockerNotice className={shellSectionClass} presentation={displayInterruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
@@ -8894,7 +8906,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onFailureNoticeChange={setFailureNoticeRunId}
                   queuedMessageAutoSteerDelayMs={instanceExperimentalSettings?.enableQueuedMessageSteerCountdown === true ? QUEUED_MESSAGE_AUTO_STEER_DELAY_MS : 0}
                   executionBlocked={Boolean(issue.executionBlocker)}
-                  interruption={issue.interruption}
+                  interruption={displayInterruption}
                   retryPreparing={taskRetry.optimistic}
                   queryIssueId={issueId ?? issue.id}
                   hasLiveConnection={hasLiveConnection}
@@ -9161,7 +9173,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
                   onTryAgainNoLiveExecutionPath={
-                    canResolveBoardRecoveryAction && issue.interruption?.unansweredCommentId && issue.interruption.canRetry
+                    canResolveBoardRecoveryAction && (issue.interruption?.unansweredCommentId ||
+                      (isRetainedSandboxRecoveryStopped(displayInterruption) && issue.executionBlocker?.canRetry !== false)) && issue.interruption?.canRetry
                       ? taskRetry.retry
                       : issue.status === "blocked" && !issue.interruption && issue.activeRecoveryAction
                         ? handleTryAgainNoLiveExecutionPath

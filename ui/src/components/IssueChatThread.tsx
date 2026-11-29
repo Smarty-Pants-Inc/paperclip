@@ -270,6 +270,7 @@ import {
   X,
 } from "lucide-react";
 import { IssueBlockedNotice } from "./IssueBlockedNotice";
+import { isRetainedSandboxRecoveryStopped } from "../lib/recovery-display";
 import { StalledDependencyNotice } from "./StalledDependencyNotice";
 import { IssueAssignedBacklogNotice } from "./IssueAssignedBacklogNotice";
 import {
@@ -6084,10 +6085,14 @@ export function IssueChatThread({
   });
   const resolvedTranscriptByRun = transcriptsByRunId ?? transcriptByRun;
   const resolvedHasOutputForRun = hasOutputForRunOverride ?? hasOutputForRun;
+  const stoppedSandbox = isRetainedSandboxRecoveryStopped(interruption);
   const rawMessages = useMemo(
     () =>
       buildIssueChatMessages({
-        comments,
+        // The page's canonical notice owns this current failure in Classic.
+        // Keep every historical receipt and the run ledger intact.
+        comments: stoppedSandbox && interruption?.observedRunId ? comments.filter(comment =>
+          comment.authorType !== "system" || comment.clientRequestId !== `native-output-without-result:${interruption.observedRunId}`) : comments,
         interactions,
         timelineEvents,
         linkedRuns,
@@ -6105,6 +6110,8 @@ export function IssueChatThread({
       }),
     [
       comments,
+      stoppedSandbox,
+      interruption?.observedRunId,
       interactions,
       timelineEvents,
       linkedRuns,
@@ -6845,7 +6852,7 @@ export function IssueChatThread({
                         }
                       />
                     ) : null}
-                    <IssueBlockedNotice
+                    {(!stoppedSandbox || unresolvedBlockers.length > 0) && <IssueBlockedNotice
                       issueId={issueId}
                       issueStatus={issueStatus}
                       blockers={unresolvedBlockers}
@@ -6862,7 +6869,7 @@ export function IssueChatThread({
                               ?.name ?? null)
                           : null
                       }
-                    />
+                    />}
                     <StalledDependencyNotice stalled={stalledDependencies} />
                     <IssueAssigneePausedNotice
                       agent={assignedAgent}

@@ -61,6 +61,7 @@ import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAp
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
+import { isRetainedSandboxRecoveryStopped } from "../lib/recovery-display";
 import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./task-chat/adjacent-errors";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
@@ -1193,10 +1194,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return runId && linkedRunMetaById.has(runId) ? [[runId, comment.id] as const] : [];
   })), [projectedComments, linkedRunMetaById]);
   const noticeOwnedRunId = failureNoticeIds.has(props.interruption?.observedRunId ?? "") ? props.interruption!.observedRunId : null;
-  useLayoutEffect(() => {
-    props.onFailureNoticeChange?.(noticeOwnedRunId);
-    return () => props.onFailureNoticeChange?.(null);
-  }, [props.onFailureNoticeChange, noticeOwnedRunId]);
 
   const replyCommentsByRun = useMemo(() => {
     const byRun = new Map<string, typeof projectedComments>();
@@ -4083,7 +4080,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // missing identity must never borrow that run's facts.
   const blockedNoticeRun = linkedRunMetaById.get(props.interruption?.observedRunId ?? "");
   // A person-stopped older run must not hide Retry for a later ordinary message.
-  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode presentation={!retryAllowed ? props.interruption : null}
+  const stoppedSandbox = isRetainedSandboxRecoveryStopped(props.interruption);
+  const ownedFailureRunId = noticeOwnedRunId ?? (stoppedSandbox && blockedChat ? props.interruption?.observedRunId ?? null : null);
+  useLayoutEffect(() => {
+    props.onFailureNoticeChange?.(ownedFailureRunId);
+    return () => props.onFailureNoticeChange?.(null);
+  }, [props.onFailureNoticeChange, ownedFailureRunId]);
+  const blockedChatNotice = blockedChat && !(stoppedSandbox && noticeOwnedRunId) ? <ExecutionBlockerNotice savedMessageBlocked={!stoppedSandbox} conversationMode presentation={!retryAllowed || stoppedSandbox ? props.interruption : null}
     observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
     issueId={issueId ?? undefined}
     canRetry={!!blockedRetry} onRetry={() => { void Promise.resolve().then(blockedRetry).catch(() => undefined); }}
@@ -4094,10 +4097,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (item.kind === "message" && isNoLiveExecutionPathNotice(item))) : undefined;
   // A non-retryable receipt uses the same full-width explanation/action layout
   // as the page notice, not the compact summary's single-Retry action slot.
-  const refusedReceiptNotice = noticeOwnedRunId && retryRefusedRunIds.has(noticeOwnedRunId) && props.interruption?.state === "failed" && props.interruption.failure
+  const refusedReceiptNotice = noticeOwnedRunId && (retryRefusedRunIds.has(noticeOwnedRunId) || stoppedSandbox) && props.interruption?.state === "failed" && props.interruption.failure
     ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
         presentation={props.interruption} observedResultJson={linkedRunMetaById.get(noticeOwnedRunId)?.resultJson}
-        canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
+        canRetry={stoppedSandbox && !!onTryAgainNoLiveExecutionPath} onRetry={() => { void Promise.resolve().then(onTryAgainNoLiveExecutionPath).catch(() => undefined); }}
+        optimistic={props.retryPreparing} issueId={issueId ?? undefined}
         conversationMode={conversationMode} /> } : undefined;
 
   // Feedback votes keyed by the comment they target (targetType

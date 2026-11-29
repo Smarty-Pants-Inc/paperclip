@@ -4167,6 +4167,52 @@ describe("IssueDetail", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it.each(["retained", "retained-held", "retained-no-retry", "other", "missing"] as const)("reads the named stopped-recovery source and changes only its exact refusal notice: %s", async signal => {
+    const retained = signal.startsWith("retained");
+    const retryPermitted = signal !== "retained-no-retry";
+    coordinatorPreference.enabled = true;
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const operatorNote = "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
+    const interruption: NonNullable<Issue["interruption"]> = { intentId: null, responsibility: "system", state: "failed",
+      nextRetryAt: null, canRetry: true, userAction: null, sourceRunIds: ["loopstop-source"], observedRunId: "loopstop-source" };
+    const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", interruption,
+      executionBlocker: { recoveryActionId: "loopstop-hold", runId: "loopstop-source", agentId: "agent-1",
+        cause: "native_continuation_requires_reconciliation", runStatus: "failed", runError: null,
+        canContinue: false, canRetry: retryPermitted, savedMessageCount: signal === "retained-held" ? 2 : 0, nextAction: operatorNote } });
+    mockIssuesApi.get.mockResolvedValue(issue);
+    let resolveSource!: (value: unknown) => void;
+    mockHeartbeatsApi.get.mockReset().mockReturnValue(new Promise(resolve => { resolveSource = resolve; }));
+    mockAuthApi.getSession.mockResolvedValue({ user: { id: "operator" } });
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ userId: "operator", source: "session", isInstanceAdmin: false,
+      companyIds: [issue.companyId], memberships: [{ companyId: issue.companyId, status: "active", membershipRole: "operator" }] });
+    mockIssuesApi.retryTask.mockResolvedValue({ requestId: "loopstop-retry", accepted: true, stale: false, presentation: interruption });
+    await act(async () => renderIssueView());
+    await waitForAssertion(() => expect(mockHeartbeatsApi.get).toHaveBeenCalledExactlyOnceWith("loopstop-source"));
+    expect(container.textContent).not.toContain(operatorNote);
+    await act(async () => resolveSource({ id: "loopstop-source", status: "failed", resultJson: signal === "missing" ? null : {
+      nativeExactResumeRefusal: { refusal: retained
+        ? "native_controller_recovery_missing_evidence:retained_sandbox_binding" : "remote_warm_session_not_idle" },
+    } }));
+    await waitForAssertion(() => expect(container.querySelector('[aria-label="Task status"]')?.textContent)
+      .toBe(`${retained ? detail : operatorNote}${retryPermitted ? "Retry" : ""}`));
+    expect(container.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(retryPermitted ? 1 : 0);
+    const props = mockIssueChatThreadRender.mock.calls.at(-1)![0];
+    if (retained) {
+      expect(props.interruption.failure.detail).toBe(detail);
+      await act(async () => props.onFailureNoticeChange("loopstop-source"));
+      expect(container.querySelector('[aria-label="Task status"]')).toBeNull();
+      if (!retryPermitted) expect(props.onTryAgainNoLiveExecutionPath).toBeUndefined();
+      else {
+        expect(props.onTryAgainNoLiveExecutionPath).toEqual(expect.any(Function));
+        await act(async () => props.onTryAgainNoLiveExecutionPath());
+        await waitForAssertion(() => expect(mockIssuesApi.retryTask).toHaveBeenCalledExactlyOnceWith(issue.id, {
+          idempotencyKey: expect.any(String), observedRunId: "loopstop-source",
+        }));
+      }
+    } else expect(props.interruption).toEqual(interruption);
+    mockHeartbeatsApi.get.mockReset();
+  });
+
   it("wires the owed-message Retry to the guarded task endpoint rather than resource settlement", async () => {
     const interruption: NonNullable<Issue["interruption"]> = { intentId: null, responsibility: "system", state: "failed",
       nextRetryAt: null, canRetry: true, userAction: null, sourceRunIds: ["owed-run"], observedRunId: "owed-run",

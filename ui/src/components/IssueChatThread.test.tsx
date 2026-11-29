@@ -16,6 +16,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
+import { retainedSandboxInterruption } from "../lib/recovery-display";
+import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { loadDraft, saveDraft, saveDraftSubmission, loadDraftSubmission, preserveDraftInTab, settleDraftSubmission } from "../lib/composer-draft";
 import { queryKeys } from "../lib/queryKeys";
 import { useAccountBoundMutation } from "../hooks/useAccountBoundMutation";
@@ -396,6 +398,38 @@ function createFileDragEvent(type: string, files: File[]) {
 
 describe("IssueChatThread", () => {
   let container: HTMLDivElement;
+
+  it.each([true, false])("leaves the page's one current recovery notice in Classic only for the exact refusal: %s", async retained => {
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    const operatorNote = "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
+    const presentation = retainedSandboxInterruption({ intentId: null, responsibility: "system", state: "failed", canRetry: true,
+      nextRetryAt: null, userAction: null, sourceRunIds: ["current"], observedRunId: "current" }, "blocked", {
+      id: "current", status: "failed", resultJson: { nativeExactResumeRefusal: { refusal: retained
+        ? "native_controller_recovery_missing_evidence:retained_sandbox_binding" : "remote_warm_session_not_idle" } },
+    });
+    const retry = vi.fn();
+    const root = createRoot(container);
+    await act(async () => root.render(<MemoryRouter>
+      <ExecutionBlockerNotice presentation={presentation} observedStatus="failed" canRetry onRetry={retry} />
+      <IssueChatThread comments={[
+        { ...issueChatLongThreadComments[0]!, id: "current-receipt", body: operatorNote, authorType: "system", authorAgentId: null, authorUserId: null,
+          clientRequestId: "native-output-without-result:current", metadata: { version: 1, sections: [], recoveryResponsibility: "system", sourceRunId: "current" },
+          presentation: { kind: "system_notice", tone: "danger", detailsDefaultOpen: false } },
+        { ...issueChatLongThreadComments[0]!, id: "older-receipt", body: "Earlier receipt stays recorded", authorType: "system", authorAgentId: null,
+          authorUserId: null, clientRequestId: "native-output-without-result:older", presentation: { kind: "system_notice", tone: "danger", detailsDefaultOpen: false } },
+      ]} issueId="issue-1" issueStatus="blocked" interruption={presentation} linkedRuns={[]} timelineEvents={[]} liveRuns={[]}
+        onAdd={async () => {}} />
+    </MemoryRouter>));
+    expect(container.textContent?.split(detail)).toHaveLength(retained ? 2 : 1);
+    expect(container.textContent?.includes(operatorNote)).toBe(!retained);
+    expect(container.textContent).toContain("Earlier receipt stays recorded");
+    const retries = Array.from(container.querySelectorAll("button")).filter(button => button.textContent === "Retry");
+    expect(retries).toHaveLength(1);
+    await act(async () => retries[0]!.click());
+    expect(retry).toHaveBeenCalledOnce();
+    expect(container.querySelector('[data-testid="issue-chat-thread-notices"]')?.textContent === "").toBe(retained);
+    act(() => root.unmount());
+  });
 
   it("updates automatic suggestions but preserves manual choices until the task changes", () => {
     const root = createRoot(container);

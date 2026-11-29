@@ -244,6 +244,21 @@ describe("ordinary task interruption", () => {
   const render = async (presentation = failed, options: { canRetry?: boolean; optimistic?: boolean; takingLonger?: boolean; error?: Error } = {}) => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={presentation} canRetry onRetry={retry} {...options} />));
   };
+  it.each([false, true])("explains stopped retained-sandbox recovery once with one existing Retry (chat=%s)", async conversationMode => {
+    const detail = "Automatic recovery stopped: this conversation's sandbox could not be resumed. Nothing is lost. A new message cannot continue here while the sandbox is refused. Retry starts a new conversation that is handed the earlier history; earlier messages stay above it.";
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, failure: {
+      code: "native_controller_recovery_missing_evidence:retained_sandbox_binding", title: "Automatic recovery stopped", detail,
+    } }} observedStatus="failed" conversationMode={conversationMode} blocker={{
+      recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "native_continuation_requires_reconciliation",
+      runStatus: "failed", runError: null, canContinue: false, canRetry: true, savedMessageCount: 0,
+      nextAction: "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.",
+    }} canRetry onRetry={retry} />));
+    expect(container.textContent).toBe(`${detail}Retry`);
+    expect(container.querySelectorAll('[role="status"][aria-label="Task status"]')).toHaveLength(1);
+    expect(container.querySelectorAll("button")).toHaveLength(1);
+    await act(async () => container.querySelector<HTMLButtonElement>("button")!.click());
+    expect(retry).toHaveBeenCalledOnce();
+  });
   const personStops = [
     { personStop: { requestedAt: "2026-11-24T20:00:00Z" } },
     { cancellation: { source: "operator", initiator: { type: "user" } } },
