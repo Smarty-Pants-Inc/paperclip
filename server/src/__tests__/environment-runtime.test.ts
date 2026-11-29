@@ -1060,6 +1060,53 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     }), expect.any(Number));
   });
 
+  // BUGS-69: the SDK's resume authority must move to the acquiring run.
+  it.each(["params", "renewal metadata"] as const)("BUGS-69 reusable resume updates the acquiring run's %s", async cell => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    const resumes: Array<{ runId?: string; leaseMetadata?: Record<string, unknown> }> = [];
+    // Boat-like contract: without runId, resume carries the previous renewal
+    // forward; with it, the provider returns this run's renewal authority.
+    const call = vi.fn(async (_id: string, method: string, params: {
+      runId?: string; leaseMetadata?: Record<string, unknown>;
+    }) => {
+      if (method !== "environmentAcquireLease" && method !== "environmentResumeLease") {
+        throw new Error(`Unexpected plugin method: ${method}`);
+      }
+      if (method === "environmentResumeLease") resumes.push(params);
+      return { providerLeaseId: seeded.reusableLease.providerLeaseId, metadata: {
+        ...params.leaseMetadata, remoteCwd: "/workspace",
+        ...(params.runId ? { runLeaseRenewal: { runId: params.runId, until: "2026-12-01T00:00:00.000Z" } } : {}),
+      } };
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+    } as unknown as PluginWorkerManager });
+    // Establish the fingerprint and old authority through the real acquisition.
+    await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
+    const input = { companyId: seeded.companyId, environment: seeded.environment,
+      issueId: null, agentId: seeded.agentId, adapterType: "paperclip_runner",
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" as const } };
+    const first = await runtime.acquireRunLease({ ...input, heartbeatRunId: seeded.runId });
+    expect(first.lease.metadata.runLeaseRenewal).toMatchObject({ runId: seeded.runId });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, first.lease.id));
+    const runId = randomUUID();
+    await insertRunningManualRun(runId, seeded.companyId, seeded.agentId);
+    const resumed = await runtime.acquireRunLease({ ...input, heartbeatRunId: runId });
+    expect(resumed.lease.providerLeaseId).toBe(first.lease.providerLeaseId);
+    expect(resumes).toHaveLength(1);
+    if (cell === "params") {
+      expect(resumes[0]?.runId).toBe(runId);
+    } else {
+      const stored = (await environmentService(db).getLeaseById(resumed.lease.id))!;
+      expect(stored.heartbeatRunId).toBe(runId);
+      expect(stored.metadata.runLeaseRenewal).toMatchObject({ runId });
+      expect(stored.metadata.runLeaseRenewal).not.toMatchObject({ runId: seeded.runId });
+    }
+  });
+
   it.each(["running", "failed"])("passes the active lease's own run during restart recovery: %s", async status => {
     const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
     const finishedAt = status === "running" ? null : new Date("2026-01-02T03:04:05.000Z");
