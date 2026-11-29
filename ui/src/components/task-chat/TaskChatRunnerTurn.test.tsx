@@ -184,6 +184,26 @@ describe("TaskChatRunnerTurn", () => {
     expect(left.textContent).not.toContain("Retry");
   });
 
+  it.each([
+    { status: "failed", personStopped: false, waiting: false, label: "Couldn't finish after 3m 38s", alert: true },
+    { status: "cancelled", personStopped: true, waiting: false, label: "Stopped after 3m 38s", alert: false },
+    { status: "succeeded", personStopped: false, waiting: false, label: "Worked for 3m 38s", alert: false },
+    { status: "failed", personStopped: false, waiting: true, label: "Waiting for your approval.", alert: false },
+  ])("keeps a bare $status footer's tone independent of Retry (waiting=$waiting)", ({ status, personStopped, waiting, label, alert }) => {
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
+        startedAtMs={0} finishedAtMs={218_000} items={[]}
+        awaitingContinuation={waiting} waitSummary={waiting ? label : null} />
+    </ThemeProvider></MemoryRouter>));
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
+    const left = footer.querySelector('[data-testid="task-chat-answer-footer-line"]')!.firstElementChild!;
+    expect(left.textContent).toBe(label);
+    expect(left.classList.contains("text-destructive")).toBe(alert);
+    expect(left.querySelector("svg.lucide-circle-alert") !== null).toBe(alert);
+    expect(left.querySelector("button")).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
+  });
+
   it("alerts for a failed footer offering Retry even without an error notice", () => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatAnswerFooter failed state="Couldn't finish" retry={<button>Retry</button>} />
