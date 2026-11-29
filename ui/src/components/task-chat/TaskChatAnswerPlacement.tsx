@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, Fragment, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 export interface SavedAnswerPlacement {
@@ -15,6 +15,8 @@ type PlacementContext = {
   register: (id: string, node: HTMLDivElement | null) => void;
 };
 const Context = createContext<PlacementContext | null>(null);
+// A group owns placement for its descendants; a bubble must not portal twice.
+const PlacedGroup = createContext(false);
 
 /** Render ownership only. Never feeds the run/segment/status projection. */
 export function TaskChatAnswerPlacementProvider({ answers, children }: {
@@ -65,14 +67,71 @@ export function TaskChatAnswerSlot({ questionId }: { questionId: string }) {
     <AnswerTarget key={answer.answerId} answerId={answer.answerId} />)}</>;
 }
 
-export function useTaskChatAnswerTarget(itemId: string) {
-  const context = useContext(Context);
+function answerFor(context: PlacementContext | null, itemId: string) {
   // Transcript message IDs end in an event sequence/local index. Use that
   // delimiter, not a prefix search: native item IDs can themselves contain ':'.
   const separator = itemId.lastIndexOf(":") + 1;
-  const answer = context?.byId.get(itemId) ??
+  return context?.byId.get(itemId) ??
     (/^\d+$/.test(itemId.slice(separator)) ? context?.byTranscriptPrefix.get(itemId.slice(0, separator)) : undefined);
-  return answer ? context?.targets.get(answer.answerId) : undefined;
+}
+
+export function useTaskChatAnswerLookup() {
+  const context = useContext(Context);
+  return (itemId: string) => answerFor(context, itemId);
+}
+
+export function useTaskChatAnswerTarget(itemId: string) {
+  const context = useContext(Context);
+  const grouped = useContext(PlacedGroup);
+  const answer = answerFor(context, itemId);
+  return !grouped && answer ? context?.targets.get(answer.answerId) : undefined;
+}
+
+export function TaskChatPlacedGroupContent({ children }: { children: ReactNode }) {
+  return <PlacedGroup.Provider value>{children}</PlacedGroup.Provider>;
+}
+
+export interface AnswerGroupPart {
+  key: string;
+  /** Present only for an answer, never for work that follows it. */
+  answerId?: string;
+  content: ReactNode;
+  timeline?: boolean;
+  /** Prose, artifacts and status retain their base slot; only preceding work travels. */
+  stay?: boolean;
+}
+
+/** Split only the drawing, after base has selected its headers, clocks and work. */
+export function TaskChatPlacedGroup({ header, identity, parts, renderParts = parts => parts.map(part => <Fragment key={part.key}>{part.content}</Fragment>) }: {
+  header: ReactNode;
+  identity: ReactNode;
+  parts: readonly AnswerGroupPart[];
+  renderParts?: (parts: readonly AnswerGroupPart[]) => ReactNode;
+}) {
+  const context = useContext(Context);
+  const blocks: { key: string; target?: HTMLDivElement; parts: AnswerGroupPart[] }[] = [];
+  let pending: AnswerGroupPart[] = [];
+  for (const part of parts) {
+    pending.push(part);
+    if (!part.answerId) continue;
+    const answer = answerFor(context, part.answerId);
+    blocks.push({ key: part.key, target: answer ? context?.targets.get(answer.answerId) : undefined, parts: pending });
+    pending = [];
+  }
+  if (pending.length) blocks.push({ key: pending[0]!.key, parts: pending });
+  if (!blocks.some(block => block.target)) return <>{header}{renderParts(parts)}</>;
+  const moved = blocks.filter(block => block.target).map(block => ({ ...block, parts: block.parts.filter(part => !part.stay) }));
+  const movedParts = new Set(moved.flatMap(block => block.parts));
+  const remaining = parts.filter(part => !movedParts.has(part));
+  // Keep all other content in base order under the original header. If none
+  // remains, the whole group (including its clock) travels with the answer.
+  return <TaskChatPlacedGroupContent>
+    {remaining.length ? <div data-answer-group-block="">{header}{renderParts(remaining)}</div> : null}
+    {moved.map((block, index) => createPortal(<div data-answer-group-block="">
+      {!remaining.length && index === 0 ? header ?? identity : identity}
+      {renderParts(block.parts)}
+    </div>, block.target!, block.key))}
+  </TaskChatPlacedGroupContent>;
 }
 
 export function TaskChatPlacedAnswer({ itemId, children }: { itemId: string; children: ReactNode }) {
