@@ -1,6 +1,6 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { and, eq } from "drizzle-orm";
-import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import { currentNativeControllerIdentity, evaluateNativeControllerTakeover, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
@@ -175,9 +175,19 @@ export function describeFailedAttachment(failureMessage: unknown): string | null
 
 type WarmRecoveryRefusal = "identity_incomplete" | "target_not_resumed_sandbox" | "owner_unsettled" | "execution_mismatch"
   | "checkpoint_unsettled" | "journal_unsettled" | "controller_not_stopped" | "prior_lease_mismatch"
-  | "current_run_not_admitted" | "current_owner_changed" | "owner_changed" | "current_lease_changed";
+  | "current_run_not_admitted" | "current_owner_changed" | "owner_changed" | "current_lease_changed"
+  | "own_disk_not_pi" | "accepted_result_unsettled";
 
-export async function inspectRemoteWarmSessionRecovery(input: {
+/** Authority only, not process-death or file-integrity permission. The own-disk coordinator
+ * must add those independent proofs before any of the three relaunch gates admits this cut. */
+export type RemoteSettledOwnDiskAuthority = Omit<RemoteWarmSessionRecovery,
+  "reuseProcess" | "releasedSource" | "releasedSourceRunner" | "portableSourceTaskId"> & {
+  kind: "settled_own_disk";
+  acceptedResultId: string;
+  acceptedTurnId: string;
+};
+
+type RemoteRecoveryInspectionInput = {
   db: Db;
   execution: NativeExecutionInput;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
@@ -187,19 +197,37 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   loadCheckpoint: (previous: NativeExecutionInput) => PersistedNativeSession | null;
   canReuseProcess: (previous: NativeExecutionInput) => boolean;
   portableSourceTaskId?: string;
-}): Promise<RemoteWarmSessionRecovery | null> {
+};
+
+export async function inspectRemoteWarmSessionRecovery(input: RemoteRecoveryInspectionInput): Promise<RemoteWarmSessionRecovery | null> {
+  return inspectRemoteSettledSessionAuthority(input, "warm");
+}
+
+export async function inspectRemoteSettledOwnDiskAuthority(input: Omit<RemoteRecoveryInspectionInput,
+  "canReuseProcess" | "portableSourceTaskId">): Promise<RemoteSettledOwnDiskAuthority> {
+  const result = await inspectRemoteSettledSessionAuthority({ ...input, portableSourceTaskId: undefined,
+    canReuseProcess: () => false }, "settled_own_disk");
+  if (!result?.acceptedTurnId || !result.acceptedResultId) throw new Error("native_own_disk_authority_unavailable");
+  return { kind: "settled_own_disk", identity: result.identity, checkpoint: result.checkpoint,
+    previousExecution: result.previousExecution, remote: result.remote, revalidate: result.revalidate,
+    acceptedResultId: result.acceptedResultId, acceptedTurnId: result.acceptedTurnId };
+}
+
+async function inspectRemoteSettledSessionAuthority(input: RemoteRecoveryInspectionInput, road: "warm" | "settled_own_disk"):
+Promise<(RemoteWarmSessionRecovery & { acceptedResultId?: string; acceptedTurnId?: string }) | null> {
   const { binding } = input.execution;
+  const refusalCode = road === "warm" ? "warm_recovery_refused" : "own_disk_recovery_refused";
   const { target } = input;
   let settledPredecessor: { runId: string; providerLeaseId: string } | null = null;
   const deny = (reason: WarmRecoveryRefusal): never => {
-    const refusal = new Error(`runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; warm_recovery_refused=${reason}`);
+    const refusal = new Error(`runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; ${refusalCode}=${reason}`);
     if (settledPredecessor) {
       throw new NativePredecessorRetirementUnprovenError(settledPredecessor.runId, settledPredecessor.providerLeaseId, refusal);
     }
     throw refusal;
   };
   const refuseCurrentRun = (reason: WarmRecoveryRefusal): never => {
-    throw new Error(`runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; warm_recovery_refused=${reason}`);
+    throw new Error(`runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; ${refusalCode}=${reason}`);
   };
   const identity: Record<string, string> = {};
   for (const key of ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"]) {
@@ -211,7 +239,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   // sandbox (for example after a restart or deploy replaced the controller)
   // holds no Runner to adopt, so live adoption steps aside. Ordinary admission
   // then retires the finished owner or keeps it held with a named reason.
-  if (!input.portableSourceTaskId && target.transport === "sandbox" && (
+  if (road === "warm" && !input.portableSourceTaskId && target.transport === "sandbox" && (
     ["created", "replacement"].includes(target.sandboxLeaseAcquisition?.outcome ?? "")
     || sandboxRestartKey(target.sandboxLeaseAcquisition)
   )) {
@@ -235,6 +263,19 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
+  let accepted: typeof nativeRunResults.$inferSelect | undefined;
+  const acceptedResult = async () => input.db.select().from(nativeRunResults).where(and(
+    eq(nativeRunResults.id, prior.owner.resultId!), eq(nativeRunResults.runId, identity.runId),
+    eq(nativeRunResults.companyId, binding.companyId), eq(nativeRunResults.issueId, binding.issueId),
+  )).limit(1).then(rows => rows[0]);
+  if (road === "settled_own_disk") {
+    if (previous.provider.kind !== "pi_rpc" || previous.provider.conversationMode !== true ||
+        input.execution.provider.kind !== "pi_rpc" || input.execution.provider.conversationMode !== true ||
+        previous.session.lifecyclePolicy.mode !== "warm" || input.execution.session.lifecyclePolicy.mode !== "warm") return deny("own_disk_not_pi");
+    accepted = await acceptedResult();
+    if (!accepted || accepted.schemaStatus !== "accepted" || accepted.rejectionCode !== null ||
+        typeof accepted.turnId !== "string" || !accepted.turnId) return deny("accepted_result_unsettled");
+  }
   const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
     idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
   if (liveOwnerRetryAt) {
@@ -272,7 +313,8 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: road === "warm" && input.canReuseProcess(previous),
+    ...(accepted ? { acceptedResultId: accepted.id, acceptedTurnId: accepted.turnId! } : {}),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {
@@ -310,6 +352,13 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       if (!priorOwner || priorOwner.leaseOwner || priorOwner.phase !== "committed" ||
           priorOwner.resultId !== prior.owner.resultId || priorOwner.controllerBootId !== prior.owner.controllerBootId) {
         return deny("owner_changed");
+      }
+      if (accepted) {
+        const latest = await acceptedResult();
+        if (!latest || latest.schemaStatus !== "accepted" || latest.rejectionCode !== null ||
+            latest.turnId !== accepted.turnId || latest.canonicalSha256 !== accepted.canonicalSha256 ||
+            priorOwner.controllerPid !== prior.owner.controllerPid ||
+            priorOwner.controllerProcessStartedAt?.getTime() !== prior.owner.controllerProcessStartedAt?.getTime()) return deny("owner_changed");
       }
       if (!lease || lease.status !== "active" ||
           lease.environmentId !== target.environmentId || lease.provider !== target.providerKey ||
