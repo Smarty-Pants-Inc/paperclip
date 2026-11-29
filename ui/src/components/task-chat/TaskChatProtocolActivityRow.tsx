@@ -12,6 +12,7 @@ import { WorkspaceFileLink } from "@/components/WorkspaceFileLink";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { cn } from "@/lib/utils";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { AutoApprovedBadge, AutoReviewDetail } from "./TaskChatAutoReview";
 import type {
   TaskChatProtocolDetail,
@@ -41,9 +42,9 @@ function StatusIcon({ status }: { status: "running" | "completed" | "failed" | "
   return <Circle className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />;
 }
 
-function stepStatusIcon(status: TaskChatProtocolStep["status"], neutral = false) {
+function stepStatusIcon(status: TaskChatProtocolStep["status"], neutral = false, currentRun = false) {
   if (neutral && (status === "blocked" || status === "failed")) return <Circle className="h-3 w-3 text-muted-foreground" aria-hidden />;
-  if (status === "in_progress") return <Loader2 className="h-3 w-3 animate-spin text-(--status-agent-running)" aria-hidden />;
+  if (status === "in_progress" && !currentRun) return <Loader2 className="h-3 w-3 animate-spin text-(--status-agent-running)" aria-hidden />;
   if (status === "completed") return <Check className="h-3 w-3 text-(--status-task-icon-done)" aria-hidden />;
   if (status === "blocked" || status === "failed") return <X className="h-3 w-3 text-destructive" aria-hidden />;
   return <Circle className="h-3 w-3 text-muted-foreground" aria-hidden />;
@@ -133,6 +134,7 @@ function ResearchDetails({ item }: { item: TaskChatProviderActivityItem }) {
 }
 
 function ProviderDetails({ item, neutral = false }: { item: TaskChatProviderActivityItem; neutral?: boolean }) {
+  const currentRun = Boolean(useTaskChatSessionRun());
   if (item.family === "research") return <ResearchDetails item={item} />;
   return (
     <div className="flex min-w-0 flex-col gap-2">
@@ -140,7 +142,7 @@ function ProviderDetails({ item, neutral = false }: { item: TaskChatProviderActi
         <ol className="flex flex-col gap-1" aria-label="Plan steps">
           {item.steps.map((step) => (
             <li className="flex min-w-0 items-start gap-2" key={step.id}>
-              <span className="mt-0.5 shrink-0">{stepStatusIcon(step.status, neutral)}</span>
+              <span className="mt-0.5 shrink-0">{stepStatusIcon(step.status, neutral, currentRun)}</span>
               <span className={cn("min-w-0", step.status === "completed" && "text-muted-foreground line-through")}>{step.label}</span>
             </li>
           ))}
@@ -354,6 +356,7 @@ function itemStatus(item: TaskChatProtocolItem): "running" | "completed" | "fail
 
 export function TaskChatProtocolActivityRow({ item }: { item: TaskChatProtocolItem }) {
   const shimmer = useTaskChatShimmer(item.id);
+  const dockRunId = useTaskChatSessionRun();
   const [open, setOpen] = useState(false);
   const detailId = `task-chat-protocol-activity-${useId().replaceAll(":", "")}`;
   const presentation = protocolActivityPresentation(item);
@@ -388,8 +391,9 @@ export function TaskChatProtocolActivityRow({ item }: { item: TaskChatProtocolIt
     : detailContent(item);
   const expandable = detail !== null;
   const Icon = presentation.icon;
-  const label = protocolActivityLabel(item, presentation);
   const active = protocolActivityIsRunning(item);
+  const activeInDock = active && Boolean(dockRunId);
+  const label = activeInDock ? presentation.detail ? "" : "Activity" : protocolActivityLabel(item, presentation);
   const status = itemStatus(item);
   const row = (
     <>
@@ -397,14 +401,14 @@ export function TaskChatProtocolActivityRow({ item }: { item: TaskChatProtocolIt
         <Icon className={cn("h-3.5 w-3.5 shrink-0", verification && verificationTone(verification), (presentation.tone === "blocked" || presentation.tone === "failed") && "text-destructive")} aria-hidden data-testid="task-chat-protocol-activity-icon" />
       </span>
       <span data-conversation-tool-running={active && shimmer && item.surface === "provider_activity" && item.family === "tool_execution" ? "true" : undefined} className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-        <span className={cn("shrink-0 font-medium", active && shimmer && "shimmer-text shimmer-text-muted")}>{label}{active ? "…" : ""}</span>
+        {label ? <span className={cn("shrink-0 font-medium", active && shimmer && "shimmer-text shimmer-text-muted")}>{label}{active && !activeInDock ? "…" : ""}</span> : null}
         {presentation.detail ? <span className="task-chat-collapsed-line-fade min-w-0 flex-1 font-mono text-(length:--text-micro)">{presentation.detail}</span> : null}
         {verification && verificationOutcome(verification) ? (
           <span className="min-w-0 shrink truncate" data-testid="task-chat-verification-detail">
             {verificationOutcome(verification)}
           </span>
         ) : null}
-        {runningWait ? <WaitCountdown item={runningWait} /> : null}
+        {runningWait && !activeInDock ? <WaitCountdown item={runningWait} /> : null}
       </span>
       <span className="ml-auto flex shrink-0 items-center gap-2">
         {item.surface === "provider_activity" && item.autoReview ? <AutoApprovedBadge review={item.autoReview} /> : null}
@@ -414,7 +418,7 @@ export function TaskChatProtocolActivityRow({ item }: { item: TaskChatProtocolIt
             aria-hidden
           />
         ) : null}
-        {verification ? null : <StatusIcon status={status} />}
+        {verification || activeInDock ? null : <StatusIcon status={status} />}
       </span>
     </>
   );
