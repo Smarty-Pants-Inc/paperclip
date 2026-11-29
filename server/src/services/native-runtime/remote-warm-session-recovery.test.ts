@@ -108,6 +108,85 @@ describe("BUGS-76 bounded epoch fence", () => {
     });
 });
 
+// Keep reason: F3 must allow a server restart but fence a rewritten prior-run finalization.
+describe("F3 prior-run ownership across a server restart", () => {
+  it.each([
+    ["(a) recovers with the old committed owner and a new current controller", null],
+    ["(b) refuses a prior controllerPid rewrite after the claim", "controllerPid"],
+    ["(b) refuses a prior controllerGeneration rewrite after the claim", "controllerGeneration"],
+    ["(b) refuses a prior attempt rewrite after the claim", "attempt"],
+  ] as const)("%s", async (_name, rewrittenField) => {
+    const previous = {
+      schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+      binding: { companyId: "company", runId: identity.runId, issueId: "issue", agentId: "agent", executionWorkspaceId: "workspace" },
+      task: { identifier: "PAP-F3", title: "Recover after restart", description: null, prompt: "Keep one writer.", workMode: "standard" },
+      workspace: { cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: identity.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
+      completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+        contract: { revision: "1", objective: "Keep one writer.", criteria: [{ id: "objective", requirement: "One writer." }] } },
+      interactionResponses: [], credentialBindings: [],
+    };
+    const execution = { ...previous, binding: { ...previous.binding, runId: "next-run" } };
+    const checkpoint = { backendKind: "runner", driverKind: "codex_app_server", providerSessionId: "same-conversation",
+      identity: { ...previous.binding, sessionId: identity.normalizedSessionId }, activeTurnId: null, pendingRuntimeRequests: [] };
+    const controller = await restartRecovery.currentNativeControllerIdentity();
+    // The prior run finished under the OLD server, not the current process. Its
+    // idle-close deadline is past, so the fixture never probes a made-up PID.
+    const committedAt = new Date(Date.now() - 10 * 60_000);
+    const priorOwner = { runId: identity.runId, companyId: "company", issueId: "issue", phase: "committed", resultId: "result",
+      leaseOwner: null, leaseExpiresAt: null, controllerBootId: `${controller.bootId}-before-restart`,
+      controllerPid: controller.pid + 10_000, controllerGeneration: 4, attempt: 1,
+      controllerProcessStartedAt: new Date(committedAt.getTime() - 60_000), controllerHostHash: controller.hostHash, updatedAt: committedAt };
+    const ownerAtClaim = structuredClone(priorOwner);
+    const currentOwner = { ...priorOwner, runId: execution.binding.runId, phase: "executing", resultId: null,
+      leaseOwner: "new-owner", leaseExpiresAt: new Date(Date.now() + 60_000),
+      controllerBootId: controller.bootId, controllerPid: controller.pid, controllerGeneration: 5,
+      controllerProcessStartedAt: controller.processStartedAt, updatedAt: new Date() };
+    const priorOwnerReads: unknown[] = [];
+    const db = { select: (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+      const run = { id: identity.runId, status: "succeeded", runnerProfileJson: { nativeExecutionInput: previous }, finishedAt: committedAt };
+      if ((fields?.run && !fields.issue) || table === nativeRunFinalizations) priorOwnerReads.push(structuredClone(priorOwner));
+      const rows = fields?.issue ? [{ run: { id: execution.binding.runId, status: "running", resultJson: {} }, owner: currentOwner,
+        issue: { status: "in_progress", executionRunId: execution.binding.runId, assigneeAgentId: execution.binding.agentId },
+        agent: { status: "active", lifecycleState: "ready" }, company: { status: "active" } }]
+        : fields?.run ? [{ run, owner: priorOwner }] : table === nativeRunFinalizations ? [priorOwner]
+        : table === environmentLeases ? [{ status: "active", environmentId: "environment", provider: "fixture",
+          providerLeaseId: "same-box", metadata: { remoteCwd: "/workspace" } }] : [];
+      // Each read is a snapshot: rewriting storage must not mutate the captured claim.
+      const result = Promise.resolve(structuredClone(rows));
+      const query = { then: result.then.bind(result), innerJoin: () => query, where: () => query, limit: () => query };
+      return query;
+    } }) } as unknown as Db;
+    const stopped = vi.spyOn(restartRecovery, "evaluateNativeControllerTakeover").mockResolvedValue({ allowed: true, reason: "fixture-old-controller-stopped" });
+    try {
+      expect(currentOwner.controllerBootId).not.toBe(priorOwner.controllerBootId);
+      expect(currentOwner.controllerPid).not.toBe(priorOwner.controllerPid);
+      expect(currentOwner.controllerGeneration).not.toBe(priorOwner.controllerGeneration);
+      const proof = await inspectRemoteWarmSessionRecovery({ db, execution, identity,
+        target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment", leaseId: "lease",
+          providerKey: "fixture", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-box" } },
+        matchesExecution: () => true, canReuseProcess: () => true, readControlState: () => state([terminal]), loadCheckpoint: () => checkpoint,
+      } as unknown as Parameters<typeof inspectRemoteWarmSessionRecovery>[0]);
+      expect(proof).not.toBeNull();
+      expect(priorOwnerReads).toEqual([ownerAtClaim]);
+      expect(proof!.identity).toEqual(identity);
+      expect(proof!.checkpoint).toEqual(checkpoint);
+      expect(proof!.reuseProcess).toBe(true);
+      expect(proof!.remote).toEqual({ providerLeaseId: "same-box", remoteCwd: "/workspace" });
+      // Rewrite only the PRIOR run, between inspection/claim and the FIRST
+      // revalidate. The new run's controller remains the actual current process.
+      if (rewrittenField) priorOwner[rewrittenField] += 1;
+      // No expectedAttempt: exercise ordinary warm recovery and F3 itself, not
+      // the additional prior-owner comparisons in the failed-bootstrap A block.
+      const revalidation = proof!.revalidate("new-owner");
+      if (rewrittenField) await expect(revalidation).rejects.toThrow("warm_recovery_refused=owner_changed");
+      else await expect(revalidation).resolves.toBeUndefined();
+      expect(priorOwnerReads).toEqual([ownerAtClaim, priorOwner]);
+    } finally { stopped.mockRestore(); }
+  });
+});
+
 describe("settled remote warm control evidence", () => {
   const completed = { eventType: "turn.completed", envelope: { ...identity, payload: {
     ...notification, eventType: "turn.completed", payload: {},
