@@ -900,7 +900,7 @@ it.each([true, false].flatMap(mobile => [false, true].map(firstMessage => ({ mob
 });
 
 it("does not let an older interruption hide a different live run's responder", () => {
-  render(<TaskChatThread issueId="issue" issueStatus="in_progress" comments={[]} onAdd={async () => {}}
+  render(<TaskChatThread issueId="issue" issueStatus="in_progress" comments={[]} onAdd={async () => {}} onCancelRun={async () => {}}
     issueAssigneeAgentId="agent" agentMap={new Map([["agent", { id: "agent", name: "Current worker" } as Agent]])}
     activeRun={{ ...nativeRunningRun(), id: "current-run", runtimeMode: "legacy", adapterType: "codex_local",
       agentId: "agent", agentName: "Current worker" }}
@@ -5614,6 +5614,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       renderThread({
         comments: [],
         onAdd: async () => {},
+        onCancelRun: async () => {},
         issueStatus: "in_progress",
         activeRun: {
           id: runId,
@@ -7663,6 +7664,69 @@ describe("TaskChatThread live transcript", () => {
     // The pill has settled to its "Worked" state rather than flipping back to a
     // spinner while it waits for the reply comment.
     expect(container.textContent).toContain("Worked");
+  });
+});
+
+// Keep reason: a read-only viewer and an answered-but-open run have no dock
+// status; suppressing their session header must not hide the run's only status.
+describe("TaskChatThread status surface ownership", () => {
+  const run = { runModel: null, id: "status-run", status: "running", runtimeMode: "native" as const,
+    invocationSource: "issue", triggerDetail: null, startedAt: "2026-11-25T10:00:00Z", finishedAt: null,
+    createdAt: "2026-11-25T10:00:00Z", agentId: "agent-1", agentName: "Assistant", adapterType: "paperclip_runner" };
+  const base = { comments: [], onAdd: async () => {}, issueStatus: "in_progress" };
+
+  it("shows the log status for a running run without a Stop control", async () => {
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    render(<TaskChatThread {...base} activeRun={run} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Preparing run…");
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+  });
+
+  it("hides the log status only while the status line shows that run", async () => {
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    render(<TaskChatThread {...base} activeRun={run} onCancelRun={async () => {}} />);
+    await settleThreadLayout();
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
+  });
+
+  it("shows the log status when a final answer leaves the run open without a status line", async () => {
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    nativeTranscriptState.transcriptByRun.set(run.id, [{ kind: "assistant", channel: "final", text: "The review is complete.",
+      ts: "2026-11-25T10:00:08Z", itemId: "answer" }]);
+    render(<TaskChatThread {...base} activeRun={run} onCancelRun={async () => {}} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("The review is complete.");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Worked");
+  });
+
+  it.each([false, true])("shows a queued run's place exactly once (Stop=%s)", async canStop => {
+    const execution = { phase: "queued" as const, label: "Queued", cause: "agent_at_capacity",
+      lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 1, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      // The server's place is 1-based: third in line has two queued runs ahead.
+      agentQueue: { agentId: run.agentId, agentName: "Assistant", maxConcurrentRuns: 1,
+        runningCount: 1, position: 3, queuedCount: 4 } };
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    render(<TaskChatThread {...base} activeRun={{ ...run, status: "queued", startedAt: null, execution }}
+      onCancelRun={canStop ? async () => {} : undefined} />);
+    await settleThreadLayout();
+    if (canStop) {
+      expect(container.textContent?.match(/2 ahead/g)).toHaveLength(1);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting · 2 ahead");
+      expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
+    } else {
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelectorAll('[data-testid="agent-queue-wait"]')).toHaveLength(1);
+      expect(container.textContent?.match(/3 of 4 in line/g)).toHaveLength(1);
+    }
   });
 });
 
