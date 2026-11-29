@@ -7269,7 +7269,7 @@ it("retains the authenticated command failure without implicitly logging its str
 
 it.each(["RPC failed: Private provider explanation.", "failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=session_ensure_failed)"])("keeps a provider explanation private and retains command diagnosis: %s", async message => {
   const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
-    category: "unknown", message: "Private provider explanation.", retryability: "unknown" };
+    category: "unknown", message: "Private provider explanation.", retryability: "unknown", providerCode: "sk-ant-api03-abcdef" };
   const result = { result: { code: "command_execution_failed", message, providerFailure } };
   let failure: unknown;
   try {
@@ -7281,6 +7281,7 @@ it.each(["RPC failed: Private provider explanation.", "failed to start ACPX prov
   expect(failure).toHaveProperty("runnerCommandResult.result.message", message);
   expect((failure as Error).message).not.toContain(providerFailure.message);
   expect(JSON.stringify(failure)).not.toContain(providerFailure.message);
+  expect((failure as Error).message).not.toContain(providerFailure.providerCode);
   // The validated codes stay in the record so a break's source can be read afterwards (BUGS-1129 37).
   expect((failure as Error).message).toContain('"failure":{"provider":"anthropic","phase":"startup","category":"unknown","retryability":"unknown"}');
   // Runner composes the ACPX rejection from closed codes, so its classification stays reportable.
