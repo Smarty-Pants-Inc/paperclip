@@ -19,7 +19,7 @@ import type {
   TaskChatRuntimeRequestItem,
 } from "./task-chat-model";
 import { TaskChatAgentIdentity, TaskChatBubble } from "./TaskChatBubble";
-import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
+import { TaskChatAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
@@ -56,15 +56,6 @@ function currentActivityStatusItems(
     }
   }
   return items.slice(boundaryIndex + 1);
-}
-
-function formatCompactDuration(ms: number | null): string | null {
-  if (ms == null || !Number.isFinite(ms)) return null;
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
 }
 
 function terminalStatusFailed(status: string): boolean {
@@ -183,7 +174,7 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   if (dockOwnsStatus && !props.hasContent) return null;
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">
     {props.agentName && (props.hasContent || dockRunId === undefined || isTerminalRunStatus(props.status)) ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {dockOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
+    {isTerminalRunStatus(props.status) || dockOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
       continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} working={props.working === true} personStopped={props.personStopped} />}
   </div>;
 }
@@ -206,6 +197,9 @@ export function TaskChatRunnerTurn({
   awaitingContinuation = false,
   waitSummary = null,
   continuedAfterSteering = false,
+  personStopped = false,
+  footerNotice,
+  footerRetry,
   showHeader = true,
   header,
   onRuntimeRequestDecision,
@@ -237,6 +231,9 @@ export function TaskChatRunnerTurn({
   waitSummary?: string | null;
   /** The visible tail resumes the same native run after an accepted steer. */
   continuedAfterSteering?: boolean;
+  personStopped?: boolean;
+  footerNotice?: TaskChatAnswerNotice;
+  footerRetry?: ReactNode;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
   /** The page's already-computed shared header travels with group content. */
@@ -344,12 +341,18 @@ export function TaskChatRunnerTurn({
       if (row.items.length) parts.push({ key: row.id, timeline: true, content: renderRow({ ...row, interstitial: undefined }) });
     } else parts.push({ key: row.id, stay: row.kind !== "activity_phase", timeline: true, content: renderRow(row) });
   }
+  const footer = terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped}
+    state={answerEndState({ duration: formatCompactDuration(startedAtMs == null || finishedAtMs == null ? null : finishedAtMs - startedAtMs), failed: terminalStatusFailed(status), personStopped,
+      waitingLabel: awaitingContinuation ? waitSummary : null })}
+    at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
+    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)} notice={footerNotice} retry={footerRetry} /> : null;
   if (final) parts.push({ key: finalId!, answerId: finalId, content: <div className="w-full" data-testid="task-chat-final-response">
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
-      animateEntry={false} hideAgentIdentity actions={<TaskChatBubbleActions copyText={final.text} />}
+      animateEntry={false} hideAgentIdentity footer={null}
     />
+    {footer}
   </div> });
   if ((!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", stay: true, content: <>
@@ -383,6 +386,7 @@ export function TaskChatRunnerTurn({
         identity={<TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} />}
         parts={parts} renderParts={renderParts}
       />
+      {!final ? footer : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>

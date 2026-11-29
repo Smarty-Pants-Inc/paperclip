@@ -14,6 +14,7 @@ import type {
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatAgentIdentity } from "./TaskChatBubble";
 import { useReportTaskStatus } from "./TaskChatStatusContext";
+import { TaskChatAnswerFooter, answerEndState, answerCopyText } from "./TaskChatAnswerFooter";
 import { TaskChatRunStatusScope, taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 interface TaskChatTurnProps {
@@ -31,6 +32,8 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  hideFooter?: boolean;
+  footerRetry?: ReactNode;
 }
 
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
@@ -87,6 +90,8 @@ function TaskChatTurnContent({
   renderChild,
   timestampPrefix,
   leading,
+  hideFooter = false,
+  footerRetry,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
@@ -124,12 +129,6 @@ function TaskChatTurnContent({
               agentIcon={item.agentIcon} agent={item.agent}
             />
           ) : null}
-          {!item.historical && !dockRunId ? <span className="min-w-0 truncate">
-            {item.continuedAfterSteering ? "Continued after steering · " : ""}
-            {item.summary.durationLabel
-              ? `${settledLabel} ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`
-              : settledLabel}
-          </span> : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
         {item.items.length > 0 ? (
@@ -162,6 +161,11 @@ function TaskChatTurnContent({
             </div>
           </div>
         ) : null}
+        {item.settled && !hideFooter ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped}
+          state={answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
+          at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
+          timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
+          actions={leading} notice={item.footerNotice} retry={footerRetry} /> : null}
       </div></RunnerReasoningDisplay>
     );
   }
