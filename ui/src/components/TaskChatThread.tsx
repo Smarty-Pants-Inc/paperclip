@@ -172,6 +172,7 @@ import {
 } from "@/lib/issue-artifacts";
 import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
+import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
@@ -794,9 +795,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const questionReads = useQueries({ queries: replyQuestions.missing.map(id => ({
     queryKey: ["issues", issueId, "reply-question", id],
     queryFn: ({ signal }: { signal: AbortSignal }) => readTranscriptRequest(async signal => {
-      const comment = await issuesApi.getComment(issueId!, id, { signal });
-      if (comment.id !== id || comment.issueId !== issueId) throw new Error("Reply question could not be loaded.");
-      return comment;
+      try {
+        const comment = await issuesApi.getComment(issueId!, id, { signal });
+        if (comment.issueId !== issueId) return null;
+        if (comment.id !== id) throw new Error("Reply question could not be loaded.");
+        return comment;
+      } catch (error) {
+        // Stale or invalid attribution is not a failure to load this task's history.
+        if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return null;
+        throw error;
+      }
     }, signal),
     enabled: Boolean(issueId), staleTime: Infinity, retry: false,
   })) });
@@ -1433,6 +1441,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     transcriptByRun: nativeTranscriptByRun,
     activityLabelByRun: nativeActivityLabelByRun,
     errorsByRun: nativeTranscriptErrorsByRun,
+    catchingUpRunIds: nativeCatchingUpRunIds,
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
     hydratedRunIds: hydratedNativeRunIds,
     terminalHydratedRunIds,
@@ -4330,6 +4339,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // A successful read can still trail the live stream's sequence watermark.
     // It is loading, even after initial hydration, unless the repair read failed.
     if (logCatchingUpRunIds?.has(run.id) && !logErrorsByRun.has(run.id) && !selectedNativeRunIds.has(run.id)) return true;
+    if (nativeCatchingUpRunIds?.has(run.id) && !nativeTranscriptErrorsByRun.has(run.id) && selectedNativeRunIds.has(run.id)) return true;
     if (unavailableRunIds.has(run.id)) return false;
     if (historyWaitExpired && isTerminalRunStatus(run.status) && rawTranscriptByRun.get(run.id)?.length &&
       !logsAreInitiallyHydrating && !(run.runtimeMode === "native" && nativeEventsAreInitiallyHydrating)) return false;
