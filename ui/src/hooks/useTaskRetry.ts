@@ -26,21 +26,24 @@ export function taskRetryNotStartedReason(result: RetryResult): string | null {
 export function useTaskRetry(issue: Issue | undefined) {
   const queryClient = useQueryClient();
   const request = useRef<RetryRequest | null>(null);
+  const presentationKey = JSON.stringify([issue?.interruption, issue?.executionBlocker]);
+  const requestPresentationKey = useRef(presentationKey);
+  const [requestError, setRequestError] = useState<{ error: Error; key: string } | null>(null);
   const [optimistic, setOptimistic] = useState(false);
   const [takingLonger, setTakingLonger] = useState(false);
   const [reconcile, setReconcile] = useState<{ refs: string[]; sourceRunId: string | null } | null>(null);
-  const [notStarted, setNotStarted] = useState<{ error: Error; state: string | null; observedRunId: string | null } | null>(null);
+  const [notStarted, setNotStarted] = useState<{ error: Error; key: string; state: string | null; observedRunId: string | null } | null>(null);
   const mutation = useMutation({
     mutationFn: ({ issueId, identifier: _identifier, ...body }: RetryRequest) =>
       issuesApi.retryTask(issueId, body),
     onSuccess: async (result, variables) => {
       const isCurrent = request.current?.idempotencyKey === variables.idempotencyKey;
-      if (isCurrent) request.current = null;
+      if (isCurrent) { request.current = null; setRequestError(null); }
       const refs = [...new Set([variables.issueId, variables.identifier].filter((ref): ref is string => Boolean(ref)))];
       if (isCurrent && result.accepted) setReconcile({ refs, sourceRunId: variables.observedRunId });
       if (isCurrent) {
         const reason = taskRetryNotStartedReason(result);
-        setNotStarted(reason ? { error: new Error(reason), state: result.presentation?.state ?? null,
+        setNotStarted(reason ? { error: new Error(reason), key: JSON.stringify([result.presentation, issue?.executionBlocker]), state: result.presentation?.state ?? null,
           observedRunId: result.presentation?.observedRunId ?? null } : null);
       }
       {
@@ -56,6 +59,7 @@ export function useTaskRetry(issue: Issue | undefined) {
     },
     onError: (error, variables) => {
       if (request.current?.idempotencyKey !== variables.idempotencyKey) return;
+      setRequestError({ error, key: requestPresentationKey.current });
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
         request.current = null;
         setOptimistic(false);
@@ -65,6 +69,11 @@ export function useTaskRetry(issue: Issue | undefined) {
       }
     },
   });
+  useEffect(() => {
+    // A failed click describes its own projection, never a later recovery.
+    setRequestError(current => current?.key === presentationKey ? current : null);
+    setNotStarted(current => current?.key === presentationKey ? current : null);
+  }, [presentationKey]);
   useEffect(() => {
     if (!reconcile || !issue || !reconcile.refs.includes(issue.id) || issue.interruption?.retryWait ||
         issue.interruption?.observedRunId !== reconcile.sourceRunId) return;
@@ -92,12 +101,15 @@ export function useTaskRetry(issue: Issue | undefined) {
     setTakingLonger(false);
     setReconcile(null);
     setNotStarted(null);
+    setRequestError(null);
     mutation.reset();
   }, [issue?.id]);
   return { retry: () => {
     if (!issue) return;
     setReconcile(null);
     setNotStarted(null);
+    setRequestError(null);
+    requestPresentationKey.current = presentationKey;
     mutation.reset();
     request.current ??= { issueId: issue.id, identifier: issue.identifier, idempotencyKey: createUuid(),
       observedRunId: issue.interruption?.observedRunId ?? issue.executionBlocker?.runId ?? null,
@@ -105,7 +117,7 @@ export function useTaskRetry(issue: Issue | undefined) {
     setOptimistic(true);
     setTakingLonger(false);
     mutation.mutate(request.current);
-  }, optimistic, takingLonger, error: mutation.error ?? (notStarted
-    && (issue?.interruption?.state ?? null) === notStarted.state
+  }, optimistic, takingLonger, error: (requestError?.key === presentationKey ? requestError.error : null) ?? (notStarted
+    && notStarted.key === presentationKey && (issue?.interruption?.state ?? null) === notStarted.state
     && (issue?.interruption?.observedRunId ?? null) === notStarted.observedRunId ? notStarted.error : null) };
 }

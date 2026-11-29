@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { mergePendingIssueQueuedComments } from "@/lib/issue-queued-comment-queue";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { TaskChatStatusProvider, TaskStatusBoundary } from "./TaskChatStatusContext";
 import { MemoryRouter } from "@/lib/router";
 import {
   reorderQueuedMessageEntries,
@@ -101,6 +102,66 @@ describe("TaskChatQueuedMessages", () => {
     expect(container.textContent).toContain("First queued message");
     expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-comment-1"]')?.disabled ?? true).toBe(true);
     expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-discard-comment-1"]')?.disabled).toBe(true);
+  });
+
+  it.each([false, true])("shows the server hold once when the message is already in the thread: %s", (alreadyInThread) => {
+    const message = "Paperclip can't confirm that the previous attempt stopped before it started work, so Retry can't continue from it. Your message is saved.";
+    const entry = queue.entries[0];
+    const heldQueue: IssueQueuedCommentQueue = { ...queue, targetRunId: null,
+      executionWait: { reason: "previous_execution_unverified", message }, entries: [entry] };
+    flushSync(() => root.render(<MemoryRouter><ThemeProvider>
+      {alreadyInThread ? <p data-testid="thread-message">{entry.comment.body}</p> : null}
+      <TaskChatQueuedMessages queue={heldQueue}
+        hiddenCommentIds={alreadyInThread ? new Set([entry.comment.id]) : undefined}
+        onEdit={vi.fn()} onReorder={vi.fn()} onSteer={vi.fn()} onDiscard={vi.fn()} />
+    </ThemeProvider></MemoryRouter>));
+    expect([...container.querySelectorAll('p[role="status"]')].map(node => node.textContent)).toEqual([message]);
+    expect(container.textContent?.split(entry.comment.body)).toHaveLength(2);
+    expect(container.querySelectorAll('[data-testid^="task-chat-queued-message-"]')).toHaveLength(alreadyInThread ? 0 : 1);
+  });
+
+  it.each([
+    "Waiting for provider-pack.json. Your message is saved.",
+    "Waiting for v1.2.3 at https://example.test/runner. Your message is saved.",
+    "Saved 1.5 MB. Your message is saved.",
+  ])("preserves punctuation inside the server's held words: %s", message => {
+    render({ queue: { ...queue, entries: queue.entries.slice(0, 1), executionWait: { reason: "remote_cleanup", message } },
+      hiddenCommentIds: new Set([queue.entries[0].comment.id]) });
+    expect(container.querySelector('p[role="status"]')?.textContent).toBe(message);
+  });
+
+  it.each([
+    { shown: "Your message is saved.", message: "Waiting for the previous environment to stop. Your message is saved." },
+    { shown: "Your message is saved!", message: "Waiting for the previous environment to stop. YOUR   MESSAGE is saved." },
+    { shown: "Your message is saved; the agent will not repeat its work.", message: "Waiting for the previous environment to stop. Your message is saved." },
+  ])("adds only held sentences that the top notice is not already showing: $shown", ({ shown, message }) => {
+    flushSync(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusProvider canRetry={false}>
+      <TaskStatusBoundary text={shown}><p>{shown}</p></TaskStatusBoundary>
+      <TaskChatQueuedMessages queue={{ ...queue, entries: queue.entries.slice(0, 1), executionWait: { reason: "remote_cleanup", message } }}
+        hiddenCommentIds={new Set([queue.entries[0].comment.id])}
+        onEdit={vi.fn()} onReorder={vi.fn()} onSteer={vi.fn()} onDiscard={vi.fn()} />
+    </TaskChatStatusProvider></ThemeProvider></MemoryRouter>));
+    expect(container.querySelector('p[role="status"]')?.textContent).toBe("Waiting for the previous environment to stop.");
+    expect(container.textContent).toContain(shown);
+  });
+
+  it("keeps the interrupt handoff words when deferred queue rows are visible", () => {
+    const message = "Sending your messages.";
+    render({ queue: { ...queue, targetRunId: null,
+      executionWait: { reason: "interrupt_handoff", message } } });
+    expect(container.querySelectorAll('[data-testid^="task-chat-queued-message-"]')).toHaveLength(2);
+    expect([...container.querySelectorAll('p[role="status"]')].map(node => node.textContent)).toEqual([message]);
+  });
+
+  it("hides the hold explanation when the authoritative queue empties, even if its wait remains", () => {
+    const heldQueue: IssueQueuedCommentQueue = { ...queue, targetRunId: null,
+      executionWait: { reason: "previous_execution_unverified", message: "Your message is saved." },
+      entries: queue.entries.slice(0, 1) };
+    const hiddenCommentIds = new Set([queue.entries[0].comment.id]);
+    render({ queue: heldQueue, hiddenCommentIds });
+    render({ queue: { ...heldQueue, entries: [] }, hiddenCommentIds });
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+    expect(container.textContent).toBe("");
   });
 
   it("renders each queued message once as a compact one-line row", () => {

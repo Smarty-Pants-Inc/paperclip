@@ -9,12 +9,16 @@ const labels: Record<ProviderFailure["category"], string> = {
   overloaded: "Provider at capacity", timeout: "Provider timed out", unknown: "Provider error",
 };
 
+export function providerFailureTitle(failure: ProviderFailure) {
+  const provider = ({ anthropic: "Claude", openai: "OpenAI", sandbox: "Sandbox provider" } as Record<string, string>)[failure.provider] ?? failure.provider;
+  return `${provider}: ${labels[failure.category]}`;
+}
+
 export function ProviderFailureNotice({ failure, actions, children, className }: {
   failure: ProviderFailure; actions?: ReactNode; children?: ReactNode; className?: string;
 }) {
-  const provider = ({ anthropic: "Claude", openai: "OpenAI", sandbox: "Sandbox provider" } as Record<string, string>)[failure.provider] ?? failure.provider;
   return (
-    <InlineBanner tone="danger" title={`${provider}: ${labels[failure.category]}`} actions={actions} className={className}>
+    <InlineBanner tone="danger" title={providerFailureTitle(failure)} actions={actions} className={className}>
       <div className="flex flex-col gap-2">
         <p className="whitespace-pre-wrap break-words">{failure.message}</p>
         <p className="text-xs text-muted-foreground">

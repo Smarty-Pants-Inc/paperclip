@@ -4113,6 +4113,42 @@ describe("IssueDetail", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it.each([
+    ["saved_work_recovery_failed", "Saving the agent's files failed. Retry to try again; the agent will not repeat its work."],
+    ["saved_work_recovery_refused", "Retry checks the saved files again. The agent will not repeat its work."],
+    ["retry_authority_denied", "Press Retry to start it with yours."],
+    ["remote_cleanup", "Retry is waiting for the previous environment to stop."],
+    ["execution_recovery", "Execution checks failed. Retry to check again."],
+    ["process_identity_missing", "A board operator can confirm that the previous run stopped."],
+  ])("keeps the notice remedy and explanation for a runless held message: %s", async (reason, message) => {
+    const confirmStop = reason === "process_identity_missing";
+    mockAuthApi.getSession.mockResolvedValue({ user: { id: "operator" } });
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ userId: "operator", source: "session", isInstanceAdmin: true,
+      companyIds: ["company-1"], memberships: [{ companyId: "company-1", status: "active", membershipRole: "operator" }] });
+    const interruption: NonNullable<Issue["interruption"]> = { intentId: "held-input", responsibility: confirmStop ? "user" : "system",
+      state: confirmStop ? "waiting_for_user" : "failed", nextRetryAt: null, canRetry: !confirmStop,
+      userAction: confirmStop ? "confirm_run_stopped" : null, sourceRunIds: ["previous-run"], observedRunId: "previous-run",
+      retryWait: { reason, message } };
+    const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", conversationAgentId: "agent-1", interruption,
+      ...(reason === "execution_recovery" ? { activeRecoveryAction: { id: "escalated-recovery", status: "escalated" } as Issue["activeRecoveryAction"] } : {}) });
+    mockIssuesApi.get.mockResolvedValue(issue);
+    const queue = createQueuedCommentQueue({ targetRunId: null, executionWait: { reason, message: "Your message is saved until execution checks finish." } });
+    mockIssuesApi.getQueuedComments.mockResolvedValue(queue);
+    queryClient.setQueryData(queryKeys.issues.queuedComments(issue.id), queue);
+    await act(async () => renderIssueView());
+    await waitForAssertion(() => expect(container.textContent).toContain(message));
+    if (confirmStop) expect(container.querySelector('[data-testid="previous-server-stop"]')).not.toBeNull();
+    else {
+      await waitForAssertion(() => expect(container.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(1));
+      mockIssuesApi.retryTask.mockResolvedValue({ requestId: "held-retry", accepted: true, stale: false, presentation: interruption });
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
+      await waitForAssertion(() => expect(mockIssuesApi.retryTask).toHaveBeenCalledWith(issue.id, {
+        idempotencyKey: expect.any(String), observedRunId: "previous-run",
+      }));
+    }
+    expect(container.textContent).not.toContain("Preparing your reply");
+  });
+
   it("wires the owed-message Retry to the guarded task endpoint rather than resource settlement", async () => {
     const interruption: NonNullable<Issue["interruption"]> = { intentId: null, responsibility: "system", state: "failed",
       nextRetryAt: null, canRetry: true, userAction: null, sourceRunIds: ["owed-run"], observedRunId: "owed-run",
@@ -4170,11 +4206,13 @@ describe("IssueDetail", () => {
       expect(mockIssuesApi.retryTask).not.toHaveBeenCalled();
       return;
     }
-    expect(notice?.textContent).toBe(`${message} Press Retry to continue from your saved work.Retry`);
+    expect(notice?.textContent).toBe(`${message} Or press Retry to try again now.Retry`);
+    expect(notice?.className).not.toContain("destructive");
+    expect(notice?.querySelector('[class*="animate-spin"]')).toBeNull();
     // A persisted generic failure elsewhere in the thread must not dedupe
     // away the current hold or its task-level recovery control.
     await act(async () => mockIssueChatThreadRender.mock.calls.at(-1)![0].onFailureNoticeChange("stopped-run"));
-    expect(container.querySelector('[aria-label="Task status"]')?.textContent).toBe(`${message} Press Retry to continue from your saved work.Retry`);
+    expect(container.querySelector('[aria-label="Task status"]')?.textContent).toBe(`${message} Or press Retry to try again now.Retry`);
     const retry = notice!.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!;
     await act(async () => retry.click());
     await waitForAssertion(() => expect(mockIssuesApi.retryTask).toHaveBeenCalledExactlyOnceWith(issue.id, {

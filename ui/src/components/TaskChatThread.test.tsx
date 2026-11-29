@@ -912,6 +912,39 @@ it("shows activity during admission and clears it when the saved follow-up enter
   expect(container.textContent).not.toContain("Working");
 });
 
+it.each(["blocked", "todo"])("lets a server-held sent message replace startup optimism (%s)", async issueStatus => {
+  streamlinedState.enabled = false;
+  const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>().mockResolvedValue(undefined);
+  const props = { issueId: "issue", companyId: "company", issueStatus, conversationMode: true,
+    currentUserId: "board", issueAssigneeAgentId: "agent", onAdd, comments: [], onCancelRun: vi.fn().mockResolvedValue(undefined),
+    agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]) };
+  render(<TaskChatThread {...props} />);
+  await act(async () => { editorCallbacks.change("Please check again."); });
+  await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
+  expect(container.textContent).toContain("Starting");
+  const saved = { id: "held-message", companyId: "company", issueId: "issue", authorType: "user" as const,
+    authorUserId: "board", authorAgentId: null, body: "Please check again.", presentation: null, metadata: null,
+    clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
+  const message = "Paperclip can't confirm that the previous attempt stopped before it started work, so Retry can't continue from it. Your message is saved.";
+  const queue: IssueQueuedCommentQueue = { issueId: "issue", queueId: "held-wake", state: "deferred", targetRunId: null,
+    revision: "held-revision", protocol: "paperclip_runner_v1", steeringDisposition: "unsupported",
+    entries: [{ comment: saved, position: 0, canEdit: true, canDiscard: true }],
+    executionWait: { reason: "previous_execution_unverified", message } };
+  const held = { ...props, comments: [saved], sentCommentIds: new Set([saved.id]), hiddenQueuedCommentIds: new Set([saved.id]), queuedCommentQueue: queue };
+  render(<TaskChatThread {...held} />);
+  expect(container.textContent).not.toMatch(/Starting|Preparing your reply/);
+  expect(container.textContent?.split(message)).toHaveLength(2);
+  const run = { ...nativeRunningRun(), agentId: "agent", agentName: "Worker",
+    createdAt: new Date(Date.now() + 1000).toISOString(), startedAt: new Date(Date.now() + 1000).toISOString() };
+  render(<TaskChatThread {...held} issueStatus="in_progress" activeRun={run} />);
+  await settleThreadLayout();
+  const liveStatus = container.querySelector('[data-testid="task-chat-status-line"]')?.textContent;
+  expect(liveStatus).toMatch(/Starting|Working/);
+  render(<TaskChatThread {...props} comments={[saved]} issueStatus="in_progress" activeRun={run} />);
+  await settleThreadLayout();
+  expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(liveStatus);
+});
+
 it.each((["task", "legacy"] as const).flatMap(surface =>
   ([null, "failed", "resolved"] as const).map(previousState => ({ surface, previousState })),
 ))("keeps $surface admission identity through an old $previousState projection and comment acknowledgement", async ({ surface, previousState }) => {

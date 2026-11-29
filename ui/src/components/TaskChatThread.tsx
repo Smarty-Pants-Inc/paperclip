@@ -147,6 +147,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
+import { isRequestHeld, TaskStatusBoundary, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -704,6 +705,8 @@ const HELD_BY_RECOVERY_REASONS = new Set([
 ]);
 
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const { canRetry: pageRetryCapability } = useTaskChatStatus();
+  const serverRetryAllowed = pageRetryCapability ?? props.interruption?.canRetry;
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
   const historyRecoveryGrace = recoveredAt !== null && Date.now() - recoveredAt < 10_000;
@@ -4030,8 +4033,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (!requestWait && !requestExecution?.cause && (!requestRun || requestStatus === "queued")));
   // A person's message the server holds behind a Stop's recovery is still on
   // its way: draw the working sign with the server's own words, not a blank.
+  const heldRequestVisible = isRequestHeld(queuedMessageQueue, latestUserComment?.id) && !composerPause;
   const optimisticRunnerStartup =
-    hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
+    !heldRequestVisible && hasAgentAssignee && (issueStatus !== "blocked" || runnerSubmissionPending) &&
     (!startupBlocked || requestPending) && !isUserStop(requestRun?.id ?? "") &&
     (!tailRunId || (requestPending && requestChain.includes(tailRunId))) &&
     (props.retryPreparing || (!isTerminalIssueStatus(issueStatus) && ((props.interruption?.state === "working" && !observedRunEnded) || props.interruption?.state === "retry_scheduled")) || requestPending || runnerSubmissionPending ||
@@ -4075,7 +4079,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // missing identity must never borrow that run's facts.
   const blockedNoticeRun = linkedRunMetaById.get(props.interruption?.observedRunId ?? "");
   // A person-stopped older run must not hide Retry for a later ordinary message.
-  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode presentation={!retryAllowed ? props.interruption : null}
+  const blockedCapabilityIsCurrent = latestRun && props.interruption?.observedRunId === latestRun.id &&
+    (!latestUserComment || toMs(latestUserComment.createdAt) <= toMs(blockedNoticeRun?.finishedAt ?? latestRun.createdAt));
+  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
+    presentation={!retryAllowed || blockedCapabilityIsCurrent ? props.interruption : null}
     observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
     issueId={issueId ?? undefined}
     canRetry={!!blockedRetry} onRetry={() => { void Promise.resolve().then(blockedRetry).catch(() => undefined); }}
@@ -4087,10 +4094,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A non-retryable receipt uses the same full-width explanation/action layout
   // as the page notice, not the compact summary's single-Retry action slot.
   const refusedReceiptNotice = noticeOwnedRunId && retryRefusedRunIds.has(noticeOwnedRunId) && props.interruption?.state === "failed" && props.interruption.failure
-    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
+    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <TaskStatusBoundary place="footer"><ExecutionBlockerNotice
         presentation={props.interruption} observedResultJson={linkedRunMetaById.get(noticeOwnedRunId)?.resultJson}
         canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
-        conversationMode={conversationMode} /> } : undefined;
+        conversationMode={conversationMode} /></TaskStatusBoundary> } : undefined;
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -4112,7 +4119,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const failedRunId = [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
       const retryAnswered = failedRunId && [...runChainIdsById].some(([id, chain]) => id !== failedRunId && chain.includes(failedRunId) &&
         linkedRunMetaById.get(id)?.status === "succeeded" && settledReplyRunIds.has(id));
-      if (failedRunId && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
+      if (failedRunId && !(serverRetryAllowed === false && failedRunId === props.interruption?.observedRunId)
+        && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
         disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing}
         onClick={() => { void Promise.resolve().then(() => retryFailedRunHandler?.(failedRunId)).catch(() => undefined); }}>
         {retryFailedRunId === failedRunId ? "Retrying…" : "Retry"}</Button>;
@@ -4135,7 +4143,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       );
     },
     [
-      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
+      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, serverRetryAllowed, props.interruption?.observedRunId, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
       runChainIdsById, linkedRunMetaById, settledReplyRunIds,
       onVote,
       feedbackVoteByTargetId,
@@ -4740,7 +4748,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {requestPending && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
+                              {requestPending && !heldRequestVisible && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
                                 <TaskChatShimmerScope items={[]}><TaskChatRunnerHeader status="queued" startedAtMs={null}
                                   agentName={tailAgent?.name} agent={tailAgent} working={requestWorking} preparationLabel={requestLabel} /></TaskChatShimmerScope>
                               </div> : null}
@@ -4800,6 +4808,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
+                          heldRequest={heldRequestVisible}
                           executionRecoveryPending={Boolean(
                             (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
                             [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]

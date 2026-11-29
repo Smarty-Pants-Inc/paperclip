@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   DndContext,
   KeyboardSensor,
@@ -46,6 +46,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
+import { isRequestHeld, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
+
 type QueueAction = "steer" | "interrupt" | "discard" | null;
 
 export function reorderQueuedMessageEntries(
@@ -90,6 +92,8 @@ export interface TaskChatQueuedMessagesProps {
   conversationMode?: boolean;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
+  /** The thread binds the hold to its latest request, not an older queued input. */
+  heldRequest?: boolean;
   queue: DisplayIssueQueuedCommentQueue;
   /** Page-projected thread messages; transport stays eligible for auto-steer. */
   hiddenCommentIds?: ReadonlySet<string>;
@@ -320,6 +324,7 @@ function TaskChatQueuedMessageQueue({
   agentStarting, stopPending,
   conversationMode,
   executionRecoveryPending = true,
+  heldRequest = true,
   queue,
   hiddenCommentIds,
   onEdit,
@@ -331,6 +336,8 @@ function TaskChatQueuedMessageQueue({
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
 }: TaskChatQueuedMessagesProps) {
+  const { text, reportHeld } = useTaskChatStatus();
+  const holdOwner = useId();
   const [entries, setEntries] = useState(() => queue.entries.filter(entry => !hiddenCommentIds?.has(entry.comment.id)));
   // Keep the server wait for admission/actions; only its presentation changes.
   const waitingForRun = queue.executionWait?.reason === "first_turn_pending" ||
@@ -596,8 +603,17 @@ function TaskChatQueuedMessageQueue({
   }
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
-  const statusMessage = entries.length && !waitingForRun
-    ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
+  const held = isRequestHeld(queue);
+  const heldSource = useMemo(() => [...new Set(statusSentences(queue.executionWait?.message ?? ""))].join(" "), [queue.executionWait?.message]);
+  const unshownHeldText = useMemo(() => unshownStatusText(heldSource, `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
+  // A failed-delivery row already owns the hold; don't echo it in the strip.
+  const statusMessage = failedEntries.length ? null : held ? unshownHeldText
+    : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
+  const heldStatusVisible = heldRequest && held && Boolean(heldSource);
+  useLayoutEffect(() => {
+    reportHeld(holdOwner, heldStatusVisible);
+  }, [reportHeld, holdOwner, heldStatusVisible]);
+  useLayoutEffect(() => () => reportHeld(holdOwner, false), [reportHeld, holdOwner]);
 
   if (entries.length === 0 && failedEntries.length === 0 && !visibleError && !statusMessage) return null;
 
@@ -664,23 +680,26 @@ function TaskChatQueuedMessageQueue({
         </div>
       ) : null}
       {failedEntries.length ? <div className="max-h-(--tc-queued-list-max-h) overflow-y-auto" aria-label="Unconfirmed deliveries">
-        {failedEntries.map(entry => {
+        {failedEntries.map((entry, index) => {
           const key = queuedMessageAutoSteerKey(entry);
           const label = queuedMessageLabel(entry).replace(/\s+/g, " ").trim();
           const retrying = pending?.commentId === entry.comment.id;
           return <div key={key} role="status" data-testid={`task-chat-delivery-failure-${entry.comment.id}`}
-            className="flex min-w-0 flex-wrap items-center gap-2 bg-destructive/5 px-3 py-2 text-xs">
+            className={cn("flex min-w-0 flex-wrap items-center gap-2 px-3 py-2 text-xs",
+              queue.executionWait && /waiting|recovering|automatically|still starting|saved until/i.test(queue.executionWait.message)
+                && !/failed|refused|denied|paused|couldn[’']t|can[’']t/i.test(queue.executionWait.message)
+                ? "text-muted-foreground" : "bg-destructive/5")}>
             <span className="min-w-0 flex-1">
               <span className="block text-muted-foreground">Delivery not confirmed</span>
               <span className="block truncate" title={label}>{label || "Message"}</span>
             </span>
             <button type="button" className="min-h-11 shrink-0 rounded-md px-2 underline hover:bg-accent focus-visible:outline focus-visible:outline-ring disabled:opacity-50"
-              aria-label={`Retry delivery: ${label || "Message"}`}
+              aria-label={`${queue.executionWait ? "Waiting to retry delivery" : "Retry delivery"}: ${label || "Message"}`}
               disabled={Boolean(pending || reordering || stopPending || queue.executionWait || !queue.queueId)}
               onClick={() => void runRowAction(entry.comment.id, "steer", false, key)}>
-              {retrying ? "Retrying…" : "Retry delivery"}
+              {retrying ? "Retrying…" : queue.executionWait ? "Waiting to retry delivery" : "Retry delivery"}
             </button>
-            {queue.executionWait ? <span className="w-full text-muted-foreground">{queue.executionWait.message}</span> : null}
+            {queue.executionWait && index === 0 && unshownHeldText ? <span className="w-full text-muted-foreground">{unshownHeldText}</span> : null}
           </div>;
         })}
       </div> : null}
