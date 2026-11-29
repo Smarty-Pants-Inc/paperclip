@@ -11,6 +11,7 @@ import {
 import type { TaskChatToolItem } from "./task-chat-model";
 import { toolTaxonomy } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { useTaskReferenceLabel, withTaskReference } from "./task-reference";
 import { ProviderToolIcon, useProviderToolIcons } from "@/components/ProviderToolIcon";
@@ -61,6 +62,8 @@ export function TaskChatToolCard({ item, progress: givenProgress }: {
   // Progress belongs to the running call only; a finished row drops it.
   const progress = item.status === "in_progress" ? (givenProgress !== undefined ? givenProgress : liveProgress) : null;
   const shimmer = useTaskChatShimmer(item.id);
+  const dockRunId = useTaskChatSessionRun();
+  const activeInDock = Boolean(dockRunId && ["pending", "in_progress"].includes(item.status));
   const RowIcon = toolTaxonomy(item.rawName ?? item.name).icon;
   const providerIcons = useProviderToolIcons(item.rawName ?? item.name);
   const [showDetail, setShowDetail] = useTaskChatExpansion(item.id, false);
@@ -88,7 +91,7 @@ export function TaskChatToolCard({ item, progress: givenProgress }: {
           />
         </span>
         <span data-conversation-tool-running={item.status === "in_progress" && shimmer ? "true" : undefined} className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
-          <span className="shrink-0 font-medium leading-4">{item.name}</span>
+          {!activeInDock || !item.target ? <span className="shrink-0 font-medium leading-4">{activeInDock ? item.rawName ?? item.name : item.name}</span> : null}
           {item.taskRefId ? (
             <TaskReferenceToolTarget taskRefId={item.taskRefId} target={item.target} />
           ) : item.target ? (
@@ -129,10 +132,10 @@ export function TaskChatToolCard({ item, progress: givenProgress }: {
               aria-hidden
             />
           ) : null}
-          <Icon
+          {!activeInDock ? <Icon
             className={cn("h-3.5 w-3.5", tone, spin && "animate-spin")}
             aria-hidden
-          />
+          /> : null}
           {item.status === "interrupted" ? (
             <span className="text-(length:--text-micro) text-muted-foreground">
               Interrupted
@@ -140,7 +143,7 @@ export function TaskChatToolCard({ item, progress: givenProgress }: {
           ) : null}
         </span>
       </button>
-      {progress ? <TaskChatToolProgress progress={progress} /> : null}
+      {progress && !activeInDock ? <TaskChatToolProgress progress={progress} /> : null}
       {item.target && showDetail && !item.diff?.lines?.length ? (
         <div
           className="task-chat-expanded-line-wrap ml-1.5 mt-0.5 min-w-0 max-w-full overflow-hidden border-l-2 border-border py-1 pl-2.5 font-mono text-(length:--text-micro) leading-relaxed text-muted-foreground"
