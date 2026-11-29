@@ -3621,6 +3621,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const {
     pending: runnerSubmissionPending,
     agentId: submissionAgentId,
+    startedAtMs: submissionStartedAtMs,
     begin: beginSubmission,
     reject: rejectSubmission,
     blocked: startupBlocked,
@@ -3741,7 +3742,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       })
     : [], [statusLineRun, transcriptByRun, statusLineTurn, statusLineStartedAt]);
   const statusLineFreshTurn = statusLineTurn.newTurn && statusLineItems.length === 0;
-  const statusLine = statusLineRun ? <TaskChatStatusLine
+  const runStatusLine = statusLineRun ? <TaskChatStatusLine
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
     startedAtMs={statusLineStartedAt}
     state={taskChatLineState({
@@ -4095,6 +4096,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           item.author === "human" &&
           item.optimistic === "pending",
       ));
+
+  // Admission has no run owner yet. Keep its feedback in the dock, using
+  // the recipient and send time captured at Send, not the next draft's assignee.
+  const runlessRequestPending = !liveRun && !recoveryOwnsStatus &&
+    hasAgentAssignee && !composerPause &&
+    (runnerSubmissionPending || (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
+      (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))));
+  const requestAgentId = submissionAgentId ?? issueAssigneeAgentId;
+  const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
+  const statusLine = runStatusLine ?? (runlessRequestPending ? <TaskChatStatusLine
+    clockKey={`send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
+    startedAtMs={submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null)}
+    agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
+    agentName={requestAgent?.name}
+    state={{ label: "Starting", working: true }}
+  /> : null);
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
@@ -4743,7 +4760,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           optimisticRunnerStartup || requestPending ||
                           bottomBlockerLinks ? (
                             <>
-                              {!tailSegmentSettled && !recoveryOwnsStatus && (tailRunId || (optimisticRunnerStartup && !requestHasTurnSlot)) ? (
+                              {!tailSegmentSettled && !recoveryOwnsStatus && tailRunId ? (
                                 <div data-testid="task-chat-live-transcript">
                                   {tailRunId && tailEntries.length > 0 && cutLogRunIds.has(tailRunId) && !cutLogNoteRunIds.has(tailRunId)
                                     ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
@@ -4818,7 +4835,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {requestPending && !heldRequestVisible && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
+                              {requestRun && requestPending && !heldRequestVisible && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
                                 <TaskChatShimmerScope items={[]}><TaskChatRunnerHeader status="queued" startedAtMs={null}
                                   agentName={tailAgent?.name} agent={tailAgent} working={requestWorking} preparationLabel={requestLabel} /></TaskChatShimmerScope>
                               </div> : null}
