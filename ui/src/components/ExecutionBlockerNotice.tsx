@@ -217,10 +217,12 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   retainingSlowStatus?: boolean;
+  /** Answer-footer layout only; server facts and capability gates are unchanged. */
+  compact?: boolean;
   observedStatus?: string;
   /** Admission wait for a message still in the server's queue. */
   queuedMessageWait?: IssueQueuedCommentQueue["executionWait"];
@@ -287,8 +289,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Only C31 owns this new explanation/remedy path, including during optimism.
   // Ordinary server failure projections retain base wording, Retry and /new.
   if (retryRefused && presentation?.state === "failed" && presentation.failure) return statusCopy(`${presentation.failure.title}. ${presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}`, <div role="status" aria-label="Task status"
-    className={cn("flex flex-col items-start gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center", className)}>
-    <span className="min-w-0 flex-1 whitespace-pre-line break-words"><span className="block font-medium text-foreground">{presentation.failure.title}</span>{presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}</span>
+    className={cn(compact ? "flex min-w-0 items-center gap-2 text-xs text-muted-foreground" : "flex flex-col items-start gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center", className)}>
+    <span className={compact ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 whitespace-pre-line break-words"}><span className={compact ? "font-medium text-foreground" : "block font-medium text-foreground"}>{presentation.failure.title}</span>{compact ? " " : null}{presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}</span>
     {C31_REMEDY_BUTTONS && <RefusalRemedyActions key={`${presentation.observedRunId}:${JSON.stringify(executionFailureCause(presentation.failure, observedResultJson)?.remedies)}`}
       remedies={executionFailureCause(presentation.failure, observedResultJson)?.remedies ?? []} controls={remedyControls} />}
   </div>);
@@ -374,20 +376,20 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
           ? "Or wait for recovery to finish." : "";
     const primaryContent = recovering && !decisive ? calmText
       : recovering || failureCopy !== failureText ? failureCopy : recoveryFailure;
-    return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(personActionRequired && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={personActionRequired
+    return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
+      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 items-center gap-2 text-xs text-muted-foreground" : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
-        {personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+        {compact ? null : personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : recovering && !decisive && !scheduled && presentation.state !== "failed" && !presentation.failure ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : !scheduled ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" /> : null}
-        <span className="min-w-0 flex-1">{primaryContent}
+        <span className={compact ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1"}>{primaryContent}
           {addedReason && (!recovering || decisive) ? <span className="block">{addedReason}</span> : null}
           {countdown ? <span className="block">{countdown}</span> : null}
           {alternative ? <span className="block">{alternative}</span> : null}
         </span>
         {retryRequired &&
-          <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic && !takingLonger} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
+          <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={optimistic && !takingLonger} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
       </div>
     </div>);
   }
@@ -497,13 +499,13 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const finalWaiting = presentation.state === "retry_scheduled" || isWaitingCopy(finalCopy);
   const finalAlternative = finalWaiting && canRetry && presentation.canRetry ? retryAlternative : "";
   return statusCopy([finalCopy, finalAlternative].filter(Boolean).join(" "),
-    <div className={cn(!finalWaiting && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={cn(
+    <div className={cn(!compact && !finalWaiting && "pt-4", className)}>
+      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 items-center gap-2 text-xs text-muted-foreground" : cn(
         "flex items-center justify-between gap-3 text-sm",
         !finalWaiting ? "rounded-lg bg-destructive/10 p-4 text-foreground" : "text-muted-foreground",
       )}>
-        {!finalWaiting && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{finalCopy}{finalAlternative ? ` ${finalAlternative}` : ""}
+        {!compact && !finalWaiting && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
+        <span className={compact ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1"}>{finalCopy}{finalAlternative ? ` ${finalAlternative}` : ""}
           {!presentation.retryWait && !presentation.workspaceFailure && !presentation.setupFailure ? newSession : null}
         </span>
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic} onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}

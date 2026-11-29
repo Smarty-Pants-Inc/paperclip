@@ -1820,6 +1820,49 @@ function renderThread(props: ComponentProps<typeof TaskChatThread>) {
   render(<TaskChatThread {...props} />);
 }
 
+describe("answer footer end-state ownership", () => {
+  it("moves the blocked saved-message notice and its Retry into the failure footer once", async () => {
+    const runId = "blocked-answer";
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "tool_call", ts: "2026-11-28T10:00:01Z", name: "Bash", toolUseId: "command", input: { command: "git status" } },
+      { kind: "run_terminal", ts: "2026-11-28T10:03:38Z", runState: "failed", turnState: "failed", disposition: "blocked" },
+    ]);
+    const retry = vi.fn();
+    renderThread({ issueId: "issue", companyId: "company", conversationMode: true, issueStatus: "blocked", onAdd: async () => {}, onTryAgainNoLiveExecutionPath: retry, onRetryFailedRun: retry,
+      comments: [{ id: "request", companyId: "company", issueId: "issue", authorType: "user", authorUserId: "person", authorAgentId: null,
+        body: "Check the release notes.", presentation: null, metadata: null, createdAt: new Date("2026-11-28T10:00:00Z"), updatedAt: new Date("2026-11-28T10:00:00Z") }],
+      linkedRuns: [{ runId, runtimeMode: "native", adapterType: "paperclip_runner", status: "failed", agentId: "agent-1", agentName: "Assistant",
+        createdAt: "2026-11-28T10:00:00Z", startedAt: "2026-11-28T10:00:00Z", finishedAt: "2026-11-28T10:03:38Z" }] });
+    await settleThreadLayout();
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const wording = "Couldn’t finish this attempt. Your message is saved.";
+    expect(footer?.textContent).toContain(wording);
+    expect(container.textContent?.split(wording)).toHaveLength(2);
+    expect(container.textContent).not.toContain("Couldn't finish after");
+    expect(container.textContent).not.toContain("Run failed");
+    await act(async () => (footer?.querySelector('[data-testid="task-execution-retry"]') as HTMLButtonElement).click());
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it("retains a stopped-before-anything answer exactly once after reload", async () => {
+    const runId = "early-person-stop";
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set([runId]);
+    transcriptState.hydratedRunIds = new Set([runId]);
+    renderThread({ issueId: "issue", companyId: "company", conversationMode: true, comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+      linkedRuns: [{ runId, runtimeMode: "native", adapterType: "paperclip_runner", status: "cancelled", agentId: "agent-1", agentName: "Assistant",
+        createdAt: "2026-11-28T10:00:00Z", startedAt: "2026-11-28T10:00:00Z", finishedAt: "2026-11-28T10:00:09Z",
+        resultJson: { personStop: { returned: [] } } }] });
+    await settleThreadLayout();
+    expect(container.querySelectorAll('[data-testid="task-chat-answer-footer"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Stopped after 9s");
+    expect(container.textContent?.match(/Stopped/g)).toHaveLength(1);
+    expect(container.querySelector('[aria-label="Copy message"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+  });
+});
+
 describe("one dock status through the current-run lifecycle", () => {
   const run = nativeRunningRun();
   const sentAt = Date.parse(run.createdAt) - 2_000;
@@ -2864,14 +2907,14 @@ describe("bounded run output notes", () => {
       transcriptState.transcriptByRun.clear();
       const retry = vi.fn();
       render(<TaskChatThread {...props} issueStatus="blocked" onRetryFailedRun={retry} />);
-      expect(container.querySelector('[data-thread-anchor="long:failure"]')?.textContent).toContain(label);
+      expect(container.querySelector(runtimeMode === "native" ? '[data-testid="task-chat-answer-footer"]' : '[data-thread-anchor="long:failure"]')?.textContent).toContain(label);
       expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).not.toBeNull();
       transcriptState.hydratedRunIds!.clear();
       nativeTranscriptState.hydratedRunIds!.clear();
       render(<TaskChatThread {...props} issueStatus="blocked" onRetryFailedRun={retry} />);
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
       expect(container.querySelector('[data-thread-anchor="long:history-unavailable"]')?.textContent).toBe("This run's output couldn't be loaded.");
-      expect(container.querySelector('[data-thread-anchor="long:failure"]')?.textContent).toContain(label);
+      expect(container.querySelector(runtimeMode === "native" ? '[data-testid="task-chat-answer-footer"]' : '[data-thread-anchor="long:failure"]')?.textContent).toContain(label);
       const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
       expect(button).not.toBeNull();
       await act(async () => { button!.click(); await Promise.resolve(); });
@@ -4096,10 +4139,10 @@ describe("TaskChatThread runtime transcript selection", () => {
           resultJson: { acceptedResult: { schema: "paperclip.run_result.v1", summary: "Saved the useful response." } },
         } : {}),
       }] });
-      const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
+      const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
       expect(marker).not.toBeNull();
       flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-      const detail = container.querySelector('[data-testid="task-chat-collapsible-marker-details"]')?.textContent;
+      const detail = container.querySelector('[data-testid="task-chat-answer-details"]')?.textContent;
       expect(detail).toContain(complete ? "The runner stopped after returning a final response (adapter_failed)." : "The runner stopped (adapter_failed).");
       if (!complete) expect(detail).not.toContain("after returning a final response");
     },
@@ -7618,8 +7661,9 @@ describe("TaskChatThread status surface ownership", () => {
     await settleThreadLayout();
     expect(container.textContent).toContain("The review is complete.");
     expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
-    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Worked");
+    expect(container.querySelectorAll('[data-testid="task-chat-answer-footer"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
   });
 
   it.each([false, true])("shows a queued run's place exactly once (Stop=%s)", async canStop => {
@@ -7789,6 +7833,8 @@ describe("native opening placement and segment order", () => {
       assertBefore(opening.body, later.body);
       expect(container.textContent!.split(opening.body)).toHaveLength(2);
       expect(container.textContent!.split(later.body)).toHaveLength(2);
+      expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent))
+        .toEqual(["Worked for 4s", "Worked for 1s"]);
     }
   });
 
@@ -8008,7 +8054,8 @@ describe("native opening placement and segment order", () => {
       comments={[request, answer]} linkedRuns={[{ ...run, ...({ wakeCommentId: request.id } as object) }]} />);
     await settleThreadLayout();
     assertBefore(request.body, answer.body);
-    expect(container.querySelector('[data-testid="task-chat-turn-summary"]')?.textContent).toContain("Worked for 40s");
+    expect(container.querySelector('[data-testid="task-chat-turn-summary"]')?.textContent).toBe("Assistant");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 40s");
   });
 });
 
