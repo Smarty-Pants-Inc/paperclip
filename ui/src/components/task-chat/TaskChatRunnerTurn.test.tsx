@@ -12,7 +12,7 @@ import { MemoryRouter } from "@/lib/router";
 import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatSessionLogContext } from "./TaskChatSessionLog";
 import { TaskChatThreadView } from "./TaskChatThreadView";
-import { TaskChatAnswerNoticeContext } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext } from "./TaskChatAnswerFooter";
 import { ExecutionBlockerNotice } from "../ExecutionBlockerNotice";
 import { TaskChatRequestHistoryContext } from "./TaskChatComposerTakeoverContext";
 import { transcriptToTaskChatItems } from "./transcript-adapter";
@@ -139,6 +139,10 @@ describe("TaskChatRunnerTurn", () => {
     expect(text.classList.contains("whitespace-normal")).toBe(true);
     expect(text.hasAttribute("title")).toBe(false);
     expect(status.classList.contains("flex-wrap")).toBe(true);
+    expect(status.classList.contains("text-destructive")).toBe(true);
+    expect(status.querySelector("svg")?.classList.contains("lucide-circle-alert")).toBe(true);
+    expect(status.querySelector("svg")?.classList.contains("size-3")).toBe(true);
+    expect(status.className).not.toMatch(/bg-|rounded|border/);
     expect(footer.querySelector('[data-testid="task-chat-answer-footer-line"]')?.classList.contains("whitespace-nowrap")).toBe(false);
     expect(footer.querySelector("time")).not.toBeNull();
     expect(footer.querySelector('[aria-label="Copy message"]')).not.toBeNull();
@@ -147,6 +151,50 @@ describe("TaskChatRunnerTurn", () => {
     act(() => button.click());
     expect(retry).toHaveBeenCalledOnce();
     client.clear();
+  });
+
+  it.each([
+    { failed: true, waiting: false, retry: true, alert: true },
+    { failed: true, waiting: false, retry: false, alert: false },
+    { failed: false, waiting: true, retry: false, alert: false },
+    { failed: true, waiting: true, retry: true, alert: false },
+  ])("alerts only for a failed footer offering Retry ($failed/$waiting/$retry)", ({ failed, waiting, retry, alert }) => {
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatAnswerFooter failed={failed} waiting={waiting} state={waiting ? "Waiting for your approval." : "Couldn't finish"}
+        notice={failed && !waiting ? { id: "failure", kind: "marker", variant: "interrupted", tone: "error", label: "Run failed" } : undefined}
+        retry={retry ? <button>Retry</button> : undefined} />
+    </ThemeProvider></MemoryRouter>));
+    const line = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!;
+    const left = line.firstElementChild!;
+    expect(left.classList.contains("text-destructive")).toBe(alert);
+    expect(left.querySelector("svg.lucide-circle-alert") !== null).toBe(alert);
+    expect(left.className).not.toMatch(/bg-|rounded|border/);
+  });
+
+  it.each([false, true].flatMap(recovery => [[false, false], [true, false], [false, true]].map(([canRetry, projectedRetry]) => ({ recovery, canRetry, projectedRetry }))))(
+    "keeps a compact failure without Retry muted ($recovery/$canRetry/$projectedRetry)", ({ recovery, canRetry, projectedRetry }) => {
+    act(() => root.render(<ExecutionBlockerNotice compact
+      presentation={{ state: "failed", responsibility: "system", canRetry: projectedRetry, intentId: null, nextRetryAt: null,
+        userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1",
+        retryWait: recovery ? undefined : { reason: "dependency_blocked", message: "Waiting for dependency." } }}
+      canRetry={canRetry} onRetry={vi.fn()} />));
+    const status = container.querySelector('[role="status"]')!;
+    expect(status.classList.contains("text-muted-foreground")).toBe(true);
+    expect(status.classList.contains("text-destructive")).toBe(false);
+    expect(status.querySelector("svg")).toBeNull();
+    expect(status.querySelector("button")).toBeNull();
+  });
+
+  it.each(["retry_scheduled", "waiting_for_user"] as const)("keeps a compact %s notice muted even when Retry is permitted", state => {
+    act(() => root.render(<ExecutionBlockerNotice compact
+      presentation={{ state, responsibility: "system", canRetry: true, intentId: null,
+        nextRetryAt: state === "retry_scheduled" ? "2026-11-29T12:00:00Z" : null,
+        userAction: state === "waiting_for_user" ? "question" : null, sourceRunIds: ["run-1"], observedRunId: "run-1" }}
+      canRetry onRetry={vi.fn()} />));
+    const status = container.querySelector('[role="status"]')!;
+    expect(status.classList.contains("text-muted-foreground")).toBe(true);
+    expect(status.classList.contains("text-destructive")).toBe(false);
+    expect(status.querySelector("svg.lucide-circle-alert")).toBeNull();
   });
 
   it.each([
