@@ -14,6 +14,7 @@ import { commandTextBytes } from "./native-turn-budget.js";
 import { executeNativeSession, type NativeSession, type NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { resolveAndRetainRunTrustPreset } from "../run-trust-preset.js";
 import type { FreshSessionHandoffLoader, PreviousSessionReader } from "./previous-provider-session.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -176,6 +177,7 @@ const support = await getEmbeddedPostgresTestSupport();
       completionContractSha256: execution.completionContract.sha256 });
     await expect(executeNativeSession({ input: execution, backend, controlPlane, runnerInstanceId, controlPlaneInstanceId,
       getFreshSessionHandoff: async cause => {
+        if (loader.loadParts) return loader.loadParts(undefined, reader, cause);
         const text = await loader(undefined, reader, cause);
         const validate = (loader as FreshSessionHandoffLoader & { isAuthorized?: () => Promise<boolean> }).isAuthorized;
         return text && validate ? { text, validate } : text;
@@ -273,16 +275,122 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.execute(sql`drop function previous_session_notice_generation_change()`);
     }
   });
+  // fix3: execute stock dispatch retention, not a hand-manufactured standard receipt.
+  it.each([false, true])("fix3 R1 carries the real standard retention road, chat=%s", async chat => {
+    const r = await row(chat);
+    await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { issueId: r.issueId,
+      ...(chat ? { conversationSessionGeneration: 2 } : {}) } }).where(eq(heartbeatRuns.id, r.oldRunId));
+    const retained = await resolveAndRetainRunTrustPreset(db, { companyId, agentId, runId: r.oldRunId });
+    expect(retained.trustPreset.kind).toBe("standard");
+    expect(retained.executionPolicy).toBeUndefined();
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, r.oldRunId));
+    const deliver = () => createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
+      previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "person_retry", storage: r.storage } })(undefined,
+      async () => ({ bytes: session(), source: "same_sandbox" }));
+    expect(await deliver()).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: r.issueId, executionPolicy: {},
+      ...(chat ? { conversationSessionGeneration: 2 } : {}) } }).where(eq(heartbeatRuns.id, r.oldRunId));
+    expect(await deliver()).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+  });
+
+  it.each(["false", "rejection"])("fix3 R2 names %s of the optional receipt and retains stock history", async failure => {
+    const r = await row(), question = `AUTHORIZED_STOCK_QUESTION_${r.runId}`;
+    await db.insert(issueComments).values({ companyId, issueId: r.issueId, authorUserId: "person", body: question });
+    const loader = createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
+      previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "person_retry", storage: r.storage } });
+    loader.isAuthorized = async () => { if (failure === "rejection") throw new Error("RAW_RECEIPT_ERROR_MUST_NOT_ENTER"); return false; };
+    const packet = await loader(undefined, async () => ({ bytes: session(), source: "same_sandbox" }));
+    expect(packet).toContain(question);
+    expect(packet).toContain("previous_session_history_authority_lost");
+    expect(packet).not.toContain("previous_provider_session");
+    expect(packet).not.toContain("RAW_RECEIPT_ERROR_MUST_NOT_ENTER");
+  });
+
+  it("fix3 closes over a contributor reached only through a newly discovered identity", async () => {
+    const r = await row(), bridge = `bridge-${r.runId}`, first = randomUUID(), last = randomUUID();
+    const provider = `file-${r.runId}`;
+    await db.insert(heartbeatRuns).values([
+      { id: first, companyId, agentId, nativeIssueId: r.issueId, nativeSessionId: randomUUID(), sessionIdBefore: provider, sessionIdAfter: bridge,
+        contextSnapshot: { executionPolicy: { trustPreset: "standard" } } },
+      { id: last, companyId, agentId, nativeIssueId: r.issueId, nativeSessionId: null,
+        runnerProfileJson: { checkpointHistory: [{ identity: [{ providerBackendSessionId: bridge }] }] },
+        contextSnapshot: { executionPolicy: { trustPreset: "standard" } } },
+    ]);
+    const reader = async () => ({ bytes: session("CLOSURE_ONLY_CONTRIBUTOR", 1, provider), source: "same_sandbox" as const });
+    const deliver = () => createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
+      previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "person_retry", storage: r.storage } })(undefined, reader);
+    expect(await deliver()).toContain('"kind":"task_attachment"');
+    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: { trustPreset: "low_trust_review",
+      authorizationPolicy: { trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId, issueIds: [r.issueId] } } } } }).where(eq(heartbeatRuns.id, last));
+    expect(await deliver()).toContain("previous_session_historical_output_quarantined");
+    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: { trustPreset: "standard" } }, nativeIssueId: null, issueId: null }).where(eq(heartbeatRuns.id, last));
+    expect(await deliver()).toContain("previous_session_provenance_unavailable");
+  });
+
+  it.each(["false", "rejection"])("fix3 H-A preserves independently authorized saved questions on final receipt %s", async failure => {
+    const r = await row(), question = "UNANSWERED_SAVED_PERSON_MESSAGE: please verify the missing invoice before proceeding";
+    await db.insert(issueComments).values({ companyId, issueId: r.issueId, authorUserId: "person", body: question, createdAt: new Date(30_000) });
+    const loader = createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
+      previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "fresh", storage: r.storage } });
+    let late = false;
+    const validate = loader.isAuthorized!;
+    loader.isAuthorized = async () => {
+      if (late && failure === "rejection") throw new Error("RAW_FINAL_RECEIPT_ERROR_MUST_NOT_ENTER");
+      return validate();
+    };
+    const reader = async () => ({ bytes: session(), source: "same_sandbox" as const });
+    expect(await loader(undefined, reader)).toContain(question);
+    const first = await recordFreshFirstInput(r, loader, reader, { getFirstTurnQueuedInput: async () => {
+      await db.update(issues).set({ responsibleUserId: "new-task-responsible-person" }).where(eq(issues.id, r.issueId));
+      late = true;
+      return "CURRENT_QUEUED_REQUEST";
+    } });
+    expect(await createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date() })()).toContain(question);
+    expect(first.task.prompt).not.toContain("previous_provider_session");
+    expect(first.task.prompt).toContain(question);
+    expect(first.task.prompt).toContain("Finish draft");
+    expect(first.task.prompt).toContain("CURRENT_QUEUED_REQUEST");
+    expect(first.task.prompt).toContain("previous_session_history_authority_lost");
+    expect(first.task.prompt).not.toContain("RAW_FINAL_RECEIPT_ERROR_MUST_NOT_ENTER");
+  });
+
+  it.each([false, true].flatMap(chat => ["agent", "task", "person", "unknown_task"].map(authority => ({ chat, authority }))))(
+    "fix3 H-B refuses foreign or unknown $authority authority, chat=$chat", async ({ chat, authority }) => {
+      const r = await row(chat), otherAgent = randomUUID(), otherRun = randomUUID(), otherSession = randomUUID(), providerId = `file-${r.runId}`;
+      const marker = "OTHER_AGENT_PRIVATE_TEXT_MUST_NOT_ENTER";
+      await db.insert(agents).values({ id: otherAgent, companyId, name: "Other writer", role: "general", adapterType: "paperclip_runner" });
+      await db.insert(heartbeatRuns).values({ id: otherRun, companyId, agentId: authority === "agent" ? otherAgent : agentId,
+        ...(authority === "unknown_task" ? {} : { nativeIssueId: authority === "task" ? randomUUID() : r.issueId }),
+        nativeSessionId: otherSession, responsibleUserId: authority === "person" ? "another-private-person" : r.descriptor.responsibleUserId, status: "succeeded",
+        contextSnapshot: { executionPolicy: { trustPreset: "standard" }, ...(chat ? { conversationSessionGeneration: 2 } : {}) },
+        runnerProfileJson: { sessionCheckpoint: { providerSessionId: providerId } } });
+      const bytes = session(marker, 1, providerId);
+      const carried = await createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
+        previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "person_retry", storage: r.storage } })(undefined,
+        async () => ({ bytes, source: "same_sandbox" }));
+      const attachments = await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId));
+      let deliveredBody = carried ?? "";
+      if (attachments[0]) {
+        const [asset] = await db.select().from(assets).where(eq(assets.id, attachments[0].assetId));
+        const object = await r.storage.getObject(companyId, asset.objectKey), chunks: Buffer[] = [];
+        for await (const chunk of object.stream) chunks.push(Buffer.from(chunk));
+        deliveredBody = Buffer.concat(chunks).toString();
+      }
+      expect(carried).toContain("previous_session_provenance_unavailable");
+      expect(attachments).toHaveLength(0);
+      expect(deliveredBody).not.toContain(marker);
+    });
+
   // catch: https://github.com/Smarty-Pants-Inc/paperclip/commit/ac0a4525e7a94bd19782567201a0db03117d4094 (HANDOVER-VERDICT H1)
-  it.each([false, true].flatMap(chat => ["source_quarantined", "older_quarantined", "missing_policy", "unattributed_parts"].map(shape => ({ chat, shape }))))(
+  it.each([false, true].flatMap(chat => ["source_quarantined", "older_quarantined", "invalid_policy", "unattributed_parts"].map(shape => ({ chat, shape }))))(
     "H1 withholds $shape from the chat=$chat carrier after current policy becomes standard", async ({ chat, shape }) => {
       const r = await row(chat);
       const lowTrust = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
         trustBoundary: { mode: "low_trust_review", companyId, issueIds: [r.issueId] } } };
-      if (shape === "source_quarantined" || shape === "missing_policy") {
+      if (shape === "source_quarantined" || shape === "invalid_policy") {
         await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: r.issueId,
           ...(chat ? { conversationSessionGeneration: 2 } : {}),
-          ...(shape === "source_quarantined" ? { executionPolicy: lowTrust } : {}) } }).where(eq(heartbeatRuns.id, r.oldRunId));
+          executionPolicy: shape === "source_quarantined" ? lowTrust : [] } }).where(eq(heartbeatRuns.id, r.oldRunId));
       } else {
         await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, nativeIssueId: r.issueId,
           nativeSessionId: r.sessionId, status: "succeeded", createdAt: new Date("2026-11-28T21:00:00Z"),
@@ -306,7 +414,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
 
   // catch: https://github.com/Smarty-Pants-Inc/paperclip/commit/7b41239cb98dd480ddc82f822c0565633354acf5 (fix2 LIMIT)
-  it.each([false, true].flatMap(chat => ["standard", "quarantined", "missing_policy", "incomplete_receipts"].map(shape => ({ chat, shape }))))(
+  it.each([false, true].flatMap(chat => ["standard", "quarantined", "invalid_policy", "incomplete_receipts"].map(shape => ({ chat, shape }))))(
     "fix2 carries five attributable standard runs, then checks $shape for chat=$chat", async ({ chat, shape }) => {
       const r = await row(chat), scopeDigest = hash(`file-scope-${r.runId}`), runIds = [r.oldRunId], providerId = `file-${r.sessionId}`;
       const entries = session("RUN_0_UNRESOLVED", 1, providerId).toString().trim().split("\n").map(line => JSON.parse(line));
@@ -324,7 +432,8 @@ const support = await getEmbeddedPostgresTestSupport();
       for (let i = 0; i < 4; i++) {
         const id = randomUUID(); runIds.push(id);
         await db.insert(heartbeatRuns).values({ id, companyId, agentId, nativeIssueId: r.issueId, nativeSessionId: r.sessionId,
-          status: "succeeded", runnerProfileJson: profile(id), contextSnapshot: { executionPolicy: { trustPreset: "standard" } } });
+          status: "succeeded", responsibleUserId: r.descriptor.responsibleUserId, runnerProfileJson: profile(id),
+          contextSnapshot: { executionPolicy: { trustPreset: "standard" }, ...(chat ? { conversationSessionGeneration: 2 } : {}) } });
       }
       const bytes = await r.api.readPreviousPiSessionFile(r.path), before = hash(bytes);
       const reader = async () => ({ bytes, source: "same_sandbox" as const, provenance: { scopeDigest } });
@@ -353,10 +462,12 @@ const support = await getEmbeddedPostgresTestSupport();
           // The file's durable custody names a real writer outside heartbeat's
           // normalized-id enumeration. Its immutable policy is missing.
           unenumerated = randomUUID();
-          await db.insert(heartbeatRuns).values({ id: unenumerated, companyId, agentId, nativeSessionId: null, contextSnapshot: {} });
+          await db.insert(heartbeatRuns).values({ id: unenumerated, companyId, agentId, nativeIssueId: r.issueId,
+            responsibleUserId: r.descriptor.responsibleUserId, nativeSessionId: null,
+            contextSnapshot: { executionPolicy: [], ...(chat ? { conversationSessionGeneration: 2 } : {}) } });
           await db.insert(nativeHarnessBackups).values({ companyId, issueId: r.issueId, runId: unenumerated, scopeDigest,
             manifestSha256: `sha256:${"b".repeat(64)}`, status: "superseded", reference: {} });
-        } else await db.update(heartbeatRuns).set({ contextSnapshot: shape === "missing_policy" ? {}
+        } else await db.update(heartbeatRuns).set({ contextSnapshot: shape === "invalid_policy" ? { executionPolicy: [], ...(chat ? { conversationSessionGeneration: 2 } : {}) }
           : { executionPolicy: { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
             trustBoundary: { mode: "low_trust_review", companyId, issueIds: [r.issueId] } } } } }).where(eq(heartbeatRuns.id, runIds[2]!));
         const refused = await deliver();
@@ -369,8 +480,9 @@ const support = await getEmbeddedPostgresTestSupport();
           // remaining run rows being standard does not prove completeness.
           await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, unenumerated));
           expect(await deliver()).toContain("previous_session_provenance_unavailable");
-          await db.insert(heartbeatRuns).values({ id: unenumerated, companyId, agentId, nativeSessionId: null,
-            contextSnapshot: { executionPolicy: { trustPreset: "standard" } } });
+          await db.insert(heartbeatRuns).values({ id: unenumerated, companyId, agentId, nativeIssueId: r.issueId,
+            responsibleUserId: r.descriptor.responsibleUserId, nativeSessionId: null,
+            contextSnapshot: { executionPolicy: { trustPreset: "standard" }, ...(chat ? { conversationSessionGeneration: 2 } : {}) } });
           expect(await deliver()).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
         }
       }
@@ -383,12 +495,13 @@ const support = await getEmbeddedPostgresTestSupport();
     const r = await row(chat), legacyId = randomUUID(), providerId = `file-${r.sessionId}`;
     r.path = await fixture(session("tool result", 1, providerId));
     const before = hash(await readFile(r.path));
-    await db.insert(heartbeatRuns).values({ id: legacyId, companyId, agentId, nativeIssueId: r.issueId, nativeSessionId: null,
+    await db.insert(heartbeatRuns).values({ id: legacyId, companyId, agentId, nativeIssueId: r.issueId,
+      responsibleUserId: r.descriptor.responsibleUserId, nativeSessionId: null,
       // Its current provider was replaced: only identity history links the old
       // file. Neither a normalized-id query nor current checkpoint finds it.
       sessionIdBefore: `replacement-${r.sessionId}`, sessionIdAfter: `replacement-${r.sessionId}`,
       runnerProfileJson: { sessionCheckpoint: { providerSessionId: `replacement-${r.sessionId}`, lineage: [{ providerSessionId: providerId }] } },
-      contextSnapshot: {} });
+      contextSnapshot: { executionPolicy: [], ...(chat ? { conversationSessionGeneration: 2 } : {}) } });
     const reader = async () => ({ bytes: await r.api.readPreviousPiSessionFile(r.path), source: "same_sandbox" as const,
       provenance: { scopeDigest: hash(`legacy-file-${r.runId}`), filePaths: [r.path] } });
     const deliver = () => createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
@@ -398,16 +511,18 @@ const support = await getEmbeddedPostgresTestSupport();
     expect.soft(refused).not.toContain('"kind":"inline"');
     expect.soft(refused).not.toContain('"kind":"task_attachment"');
     expect.soft(refused).not.toContain("Finish the unposted report");
-    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: { trustPreset: "standard" } } }).where(eq(heartbeatRuns.id, legacyId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: { trustPreset: "standard" },
+      ...(chat ? { conversationSessionGeneration: 2 } : {}) } }).where(eq(heartbeatRuns.id, legacyId));
     const attributed = await deliver();
     expect(attributed).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
     if (chat) expect(attributed).toContain("Finish the unposted report");
     // Legacy Pi can save the session FILE PATH, not its header UUID. The
     // read-only reader's path receipt must cover that writer as well.
     await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID(), sessionIdBefore: r.path, sessionIdAfter: r.path,
-      runnerProfileJson: {}, contextSnapshot: {} }).where(eq(heartbeatRuns.id, legacyId));
+      runnerProfileJson: {}, contextSnapshot: { executionPolicy: [], ...(chat ? { conversationSessionGeneration: 2 } : {}) } }).where(eq(heartbeatRuns.id, legacyId));
     expect(await deliver()).toContain("previous_session_provenance_unavailable");
-    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: { trustPreset: "standard" } } }).where(eq(heartbeatRuns.id, legacyId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: { trustPreset: "standard" },
+      ...(chat ? { conversationSessionGeneration: 2 } : {}) } }).where(eq(heartbeatRuns.id, legacyId));
     expect(await deliver()).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
     expect(hash(await readFile(r.path))).toBe(before);
   });

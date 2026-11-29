@@ -24,7 +24,7 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
     if (!packets.has(maxBytes)) packets.set(maxBytes, buildNativeSessionHandoff({ ...input, maxBytes }));
     return packets.get(maxBytes)!;
   };
-  const loader: FreshSessionHandoffLoader = async (maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES, reader, cause) => {
+  const loadParts: NonNullable<FreshSessionHandoffLoader["loadParts"]> = async (maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES, reader, cause) => {
     // Do not cache the private provider transcript across authorization changes.
     // Reserve the stock omission note AND the encoded separator before adding
     // this optional carrier. A tiny budget must behave just like stock history.
@@ -45,13 +45,30 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
       previous = null;
       taskHistory = await history(maxBytes);
     }
-    // Task-history construction also awaits DB reads. Carry the same receipt
-    // farther to the runtime; this check alone is NOT the delivery boundary.
-    if (previous && loader.isAuthorized && !(await loader.isAuthorized())) previous = null;
-    const packet = [previous, taskHistory].filter(Boolean).join("\n\n");
-    if (commandTextBytes(packet) > maxBytes && previous) return history(maxBytes);
-    return packet || null;
+    // The receipt covers ONLY provider history, never the independently scoped
+    // stock packet. False and rejected optional receipts both omit and name it.
+    const validate = loader.isAuthorized;
+    let notice = "";
+    if (previous) {
+      let allowed = false;
+      try { allowed = Boolean(validate && await validate()); } catch { /* optional authority is unknown */ }
+      if (!allowed) {
+        previous = null;
+        notice = "NOTICE: previous_session_history_authority_lost. Optional previous-provider history omitted.";
+      }
+    }
+    const text = [notice, taskHistory].filter(Boolean).join("\n\n");
+    const packet = [previous, text].filter(Boolean).join("\n\n");
+    if (commandTextBytes(packet) > maxBytes && previous) return { text: await history(maxBytes) ?? "" };
+    // A previous packet is always larger than the fixed authority-loss notice;
+    // it therefore leaves the already built stock history inside the same bound.
+    return { text, ...(previous && validate ? { previous: { text: previous, validate } } : {}) };
   };
+  const loader: FreshSessionHandoffLoader = async (...args) => {
+    const parts = await loadParts(...args);
+    return [parts.previous?.text, parts.text].filter(Boolean).join("\n\n") || null;
+  };
+  loader.loadParts = loadParts;
   if (input.previousProviderSession) {
     const handoff = input.previousProviderSession;
     loader.isAuthorized = () => previousProviderSessionAuthorized(input.db, handoff.descriptor, handoff.runId);

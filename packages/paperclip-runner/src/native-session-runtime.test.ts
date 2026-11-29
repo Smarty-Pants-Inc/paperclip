@@ -79,7 +79,8 @@ it("fix2 fails closed when preparation prepends before history and its authority
   };
   try {
     await expect(executeNativeSession({ input, backend, controlPlane: port, runnerInstanceId: "fix2-runner", controlPlaneInstanceId: "fix2-control",
-      getFreshSessionHandoff: async () => ({ text: "PRIVATE_HISTORY_MUST_NOT_BE_SENT", validate: async () => false }),
+      getFreshSessionHandoff: async () => ({ text: "AUTHORIZED_STOCK_SAVED_QUESTION",
+        previous: { text: "PRIVATE_HISTORY_MUST_NOT_BE_SENT", validate: async () => false } }),
       prepareWakeAttachmentPrompt: async () => {
         if (!prepared || !("task" in prepared)) throw new Error("expected prepared task");
         prepared.task.prompt = "LATER_PREPENDED_CONTEXT\n" + prepared.task.prompt;
@@ -95,6 +96,7 @@ it("fix2 fails closed when preparation prepends before history and its authority
     expect(sent.task.prompt).toContain(input.task.prompt);
     expect(sent.task.prompt).toContain("CURRENT_ATTACHMENT");
     expect(sent.task.prompt).toContain("CURRENT_QUEUED_REQUEST");
+    expect(sent.task.prompt).toContain("AUTHORIZED_STOCK_SAVED_QUESTION");
   } finally { envelopeSpy.mockRestore(); }
 });
 

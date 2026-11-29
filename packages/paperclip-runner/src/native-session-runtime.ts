@@ -365,7 +365,13 @@ export interface ExecuteNativeSessionOptions {
   resumeInterruptedTurn?: boolean;
   /** Read bounded history only for an actual fresh conversation. A private
    * packet's receipt is rechecked after preparation, immediately at delivery. */
-  getFreshSessionHandoff?: (cause?: NativeFreshSessionReason) => Promise<string | { text: string; validate: () => Promise<boolean> } | null>;
+  getFreshSessionHandoff?: (cause?: NativeFreshSessionReason) => Promise<string | {
+    /** Stock task history is independent of the optional provider receipt. */
+    text: string;
+    previous?: { text: string; validate: () => Promise<boolean> };
+    /** Backward-compatible legacy shape: all text is the optional carrier. */
+    validate?: () => Promise<boolean>;
+  } | null>;
   /**
    * Seals this run's first-turn input immediately before `turn.start` and
    * returns user messages that arrived while the run was preparing.
@@ -3485,16 +3491,20 @@ export async function executeNativeSession(
           let modelEnvelope = recovered
             ? buildNativeModelEnvelope(input, { resumedSession: true })
             : buildNativeModelEnvelope(input);
-          let handoffPrefix = "";
+          let handoffPrefix = "", stockHandoff = "";
           const promptWithoutHandoff = "task" in modelEnvelope ? modelEnvelope.task.prompt : "";
           let currentSupplemental = "";
           let validateHandoff: (() => Promise<boolean>) | undefined;
           if (!recovered && options.getFreshSessionHandoff && "task" in modelEnvelope) {
             const handoff = await options.getFreshSessionHandoff(freshSessionReason);
             if (handoff) {
-              handoffPrefix = `${typeof handoff === "string" ? handoff : handoff.text}\n\n`;
-              validateHandoff = typeof handoff === "string" ? undefined : handoff.validate;
-              modelEnvelope.task.prompt = handoffPrefix + modelEnvelope.task.prompt;
+              const previous = typeof handoff === "string" ? undefined
+                : handoff.previous ?? (handoff.validate ? { text: handoff.text, validate: handoff.validate } : undefined);
+              stockHandoff = typeof handoff === "string" ? handoff
+                : handoff.previous || !handoff.validate ? handoff.text : "";
+              handoffPrefix = previous ? `${previous.text}\n\n` : "";
+              validateHandoff = previous?.validate;
+              modelEnvelope.task.prompt = handoffPrefix + [stockHandoff, modelEnvelope.task.prompt].filter(Boolean).join("\n\n");
             }
           }
           const effectFreeInitialAcpxTurn =
@@ -3549,13 +3559,14 @@ export async function executeNativeSession(
             try { authorized = await validateHandoff(); } catch { /* fail closed */ }
             if (!authorized && "task" in modelEnvelope) {
               if (handoffPrefix && modelEnvelope.task.prompt.startsWith(handoffPrefix)) {
-                modelEnvelope.task.prompt = modelEnvelope.task.prompt.slice(handoffPrefix.length);
+                modelEnvelope.task.prompt = "NOTICE: previous_session_history_authority_lost. Optional history omitted.\n\n"
+                  + modelEnvelope.task.prompt.slice(handoffPrefix.length);
               } else {
                 // A later preparer changed the boundary. Never send ambiguous
                 // bytes or try substring surgery: discard the ENTIRE prepared
-                // prompt and rebuild only from separately held current input.
+                // prompt and rebuild from separately held stock/current input.
                 modelEnvelope.task.prompt = ["NOTICE: previous_session_history_authority_lost. Optional history omitted.",
-                  promptWithoutHandoff, currentSupplemental].filter(Boolean).join("\n\n");
+                  stockHandoff, promptWithoutHandoff, currentSupplemental].filter(Boolean).join("\n\n");
               }
             }
           }

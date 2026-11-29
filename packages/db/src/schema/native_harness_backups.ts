@@ -16,4 +16,5 @@ export const nativeHarnessBackups = pgTable("native_harness_backups", {
   current: uniqueIndex("native_harness_backups_current_idx").on(table.companyId, table.scopeDigest)
     .where(sql`${table.status} = 'current'`),
   scope: index("native_harness_backups_scope_idx").on(table.companyId, table.scopeDigest, table.manifestSha256),
+  run: index("native_harness_backups_company_run_idx").on(table.companyId, table.runId).concurrently(),
 }));

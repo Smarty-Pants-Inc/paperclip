@@ -287,12 +287,13 @@ transcript is not written to task attachments, run snapshots, comments or run
 events by the handover. Reassignment, person and conversation-generation
 boundaries are checked again after task-history loading and, with the packet's
 authority receipt, after attachment/queued-input preparation immediately before
-`startTurn`. Failed authorization drops the optional history, not the current
-wake or its prepared supplemental input. If later preparation has moved the
-history boundary, failed authority discards the entire ambiguous prepared prompt,
-rebuilds only from separately retained current input, and names
-`previous_session_history_authority_lost`; it never sends history just because
-that history is no longer at the beginning.
+`startTurn`. The optional provider carrier and its receipt travel separately
+from stock task history. A false or rejected receipt drops only that carrier,
+keeps independently authorized saved questions, the current wake and prepared
+supplemental input, and names `previous_session_history_authority_lost`. If
+later preparation has moved the history boundary, failed authority discards the
+ambiguous prepared prompt and rebuilds from separately retained stock history
+and current input. It never sends provider history just because it moved.
 
 Connected-chat predecessors use their own conversation/endpoint identity and
 immutable inbound-admission receipts for both wakes, including generation and
@@ -309,16 +310,26 @@ whole transcript; they are not masked and carried on. Missing or invalid
 sources produce a named unavailable entry, not an invented conversation.
 Historical dispatch trust is resolved for every contributing run, never from
 current task/agent settings. Quarantined history is withheld. Multiple runs are
-carried only when the complete writer set is attributable and every immutable
-policy explicitly resolves standard. The inventory reads all company run and
-harness-backup receipts in one repeatable-read snapshot, without pagination or
-task/agent/status/native-ID filtering, then closes over normalized IDs, the Pi
-file's header/provider identity history, legacy before/after IDs, and backup
-scope/run receipts. A missing writer row, missing policy, or additional run
-without file/custody attribution withholds the whole carrier by name. Secret
-registries cover every enumerated writer, including legacy writers whose native
-session ID is null. This proves completeness against persisted managed-runtime
-receipts, not against arbitrary unrecorded filesystem writes or a lost tail.
+carried only when the complete writer set is attributable and each historical
+policy resolves standard through the stock resolver. Ordinary standard dispatch
+legitimately retains no policy object; absence and implicit-default objects use
+that resolver's standard meaning, not current task/agent settings. Malformed
+non-object policies still refuse.
+
+The inventory probes indexed run IDs, native IDs, compact server-owned identity
+histories, legacy before/after IDs, and backup scope/run receipts. It closes over
+each newly discovered identity until fixed point, in one repeatable-read snapshot,
+without transferring full runner profiles. There is no latest-N limit, status
+cut, authority filter or inner join that could hide a writer or dangling receipt.
+A missing writer, absent file/custody attribution, or foreign/unknown writer
+authority withholds the whole carrier with `previous_session_provenance_unavailable`.
+Each contributor must belong to the source agent, task and responsible person;
+private contributors must also match its conversation generation or connected
+conversation. A provider-file identity is attribution, not permission to share
+another agent's conversation. Secret registries cover every enumerated writer,
+including legacy writers whose native session ID is null. This proves completeness
+against persisted managed-runtime receipts, not arbitrary unrecorded filesystem
+writes or a lost tail.
 
 Fresh-replacement causes are closed server/runner codes (for example,
 `checkpoint_missing`, `previous_execution_input_incompatible`,

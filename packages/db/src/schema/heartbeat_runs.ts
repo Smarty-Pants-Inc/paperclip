@@ -223,6 +223,15 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.nativeSessionId)
       .where(sql`${table.nativeSessionId} is not null`)
       .concurrently(),
+    // The complete previous-file contributor closure probes these identities;
+    // never scan every company profile or transfer its prompts/checkpoints.
+    sessionLineageIdx: index("heartbeat_runs_session_lineage_idx")
+      .using("gin", sql`public.heartbeat_run_session_lineage(${table.runnerProfileJson}) jsonb_path_ops`)
+      .concurrently(),
+    companySessionBeforeIdx: index("heartbeat_runs_company_session_before_idx")
+      .on(table.companyId, table.sessionIdBefore).concurrently(),
+    companySessionAfterIdx: index("heartbeat_runs_company_session_after_idx")
+      .on(table.companyId, table.sessionIdAfter).concurrently(),
     companyIssueCreatedIdx: index("heartbeat_runs_company_issue_created_idx").on(
       table.companyId,
       table.issueId,

@@ -13556,9 +13556,17 @@ async function executePaperclipNativeSessionAttempt(
             // Runtime requests history before attachments and the queued-input delivery commit.
             // Count the entire known envelope (including planning context); reserve the later additions.
             getFreshSessionHandoff: input.getFreshSessionHandoff ? async cause => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution)),
-                source => readPreviousProviderSessionSource({ db: input.db, source, execution: input.execution, target: input.runnerExecutionTarget }), cause) ?? "";
-              const validate = input.getFreshSessionHandoff!.isAuthorized;
+              const loader = input.getFreshSessionHandoff!;
+              const maxBytes = nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution));
+              const reader: PreviousSessionReader = source => readPreviousProviderSessionSource({ db: input.db, source,
+                execution: input.execution, target: input.runnerExecutionTarget });
+              if (loader.loadParts) {
+                const parts = await loader.loadParts(maxBytes, reader, cause);
+                turnHandoff = [parts.previous?.text, parts.text].filter(Boolean).join("\n\n");
+                return parts;
+              }
+              turnHandoff = await loader(maxBytes, reader, cause) ?? "";
+              const validate = loader.isAuthorized;
               return turnHandoff && validate ? { text: turnHandoff, validate } : turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the
