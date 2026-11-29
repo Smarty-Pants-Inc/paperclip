@@ -33,7 +33,7 @@ import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
-import { capturedCopyBackLeaseContinuationState, capturedCopyBackLeaseMayContinue, nativeCopyBackTransferPendingForLease } from "./native-runtime/native-workspace-copy-back.js";
+import { capturedCopyBackLeaseMayContinue, nativeCopyBackTransferPendingForLease } from "./native-runtime/native-workspace-copy-back.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -778,7 +778,6 @@ export interface EnvironmentRuntimeDriver {
 export { ReusableSandboxResumeError };
 
 export class RunnerHarnessBackupUnavailableError extends Error {
-  readonly code = "runner_harness_backup_unavailable";
   readonly providerLeaseId: string;
 
   constructor(providerLeaseId: string) {
@@ -1968,12 +1967,6 @@ function createSandboxEnvironmentDriver(
               executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
               cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
             }) === "retire";
-          // The same marker admits both pending and saved active leases. Only
-          // a positively SAVED capture may skip the gone-source guard. If the
-          // pending capture became incomplete or its binding changed, hold it.
-          const capturedCopyBackNeedsGoneGuard = async () => reusableLease.capturedCopyBackContinuation &&
-            await capturedCopyBackLeaseContinuationState(db, { companyId: input.companyId, leaseId: reusableLease.id,
-              workspaceId: input.executionWorkspaceId, issueId: input.issueId, runId: input.heartbeatRunId! }) !== "saved";
           let idleStartWaitSpent = false;
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
@@ -2045,7 +2038,7 @@ function createSandboxEnvironmentDriver(
                 ? await recordSnapshotRestoredResume(reusableLease, resumed)
                 : null;
             if (!providerLease) {
-              if (await capturedCopyBackNeedsGoneGuard()) {
+              if (reusableLease.capturedCopyBackContinuation) {
                 if (input.adapterType !== "paperclip_runner" || !await verifyRecoverableNativeHarnessBackup({
                   db, companyId: input.companyId, stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId,
                 })) throw new RunnerHarnessBackupUnavailableError(reusableLease.providerLeaseId);
@@ -2053,9 +2046,7 @@ function createSandboxEnvironmentDriver(
                   db, companyId: input.companyId, workspaceId: input.executionWorkspaceId, issueId: input.issueId,
                   leaseId: reusableLease.id, runId: input.heartbeatRunId, reply: resumed,
                 });
-                if (!goneCopyBackReplacement) throw Object.assign(new Error("native_workspace_copy_back_source_must_be_retained"), {
-                  code: "native_workspace_copy_back_source_must_be_retained",
-                });
+                if (!goneCopyBackReplacement) throw new Error("native_workspace_copy_back_source_must_be_retained");
               }
               const sentinel = isRecord(resumed.metadata?.workspaceSentinel)
                 ? resumed.metadata.workspaceSentinel
@@ -2070,11 +2061,8 @@ function createSandboxEnvironmentDriver(
             // A pending captured source may only be abandoned by the guarded
             // normalized reply above. A timeout, 5xx, unknown or switch-OFF
             // response must not fall through a generic replacement policy.
-            if (!goneCopyBackReplacement && await capturedCopyBackNeedsGoneGuard()) throw new ReusableSandboxResumeError({
+            if (reusableLease.capturedCopyBackContinuation && !goneCopyBackReplacement) throw new ReusableSandboxResumeError({
               provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId, cause: error,
-              preservationFailure: error instanceof RunnerHarnessBackupUnavailableError ? error.code
-                : error instanceof Error && error.message === "native_workspace_copy_back_source_must_be_retained"
-                  ? "native_workspace_copy_back_source_must_be_retained" : undefined,
             });
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.

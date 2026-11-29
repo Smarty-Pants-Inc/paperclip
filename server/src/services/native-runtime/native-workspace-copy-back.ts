@@ -209,14 +209,9 @@ export async function nativeCopyBackTransferPendingForLease(db: Db, companyId: s
 }
 
 /** Reuse ONLY the same allocation/task/agent, never replacement or cleanup. */
-export async function capturedCopyBackLeaseMayContinue(db: Db, input: Parameters<typeof capturedCopyBackLeaseContinuationState>[1]) {
-  return (await capturedCopyBackLeaseContinuationState(db, input)) !== null;
-}
-
-/** SAVED still permits active-lease reuse, but no longer needs a gone-source guard. */
-export async function capturedCopyBackLeaseContinuationState(db: Db, input: { companyId: string; leaseId: string; workspaceId: string | null; issueId: string | null; runId: string }) {
-  if (!input.workspaceId || !input.issueId) return null;
-  const [row] = await db.select({ state: sql<"pending" | "saved">`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}'` }).from(heartbeatRuns)
+export async function capturedCopyBackLeaseMayContinue(db: Db, input: { companyId: string; leaseId: string; workspaceId: string | null; issueId: string | null; runId: string }) {
+  if (!input.workspaceId || !input.issueId) return false;
+  const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), capturedCopyBackCondition(),
       sql`${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')`,
@@ -228,7 +223,7 @@ export async function capturedCopyBackLeaseContinuationState(db: Db, input: { co
         and successor.company_id = ${input.companyId} and successor.agent_id = ${heartbeatRuns.agentId}
         and coalesce(successor.native_issue_id::text, successor.issue_id::text, successor.context_snapshot->>'issueId') = ${input.issueId})`,
     )).limit(1);
-  return row?.state ?? null;
+  return Boolean(row);
 }
 
 /** Only the oldest checkpoint may COPY. Message admission has no such gate. */
