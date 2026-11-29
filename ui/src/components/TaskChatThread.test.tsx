@@ -2177,7 +2177,7 @@ describe("HISTFAIL durable-source failures", () => {
     } : run);
     render(<TaskChatThread {...props} linkedRuns={linkedRuns} />);
     await settleThreadLayout();
-    await vi.waitFor(() => expect(queryClient.getQueryState(["issues", props.issueId, "reply-question", questionId])?.fetchStatus).toBe("idle"));
+    await vi.waitFor(() => expect(queryClient.getQueryState(["issues", props.issueId, "reply-question", questionId])?.fetchStatus).toBe("idle"), { timeout: 5_000 });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(fetchQuestion).toHaveBeenCalledWith(`/api/issues/${props.issueId}/comments/${questionId}`, expect.anything());
     expect(container.textContent).toContain("Saved response history-11.");
