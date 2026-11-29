@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
+import type { TaskChatActivityPhaseItem, TaskChatItem, TaskChatMessageItem, TaskChatThinkingItem, TaskChatToolItem, TaskChatTurnItem } from "./task-chat-model";
 import { hasReplyContent, hasVisibleReplyText, replyPresentation } from "./reply-presentation";
 
 const message = (text: string): TaskChatMessageItem => ({
   id: "reply", kind: "message", author: "agent", text,
 });
-const tool: TaskChatItem = { id: "tool", kind: "tool", name: "read_file", status: "completed" };
-const thinking = (text: string): TaskChatItem => ({
+const tool: TaskChatToolItem = { id: "tool", kind: "tool", name: "read_file", status: "completed" };
+const thinking = (text: string): TaskChatThinkingItem => ({
   id: "reasoning", kind: "thinking", lines: [text], streaming: true,
 });
 const present = (input: Partial<Parameters<typeof replyPresentation>[0]> = {}) => replyPresentation({
@@ -42,11 +42,11 @@ describe("reply presentation decisions", () => {
     });
   });
   it("checks nested activity and saved turns, not their status summaries", () => {
-    const phase: TaskChatItem = { id: "phase", kind: "activity_phase", items: [thinking("")], summary: "Thinking", active: true };
+    const phase: TaskChatActivityPhaseItem = { id: "phase", kind: "activity_phase", items: [thinking("")], summary: "Thinking", active: true };
     expect(hasReplyContent([phase])).toBe(false);
     expect(hasReplyContent([{ ...phase, items: [tool] }])).toBe(true);
     expect(hasReplyContent([{ ...phase, interstitial: message("A progress update") }])).toBe(true);
-    const turn: TaskChatItem = { id: "saved", kind: "turn", settled: true, items: [],
+    const turn: TaskChatTurnItem = { id: "saved", kind: "turn", settled: true, items: [],
       finalResponse: message("A saved reply"), summary: { toolCount: 0, added: 0, removed: 0 } };
     expect(hasReplyContent([turn])).toBe(true);
   });

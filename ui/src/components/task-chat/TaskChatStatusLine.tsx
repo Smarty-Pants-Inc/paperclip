@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ExecutionProjection } from "@paperclipai/shared";
+import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
@@ -8,7 +8,8 @@ import { useSecondTick } from "@/hooks/useSecondTick";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { cn } from "@/lib/utils";
-import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
+import { agentQueueConfigureHref, agentQueueWaitOf } from "@/lib/agent-queue-wait";
+import { Link } from "@/lib/router";
 import type { TaskChatItem } from "./task-chat-model";
 import { toolActivityPresentation } from "./tool-taxonomy";
 
@@ -111,6 +112,7 @@ const activityLabels: Readonly<Record<string, string>> = {
 export interface TaskChatLineState {
   label: string;
   working: boolean;
+  agentQueue?: ExecutionAgentQueue;
 }
 
 /** Wording only. The caller uses the existing Stop signal for visibility;
@@ -127,7 +129,7 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   const normalize = (label: string) => activityLabels[clean(label)] ?? clean(label);
   if (stopping) return { label: "Stopping", working: true };
   const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
-  if (agentQueue) return { label: `Starting · ${Math.max(0, agentQueue.position - 1)} ahead`, working: false };
+  if (agentQueue) return { label: `Starting · ${Math.max(0, agentQueue.position - 1)} ahead`, working: false, agentQueue };
   if (execution && (execution.cause || ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(execution.phase))) {
     return { label: normalize(execution.label), working: false };
   }
@@ -181,6 +183,14 @@ export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentN
     <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
+    {state.agentQueue ? <span className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap">
+      <span aria-hidden="true">·</span>
+      <Link to={agentQueueConfigureHref(state.agentQueue)}
+        className="text-foreground/80 underline-offset-2 hover:text-foreground hover:underline"
+        aria-label={`Configure ${state.agentQueue.agentName}'s concurrent run limit`}>
+        Configure
+      </Link>
+    </span> : null}
     <span className="task-chat-status-clock ml-auto shrink-0 pl-2 text-muted-foreground tabular-nums"
       title={elapsed == null ? "Saved send or start time unavailable" : undefined}
       aria-label={elapsed == null ? "Duration unavailable" : "Elapsed run time"}>
