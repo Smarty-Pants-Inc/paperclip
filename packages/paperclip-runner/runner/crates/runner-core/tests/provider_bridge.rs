@@ -4,6 +4,216 @@ use paperclip_runner_core::provider_bridge::{
 };
 use serde_json::json;
 
+// Keep reason: N1 -- a call admitted before an upgrade must not lose its
+// authoritative result because new delivery metadata exhausted the state file.
+#[test]
+fn admitted_legacy_result_at_the_provider_state_envelope_is_saved() {
+    use paperclip_runner_core::durable::{Command, CommandExecutor, DurableRunnerConfig};
+    use paperclip_runner_core::provider_backend::CodexCommandExecutor;
+    use serde_json::Value;
+    use std::{fs, path::Path, time::Duration};
+
+    fn command(kind: &str, payload: Value) -> Command {
+        Command {
+            schema: "paperclip.prp.command.v1".into(),
+            command_id: "state-budget-probe".into(),
+            controller_seq: 1,
+            command_type: kind.into(),
+            issued_at: "2026-11-29T00:00:00Z".into(),
+            deadline_at: None,
+            precondition: None,
+            payload,
+        }
+    }
+    fn config(directory: &Path) -> DurableRunnerConfig {
+        DurableRunnerConfig {
+            connect_url: "ws://127.0.0.1:1/unused".into(),
+            ca_bundle_path: None,
+            state_dir: directory.into(),
+            runner_instance_id: "runner-1".into(),
+            environment_lease_id: "lease-1".into(),
+            run_id: "run-1".into(),
+            normalized_session_id: "session-1".into(),
+            turn_id: "turn-1".into(),
+            item_id: "item-1".into(),
+            runner_version: "test".into(),
+            runner_digest: format!("sha256:{}", "a".repeat(64)),
+            acpx_launch_profile: None,
+            opencode_launch_profile: None,
+            cursor_cloud_launch_profile: None,
+            max_outbox_bytes: 16 * 1024 * 1024,
+            p0_reserve_bytes: 1024 * 1024,
+            max_frame_bytes: 1024 * 1024,
+            reconnect_delay: Duration::from_millis(1),
+            reconnect_grace: None,
+            max_runtime: Duration::from_secs(1),
+            turn_scoped: false,
+            controller_silence: Duration::from_secs(30),
+        }
+    }
+    fn read(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+    fn write(path: &Path, state: &Value) {
+        // run.prepare already created this private file; writing keeps its mode.
+        fs::write(path, serde_json::to_vec(state).unwrap()).unwrap();
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "paperclip-admitted-result-state-budget-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let config = config(&directory);
+    let path = directory.join("codex-provider-state.json");
+    let tools = tools("computed");
+    let provider = json!({
+        "provider": "codex", "driver": "codex_app_server",
+        "providerVersion": "state-budget-probe", "command": "/bin/false",
+        "args": [], "cwd": directory, "model": null,
+        "providerSessionId": null, "instructions": "", "approvalPolicy": "never",
+        "externallySandboxed": false, "readOnly": false,
+        "includeSkillInstructions": null, "conversationMode": null
+    });
+    let mut executor = CodexCommandExecutor::with_runner_config(&directory, &config);
+    executor
+        .execute(&command(
+            "run.prepare",
+            json!({
+                "provider": provider, "authorizedTools": tools
+            }),
+        ))
+        .unwrap();
+    drop(executor);
+
+    let mut bridge = ProviderToolBridge::default();
+    bridge.prepare(tools).unwrap();
+    for index in 0..8 {
+        let call_id = format!("active-{index}");
+        bridge
+            .begin_call(call_id.clone(), "get_task_context".into(), json!({}))
+            .unwrap();
+        bridge
+            .apply_result(ToolResult {
+                call_id,
+                operation_id: "get_task_context".into(),
+                result: json!({"x": "x".repeat(700 * 1024)}),
+                is_error: false,
+            })
+            .unwrap();
+    }
+    bridge
+        .begin_call("last".into(), "get_task_context".into(), json!({}))
+        .unwrap();
+    bridge.settle_turn("done").unwrap();
+    let mut legacy = serde_json::to_value(&bridge).unwrap();
+    legacy.as_object_mut().unwrap().remove("resultDelivery");
+    legacy["settledCallIds"]
+        .as_array_mut()
+        .unwrap()
+        .extend((0..65_100).map(|index| json!(format!("s-{index:05}-{}", "x".repeat(152)))));
+    let mut checked: ProviderToolBridge = serde_json::from_value(legacy.clone()).unwrap();
+    checked.attach_existing_run().unwrap();
+    assert_eq!(checked.pending_calls().count(), 1);
+    let mut before = read(&path);
+    before["toolBridge"] = legacy;
+    write(&path, &before);
+
+    // Calibrate only the old-shaped representation. Its final byte count is
+    // the old envelope, regardless of new metadata added by the implementation.
+    let mut result = ToolResult {
+        call_id: "last".into(),
+        operation_id: "get_task_context".into(),
+        result: json!({"x": ""}),
+        is_error: false,
+    };
+    let mut executor = CodexCommandExecutor::with_runner_config(&directory, &config);
+    assert_eq!(
+        executor
+            .execute(&command(
+                "semantic_tool.result",
+                serde_json::to_value(&result).unwrap()
+            ))
+            .unwrap()
+            .result["status"],
+        "settled_after_turn"
+    );
+    drop(executor);
+    let mut old_after = read(&path);
+    old_after["toolBridge"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resultDelivery");
+    let old_limit = 16 * 1024 * 1024;
+    let padding = old_limit - serde_json::to_vec(&old_after).unwrap().len();
+    result.result = json!({"x": "y".repeat(padding)});
+    assert!(serde_json::to_vec(&result.result).unwrap().len() < 768 * 1024);
+    old_after["toolBridge"]["settledResults"]["last"]["result"]["result"] = result.result.clone();
+    old_after["pendingEvents"][0]["payload"]["semantic_tool"]["content"]["digest"] =
+        json!(paperclip_runner_core::provider_bridge::semantic_value_digest(&result.result));
+    assert_eq!(serde_json::to_vec(&old_after).unwrap().len(), old_limit);
+
+    // The completed old-format state also remains loadable and saveable.
+    write(&path, &old_after);
+    let mut executor = CodexCommandExecutor::with_runner_config(&directory, &config);
+    executor
+        .execute(&command("session.close", json!({})))
+        .unwrap();
+    drop(executor);
+    assert!(fs::metadata(&path).unwrap().len() <= old_limit as u64);
+
+    // Restart on the admitted, still-pending legacy state and settle the same
+    // authoritative body through the real executor's atomic persistence path.
+    write(&path, &before);
+    let mut executor = CodexCommandExecutor::with_runner_config(&directory, &config);
+    assert_eq!(
+        executor
+            .execute(&command(
+                "semantic_tool.result",
+                serde_json::to_value(&result).unwrap()
+            ))
+            .expect("an admitted legacy result must save even at the old state envelope")
+            .result["status"],
+        "settled_after_turn"
+    );
+    drop(executor);
+    let saved_bytes = fs::read(&path).unwrap();
+    let saved = read(&path);
+    assert_eq!(
+        saved["toolBridge"]["settledResults"]["last"]["result"],
+        serde_json::to_value(&result).unwrap()
+    );
+    assert_eq!(saved["toolBridge"]["pending"], json!({}));
+    let mut recovered: ProviderToolBridge =
+        serde_json::from_value(saved["toolBridge"].clone()).unwrap();
+    recovered.attach_existing_run().unwrap();
+    assert_eq!(
+        recovered
+            .replay_result("last", "get_task_context", &json!({}))
+            .unwrap(),
+        Some(result.clone())
+    );
+    // A second process can load the larger new-format state and handle a
+    // duplicate without changing its authoritative bytes or completion order.
+    let mut executor = CodexCommandExecutor::with_runner_config(&directory, &config);
+    assert_eq!(
+        executor
+            .execute(&command(
+                "semantic_tool.result",
+                serde_json::to_value(&result).unwrap()
+            ))
+            .unwrap()
+            .result["status"],
+        "duplicate"
+    );
+    drop(executor);
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+    eprintln!("admitted legacy before={} B; authoritative result={} B; old completed={} B; saved={} B; restart duplicate preserved exact bytes",
+        serde_json::to_vec(&before).unwrap().len(), serde_json::to_vec(&result.result).unwrap().len(),
+        old_limit, saved_bytes.len());
+    fs::remove_dir_all(directory).unwrap();
+}
+
 fn tools(digest: &str) -> AuthorizedToolSet {
     let mut tool_set = AuthorizedToolSet {
         schema: TOOL_SET_SCHEMA.to_owned(),

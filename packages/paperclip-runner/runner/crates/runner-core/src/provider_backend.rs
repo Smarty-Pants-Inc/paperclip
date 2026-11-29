@@ -28,7 +28,7 @@ use crate::durable::{
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
     PendingToolCall, ProviderBridgeError, ProviderToolBridge, ToolResult, EXPIRED_RESULT_CODE,
-    MAX_PENDING_CALLS, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
+    MAX_PENDING_CALLS, MAX_RESULT_DELIVERY_BYTES, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
 };
 use crate::provider_events::{
     codex_context_usage, normalize_codex_notification, normalize_codex_notification_in,
@@ -38,7 +38,10 @@ use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS, SHORT_STABLE
 
 const PROVIDER_STATE_SCHEMA: &str = "paperclip.runner.codex-provider-state.v1";
 pub const CODEX_PROVIDER_STATE_FILE: &str = "codex-provider-state.json";
-const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
+// Preserve the previous 16 MiB envelope for old-format state and admitted
+// results; only the separately bounded delivery/order ledger is additional.
+// Readers and the serializer must share this limit so saved state can reattach.
+const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024 + MAX_RESULT_DELIVERY_BYTES;
 const MAX_EVENTS_PER_POLL: usize = 128;
 // One accepted semantic call can produce an input and a result event. Normal
 // traffic cannot consume the additional capacity required to diagnose a
@@ -84,9 +87,9 @@ fn serialize_provider_state(state: &CodexProviderState) -> Result<Vec<u8>, Durab
         DurableRunnerError::invalid(format!("failed to serialize Codex provider state: {error}"))
     })?;
     if bytes.len() as u64 > MAX_PROVIDER_STATE_BYTES {
-        return Err(DurableRunnerError::invalid(
-            "Codex provider state exceeds the 16 MiB limit",
-        ));
+        return Err(DurableRunnerError::invalid(format!(
+            "Codex provider state exceeds the {MAX_PROVIDER_STATE_BYTES} byte limit",
+        )));
     }
     Ok(bytes)
 }
