@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -383,7 +383,7 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson })
+          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
           .from(heartbeatRuns)
           .where(
             and(
@@ -495,11 +495,41 @@ export async function buildExecutionContinuation(input: {
     for (const message of messages) if (legacyReadRevision(message)) read.add(message.id);
     // A stored snapshot alone is not delivery proof: size refusal can precede
     // acceptance. Only a prior accepted turn can make its exact revisions read.
-    if (sameGeneration && accepted && deliveredMessages) {
-      const deliveredById = new Map(deliveredMessages.map(prior => [prior.id, prior]));
+    let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
+    if (!accepted && previousRun && input.nativeSessionId && input.nativeProviderSessionId && savingSessionId === input.nativeSessionId) {
+      // A refused preparation neither delivers its snapshot nor erases earlier
+      // delivery. Recover the last accepted snapshot even if saved reads have
+      // already collapsed. Bind the provider at that run's FIRST acceptance,
+      // not at a later replacement, and never look beyond the predecessor.
+      const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
+        .from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
+          sql`coalesce(${heartbeatRuns.nativeSessionId}::text, ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId') = ${input.nativeSessionId}`,
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+          lte(heartbeatRuns.createdAt, previousRun.createdAt),
+          input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
+          sql`(select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
+            from ${heartbeatRunEvents} generation
+            where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
+              and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+              and generation.seq <= (select first_accepted.seq from ${heartbeatRunEvents} first_accepted
+                where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
+                  and first_accepted.event_type in ('turn.accepted', 'turn.started')
+                order by first_accepted.seq limit 1)
+            order by generation.seq desc limit 1) = ${input.nativeProviderSessionId}`,
+        )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+    }
+    if (readEnvelope && Array.isArray(readEnvelope.messages)) {
+      const deliveredById = new Map(readEnvelope.messages.map(object).map(prior => [prior.id, prior]));
+      const coverage = object(readEnvelope.coverage);
+      const readOmitted = readEnvelope === priorEnvelope ? omitted
+        : coverage.nativeSessionId === input.nativeSessionId && coverage.providerSessionId === input.nativeProviderSessionId
+          && Array.isArray(coverage.omitted) ? coverage.omitted.map(object) : [];
       for (const message of messages) {
         const prior = deliveredById.get(message.id);
-        if (omittedRevision(message) || (prior && prior.updatedAt === message.updatedAt && prior.body === message.body
+        if (readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
+          || (prior && prior.updatedAt === message.updatedAt && prior.body === message.body
           && prior.deleted === message.deleted && prior.authorId === message.authorId
           && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust))) read.add(message.id);
       }
