@@ -3,7 +3,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
-  heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
+  heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships, instanceSettings,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
@@ -148,15 +148,22 @@ suite("fresh-continuation fallback", () => {
     return next[0]!;
   }
 
-  // Catch: an automatic restored-action wake must not resubmit an impossible held Pi chat.
-  it.each(["active", "restored", "fresh", "admission"] as const)("stops exact retained-binding chat recovery once (%s)", async phase => {
+  // Catch: recovery must not resubmit an impossible retained Pi session without a fresh-session escape.
+  it.each([
+    { chat: true, enabled: undefined }, { chat: true, enabled: true },
+    { chat: false, enabled: undefined }, { chat: false, enabled: false },
+  ].flatMap(setting => (["active", "restored", "fresh", "admission"] as const).map(phase => ({ ...setting, phase }))))(
+    "stops exact retained-binding recovery once (chat=$chat, enabled=$enabled, phase=$phase)", async ({ chat, enabled, phase }) => {
     const refusal = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation" });
     const sessionId = randomUUID();
     await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
     try {
-      await db.update(issues).set({ status: "todo", conversationAgentId: agentId, conversationUserId: userId,
-        conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      // Omitted setting exercises the real default, not only an explicit false.
+      await db.insert(instanceSettings).values({ singletonKey: "default", experimental: enabled === undefined ? {} : { autoFreshSessionOnRecovery: enabled } })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental: enabled === undefined ? {} : { autoFreshSessionOnRecovery: enabled } } });
+      await db.update(issues).set({ status: "todo", ...(chat ? { conversationAgentId: agentId, conversationUserId: userId,
+        conversationState: "waiting" } : {}) }).where(eq(issues.id, f.issueId));
       await db.update(heartbeatRuns).set({ nativeSessionId: sessionId, processPid: 999999999,
         error: `native_session_interrupted: old failure; exact checkpoint resume refused: ${refusal}`,
         resultJson: { nativeExactResumeRefusal: { refusal } },
@@ -183,9 +190,9 @@ suite("fresh-continuation fallback", () => {
         contextSnapshot: { issueId: f.issueId, recoveryActionId: f.actionId, previousRunId: f.runId,
           retryOfRunId: f.runId, forceFreshSession: true, wakeReason: "issue_recovery_action_restored", source: "execution.reconciled" },
       });
-      for (let tick = 0; tick < 3; tick++) {
+      for (const offset of [0, 30_000, 60_000, FRESH_CONTINUATION_WINDOW_MS + 1]) {
         await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
-        await settleUnrecoverableExecutions(db, new Date(Date.now() + tick * 30_000));
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + offset));
       }
       await heartbeatService(db).drainActiveRunExecutions();
       expect(await successors(f.runId)).toHaveLength(0);
@@ -195,12 +202,13 @@ suite("fresh-continuation fallback", () => {
       expect(action).toMatchObject({ status: "resolved", outcome: "blocked", wakePolicy: null, monitorPolicy: null,
         resolutionNote: note, nextAction: note, evidence: { automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked" } } });
       expect(action.evidence.continuationDelivery).not.toBe("pending");
+      expect(await nextFreshContinuationCheckAt(db)).toBeNull();
       expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.runId),
         eq(heartbeatRunEvents.message, note)))).toHaveLength(1);
       expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`, inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])))).toHaveLength(0);
       expect((await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issueId)))[0].sessionDisplayId).toBe(sessionId);
-      process.stdout.write(`RETAINED-RECOVERY ${JSON.stringify({ phase, sourceRunId: f.runId, actionId: f.actionId,
+      process.stdout.write(`RETAINED-RECOVERY ${JSON.stringify({ chat, enabled: enabled ?? "default", phase, sourceRunId: f.runId, actionId: f.actionId,
         sessionId, status: action.status, outcome: action.outcome, notices: 1, successors: 0 })}\n`);
       if (phase !== "admission") {
         // Stopping automation does not consume or prohibit a later person's intent.
@@ -224,7 +232,10 @@ suite("fresh-continuation fallback", () => {
           expect(personalRun).not.toBeNull();
         }
       }
-    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+    } finally {
+      await db.update(instanceSettings).set({ experimental: {} }).where(eq(instanceSettings.singletonKey, "default"));
+      await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId));
+    }
   });
 
   it.each([
@@ -233,12 +244,18 @@ suite("fresh-continuation fallback", () => {
     { name: "ordinary retained chat", refusal: null, error: "ordinary provider failure" },
     { name: "historical chain only", refusal: null, error: "native_controller_recovery_missing_evidence:retained_sandbox_binding; exact checkpoint resume refused: remote_warm_session_not_idle" },
     { name: "current structured refusal overrides historical exact error", refusal: "remote_warm_session_not_idle", error: "native_controller_recovery_missing_evidence:retained_sandbox_binding" },
-  ])("retains today's chat continuation for $name", async ({ refusal, error }) => {
+  ].map(control => ({ ...control, chat: true, enabled: false, fresh: false })).concat([
+    { name: "non-chat exact retained binding with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:retained_sandbox_binding", error: "old failure", chat: false, enabled: true, fresh: true },
+    { name: "non-chat different refusal with fresh-session recovery disabled", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure", chat: false, enabled: false, fresh: false },
+    { name: "non-chat different refusal with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure", chat: false, enabled: true, fresh: false },
+  ]))("preserves today's session choice for $name", async ({ refusal, error, chat, enabled, fresh }) => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", error });
     const sessionId = randomUUID();
     await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
     try {
-      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      await db.insert(instanceSettings).values({ singletonKey: "default", experimental: { autoFreshSessionOnRecovery: enabled } })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental: { autoFreshSessionOnRecovery: enabled } } });
+      if (chat) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
       await db.update(heartbeatRuns).set({ nativeSessionId: sessionId,
         resultJson: refusal ? { nativeExactResumeRefusal: { refusal } } : {},
       }).where(eq(heartbeatRuns.id, f.runId));
@@ -269,10 +286,18 @@ suite("fresh-continuation fallback", () => {
       }).where(eq(agentTaskSessions.taskKey, f.issueId)).returning();
       const resumed = await prepareHeartbeatSession(db, { ...preparation, session: { ...preparation.session,
         taskSession: saved, taskSessionDecodedParams: { sessionId } } });
-      expect(resumed.resetTaskSession).toBe(false);
-      expect(resumed.taskResumeSessionId).toBe(sessionId);
-      expect(resumed.previousSessionParams).toMatchObject({ sessionId });
-    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+      expect(resumed.resetTaskSession).toBe(fresh);
+      expect(resumed.taskResumeSessionId).toBe(fresh ? null : sessionId);
+      if (fresh) {
+        expect(resumed.previousSessionParams).toBeNull();
+        expect(preparation.task.context.warmRecoveryFreshSession).toMatchObject({ runId: next.id, refusedRunId: f.runId, retainedSessionId: sessionId });
+      } else expect(resumed.previousSessionParams).toMatchObject({ sessionId });
+      process.stdout.write(`RETAINED-SESSION-CHOICE ${JSON.stringify({ chat, enabled, refusal, sourceRunId: f.runId,
+        successorRunId: next.id, sessionId, reset: resumed.resetTaskSession, resumedSessionId: resumed.taskResumeSessionId })}\n`);
+    } finally {
+      await db.update(instanceSettings).set({ experimental: {} }).where(eq(instanceSettings.singletonKey, "default"));
+      await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId));
+    }
   });
 
   it.each(["per_run", "task_retry", "task_retry_lost_context"] as const)("a person's new-session Retry attributes its answer to the source question and clears interruption: %s", async route => {
