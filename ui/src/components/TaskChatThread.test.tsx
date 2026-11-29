@@ -7762,6 +7762,105 @@ describe("native opening placement and segment order", () => {
         });
       }
     }
+    // Keep reason: authored commentary must survive every delivery/persistence stage.
+    for (const compactHistory of [false, true]) for (const mark of ["none", "ack", "read"] as const)
+      for (const channel of ["progress", undefined] as const)
+        for (const moment of ["writing", "saved", "ended", "reload"] as const) {
+      it(`preserves later commentary at ${moment} (compact=${compactHistory}, mark=${mark}, channel=${channel ?? "unknown"})`, async () => {
+        const data = fixture(false);
+        const [m1, a1, m2, a2] = data.props.comments;
+        const prose = "I am checking the second question before answering.";
+        data.props.comments = [m1!, a1!, m2!];
+        data.entries = [
+          ...(mark === "read" ? [{ kind: "system", text: "", ts: at(0), eventSeq: 1,
+            steeringEvent: { kind: "input", turnId: "turn" } }] : []), data.entries[0]!,
+          ...(mark !== "none" ? [{ kind: "system", text: "", ts: at(11), eventSeq: 3,
+            steeringEvent: { kind: "ack", turnId: "turn", commentId: m2!.id } }] : []),
+          ...(mark === "read" ? [{ kind: "system", text: "", ts: at(11), eventSeq: 4,
+            steeringEvent: { kind: "input", turnId: "turn" } }] : []),
+          { kind: "assistant", channel, text: prose, itemId: "commentary", ts: at(11), eventSeq: 5, delta: moment === "writing" }] as never;
+        const saved = moment !== "writing";
+        if (saved) {
+          data.props.comments = [...data.props.comments, a2!];
+          data.entries.push({ kind: "assistant", channel: "final", text: a2!.body,
+            itemId: a2!.id, ts: at(12), eventSeq: 6, delta: false } as never);
+        }
+        nativeTranscriptState.hydratedRunIds = new Set([runId]);
+        const draw = async (ended: boolean) => {
+          nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
+            activeRun={ended ? null : data.props.activeRun}
+            linkedRuns={ended ? [{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(15) }] : data.props.linkedRuns} />);
+          await settleThreadLayout();
+        };
+        await draw(false);
+        if (moment === "ended" || moment === "reload") await draw(true);
+        if (moment === "reload") { render(<div />); await draw(true); }
+        assertBefore(m1!.body, a1!.body);
+        assertBefore(a1!.body, m2!.body);
+        assertBefore(m2!.body, prose);
+        for (const text of [a1!.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
+        if (saved) { assertBefore(prose, a2!.body); expect(container.textContent!.split(a2!.body)).toHaveLength(2); }
+      });
+    }
+    for (const compactHistory of [false, true]) for (const channel of ["final", "progress", undefined] as const)
+      for (const alreadySaved of [false, true]) {
+      it(`preserves unsaved prose on success (compact=${compactHistory}, channel=${channel ?? "unknown"}, alreadySaved=${alreadySaved})`, async () => {
+        const data = fixture(false);
+        data.props.comments = data.props.comments.slice(0, alreadySaved ? 4 : 3);
+        const prose = "Useful work left without a saved reply.";
+        data.entries = [...data.entries.slice(0, alreadySaved ? 2 : 1), { kind: "assistant", channel, text: prose,
+          itemId: "unsaved", ts: at(14), eventSeq: 9, delta: true } as never];
+        nativeTranscriptState.hydratedRunIds = new Set([runId]);
+        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+        for (let reload = 0; reload < 2; reload++) {
+          if (reload) render(<div />);
+          render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null}
+            linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(15) }]} />);
+          await settleThreadLayout();
+          assertBefore("m2 — second request", prose);
+          expect(container.textContent!.split(prose)).toHaveLength(2);
+          const turn = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].find(node => node.textContent?.includes(prose));
+          expect(turn?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked");
+        }
+      });
+    }
+    it.each([false, true])("keeps the writing line for a third answer (compact=%s)", async compactHistory => {
+      const data = fixture(false);
+      data.props.comments = data.props.comments.slice(0, 5);
+      data.entries[data.entries.length - 1] = { ...data.entries[data.entries.length - 1]!, text: "Third answer so far", delta: true };
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
+      await settleThreadLayout();
+      const line = container.querySelector('[data-testid="task-chat-status-line"]');
+      expect(line?.textContent).toContain("Writing the answer");
+      const clock = line?.querySelector('[aria-label="Elapsed run time"]');
+      expect(clock).not.toBeNull();
+      expect(clock?.textContent).toMatch(/\d/);
+    });
+    for (const compactHistory of [false, true]) for (const ended of [false, true]) {
+      it(`omits empty work before a joint answer (compact=${compactHistory}, ended=${ended})`, async () => {
+        const data = fixture(false);
+        const [m1, , m2, a2] = data.props.comments;
+        const joint = { ...a2!, clientRequestId: `native-final:${runId}:${a2!.id}:m1,m2` };
+        data.props.comments = [m1!, m2!, joint];
+        data.entries = [{ kind: "result", subtype: "paperclip_runner_usage", inputTokens: 10,
+          outputTokens: 5, cachedTokens: 0, costUsd: 0, ts: at(1), eventSeq: 1 },
+          { kind: "assistant", channel: "final", text: joint.body,
+            itemId: joint.id, ts: at(12), eventSeq: 5, delta: false }] as never;
+        nativeTranscriptState.hydratedRunIds = new Set([runId]);
+        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+        render(<TaskChatThread {...data.props} compactHistory={compactHistory}
+          activeRun={ended ? null : data.props.activeRun}
+          linkedRuns={ended ? [{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(15) }] : data.props.linkedRuns} />);
+        await settleThreadLayout();
+        assertBefore(m2!.body, joint.body);
+        const turns = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')];
+        expect(turns).toHaveLength(1);
+        expect(turns[0]?.textContent).toContain(joint.body);
+      });
+    }
     // Keep reason: stopping or failing must not discard prose held for an unread question.
     for (const compactHistory of [false, true]) for (const status of ["cancelled", "failed", "timed_out"] as const)
       for (const channel of ["final", "progress", undefined] as const) {
@@ -7776,7 +7875,8 @@ describe("native opening placement and segment order", () => {
         nativeTranscriptState.transcriptByRun.set(runId, data.entries);
         render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
         await settleThreadLayout();
-        expect(container.textContent).not.toContain(partial);
+        if (channel === "final") expect(container.textContent).not.toContain(partial);
+        else assertBefore(m2!.body, partial);
         const terminal = { ...data.props.linkedRuns[0]!, status, finishedAt: at(15),
           ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) };
         const check = () => {
