@@ -596,7 +596,7 @@ function TaskChatQueuedMessageQueue({
   }
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
-  const statusMessage = queue.entries.length && !waitingForRun && !isQueuedInterruptHandoff(queue)
+  const statusMessage = (entries.length || (queue.entries.length && !isQueuedInterruptHandoff(queue))) && !waitingForRun
     ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
 
   if (entries.length === 0 && failedEntries.length === 0 && !visibleError && !statusMessage) return null;
