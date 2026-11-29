@@ -1,0 +1,150 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "@/lib/router";
+import { ThemeProvider } from "@/context/ThemeContext";
+import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
+import { TaskChatLiveRunPill } from "./TaskChatLiveRunPill";
+import { TaskChatBubble } from "./TaskChatBubble";
+import { TaskChatStatusContext, TaskChatStatusLine, taskChatLineState, taskChatRunStartedAt } from "./TaskChatStatusLine";
+import { TaskChatSessionLogContext, TaskChatRunStatusScope } from "./TaskChatSessionLog";
+import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
+import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
+import type { TaskChatItem, TaskChatProviderActivityItem } from "./task-chat-model";
+import type { IssueChatComment } from "@/lib/issue-chat-messages";
+
+// Keep reason: the production renderers must never repeat the current run's
+// status/clock in the transcript or draw an identity before authored content.
+describe("one current-run status surface", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const start = Date.parse("2026-11-25T10:00:00Z");
+  const thinking: TaskChatItem = { id: "reason", kind: "thinking", lines: ["Checking the release notes before answering."], streaming: true };
+  const tool: TaskChatItem = { id: "command", kind: "tool", name: "Bash", rawName: "bash", target: "git status --short", status: "in_progress" };
+  const writing: TaskChatItem = { id: "answer", kind: "message", author: "agent", text: "The release is ready for review.", channel: "final", streaming: true };
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(start + 9_000);
+    container = document.createElement("div"); document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); });
+
+  function render(items: TaskChatItem[], label?: string, legacy = false) {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusContext.Provider value="run-1"><TaskChatSessionLogContext.Provider value="run-1">
+      {legacy ? <TaskChatRunnerHeader runId="run-1" status="running" agentName="Assistant" startedAtMs={start}
+        statusContent={<TaskChatLiveRunPill runId="run-1" status="running" startedAtMs={start} toolSummary={null} />} /> : null}
+      <TaskChatRunnerTurn runId="run-1" agentName="Assistant" items={items} status="running" startedAtMs={start} preparationLabel={label} />
+      <TaskChatStatusLine clockKey="run-1" startedAtMs={start} state={taskChatLineState({ status: "running", activityLabel: label, items, stopping: false, reconnecting: false })} />
+    </TaskChatSessionLogContext.Provider></TaskChatStatusContext.Provider></ThemeProvider></MemoryRouter>));
+  }
+
+  it.each([
+    { phase: "preparing", items: [], input: "Preparing run…", label: "Preparing the workspace", header: false },
+    { phase: "thinking", items: [thinking], label: "Thinking", header: true },
+    { phase: "tool", items: [tool], label: "Running a command", header: true },
+    { phase: "writing", items: [writing], label: "Writing the answer", header: true },
+  ])("renders one status text during $phase and identity only for content", ({ items, input, label, header }) => {
+    render(items, input);
+    const line = container.querySelector('[data-testid="task-chat-status-line"]')!;
+    expect(line.textContent).toBe(`${label}9s`);
+    expect(container.textContent?.split(label)).toHaveLength(2);
+    expect(container.querySelectorAll('[aria-label="Elapsed run time"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
+    expect(Boolean(container.querySelector('[data-testid="task-chat-runner-identity-row"]'))).toBe(header);
+    expect(container.querySelectorAll('.shimmer-text,[data-conversation-tool-running="true"]')).toHaveLength(0);
+  });
+
+  it("folds the legacy live badge into the dock too", () => {
+    render([tool], undefined, true);
+    expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
+    expect(container.textContent).not.toContain("Working");
+  });
+
+  it("does not turn an empty reasoning delta into an agent header", () => {
+    render([{ ...thinking, lines: [] }]);
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    expect(container.textContent?.split("Thinking")).toHaveLength(2);
+  });
+
+  it("does not draw a direct streaming bubble or its identity before message content", () => {
+    const bubble = (text: string) => <MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatBubble item={{ ...writing, authorName: "Assistant", sourceRunId: "run-1", text }} />
+    </TaskChatSessionLogContext.Provider></ThemeProvider></MemoryRouter>;
+    act(() => root.render(bubble("")));
+    expect(container.querySelector('[data-conversation-message="agent"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+    act(() => root.render(bubble("The release is ready for review.")));
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-agent-bubble"]')?.textContent).toBe("The release is ready for review.");
+  });
+
+  it("keeps one elapsed clock through preparation, reasoning, tools, writing and a steer", () => {
+    for (const [index, items] of [[], [thinking], [tool], [writing], [tool]].entries()) {
+      vi.setSystemTime(start + (index + 1) * 10_000);
+      render(items, index === 0 ? "Preparing run…" : undefined);
+      expect(container.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe(`${(index + 1) * 10}s`);
+      expect(container.querySelectorAll('[data-clock-key]')).toHaveLength(1);
+      expect(container.querySelector('[data-clock-key]')?.getAttribute("data-clock-key")).toBe("run-1");
+    }
+    const run = { id: "run-1", createdAt: new Date(start + 1_000), startedAt: new Date(start + 3_000) };
+    const comments = [
+      { id: "send", authorType: "user", consumedByRunId: run.id, createdAt: new Date(start) },
+      { id: "steer", authorType: "user", steeredIntoRunId: run.id, createdAt: new Date(start + 40_000) },
+    ] as IssueChatComment[];
+    expect(taskChatRunStartedAt(run, comments, "steer")).toBe(start);
+  });
+
+  it("retains provider explanations and tool/checklist content without active log indicators", () => {
+    const plan: TaskChatProviderActivityItem = {
+      id: "plan", kind: "protocol", surface: "provider_activity", family: "plan", eventType: "plan.updated",
+      title: "Release checklist", status: "running", details: [], links: [], children: [],
+      steps: [{ id: "check", label: "Check changes", status: "in_progress" }],
+    };
+    const notice: TaskChatProviderActivityItem = { ...plan, id: "retry", family: "provider_notice", steps: [], status: "informational",
+      details: [{ label: "Category", value: "provider_retry" }, { label: "Recoverable", value: "true" }, { label: "Reason", value: "serverOverloaded" }], summary: "High demand" };
+    act(() => root.render(<TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatProtocolCard item={plan} /><TaskChatProtocolCard item={{ ...plan, id: "proposal", family: "plan_proposal", output: "# Release approach\nReview the changelog." }} /><TaskChatStatusNotice item={notice} />
+    </TaskChatSessionLogContext.Provider>));
+    expect(container.textContent).toContain("Release checklist");
+    expect(container.textContent).toContain("Check changes");
+    expect(container.textContent).toContain("High demand");
+    expect(container.textContent).toContain("Release approach");
+    expect(container.textContent).toContain("Review the changelog.");
+    expect(container.textContent).not.toMatch(/running|Writing plan|Retrying after overload/);
+    expect(container.querySelector('.animate-spin,.shimmer-text')).toBeNull();
+  });
+
+  it.each(["succeeded", "failed", "cancelled"])("leaves %s history byte-identical while another run is live", status => {
+    const header = <TaskChatRunnerHeader runId="past" agentName="Assistant" status={status} personStopped={status === "cancelled"} startedAtMs={start} finishedAtMs={start + 21_000} />;
+    const notice: TaskChatProviderActivityItem = {
+      id: "stopped", kind: "protocol", surface: "provider_activity", family: "provider_notice", eventType: "provider.notice.recorded",
+      title: "Provider notice", status: "interrupted", details: [{ label: "Category", value: "context_compaction" }, { label: "Phase", value: "running" }], steps: [], links: [], children: [],
+    };
+    const content = <>{header}<TaskChatStatusNotice item={notice} /></>;
+    act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value={null}>{content}</TaskChatSessionLogContext.Provider></MemoryRouter>));
+    const history = container.innerHTML;
+    act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="new-run"><TaskChatRunStatusScope runId="past">{content}</TaskChatRunStatusScope></TaskChatSessionLogContext.Provider></MemoryRouter>));
+    expect(container.innerHTML).toBe(history);
+    expect(container.textContent).toContain("Compaction stopped");
+    expect(container.textContent).toContain(status === "succeeded" ? "Worked for 21s" : status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
+  });
+
+  it.each(["failed", "cancelled"])("keeps a %s notice before the active-run cache catches up", status => {
+    act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatRunnerHeader runId="run-1" status={status} personStopped={status === "cancelled"} agentName="Assistant" startedAtMs={start} finishedAtMs={start + 21_000} />
+    </TaskChatSessionLogContext.Provider></MemoryRouter>));
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe(status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
+  });
+
+  it("leaves finished-run headers and their frozen duration intact", () => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatStatusContext.Provider value={null}><TaskChatSessionLogContext.Provider value={null}>
+      <TaskChatRunnerTurn runId="past" agentName="Assistant" items={[{ ...writing, streaming: false }]} status="succeeded" startedAtMs={start} finishedAtMs={start + 21_000} />
+    </TaskChatSessionLogContext.Provider></TaskChatStatusContext.Provider></ThemeProvider></MemoryRouter>));
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Worked for 21s");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+  });
+});

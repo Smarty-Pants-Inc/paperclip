@@ -13,6 +13,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { TaskChatRunStatusScope, taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -73,13 +74,23 @@ export function turnSummaryText(summary: TaskChatTurnItem["summary"]): string {
  * `liveStatus` (harness fixtures) renders its children expanded with no header
  * and folds when it settles.
  */
-export function TaskChatTurn({
+export function TaskChatTurn(props: TaskChatTurnProps) {
+  // Turn ids retain their originating run, including steered segments.
+  return <TaskChatRunStatusScope runId={props.item.id.split(":turn")[0]}>
+    <TaskChatTurnContent {...props} />
+  </TaskChatRunStatusScope>;
+}
+
+function TaskChatTurnContent({
   item,
   renderChild,
   timestampPrefix,
   leading,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
+  const currentRunId = useTaskChatSessionRun();
+  const dockRunId = item.summary.failed || item.summary.personStopped ? null : currentRunId;
+  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim());
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
   const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
@@ -95,7 +106,7 @@ export function TaskChatTurn({
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {item.agentName || !item.historical ? <div
+        {(item.agentName || !item.historical) && (!dockRunId || hasContent) ? <div
           className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
@@ -106,7 +117,7 @@ export function TaskChatTurn({
               agentIcon={item.agentIcon} agent={item.agent}
             />
           ) : null}
-          {!item.historical ? <span className="min-w-0 truncate">
+          {!item.historical && !dockRunId ? <span className="min-w-0 truncate">
             {item.continuedAfterSteering ? "Continued after steering · " : ""}
             {item.summary.durationLabel
               ? `${settledLabel} ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`
@@ -182,10 +193,10 @@ export function TaskChatTurn({
   }
 
   const expandable = foldedItems.length > 0;
-  const folded = (item.settled || parentRow) && !open;
+  const folded = !dockRunId && (item.settled || parentRow) && !open;
   const SummaryIcon = item.summary.failed ? X : Check;
 
-  const showSettledHeader = item.settled && (!item.historical || expandable);
+  const showSettledHeader = item.settled && !dockRunId && (!item.historical || expandable);
   const header = showSettledHeader ? (
     <button
       type="button"

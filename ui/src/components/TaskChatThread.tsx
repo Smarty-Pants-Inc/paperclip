@@ -8,6 +8,7 @@ import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState, taskChatTurnStart } from "@/components/task-chat/TaskChatStatusLine";
+import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
@@ -3808,8 +3809,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
     } : segment;
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
-      <TaskChatShimmerScope items={presentation.items}>
-      <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+      <TaskChatShimmerScope runId={segment.runId} items={presentation.items}>
+      <TaskChatRunnerHeader hasContent={taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(item.finalResponse?.text.trim())} {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
         personStopped={item.summary.personStopped === true} />
       {presentation.items.length > 0 || !presentation.preparationLabel ?
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
@@ -4596,6 +4597,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 )}
                 inert={!historyRevealed}
               >
+                <TaskChatSessionLogContext.Provider value={liveRun && !isTerminalRunStatus(liveRun.status) ? liveRun.id : optimisticRunnerStartup || requestPending ? "pending" : null}>
                 {prepareInitialContent ? (
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
@@ -4671,6 +4673,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                     ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
                                   <TaskChatShimmerScope items={tailItems}>
                                   <TaskChatRunnerHeader
+                                    hasContent={taskChatRunHasContent(paperclipRunnerTimelineItems(tailItems))}
                                     runId={tailRunId}
                                     agentName={visibleTailAgentName}
                                     agentIcon={visibleTailAgentIcon}
@@ -4775,6 +4778,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     )}
                   </>
                 ) : null}
+                </TaskChatSessionLogContext.Provider>
               </div>
             </div>
             {assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
