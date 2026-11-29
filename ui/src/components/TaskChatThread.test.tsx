@@ -8236,7 +8236,7 @@ describe("native opening placement and segment order", () => {
       return { entries, props: { issueId: "issue", companyId: "company", currentUserId: "viewer", conversationMode: true,
         comments: single ? [request, answers[0]!] : [request, answers[0]!, m2, answers[1]!, m3, answers[2]!],
         linkedRuns: [{ ...active, contextCommentId: request.id }], activeRun: active,
-        onAdd: async () => {}, onCancelRun: async () => {}, issueStatus: "in_progress" } };
+        onAdd: async (_body: string) => {}, onCancelRun: async () => {}, issueStatus: "in_progress" } };
     };
     const paint = async (data: ReturnType<typeof fixture>) => {
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
@@ -8265,13 +8265,92 @@ describe("native opening placement and segment order", () => {
       const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
       expect(footer?.textContent).toContain("Worked for");
     });
-    it("does not call a steered message and its ACK actual work while the run is held open", async () => {
-      const data = fixture(false);
+    it.each([false, true, "saved-only"] as const)("shows pending work from a saved send into an idle held turn until its next output (ack=%s)", async ack => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(19)));
+      const data = fixture(ack === true);
+      if (ack === "saved-only") data.entries = [];
+      await paint(data);
+      const previousFooter = container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent;
+      const previousHeaders = container.querySelectorAll('[data-testid="task-chat-runner-identity-row"]').length;
       const followup = { ...comment("m4", "A later question.", 15), consumedByRunId: runId, steeredIntoRunId: runId };
       data.props.comments = [...data.props.comments, followup];
-      data.entries.push({ kind: "system", text: "", ts: at(15), eventSeq: 20,
+      if (ack === true) data.entries.push({ kind: "system", text: "", ts: at(15), eventSeq: 20,
         steeringEvent: { kind: "ack", turnId: "turn", commentId: "m4" } });
+      const agent = { id: "assistant", name: "Assistant", icon: "code", adapterType: "paperclip_runner" } as Agent;
+      const props = { ...data.props, issueAssigneeAgentId: agent.id, agentMap: new Map([[agent.id, agent]]) };
+      await paint({ ...data, props });
+      const line = container.querySelector('[data-testid="task-chat-status-line"]');
+      expect(line?.textContent).toBe("Starting4s");
+      expect(line?.getAttribute("data-state")).toBe("working");
+      expect(line?.querySelector('[data-testid="task-chat-status-avatar"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toBe(previousFooter);
+      expect(container.querySelectorAll('[data-testid="task-chat-runner-identity-row"]')).toHaveLength(previousHeaders);
+      if (ack === true) {
+        data.entries.push({ kind: "system", text: "", ts: at(16), eventSeq: 21,
+          steeringEvent: { kind: "input", turnId: "turn" } });
+        nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
+        render(<TaskChatThread {...props} />);
+        await settleThreadLayout();
+        expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting4s");
+      }
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries,
+        { kind: "assistant", channel: "progress", text: "Reviewing the later question.", delta: true, ts: at(18), eventSeq: 21 }]);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Writing the answer4s");
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries,
+        { kind: "assistant", channel: "final", text: "Later answer.", itemId: "later", delta: false, ts: at(19), eventSeq: 22 }]);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    });
+    it.each([false, true])("shows work immediately at Send into an idle held turn and clears it on run end (reject=%s)", async reject => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(15)));
+      const data = fixture(false, true);
+      let resolveSend!: () => void;
+      let rejectSend!: (error: Error) => void;
+      const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>((resolve, reject) => {
+        resolveSend = resolve; rejectSend = reject;
+      }));
+      const agent = { id: "assistant", name: "Assistant", icon: "code", adapterType: "paperclip_runner" } as Agent;
+      const props = { ...data.props, onAdd, issueAssigneeAgentId: agent.id, agentMap: new Map([[agent.id, agent]]) };
+      await paint({ ...data, props });
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent;
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      await act(async () => editorCallbacks.change("A later question."));
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting0s");
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toBe(footer);
+      if (reject) {
+        await act(async () => rejectSend(new Error("Message not saved")));
+        expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+        return;
+      }
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(19)));
+      const saved = { ...comment("m2", "A later question.", 15), consumedByRunId: runId, steeredIntoRunId: runId,
+        clientRequestId: onAdd.mock.calls[0]![4] };
+      render(<TaskChatThread {...props} comments={[...props.comments, saved]} />);
+      await act(async () => resolveSend());
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting4s");
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toBe(footer);
+      // Another steer before any output keeps this turn's first Send clock.
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse(at(20)));
+      onAdd.mockResolvedValueOnce(undefined);
+      await act(async () => editorCallbacks.change("Include the appendix too."));
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting5s");
+      render(<TaskChatThread {...props} comments={[...props.comments, saved]} activeRun={null}
+        linkedRuns={[{ ...props.linkedRuns[0]!, status: "succeeded", finishedAt: at(20) }]} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    });
+    it("clears an anonymous tool call at the next final instead of holding the working line forever", async () => {
+      const data = fixture(false, true);
       await paint(data);
+      nativeTranscriptState.transcriptByRun.set(runId, [
+        { kind: "tool_call", ts: at(5), eventSeq: 0, name: "Bash", input: { command: "inspect" } }, ...data.entries]);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
       expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
       expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
     });
@@ -8408,9 +8487,8 @@ describe("continuous heartbeat two-answer chronology", () => {
           // in A's activity, ABOVE A's already-authored final and B's input.
           expect(position("B reasoning before read.")).toBeLessThan(position(finalA.body));
         }
-        // The same incomplete opening evidence also duplicates A's final;
-        // the complete driver event contract must not do so.
-        expect(text.split(finalA.body)).toHaveLength(!opening && steer ? 3 : 2);
+        // The answer-order change fixed the duplicate even with incomplete opening evidence.
+        expect(text.split(finalA.body)).toHaveLength(2);
       }
       if (opening && steer) {
         // B finishing must not move A's already-drawn answer. Repeat the same

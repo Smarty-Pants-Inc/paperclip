@@ -3760,25 +3760,38 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailFinishedAtMs = (tailStatus === "succeeded" && tailHasFinalResponse ? tailFinalRef.current.item?.atMs : undefined)
     ?? tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : tailFinalRef.current.item?.atMs ?? null);
+  // A send into an idle, held-open run owns dock feedback, not the previous
+  // answer's footer. Keep the local Send clock until the saved comment arrives.
+  const [heldTurnSend, setHeldTurnSend] = useState<{ runId: string; clientRequestId: string; atMs: number } | null>(null);
+  const statusLineTurn = useMemo(() => liveRun
+    ? taskChatTurnStart(liveRun, comments, requestCommentByRun.get(liveRun.id), transcriptByRun.get(liveRun.id) ?? [])
+    : { startedAtMs: null, newTurn: false }, [liveRun, comments, requestCommentByRun, transcriptByRun]);
+  const heldSendAt = liveRun && heldTurnSend?.runId === liveRun.id
+    ? new Date(comments.find(comment => comment.clientRequestId === heldTurnSend.clientRequestId)?.createdAt ?? heldTurnSend.atMs).getTime() : null;
+  const statusLineStartedAt = heldSendAt != null && (!statusLineTurn.newTurn || heldSendAt > (statusLineTurn.startedAtMs ?? 0))
+    ? heldSendAt : statusLineTurn.startedAtMs;
+  const awaitingTurnOutput = liveRun && (statusLineTurn.newTurn || heldSendAt != null) && statusLineStartedAt != null &&
+    !(transcriptByRun.get(liveRun.id) ?? []).some(entry => !entry.steeringEvent && toMs(entry.ts) >= statusLineStartedAt &&
+      ((entry.kind === "assistant" || entry.kind === "thinking") ? Boolean(entry.text) :
+        ["tool_call", "tool_result", "runtime_request", "provider_activity", "run_terminal"].includes(entry.kind))) &&
+    !comments.some(comment => comment.authorType === "agent" && !comment.deletedAt &&
+      (comment.createdByRunId ?? comment.runId ?? comment.derivedCreatedByRunId) === liveRun.id &&
+      toMs(comment.createdAt) >= statusLineStartedAt && comment.presentation?.kind !== "system_notice");
   // Read the existing Stop button's active-run signal. Its recovery fallback
   // can also name an ended attempt; that must never light this working line.
   // This is display-only: the Stop/Send control and all failure rows stay as-is.
-  const statusLineRun = !pendingCopyBack && liveRun && !tailEnded && (!tailAnswerComplete || tailWorking) && onCancelRun &&
+  const statusLineRun = !pendingCopyBack && liveRun && !tailEnded && (!tailAnswerComplete || tailWorking || awaitingTurnOutput) && onCancelRun &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
-  const statusLineTurn = useMemo(() => statusLineRun
-    ? taskChatTurnStart(statusLineRun, comments, requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? [])
-    : { startedAtMs: null, newTurn: false }, [statusLineRun, comments, requestCommentByRun, transcriptByRun]);
-  const statusLineStartedAt = statusLineTurn.startedAtMs;
   // Activity of the CURRENT turn only: a new send after an answer reads 'Starting'.
   const statusLineItems = useMemo(() => statusLineRun
     ? transcriptToTaskChatItems((transcriptByRun.get(statusLineRun.id) ?? []).filter((entry) =>
-        !statusLineTurn.newTurn || statusLineStartedAt == null || new Date(entry.ts).getTime() >= statusLineStartedAt), {
+        !(statusLineTurn.newTurn || heldSendAt != null) || statusLineStartedAt == null || new Date(entry.ts).getTime() >= statusLineStartedAt), {
         runId: statusLineRun.id, running: true,
       })
-    : [], [statusLineRun, transcriptByRun, statusLineTurn, statusLineStartedAt]);
-  const statusLineFreshTurn = statusLineTurn.newTurn && statusLineItems.length === 0;
+    : [], [statusLineRun, transcriptByRun, statusLineTurn, statusLineStartedAt, heldSendAt]);
+  const statusLineFreshTurn = awaitingTurnOutput || (statusLineTurn.newTurn && statusLineItems.length === 0);
   const runStatusLine = pendingCopyBack ? <TaskChatStatusLine
     clockKey={`copy-back:${pendingCopyBack.runId}:${pendingCopyBack.startedAt}`}
     startedAtMs={toMs(pendingCopyBack.startedAt)}
@@ -3786,9 +3799,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   /> : statusLineRun ? <TaskChatStatusLine
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
     startedAtMs={statusLineStartedAt}
+    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+    agentName={visibleTailAgentName}
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
-      execution: liveExecution,
+      execution: statusLineFreshTurn ? null : liveExecution,
       activityLabel: statusLineFreshTurn ? undefined : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
@@ -4064,6 +4079,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
+      const heldSend = liveRun && tailAnswerComplete && !tailWorking && !awaitingTurnOutput
+        ? { runId: liveRun.id, clientRequestId: args[4], atMs: Date.now() } : null;
+      if (heldSend) setHeldTurnSend(heldSend);
       const attempt = beginSubmission(args[4], args[2] ? {
         agentId: args[2].assigneeAgentId,
         agent: agentMap?.get(args[2].assigneeAgentId ?? ""),
@@ -4080,11 +4098,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           setSelectedPendingKey(selectedPendingInput?.key ?? null);
           setTakeoverMode(takeoverMode);
         }
+        if (heldSend) setHeldTurnSend(current => current === heldSend ? null : current);
         rejectSubmission(attempt, error);
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, liveRun, tailAnswerComplete, tailWorking, awaitingTurnOutput],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.

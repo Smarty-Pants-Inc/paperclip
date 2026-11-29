@@ -113,8 +113,10 @@ export function hasPendingTurnWork(entries: readonly TranscriptEntry[], savedAns
   if (finalIndex < 0 && savedAnswerAtMs === undefined) return true;
   const tools = new Set<string>();
   const requests = new Map<string, string>();
-  for (const [index, entry] of entries.entries()) {
-    if (entry.kind === "tool_call") tools.add(entry.toolUseId ?? `tool-${index}`);
+  for (const entry of entries) {
+    // Without an identity there can be no matching result. Such calls count
+    // only after the latest answer below, so the next final clears them.
+    if (entry.kind === "tool_call" && entry.toolUseId) tools.add(entry.toolUseId);
     if (entry.kind === "tool_result" && !entry.delta) tools.delete(entry.toolUseId);
     if (entry.kind === "runtime_request") requests.set(entry.requestId, entry.status);
   }
