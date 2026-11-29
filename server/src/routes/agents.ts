@@ -23,7 +23,7 @@ import { agentEnvironmentTestService } from "../services/agent-environment-test.
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, scheduleAgentLifecycle } from "../services/agent-lifecycle.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
-import { INHERITABLE_PRIVACY_ENV_KEYS } from "../lib/inheritable-privacy-env.js";
+import { INHERITABLE_PRIVACY_ENV_KEYS, plainValue, isPrivacyFalse } from "../lib/inheritable-privacy-env.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -2426,13 +2426,11 @@ export function agentRoutes(
     if (!parent) throw forbidden("The caller agent is not in this company");
     const parentEnv = asRecord(parent.adapterConfig.env);
     if (!parentEnv) return adapterConfig;
-    // Persistence canonicalizes strings as plain bindings. Never resolve a secret
-    // reference, coerce a boolean, or trim another value into the restrictive one.
-    const plainValue = (value: unknown): unknown =>
-      typeof value === "string" ? value : asRecord(value)?.type === "plain" ? asRecord(value)?.value : undefined;
+    // Persistence canonicalizes strings as plain bindings. Only inherit a
+    // restrictive plain value; never resolve a secret reference or coerce a boolean.
     const existingEnv = asRecord(adapterConfig.env);
     const keys = INHERITABLE_PRIVACY_ENV_KEYS.filter(key =>
-      plainValue(parentEnv[key]) === "false" && plainValue(existingEnv?.[key]) !== "false");
+      isPrivacyFalse(parentEnv[key]) && plainValue(existingEnv?.[key]) !== "false");
     if (!keys.length) return adapterConfig;
     return { ...adapterConfig, env: {
       ...(existingEnv ?? {}), ...Object.fromEntries(keys.map(key => [key, "false"])),

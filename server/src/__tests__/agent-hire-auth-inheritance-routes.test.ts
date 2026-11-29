@@ -193,6 +193,48 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       },
     );
 
+    // catch: BUGS-78 patch A — case/whitespace variants must be private at persistence, before run 1.
+    it.each(["False", " FALSE "].flatMap(value => ["string", "plain-binding"].flatMap(binding => [false, true].map(requireApproval => ({ value, binding, requireApproval })))))(
+      "patch A persists canonical false before run 1 ($value, $binding, approval=$requireApproval)", async ({ value, binding, requireApproval }) => {
+        const companyId = await seedCompany();
+        await db.update(companies).set({ requireBoardApprovalForNewAgents: requireApproval }).where(eq(companies.id, companyId));
+        const parent = await seedParentAgent(companyId, "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? value : { type: "plain", value },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Normalized privacy child", role: "engineer", adapterType: "codex_local",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe(requireApproval ? "pending_approval" : "preparing");
+        if (requireApproval) {
+          expect(res.body.approval.payload.adapterConfig.env).toEqual(child!.adapterConfig.env);
+          expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig.env).toEqual(child!.adapterConfig.env);
+        }
+      },
+    );
+
+    it.each(["true", "0", "off"].flatMap(value => ["string", "plain-binding"].map(binding => ({ value, binding }))))(
+      "patch A copies nothing for $value ($binding)", async ({ value, binding }) => {
+        const companyId = await seedCompany();
+        const parent = await seedParentAgent(companyId, "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? value : { type: "plain", value },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Non-restricting privacy child", role: "engineer", adapterType: "codex_local",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig).not.toHaveProperty("env");
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe("preparing");
+      },
+    );
+
     it.each([undefined, "true", true, false, "false ", { type: "plain", value: "true" }, { type: "plain", value: false }, { type: "secret_ref", secretId: randomUUID() }])("does not copy a non-restricting parent value %j or add an empty env", async value => {
       const companyId = await seedCompany();
       const parent = await seedParentAgent(companyId, "codex_local", value === undefined ? {} : { LANGFUSE_TRACING_ENABLED: value });
@@ -201,7 +243,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
       const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-      expect(child!.adapterConfig).not.toHaveProperty("env");
+      if (value === "false ") expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+      else expect(child!.adapterConfig).not.toHaveProperty("env");
     });
 
     it.each(["codex_local", "paperclip_runner"])("still refuses agent-supplied true for %s when the parent is false", async adapterType => {
