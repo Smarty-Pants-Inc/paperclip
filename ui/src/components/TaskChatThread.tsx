@@ -4643,7 +4643,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 )}
                 inert={!historyRevealed}
               >
-                <TaskChatSessionLogContext.Provider value={liveRun && !isTerminalRunStatus(liveRun.status) ? liveRun.id : optimisticRunnerStartup || requestPending ? "pending" : null}>
+                <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}>
                 {prepareInitialContent ? (
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
