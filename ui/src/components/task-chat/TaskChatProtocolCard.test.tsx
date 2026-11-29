@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { MemoryRouter } from "@/lib/router";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
+import { TaskChatProtocolCard, TaskChatQuestionInteractionsContext } from "./TaskChatProtocolCard";
+import { pendingAskUserQuestionsInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import type {
   TaskChatProtocolItem,
   TaskChatProviderActivityFamily,
@@ -883,6 +884,25 @@ describe("TaskChatProtocolCard", () => {
     );
     expect(container.textContent).toContain("TypeScript ESM");
     expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it.each([
+    { sourceRunId: "run-1", requestId: "request-1", savedStatus: "pending", requestType: "input", hidden: true },
+    { sourceRunId: "another-run", requestId: "request-1", savedStatus: "pending", requestType: "input", hidden: false },
+    { sourceRunId: "run-1", requestId: "another-request", savedStatus: "pending", requestType: "input", hidden: false },
+    { sourceRunId: "run-1", requestId: "request-1", savedStatus: "cancelled", requestType: "input", hidden: false },
+    { sourceRunId: "run-1", requestId: "request-1", savedStatus: "pending", requestType: "permission", hidden: false },
+  ] as const)("keeps pending-question ownership scoped to its exact run and request ($sourceRunId/$requestId/$savedStatus/$requestType)", ({ sourceRunId, requestId, savedStatus, requestType, hidden }) => {
+    const saved = { ...pendingAskUserQuestionsInteraction, sourceRunId, status: savedStatus,
+      payload: { ...pendingAskUserQuestionsInteraction.payload, runtimeRequestId: requestId } };
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatQuestionInteractionsContext.Provider value={[saved]}>
+        <TaskChatProtocolCard item={{ id: "request", kind: "protocol", surface: "runtime_request", runId: "run-1",
+          requestId: "request-1", requestKind: "runtime", turnId: "turn-1", requestType, status: "cancelled",
+          prompt: "Waiting for your answer", choices: [], fields: [], questionSet: null }} />
+      </TaskChatQuestionInteractionsContext.Provider>
+    </ThemeProvider></MemoryRouter>));
+    expect(container.querySelector('[data-testid="task-chat-runtime-request"]') === null).toBe(hidden);
   });
 
   it("collapses a cancelled runtime question with its original prompt expandable", () => {
