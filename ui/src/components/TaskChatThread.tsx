@@ -3687,7 +3687,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Read the existing Stop button's active-run signal. Its recovery fallback
   // can also name an ended attempt; that must never light this working line.
   // This is display-only: the Stop/Send control and all failure rows stay as-is.
-  const statusLineRun = liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun &&
+  const statusLineRun = !pendingCopyBack && liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
@@ -4597,7 +4597,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 )}
                 inert={!historyRevealed}
               >
-                <TaskChatSessionLogContext.Provider value={liveRun && !isTerminalRunStatus(liveRun.status) ? liveRun.id : optimisticRunnerStartup || requestPending ? "pending" : null}>
+                <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}>
                 {prepareInitialContent ? (
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
