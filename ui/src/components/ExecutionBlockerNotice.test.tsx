@@ -6,9 +6,12 @@ import type { TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { AnchorHTMLAttributes, ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { issuesApi } from "../api/issues";
+import { queryKeys } from "../lib/queryKeys";
 import { ExecutionBlockerNotice, isExecutionRetryRefused } from "./ExecutionBlockerNotice";
 
+const navigate = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/router", () => ({
+  useNavigate: () => navigate,
   Link: ({ children, to, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & { to: string }) => <a href={to} {...props}>{children}</a>,
 }));
 
@@ -58,6 +61,25 @@ describe("C31 standalone refusal", () => {
     expect(message.hasAttribute("title")).toBe(false);
     expect(status.classList.contains("flex-wrap")).toBe(true);
     expect(container.querySelector("button")).toBeNull();
+  });
+  it("keeps the project access remedy and inline Retry error when task access changes", async () => {
+    navigate.mockReset();
+    client.setQueryDefaults(queryKeys.agents.projectAccess("agent"), { staleTime: Infinity });
+    client.setQueryData(queryKeys.agents.projectAccess("agent"), { canManage: true });
+    await mount({ presentation: { ...failed, responsibility: "user", state: "waiting_for_user",
+      canRetry: false, userAction: "project_access", projectAccess: { agentId: "agent", projectId: "project", ready: false } },
+      issueId: "task", agentName: "Assistant", projectName: "Required project",
+      error: new Error("Your task access changed. Refresh the task.") });
+    const notice = container.querySelector('section[aria-label="Project access"]');
+    expect(notice?.textContent).toContain("Assistant can’t access this project");
+    expect(notice?.textContent).toContain("Your message is saved.");
+    expect(notice?.querySelector('[role="alert"]')?.textContent).toBe("Your task access changed. Refresh the task.");
+    const remedy = notice?.querySelector<HTMLButtonElement>("button");
+    expect(remedy?.textContent).toBe("Manage project access");
+    expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
+    await act(async () => remedy!.click());
+    expect(navigate).toHaveBeenCalledWith("/agents/agent/permissions?fromTask=task");
+    expect(retry).not.toHaveBeenCalled();
   });
   it("keeps a runless C31 projection text-only even when it contains a measured cause", async () => {
     await mount({ presentation: { ...refusal, observedRunId: null, sourceRunIds: [], failure: { ...refusal.failure,
