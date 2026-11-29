@@ -10270,9 +10270,16 @@ export async function waitForRunnerCommand(input: {
     if (command?.status === "completed") return true;
     if (command !== undefined && command.status !== "pending") {
       const detail = record(record(command.result).result);
-      const reportedResult = readProviderFailure(detail.providerFailure)
+      const providerFailure = readProviderFailure(detail.providerFailure);
+      // The provider's own message stays out of the record (it may carry provider text); its validated
+      // codes go in, so a break's source can be read afterwards (BUGS-1129 37).
+      const reportedResult = providerFailure
         ? { ...record(command.result), result: { code: detail.code,
-          message: closedAcpxRejection(detail.message) ?? "Provider request failed" } } : command.result;
+          message: closedAcpxRejection(detail.message) ?? "Provider request failed",
+          failure: { provider: providerFailure.provider, phase: providerFailure.phase, category: providerFailure.category,
+            retryability: providerFailure.retryability,
+            ...(providerFailure.providerCode === undefined ? {} : { providerCode: providerFailure.providerCode }),
+            ...(providerFailure.httpStatus === undefined ? {} : { httpStatus: providerFailure.httpStatus }) } } } : command.result;
       const error = new Error(`PRP command ${input.type} ${command.status}: ${JSON.stringify(reportedResult,
         (key, value) => key === "providerFailure" ? undefined : value)}`) as RunnerCommandFailure;
       Object.defineProperty(error, "runnerCommandResult", { value: structuredClone(command.result), enumerable: false });
