@@ -190,7 +190,61 @@ const freshProviderSetupEvents = new Set(["harness.ready", "harness.starting", "
 const namesOldProvider = (value: unknown, providers: Set<string>): boolean => typeof value === "string"
   ? providers.has(value) || [...providers].some(provider => provider.length >= 8 && value.includes(provider))
   : Array.isArray(value) ? value.some(item => namesOldProvider(item, providers))
-  : Boolean(value && typeof value === "object" && Object.values(value).some(item => namesOldProvider(item, providers)));
+  : Boolean(value && typeof value === "object" && Object.entries(value).some(([key, item]) =>
+    namesOldProvider(key, providers) || namesOldProvider(item, providers)));
+
+// These two known admission records predate this proof and say only that a
+// process opened, not that a provider turn ran (native-process-start-events.ts:1-5;
+// executor.ts:13645-13660; heartbeat/run-lifecycle.ts:632-655).
+const nativeProcessAdmissionEvents = new Set(["native.process_start_requested", "native.process_identity_recorded"]);
+// Closed host-writer contracts, not a run.* namespace exemption. Keep these
+// local to the exact-file proof; importing tracing would initialize telemetry.
+const hostSpanAttributes = new Set(["adapter", "anchor", "bytesTransferred", "diskTailBytes", "check", "inputBytes", "toolSchemaBytes",
+  "toolCount", "contextReused", "tokenDataAvailable", "connectionOwner", "driver", "duration_ms", "eventKind", "harness",
+  "identityPresent", "lifecycleMode", "mode", "outcome", "operation", "provider", "reason", "runtime", "stateSource", "strategy", "target"]);
+const finiteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const nonnegativeNumber = (value: unknown): value is number => finiteNumber(value) && value >= 0;
+const nonemptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const oneOf = (value: unknown, allowed: readonly string[]) => typeof value === "string" && allowed.includes(value);
+function nativeHostDiagnosticMatches(type: string, value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const payload = record(value);
+  // Presence, including null, is provider evidence. sourceEventId is checked
+  // separately against the persisted row, not a caller-supplied payload field.
+  if (Object.hasOwn(payload, "prpEvent")) return false;
+  const exactKeys = (required: string[], optional: string[] = []) => required.every(key => Object.hasOwn(payload, key)) &&
+    Object.keys(payload).every(key => required.includes(key) || optional.includes(key));
+  switch (type) {
+    // native-run-trace.ts:452-480, emitCompletedSpanEvent + safeAttributes:275-289.
+    case "run.performance.span": {
+      const required = ["schema", "traceSchemaVersion", "span", "parentSpan", "startOffsetMs", "durationMs", "outcome", "wallStartedAtMs"];
+      return exactKeys(required, [...hostSpanAttributes]) && payload.schema === "paperclip.run-performance-span.v1" &&
+        payload.traceSchemaVersion === 3 && nonemptyString(payload.span) && nonemptyString(payload.parentSpan) &&
+        finiteNumber(payload.startOffsetMs) && nonnegativeNumber(payload.durationMs) && nonnegativeNumber(payload.wallStartedAtMs) &&
+        oneOf(payload.outcome, ["ok", "failed", "refused"]) &&
+        Object.keys(payload).filter(key => !required.includes(key)).length <= 16 &&
+        Object.entries(payload).filter(([key]) => !required.includes(key)).every(([, item]) =>
+          typeof item === "boolean" || finiteNumber(item) || typeof item === "string" && item.length <= 120);
+    }
+    // adapter-utils/src/startup-reuse.ts:28-43; executor.ts:11684-11685.
+    case "run.startup.reuse":
+      return exactKeys(["schema", "layer", "state", "reason"], payload.layer === "provider_process" ? ["providerLaunchCount"] : []) &&
+        payload.schema === "paperclip.startup-reuse.v1" &&
+        oneOf(payload.layer, ["environment", "workspace", "runner", "provider_process", "provider_session"]) &&
+        oneOf(payload.state, ["reused", "fresh", "unknown", "not_applicable"]) &&
+        oneOf(payload.reason, ["verified_reuse", "created", "replacement", "not_found", "expired", "identity_mismatch", "resume_failed", "configuration_changed",
+          "tools_changed", "workspace_changed", "cache_miss", "not_applicable", "evidence_missing"]) &&
+        (payload.layer !== "provider_process" || Object.hasOwn(payload, "providerLaunchCount") &&
+          (payload.providerLaunchCount === null || Number.isSafeInteger(payload.providerLaunchCount) && nonnegativeNumber(payload.providerLaunchCount)));
+    // native-workspace-sync.ts:1358-1365; native-workspace-seed-verifier.ts:272-303.
+    case "run.workspace.seed_admission":
+      return exactKeys(["schema", "decision", "reason", "controlBytes"], payload.decision === "verified" ? ["workspaceArchiveFiles", "workspaceArchiveBytes"] : []) &&
+        payload.schema === "paperclip.seed-admission/v1" && Number.isSafeInteger(payload.controlBytes) && nonnegativeNumber(payload.controlBytes) &&
+        (payload.decision === "verified" ? payload.reason === "exact" && payload.workspaceArchiveFiles === 0 && payload.workspaceArchiveBytes === 0
+          : payload.decision === "uploaded" && oneOf(payload.reason, ["identity", "content"]));
+    default: return false;
+  }
+}
 
 /** Exact-file proof, NOT Stop's no-provider-work proof with startup relaxed.
  * Admission/process ownership is expected here. Positively require a NEW own
@@ -262,8 +316,13 @@ async function nativeRunProviderEventsMatch(db: Db, source: PreviousProviderSess
     eq(heartbeatRunEvents.companyId, source.companyId), eq(heartbeatRunEvents.runId, runId))).limit(129);
   if (events.length > 128) return false;
   for (const event of events) {
-    if (event.agentId !== source.agentId || namesOldProvider(event.payload, oldProviders)) return false;
-    if (event.sourceEventId !== null || /^(?:harness|session|turn|item|provider|tool|runtime_request|run|usage|context|semantic_tool|mcp_app)\./.test(event.type)) {
+    // Scan ALL payloads before setting aside even an exact host diagnostic.
+    if (event.agentId !== source.agentId || namesOldProvider(event.payload, oldProviders) || !nonemptyString(event.type)) return false;
+    if (event.sourceEventId === null && nativeHostDiagnosticMatches(event.type, event.payload)) continue;
+    // Unknown namespaces are evidence too; only the two known process-admission
+    // markers retain their existing bookkeeping treatment. Never skip a row
+    // carrying provider source identity or a PRP envelope, even on those types.
+    if (event.sourceEventId !== null || Object.hasOwn(record(event.payload), "prpEvent") || !nativeProcessAdmissionEvents.has(event.type)) {
       const prp = record(event.payload?.prpEvent), payload = record(prp.payload);
       if (!replacementProvider || !freshProviderSetupEvents.has(event.type) || prp.runId !== runId || prp.normalizedSessionId !== normalized ||
           (payload.providerSessionId != null && payload.providerSessionId !== replacementProvider) ||

@@ -22,6 +22,13 @@ import { resolveAndRetainRunTrustPreset } from "../run-trust-preset.js";
 import type { FreshSessionHandoffLoader, PreviousSessionReader } from "./previous-provider-session.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createNativeRunTrace } from "./native-run-trace.js";
+import { environmentStartupReuse, emitStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
+import { createHeartbeatRunOutput } from "../heartbeat/run-output.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../heartbeat/run-lifecycle.js";
+import { createDurableRunLogStore } from "../run-log-store.js";
+import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 
 // Runtime-loaded since the first handover build. The repair regressions run
 // against ac0a4525 with this module present: their red is a safety assertion,
@@ -483,6 +490,97 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
       expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
     });
+  // fix6 probe overlay (artifact only): real emitters -> actual adapter callback
+  // -> lifecycle appendRunEvent -> real PostgreSQL. No recorder below the sink.
+  async function fix6Row(chat: boolean) {
+    const r = await fix5ReplacementRow(chat);
+    await db.update(heartbeatRuns).set({ usageJson: { budgetDispatch: { reservationId: randomUUID(),
+      recoveryLeaseOwner: null, admittedAt: stamp, handedOffAt: stamp } },
+      runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({
+        nativeControllerRecovery: createNativeControllerRecovery(r.replacement, { configDigest: `sha256:${"b".repeat(64)}`, processConfigDigest: null },
+          { runId: r.runId, runnerInstanceId: r.controller.identity.runnerInstanceId, normalizedSessionId: r.sessionId }),
+      })}::jsonb` }).where(eq(heartbeatRuns.id, r.runId));
+    const getCurrentUserRedactionOptions = async () => ({ enabled: false });
+    // Only this dependency is used by appendRunEvent; all its persistence,
+    // bounding, sanitization and projection code is production, not replaced.
+    const lifecycle = createHeartbeatLifecycle(db, { getCurrentUserRedactionOptions } as HeartbeatLifecycleDependencies);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r.runId));
+    const runLogStore = createDurableRunLogStore({ basePath: join(directory, "fix6-run-logs") });
+    const output = createHeartbeatRunOutput(db, { run, runId: r.runId, issueId: r.issueId, runLogStore,
+      identityRedactor: createAgentIdentityRedactor(), secretKeys: new Set(),
+      appendRunEvent: lifecycle.appendRunEvent, getCurrentUserRedactionOptions });
+    const handlers = await output.begin(run);
+    const onEvent = handlers.onAdapterEvent;
+    await onEvent({ eventType: "native.process_start_requested", stream: "system", level: "info" });
+    const reader: PreviousSessionReader = async () => ({ bytes: session("A8_UNRESOLVED_SOURCE_MARKER", 1, r.providerId),
+      source: "verified_harness_save", provenance: { scopeDigest: hash(r.providerId),
+        manifest: { normalizedSessionId: r.sessionId, providerSessionIdentity: { providerSessionId: r.providerId }, settledTurn: { runId: r.oldRunId } } } });
+    const deliver = () => r.api.buildPreviousProviderSessionHandoff({ db, handoff: r.handoff, maxBytes: 48_000, reader });
+    return { ...r, onEvent, deliver, async finish() { if (output.handle) await runLogStore.finalize(output.handle); } };
+  }
+  async function fix6Span(r: Awaited<ReturnType<typeof fix6Row>>, name: string, attributes?: Record<string, string | number | boolean>,
+    transform: (event: AdapterRuntimeEvent) => AdapterRuntimeEvent = event => event) {
+    const trace = createNativeRunTrace({ runId: r.runId, startedAtMs: 1_000, onEvent: event => r.onEvent(transform(event)) });
+    await trace.record({ name, startedAtMs: 1_001, endedAtMs: 1_002, attributes });
+    // record is awaited. finish is not required and would add a root diagnostic.
+  }
+  it.each([false, true].flatMap(chat => ["task.prepare", "provider.session.continuity_break", "environment.created", "environment.resumed"].map(kind => ({ chat, kind })) ))(
+    "fix6 F5-1 real_host carries chat=$chat kind=$kind", async ({ chat, kind }) => {
+      const r = await fix6Row(chat);
+      try {
+        if (kind.startsWith("environment.")) await emitStartupReuse(r.onEvent, "environment", environmentStartupReuse({ kind: "remote", transport: "sandbox",
+          sandboxLeaseAcquisition: { outcome: kind.slice("environment.".length) } }));
+        else await fix6Span(r, kind, kind === "provider.session.continuity_break"
+          ? { previousProviderSessionId: r.providerId, providerSessionId: r.replacement.providerSessionId, reason: "provider_state_unavailable" } : undefined);
+        const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, r.runId));
+        expect(events).toHaveLength(2);
+        expect(events[1].sourceEventId).toBeNull();
+        expect(JSON.stringify(events[1].payload)).not.toContain(r.providerId);
+        const packet = await r.deliver(), body = await carriedBody(r, packet);
+        console.log("FIX6_CELL", JSON.stringify({ chat, kind, expected: "carries", runId: r.runId, oldRunId: r.oldRunId,
+          events, packet, body }));
+        expect(packet).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+        expect(packet).not.toContain("previous_session_provenance_unavailable");
+        expect(body).toContain("A8_UNRESOLVED_SOURCE_MARKER");
+      } finally { await r.finish(); }
+    });
+  it.each([false, true].flatMap(chat => ["key_names_P", "key_contains_P", "host_row_names_P", "host_type_with_prpEvent",
+    "host_type_with_sourceEventId", "unknown_run_type", "malformed_span", "wrong_span_schema", "extra_span_field", "malformed_reuse",
+    "untyped_event", "unknown_unprefixed_type", "unknown_native_type", "excess_span_attributes", "admission_prpEvent", "admission_sourceEventId"].map(kind => ({ chat, kind })) ))(
+    "fix6 never-OK refuses chat=$chat kind=$kind", async ({ chat, kind }) => {
+      const r = await fix6Row(chat);
+      try {
+        if (kind === "key_names_P" || kind === "key_contains_P") await r.onEvent({ eventType: "harness.diagnostic", payload: {
+          prpEvent: { eventType: "harness.diagnostic", runId: r.runId, normalizedSessionId: r.sessionId,
+            payload: { [kind === "key_names_P" ? r.providerId : `--session=${r.providerId}`]: true } } } });
+        else if (kind === "malformed_reuse") await r.onEvent({ eventType: "run.startup.reuse", payload: { schema: "paperclip.startup-reuse.v1", layer: "environment" } });
+        else if (kind === "unknown_run_type") await r.onEvent({ eventType: "run.unrecognized.provider_work", payload: { schema: "paperclip.run-performance-span.v1" } });
+        else if (kind === "unknown_unprefixed_type" || kind === "unknown_native_type") await r.onEvent({
+          eventType: kind === "unknown_native_type" ? "native.unrecognized.provider_work" : "unknown_provider_evidence", payload: {} });
+        else if (kind === "admission_prpEvent" || kind === "admission_sourceEventId") await r.onEvent({ eventType: "native.process_identity_recorded",
+          payload: kind === "admission_prpEvent" ? { prpEvent: null } : {} });
+        else if (kind === "untyped_event") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 2, eventType: "", payload: {} });
+        else await fix6Span(r, "task.prepare", kind === "host_row_names_P" ? { reason: r.providerId } : undefined, event => ({ ...event,
+          payload: kind === "malformed_span" ? {} : { ...event.payload,
+            ...(kind === "host_type_with_prpEvent" ? { prpEvent: null } : {}),
+            ...(kind === "wrong_span_schema" ? { schema: "paperclip.provider-event.v1" } : {}),
+            ...(kind === "extra_span_field" ? { providerEvidence: "opaque" } : {}),
+            ...(kind === "excess_span_attributes" ? Object.fromEntries(["adapter", "anchor", "bytesTransferred", "diskTailBytes", "check", "inputBytes",
+              "toolSchemaBytes", "toolCount", "contextReused", "tokenDataAvailable", "connectionOwner", "driver", "duration_ms", "eventKind", "harness",
+              "identityPresent", "lifecycleMode"].map(key => [key, true])) : {}),
+          } }));
+        if (kind === "host_type_with_sourceEventId" || kind === "admission_sourceEventId") await db.update(heartbeatRunEvents).set({ sourceEventId: `provider-source-${randomUUID()}` })
+          .where(and(eq(heartbeatRunEvents.runId, r.runId), eq(heartbeatRunEvents.eventType,
+            kind === "admission_sourceEventId" ? "native.process_identity_recorded" : "run.performance.span")));
+        const packet = await r.deliver();
+        const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, r.runId));
+        console.log("FIX6_CELL", JSON.stringify({ chat, kind, expected: "refuses", runId: r.runId, oldRunId: r.oldRunId, events, packet }));
+        expect(packet).toContain("previous_session_provenance_unavailable");
+        expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+        expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+      } finally { await r.finish(); }
+    });
+
   // fix5b: embedded old-file evidence vetoes either carrier; short entries
   // remain exact-only and cannot veto unrelated setup text.
   it.each([false, true])("fix5b contained_path_P refuses a diagnostic containing P's path, chat=%s", async chat => {
@@ -687,8 +785,11 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it.each(["false", "rejection"])("fix3 R2 names %s of the optional receipt and retains stock history", async failure => {
     const r = await row(), question = `AUTHORIZED_STOCK_QUESTION_${r.runId}`;
-    await db.insert(issueComments).values({ companyId, issueId: r.issueId, authorUserId: "person", body: question });
-    const loader = createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(),
+    const [run] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, r.runId));
+    // Match production's persisted run boundary; stock history precedes it, independent of DB/app clock precision.
+    await db.insert(issueComments).values({ companyId, issueId: r.issueId, authorUserId: "person", body: question,
+      createdAt: new Date(run.createdAt.getTime() - 1_000) });
+    const loader = createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: run.createdAt,
       previousProviderSession: { descriptor: r.descriptor, runId: r.runId, reason: "person_retry", storage: r.storage } });
     loader.isAuthorized = async () => { if (failure === "rejection") throw new Error("RAW_RECEIPT_ERROR_MUST_NOT_ENTER"); return false; };
     const packet = await loader(undefined, async () => ({ bytes: session(), source: "same_sandbox" }));
