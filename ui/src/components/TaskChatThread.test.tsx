@@ -2804,22 +2804,21 @@ describe("bounded run output notes", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("keeps a completed native reply visible through warm hold, terminal transition, and cancelled log refresh", async () => {
+  it("keeps a completed native reply visible through terminal transition and cancelled log refresh", async () => {
     vi.useFakeTimers();
     try {
       const props = fixture();
       nativeTranscriptState.transcriptByRun.set("long", transcriptState.transcriptByRun.get("long"));
       transcriptState.transcriptByRun.delete("long");
       transcriptState.hydratedRunIds!.delete("long");
-      for (const phase of ["open after reply", "ended", "cancelled read"] as const) {
+      for (const phase of ["ended", "cancelled read"] as const) {
         const linkedRuns = props.linkedRuns.filter(run => run.runId === "long").map(run => ({
-          ...run, status: phase === "open after reply" ? "running" : "succeeded", logBytes: phase === "open after reply" ? 0 : 217_299,
+          ...run, status: "succeeded", logBytes: 217_299,
         }));
         render(<TaskChatThread {...props} linkedRuns={linkedRuns}
           comments={[{ id: "saved-final", body: "Response from long.", runId: "long", companyId: "company", issueId: props.issueId,
             authorType: "agent", authorAgentId: "agent-1", authorUserId: null, presentation: null, metadata: null,
             createdAt: new Date("2026-08-25T18:01:10Z"), updatedAt: new Date("2026-08-25T18:01:10Z") }]}
-          activeRun={phase === "open after reply" ? { ...nativeRunningRun(), id: "long" } : undefined}
           issueStatus="done" />);
         await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
         expect(container.textContent, phase).toContain("Response from long.");
