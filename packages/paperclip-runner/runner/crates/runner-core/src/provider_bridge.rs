@@ -99,6 +99,24 @@ struct CompletedToolCall {
     released_result_digest: Option<String>,
 }
 
+// Keep delivery/order metadata separate from the encoded result-receipt byte
+// budget. Adding it to each old receipt/reserve would make a previously full
+// but valid pending-call state fail recovery. This ledger has its own strict
+// entry bound and may reference only retained completed/settled results.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ToolResultDelivery {
+    // Recording completion precedes provider delivery. Only an explicit
+    // acknowledgement of the exact result may make an active body releasable.
+    // Old state has no such evidence and must retain its active bodies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    delivery_acknowledged: bool,
+    // Zero denotes legacy state whose completion order was not recorded.
+    // New completions are newer than every retained legacy entry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    completion_sequence: u64,
+}
+
 impl CompletedToolCall {
     fn apply_duplicate(&self, result: &ToolResult) -> Result<Value, ProviderBridgeError> {
         let matches = match &self.released_result_digest {
@@ -230,6 +248,8 @@ pub struct ProviderToolBridge {
     // prepare_turn clears those receipts after settlement, retaining identities.
     #[serde(default, deserialize_with = "deserialize_retained_results")]
     settled_results: BTreeMap<String, CompletedToolCall>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    result_delivery: BTreeMap<String, ToolResultDelivery>,
     // Derived from completed + settled results. It is intentionally omitted
     // from durable JSON and recomputed by attach_existing_run so old state and
     // tampered counters cannot bypass the byte envelope.
@@ -361,6 +381,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl ProviderToolBridge {
     pub fn prepare(&mut self, tool_set: AuthorizedToolSet) -> Result<(), ProviderBridgeError> {
         self.prepare_internal(tool_set, false)
@@ -376,6 +400,7 @@ impl ProviderToolBridge {
         self.turn_closed = false;
         self.completed.clear();
         self.settled_results.clear();
+        self.result_delivery.clear();
         self.retained_result_bytes = 0;
         self.settled_call_ids.clear();
         self.settled_call_filter = DurableReplayFilter::default();
@@ -435,6 +460,7 @@ impl ProviderToolBridge {
                 && self.pending.is_empty()
                 && self.completed.is_empty()
                 && self.settled_results.is_empty()
+                && self.result_delivery.is_empty()
                 && self.settled_call_ids.is_empty()
                 && self.settled_call_filter.is_empty()
                 && !self.durable_run_receipt_limit_reached
@@ -465,6 +491,19 @@ impl ProviderToolBridge {
             ));
         }
         self.validate_retained_value_bytes()?;
+        if self
+            .result_delivery
+            .len()
+            .saturating_add(self.pending.len())
+            > MAX_DURABLE_CALL_RECEIPTS
+            || self.result_delivery.keys().any(|call_id| {
+                !self.completed.contains_key(call_id) && !self.settled_results.contains_key(call_id)
+            })
+        {
+            return Err(ProviderBridgeError::invalid(
+                "recovered provider tool delivery ledger is inconsistent or exceeds its limit",
+            ));
+        }
         self.settled_call_filter.validate()?;
         if self.settled_call_ids.len() > MAX_SETTLED_CALL_IDS {
             return Err(ProviderBridgeError::invalid(
@@ -640,6 +679,7 @@ impl ProviderToolBridge {
         // recovered legacy filter until the owning provider process is reaped.
         self.turn_closed = false;
         self.settled_results.clear();
+        self.result_delivery.clear();
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
         Ok(())
@@ -782,7 +822,13 @@ impl ProviderToolBridge {
                 "concurrent provider tool call limit reached",
             ));
         }
-        if self.total_call_receipts() >= MAX_DURABLE_CALL_RECEIPTS {
+        if self.total_call_receipts() >= MAX_DURABLE_CALL_RECEIPTS
+            || self
+                .result_delivery
+                .len()
+                .saturating_add(self.pending.len())
+                >= MAX_DURABLE_CALL_RECEIPTS
+        {
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
         let input_bytes = json_size(&call.input, "provider tool input")?;
@@ -895,6 +941,17 @@ impl ProviderToolBridge {
                 "retained provider tool values exceed the 8 MiB aggregate limit",
             ));
         }
+        if self.result_delivery.len() >= MAX_DURABLE_CALL_RECEIPTS {
+            return Err(ProviderBridgeError::active_turn_receipt_limit());
+        }
+        let completion_sequence = self
+            .result_delivery
+            .values()
+            .map(|entry| entry.completion_sequence)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| ProviderBridgeError::invalid("tool completion sequence overflow"))?;
         let completed = CompletedToolCall {
             call: pending,
             result: result.clone(),
@@ -913,6 +970,13 @@ impl ProviderToolBridge {
                 .map(|(_, call)| call),
         )?;
         self.pending.remove(&result.call_id);
+        self.result_delivery.insert(
+            result.call_id.clone(),
+            ToolResultDelivery {
+                delivery_acknowledged: false,
+                completion_sequence,
+            },
+        );
         self.retained_result_bytes = next_retained_bytes;
         if self.turn_closed {
             self.settled_call_ids.extend_recent(
@@ -925,6 +989,46 @@ impl ProviderToolBridge {
             self.completed.insert(result.call_id.clone(), completed);
         }
         Ok(result.result)
+    }
+
+    /// Record provider acknowledgement of this exact result, not a successful
+    /// pipe write or the server's independent PRP event acknowledgement. The
+    /// provider adapter owns that evidence. An unknown/still-pending call is
+    /// ignored; a mismatched acknowledgement fails without making it eligible.
+    pub fn acknowledge_result_delivery(
+        &mut self,
+        result: &ToolResult,
+    ) -> Result<bool, ProviderBridgeError> {
+        let entry = self
+            .completed
+            .get(&result.call_id)
+            .or_else(|| self.settled_results.get(&result.call_id));
+        let Some(entry) = entry else { return Ok(false) };
+        // A replay can deliver the explicit released-result error. Its ACK is
+        // not evidence that the original body arrived, and must not conflict
+        // with the original digest or acquire original-delivery authority.
+        if entry.released_result_digest.is_some() && entry.result == *result {
+            return Ok(false);
+        }
+        entry.apply_duplicate(result)?;
+        if !self.result_delivery.contains_key(&result.call_id)
+            && self
+                .result_delivery
+                .len()
+                .saturating_add(self.pending.len())
+                >= MAX_DURABLE_CALL_RECEIPTS
+        {
+            return Err(ProviderBridgeError::active_turn_receipt_limit());
+        }
+        let delivery = self
+            .result_delivery
+            .entry(result.call_id.clone())
+            .or_default();
+        if delivery.delivery_acknowledged {
+            return Ok(false);
+        }
+        delivery.delivery_acknowledged = true;
+        Ok(true)
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &PendingToolCall> {
@@ -1065,19 +1169,31 @@ impl ProviderToolBridge {
         let mut candidates = Vec::new();
         for (settled, entries) in [(false, &self.completed), (true, &self.settled_results)] {
             for (call_id, entry) in entries {
-                if entry.released_result_digest.is_none() {
+                let delivery = self.result_delivery.get(call_id);
+                if entry.released_result_digest.is_none()
+                    && (settled || delivery.is_some_and(|entry| entry.delivery_acknowledged))
+                {
                     candidates.push((
                         json_size(&entry.result.result, "provider tool result")?,
+                        delivery.map_or(0, |entry| entry.completion_sequence),
                         call_id.clone(),
                         settled,
                     ));
                 }
             }
         }
-        // Biggest bodies first; call ID breaks ties deterministically across
-        // recovery. A newly arriving result is not in this candidate set.
-        candidates.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-        for (body_bytes, call_id, settled) in candidates {
+        // Biggest bodies first, then oldest completion. Persisted sequence
+        // numbers preserve recency for opaque IDs across recovery. Legacy
+        // entries all precede new completions; their unknown relative order
+        // falls back to call ID deterministically, never fabricated recency.
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+        });
+        for (body_bytes, _, call_id, settled) in candidates {
             let entries = if settled {
                 &mut self.settled_results
             } else {
@@ -1836,6 +1952,160 @@ mod tests {
                 is_error: false,
             })
             .unwrap();
+        let result = bridge
+            .replay_result(call_id, "get_task", &json!({}))
+            .unwrap()
+            .unwrap();
+        bridge.acknowledge_result_delivery(&result).unwrap();
+    }
+
+    // Keep reason: first provider delivery must never lose its body to admission.
+    // This is the delivery/ACK row; exercise the actual facade ACK decoder too.
+    #[test]
+    fn completed_but_unacknowledged_results_survive_pressure_until_acknowledged() {
+        use crate::codex_provider::CodexProvider;
+        let decode_ack = |method: &str, params: &Value| {
+            CodexProvider::acknowledged_tool_result(
+                method,
+                params,
+                "root-thread",
+                Some("root-turn"),
+            )
+        };
+        let acknowledgement = |result: &ToolResult| {
+            json!({
+                "threadId": "root-thread", "turnId": "root-turn",
+                "item": {
+                    "id": result.call_id, "type": "dynamicToolCall",
+                    "tool": result.operation_id,
+                    "status": if result.is_error { "failed" } else { "completed" },
+                    "success": !result.is_error,
+                    "contentItems": [{"type": "inputText", "text": serde_json::to_string(&result.result).unwrap()}],
+                }
+            })
+        };
+        for reload in [false, true] {
+            let mut bridge = get_task_bridge();
+            let largest = json!({"value": "x".repeat(750 * 1024)});
+            for index in 0..11 {
+                let call_id = format!("undelivered-{index:02}");
+                bridge
+                    .begin_call(call_id.clone(), "get_task".into(), json!({}))
+                    .unwrap();
+                bridge
+                    .apply_result(ToolResult {
+                        call_id,
+                        operation_id: "get_task".into(),
+                        result: if index == 0 {
+                            largest.clone()
+                        } else {
+                            json!({"value": "x".repeat(700 * 1024)})
+                        },
+                        is_error: false,
+                    })
+                    .unwrap();
+            }
+            if reload {
+                bridge = serde_json::from_value(serde_json::to_value(&bridge).unwrap()).unwrap();
+                bridge.attach_existing_run().unwrap();
+            }
+            // No ACKs: refuse admission rather than destroy a first-delivery body.
+            let mut all_unacknowledged = bridge.clone();
+            assert!(all_unacknowledged
+                .begin_call("pressure".into(), "get_task".into(), json!({}))
+                .is_err());
+            assert_eq!(
+                all_unacknowledged
+                    .replay_result("undelivered-00", "get_task", &json!({}))
+                    .unwrap()
+                    .unwrap()
+                    .result,
+                largest
+            );
+            assert!(all_unacknowledged
+                .completed
+                .values()
+                .all(|entry| entry.released_result_digest.is_none()));
+
+            for index in 1..11 {
+                let result = bridge
+                    .replay_result(&format!("undelivered-{index:02}"), "get_task", &json!({}))
+                    .unwrap()
+                    .unwrap();
+                let ack = decode_ack("item/completed", &acknowledgement(&result)).unwrap();
+                bridge.acknowledge_result_delivery(&ack).unwrap();
+            }
+            let result = bridge
+                .replay_result("undelivered-00", "get_task", &json!({}))
+                .unwrap()
+                .unwrap();
+            // Completion/redelivery, other item kinds, truncated/missing output,
+            // and an incorrect success flag cannot acknowledge this exact body.
+            bridge.apply_result(result.clone()).unwrap();
+            let receipt = acknowledgement(&result);
+            assert!(decode_ack("item/started", &receipt).is_none());
+            assert!(CodexProvider::acknowledged_tool_result(
+                "item/completed",
+                &receipt,
+                "root-thread",
+                None
+            )
+            .is_none());
+            for (pointer, replacement) in [
+                ("/threadId", json!("child-thread")),
+                ("/threadId", Value::Null),
+                ("/turnId", json!("another-turn")),
+                ("/item/type", json!("commandExecution")),
+                ("/item/contentItems", Value::Null),
+                ("/item/contentItems/0/text", json!("truncated")),
+            ] {
+                let mut invalid = receipt.clone();
+                *invalid.pointer_mut(pointer).unwrap() = replacement;
+                assert!(decode_ack("item/completed", &invalid).is_none());
+            }
+            let mut wrong_flag = receipt.clone();
+            wrong_flag["item"]["success"] = json!(false);
+            let wrong_ack = decode_ack("item/completed", &wrong_flag).unwrap();
+            assert!(bridge.acknowledge_result_delivery(&wrong_ack).is_err());
+            bridge
+                .begin_call("pressure".into(), "get_task".into(), json!({}))
+                .unwrap();
+            assert_eq!(
+                bridge
+                    .replay_result("undelivered-00", "get_task", &json!({}))
+                    .unwrap()
+                    .unwrap()
+                    .result,
+                largest,
+                "even the largest body is protected until provider ACK (reload={reload})"
+            );
+            assert_eq!(
+                bridge.completed["undelivered-01"].result.result["error"]["code"],
+                RELEASED_RESULT_CODE
+            );
+            let ack = decode_ack("item/completed", &receipt).unwrap();
+            assert!(bridge.acknowledge_result_delivery(&ack).unwrap());
+            assert!(!bridge.acknowledge_result_delivery(&ack).unwrap());
+            if reload {
+                bridge = serde_json::from_value(serde_json::to_value(&bridge).unwrap()).unwrap();
+                bridge.attach_existing_run().unwrap();
+            }
+            bridge
+                .begin_call("pressure-after-ack".into(), "get_task".into(), json!({}))
+                .unwrap();
+            assert_eq!(
+                bridge.completed["undelivered-00"].result.result["error"]["code"],
+                RELEASED_RESULT_CODE,
+                "the same body becomes releasable only after its exact ACK"
+            );
+            let stub = bridge
+                .replay_result("undelivered-00", "get_task", &json!({}))
+                .unwrap()
+                .unwrap();
+            let stub_ack = decode_ack("item/completed", &acknowledgement(&stub)).unwrap();
+            assert!(!bridge.acknowledge_result_delivery(&stub_ack).unwrap());
+            assert_eq!(bridge.apply_result(result).unwrap(), stub.result);
+        }
     }
 
     #[test]
