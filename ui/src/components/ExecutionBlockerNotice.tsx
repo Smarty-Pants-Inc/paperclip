@@ -171,6 +171,13 @@ const blockerAction: Record<string, string> = {
 };
 
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
+function hasDecisiveStartupFact(presentation?: TaskInterruptionPresentation | null, blocker?: ExecutionBlocker | null,
+  wait?: IssueQueuedCommentQueue["executionWait"]) {
+  return Boolean(presentation?.projectAccess || presentation?.setupFailure || presentation?.workspaceFailure
+    || blocker?.workspaceRepairRequired || wait?.reason === "workspace_repair_required"
+    || presentation?.retryWait?.reason === "workspace_repair_required");
+}
+
 export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus">) {
   const { heldVisible } = useTaskChatStatus();
   const errorState = useRef<{ error: Error; presentation: string; active: boolean } | null>(null);
@@ -183,7 +190,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     || props.presentation?.retryWait?.reason === "workspace_repair_required";
   const stopped = isPersonStoppedRun({ resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
   const refused = isExecutionRetryRefused(props.presentation, props.observedErrorCode ?? props.blocker?.cause, props.observedResultJson);
-  const retainSlowStatus = props.takingLonger && (repair || props.presentation?.projectAccess || props.presentation?.setupFailure || props.presentation?.workspaceFailure)
+  const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
     && (!stopped || repair && !(props.blocker?.savedMessageCount))
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
   const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
@@ -225,11 +232,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const { text: visibleStatusText } = useTaskChatStatus();
   // Optimism is only a placeholder. Server-owned setup/access/repair facts
   // already have their own branches below, and must remain reachable.
-  if (presentation?.projectAccess || presentation?.setupFailure || presentation?.workspaceFailure
-    || queuedMessageWait?.reason === "workspace_repair_required" || presentation?.retryWait?.reason === "workspace_repair_required") {
-    optimistic = false;
-    takingLonger = false;
-  }
+  if (presentation?.projectAccess || presentation?.setupFailure || presentation?.workspaceFailure) optimistic = false;
+  // Repair already has a visible branch during Retry. Keep its pending label;
+  // only the slow-status placeholder needs to yield to that server fact.
+  if (hasDecisiveStartupFact(presentation, blocker, queuedMessageWait)) takingLonger = false;
   const repairWait = queuedMessageWait?.reason === "workspace_repair_required" ? queuedMessageWait
     : presentation?.retryWait?.reason === "workspace_repair_required" ? presentation.retryWait : null;
   const workspaceRepairRequired = blocker?.workspaceRepairRequired || Boolean(repairWait);
@@ -354,7 +360,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         {repairRecovering ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
         <span className="min-w-0 flex-1">{blocker?.workspaceRepairRequired ? blocker.nextAction : repairWait?.message}
-          {!repairRecovering && baseCanRetry ? " Press Retry to continue from your saved work." : null}</span>
+          {!repairRecovering && (retainingSlowStatus ? canRetry : baseCanRetry) ? " Press Retry to continue from your saved work." : null}</span>
         {canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
