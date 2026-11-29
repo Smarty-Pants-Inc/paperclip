@@ -13,6 +13,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { useReportTaskStatus } from "./TaskChatStatusContext";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -84,6 +85,12 @@ export function TaskChatTurn({
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
   const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
   const parentRow = !item.settled && item.liveStatus != null;
+  const summaryCopy = item.standaloneHeader
+    ? item.historical ? item.agentName ?? "" : `${item.agentName ?? ""}. ${item.continuedAfterSteering ? "Continued after steering · " : ""}${item.summary.durationLabel
+      ? `${settledLabel} ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}` : settledLabel}`
+    : item.settled && (!item.historical || item.items.length > 0)
+      ? item.historical ? "Activity" : turnSummaryText(item.summary) : "";
+  useReportTaskStatus(summaryCopy, "footer");
   // The new Paperclip Runner task surface owns one durable chronological
   // timeline. The Worked/Stopped row is its stable header, so it stays directly
   // below the preceding human bubble and above commentary, activity phases,
