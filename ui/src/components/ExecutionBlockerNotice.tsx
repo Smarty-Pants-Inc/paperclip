@@ -267,6 +267,9 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
     observedStatus ?? (blocker?.workspaceRepairRequired ? "failed" : undefined))
     && (presentation?.state !== "failed" || recoveryContext)
     && (optimistic || !presentation?.providerFailure && !presentation?.retryWait);
+  if (presentation?.projectAccess && !optimistic && !takingLonger) return <TaskProjectAccessNotice
+    access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
+    canRetry={canRetry && presentation.canRetry} onRetry={onRetry} error={error} className={className} />;
   if (error && !optimistic) return <div role="alert" className={cn("flex items-center justify-between gap-2 text-sm text-destructive", className)}><span>{describeError(error).body}</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>;
   if (takingLonger) return <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>;
   const step = !optimistic && presentation?.responsibility === "system" && presentation.recoveryStep
@@ -274,9 +277,6 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
   const retryTime = !optimistic ? formatTaskChatTimestamp(presentation?.nextRetryAt) : undefined;
   const retryIn = retryTime ? `Trying again at ${retryTime}` : "Trying again…";
   const scheduledRecovery = step ? retryTime ? `${step}. ${retryIn}` : `${step}…` : retryIn;
-  if (presentation?.projectAccess && !optimistic && !takingLonger) return <TaskProjectAccessNotice
-    access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
-    canRetry={canRetry && presentation.canRetry} onRetry={onRetry} error={error} className={className} />;
   if (recovery && presentation) {
     const recovering = optimistic || presentation.state !== "failed" || Boolean(presentation.nextRetryAt)
       || blocker?.workspaceRecovery?.status === "queued" || blocker?.workspaceRecovery?.status === "recovering";
