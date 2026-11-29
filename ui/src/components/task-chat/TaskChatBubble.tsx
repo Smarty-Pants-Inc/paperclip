@@ -75,6 +75,8 @@ interface TaskChatBubbleProps {
    * so this bubble skips them. Human/system bubbles pass nothing.
    */
   actions?: ReactNode;
+  /** A run owns its entire footer; null suppresses timestamps while it is live. */
+  footer?: ReactNode;
   attachments?: IssueAttachment[];
   /** Saved mid-run input without a delivery receipt. Does not change custody. */
   unheard?: boolean;
@@ -169,6 +171,7 @@ function TaskChatBubbleContent({
   beforeTurn,
   hideAgentIdentity = false,
   actions,
+  footer,
   attachments = [],
   unheard = false,
   onTryAgainNoLiveExecutionPath,
@@ -433,8 +436,8 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
-      {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
-      {item.optimistic ? (
+      {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
+      {footer !== undefined ? footer : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
