@@ -755,6 +755,7 @@ describe("warm restart sweep custody and speed", () => {
     collect: (id: string) => Promise<void>;
     allocation?: (index: number) => string;
     agent?: (index: number) => string;
+    activityAt?: (index: number) => number;
   }) {
     const runtime = await import("./services/native-runtime/native-session-executor.js");
     const tables = await import("@paperclipai/db");
@@ -768,6 +769,7 @@ describe("warm restart sweep custody and speed", () => {
     const owners: Array<{ runId: string; issueId: string; agentId: string; normalizedSessionId: string }> = [];
     try {
       for (let index = 0; index < count; index++) {
+        if (input.activityAt) vi.setSystemTime(input.activityAt(index));
         const id = `owner-${index}`;
         const agentId = input.agent?.(index) ?? "one-agent-with-33-owners";
         const execution = {
@@ -931,6 +933,51 @@ describe("warm restart sweep custody and speed", () => {
       "idle warm native session sweep budget exhausted; owners unreached");
     } finally { await f.cleanup(); warn.mockRestore(); }
   }, 30_000);
+
+  // Keep reason: BUGS-76 fairness; an agent's many owners must not consume the
+  // restart budget before other agents get their newest conversation saved.
+  it("admits newest owners round-robin across agents when the budget admits six", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const abort = new AbortController(), gates = new Map<string, ReturnType<typeof deferred<void>>>();
+    const started: string[] = [], saved = new Set<string>(), collected = new Set<string>();
+    let budgeted = true;
+    const f = await fixture(18, {
+      agent: index => index < 12 ? "big-agent" : `small-agent-${Math.floor((index - 12) / 2)}`,
+      activityAt: index => Date.UTC(2026, 0, 1, 0, 0, index),
+      close: async id => {
+        if (budgeted) {
+          started.push(id);
+          const gate = deferred();
+          gates.set(id, gate);
+          await gate.promise;
+        }
+        saved.add(id);
+      },
+      collect: async id => { expect(saved.has(id)).toBe(true); collected.add(id); },
+    });
+    const sweep = f.runtime.closeIdleWarmNativeSessionsForRestart({ abort: abort.signal });
+    try {
+      await vi.waitFor(() => expect(started).toHaveLength(4));
+      gates.get(started[0]!)!.resolve();
+      await vi.waitFor(() => expect(started).toHaveLength(5));
+      gates.get(started[1]!)!.resolve();
+      await vi.waitFor(() => expect(started).toHaveLength(6));
+      abort.abort();
+      for (const gate of gates.values()) gate.resolve();
+      expect(await sweep).toMatchObject({ closed: 6, failed: 0 });
+      const expected = [17, 15, 13, 11, 16, 14].map(index => `owner-${index}`);
+      console.info("SWEEP_FAIRNESS_CELL", JSON.stringify({ actual: started, expected }));
+      expect(started).toEqual(expected);
+      expect(saved).toEqual(new Set(started));
+      expect(collected).toEqual(saved);
+    } finally {
+      budgeted = false;
+      for (const gate of gates.values()) gate.resolve();
+      await sweep;
+      await f.cleanup();
+      vi.useRealTimers();
+    }
+  }, 90_000);
 
   it("keeps owners on the same sandbox serialized", async () => {
     let active = 0, maxActive = 0;
