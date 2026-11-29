@@ -11,6 +11,7 @@ interface Submission {
   previousAgentId: string | null;
   runIds: Set<string>;
   clientRequestId: string;
+  startedAtMs: number;
   interruptionKey: string;
   interruptionIntentId: string | null;
   reopeningStatus: string | null;
@@ -108,7 +109,7 @@ export function useRunnerSubmission({
       issueId, agentId: targetAgentId, previousAgentId: agentId, interruptionKey, clientRequestId,
       interruptionIntentId: interruption?.intentId ?? null,
       reopeningStatus: reopen && isTerminalIssueStatus(issueStatus) ? issueStatus! : null,
-      attemptId: ++nextAttemptId.current, takingLonger: false,
+      attemptId: ++nextAttemptId.current, takingLonger: false, startedAtMs: Date.now(),
       runIds: new Set(linkedRuns.map(run => run.runId)),
     } : null;
     setSubmission(next);
@@ -123,5 +124,7 @@ export function useRunnerSubmission({
     });
   }, []);
 
-  return { pending, agentId: pending ? submission.agentId : null, takingLonger, begin, reject, blocked: startupBlocked };
+  return { pending, agentId: pending ? submission.agentId : null,
+    startedAtMs: pending ? submission.startedAtMs : null,
+    takingLonger, begin, reject, blocked: startupBlocked };
 }
