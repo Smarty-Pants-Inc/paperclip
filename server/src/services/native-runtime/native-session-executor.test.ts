@@ -20912,6 +20912,32 @@ describe("runnerd provider runtime wiring", () => {
       const result = { result: { summary: "fixture complete" }, terminal: { runTerminalState: "succeeded" }, turnId: "accepted-provider-turn",
         normalizedSessionId: identity.normalizedSessionId, providerSessionId: snapshot.providerSessionId,
         driverKind: "pi_rpc", driverVersion: "fixture", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+      // Optional full, exact E1 driver. Only its Pi RPC child is a fixture; use the driver's real turn ID and receipt unchanged.
+      const actualDriverPath = process.env.PAPERCLIP_TEST_PI_RPC_DRIVER;
+      if (actualDriverPath) {
+        const cliEntry = process.env.PAPERCLIP_TEST_PI_RPC_FIXTURE;
+        if (!cliEntry) throw new Error("PAPERCLIP_TEST_PI_RPC_FIXTURE is required with the actual driver");
+        const { PiRpcDriver } = await import(/* @vite-ignore */ pathToFileURL(actualDriverPath).href);
+        const driver = new PiRpcDriver({ provider: first.provider, launchBinding: { command: process.execPath, cliEntry, inheritedFds: [], version: "fixture", verify() {} },
+          runtimeDirectory: directory, resources: {}, runnerInstanceId: identity.runnerInstanceId,
+          environment: { PATH: process.env.PATH, HOME: isolatedStateDirectory } });
+        const session = await driver.openSession({ runId: first.binding.runId, normalizedSessionId: identity.normalizedSessionId, workingDirectory: workspace });
+        const nativeEvents: Array<{ eventType: string; turnId: string; payload?: Record<string, unknown> }> = [];
+        const collecting = (async () => { for await (const event of session.events()) nativeEvents.push(event); })();
+        try {
+          const started = await session.startTurn({ message: { text: "complete this fixture turn" } });
+          await vi.waitFor(async () => {
+            expect(nativeEvents.some(event => event.eventType === "turn.completed" && event.turnId === started.turnId)).toBe(true);
+            const written = await readFile(join(piRoot, "settled.json"), "utf8").catch(() => {
+              const diagnostics = nativeEvents.filter(event => event.eventType === "harness.diagnostic")
+                .map(event => ({ code: event.payload?.code, reason: event.payload?.reason }));
+              throw new Error(`actual E1 receipt unavailable: ${JSON.stringify(diagnostics)}`);
+            });
+            expect(JSON.parse(written).turnId).toBe(started.turnId);
+          }, { timeout: 30_000 });
+          result.turnId = started.turnId;
+        } finally { await session.close(); await collecting; }
+      }
       const execute = vi.fn(async (request: { command: string; args: string[]; stdin?: string }) => {
         const child = spawn(request.command, request.args, { stdio: ["pipe", "pipe", "pipe"] }); let stdout = "", stderr = "";
         child.stdout.on("data", bytes => { stdout += bytes; }); child.stderr.on("data", bytes => { stderr += bytes; }); child.stdin.end(request.stdin);
@@ -20953,7 +20979,7 @@ describe("runnerd provider runtime wiring", () => {
         pendingEvents: [], queuedEvents: [], toolBridge: { pending: {} }, goal: null };
       await writeFile(join(directory, "codex-provider-state.json"), JSON.stringify(provider), { mode: 0o600 });
       const tracePath = join(piRoot, "session.jsonl"), receiptPath = join(piRoot, "settled.json");
-      const text = JSON.stringify({ type: "session", id: snapshot.providerSessionId, cwd: workspace }) + "\n"
+      const text = actualDriverPath ? await readFile(tracePath, "utf8") : JSON.stringify({ type: "session", id: snapshot.providerSessionId, cwd: workspace }) + "\n"
         + JSON.stringify({ type: "message", id: "accepted-last-entry", message: { role: "assistant", content: "whole accepted history" } }) + "\n";
       let receipt = { schema: "paperclip.pi-settled.v1", piSessionId: snapshot.providerSessionId, runnerInstanceId: identity.runnerInstanceId,
         runId: first.binding.runId, turnId: result.turnId, sessionBytes: Buffer.byteLength(text), sessionSha256: sha(text),
@@ -20969,8 +20995,9 @@ describe("runnerd provider runtime wiring", () => {
         await exporter.drained();
         expect(JSON.parse(await readFile(join(root, "settled.json"), "utf8"))).toMatchObject({ turnId, lastEntryId: "accepted-last-entry" });
       };
-      await writeFile(tracePath, text, { mode: 0o600 }); await publishReceipt(piRoot);
+      if (!actualDriverPath) { await writeFile(tracePath, text, { mode: 0o600 }); await publishReceipt(piRoot); }
       receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+      expect(receipt).toMatchObject({ runId: first.binding.runId, turnId: result.turnId, lastEntryId: "accepted-last-entry" });
       await writeFile(join(piRoot, "identity.json"), JSON.stringify({ sessionId: snapshot.providerSessionId, cwd: workspace, model: "fixture/model" }), { mode: 0o600 });
       await writeFile(join(piRoot, "entered-input-ids"), "accepted-input\n", { mode: 0o600 });
       const marker = `${randomUUID()}\n${mode === "unknown-probe" ? process.pid : 2147483647}\n${new Date().toISOString()}\n${identity.runnerInstanceId}\nlinux:${randomUUID()}:123\n`;
