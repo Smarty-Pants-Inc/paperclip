@@ -21,7 +21,8 @@ import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js"
 import { captureRunIdentity } from "./run-identity.js";
 import { toolAccessService } from "./tool-access.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
-import { buildGitAuthInvocation, createGitRemoteAuthProvider } from "./git-credentials.js";
+import { buildGitAuthInvocation, createGitRemoteAuthProvider, isGitHubHttpsRemoteUrl } from "./git-credentials.js";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { materializeManagedProjectWorkspace, ensureManagedRepositoriesIgnored, RepositoryRefNotFoundError } from "./managed-repository-checkout.js";
 import { requiresAnonymousRepositoryAcquisition, taskRepositoryRunColumns } from "./task-repository-acquisition.js";
 
@@ -578,8 +579,10 @@ export function executionWorkspaceRepositoryService(db: Db) {
           }
           if (!acquisitionRestricted) {
             await assertCurrentControllerAcquisition(input);
-            const result = await measureRunPhase("workspace.repository.materialize", () => materializeManagedProjectWorkspace(cwd, {
+            const result = await measureRunPhase("workspace.repository.materialize", async () => materializeManagedProjectWorkspace(cwd, {
               repoUrl: source.repoUrl,
+              objectCacheCompanyDirectory: isGitHubHttpsRemoteUrl(source.repoUrl)
+                ? path.join(await fs.realpath(resolvePaperclipInstanceRoot()), "repository-object-cache", input.companyId) : undefined,
               stagingParent,
               repoRef: authorizedPin ?? (row.requestedRef === "HEAD" ? null : row.requestedRef),
               resolveGitAuth: source.catalogRepositoryId ? resolveAuth : async () => anonymous,

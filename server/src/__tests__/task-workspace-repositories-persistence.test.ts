@@ -1,7 +1,8 @@
 import { applyPendingMigrations, closeRegisteredClients, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { mkdtemp, rm, mkdir, writeFile, readFile, realpath, open, lstat, symlink, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,6 +13,10 @@ import { agents, companies, createDb, executionWorkspaces, executionWorkspaceRep
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { executionWorkspaceRepositoryService } from "../services/execution-workspace-repositories.js";
 import * as remoteWorkspaces from "../services/remote-workspaces.js";
+import * as managedCheckout from "../services/managed-repository-checkout.js";
+import * as preparationTiming from "../services/execution-preparation-timing.js";
+import { resolveRepositoryObjectCache } from "../services/repository-object-cache.js";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { listLocalProjectRepositories } from "@paperclipai/adapter-utils/ssh";
 import { readManagedWorkspaceRepositories, disposeGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
@@ -52,6 +57,143 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     return executionWorkspaceRepositoryService(db).prepareForAdmission(input);
   };
   const request = (requestKey: string, ref?: string) => executionWorkspaceRepositoryService(db).request({ companyId, issueId, actor, request: { repository: { kind: "catalog", id: "123" }, requestKey, ...(ref ? { ref } : {}) } });
+  // Use the same Git executable boundary as the fresh-admission test below:
+  // production sees a real GitHub HTTPS URL, but Git only contacts a local bare remote.
+  // Keep reason: company/source isolation and independent, current-remote checkouts.
+  async function objectCacheFixture() {
+    const root = await mkdtemp(path.join(tmpdir(), "paperclip-admission-object-cache-"));
+    const saved = Object.fromEntries(["PATH", "PAPERCLIP_HOME", "GIT_TRACE_PACKFILE"].map(key => [key, process.env[key]]));
+    const exec = promisify(execFileCallback);
+    const realGit = (await exec("which", ["git"])).stdout.trim();
+    const source = path.join(root, "source"), remote = path.join(root, "remote.git"), bin = path.join(root, "bin");
+    await mkdir(source); await mkdir(bin);
+    const git = async (directory: string, ...args: string[]) => (await exec(realGit, ["-C", directory, ...args])).stdout.trim();
+    await git(source, "init", "--initial-branch=main");
+    await writeFile(path.join(source, "data.bin"), randomBytes(256 * 1024));
+    // More initial blobs than one incremental commit, so object counts as well
+    // as received bytes discriminate the cold and warm transfers.
+    for (let i = 0; i < 8; i++) await writeFile(path.join(source, `history-${i}.txt`), `initial file ${i}\n`);
+    await git(source, "add", ".");
+    await git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "source");
+    await exec(realGit, ["clone", "--bare", source, remote]);
+    const repoUrl = "https://github.com/public/cache-fixture";
+    await writeFile(path.join(bin, "git"), `#!${process.execPath}\n` +
+      `const { spawnSync } = require('node:child_process'); const args = process.argv.slice(2);\n` +
+      `const remote = args.includes('clone') ? args.at(-2) : null;\n` +
+      `if (remote && /^(https?|ssh):/.test(remote) && remote !== ${JSON.stringify(repoUrl)}) process.exit(97);\n` +
+      `const redirected = remote === ${JSON.stringify(repoUrl)};\n` +
+      `if (redirected) args[args.length - 2] = ${JSON.stringify(pathToFileURL(remote).href)};\n` +
+      `const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });\n` +
+      `if (result.status) process.exit(result.status);\n` +
+      `if (redirected) process.exit(spawnSync(${JSON.stringify(realGit)}, ['-C', args.at(-1), 'remote', 'set-url', 'origin', remote], { stdio: 'inherit' }).status ?? 98);\n` +
+      `process.exit(result.status ?? 99);\n`, { mode: 0o755 });
+    process.env.PAPERCLIP_HOME = path.join(root, "home");
+    await mkdir(resolvePaperclipInstanceRoot(), { recursive: true });
+    process.env.PATH = `${bin}${path.delimiter}${saved.PATH ?? ""}`;
+    const detail = vi.spyOn(preparationTiming, "recordRepositoryObjectCacheDetail");
+    const materialize = vi.spyOn(managedCheckout, "materializeManagedProjectWorkspace");
+    const companyDirectory = (id: string) => path.join(resolvePaperclipInstanceRoot(), "repository-object-cache", id);
+    const admit = async (id = companyId, worker = agentId) => {
+      const taskRoot = path.join(root, randomUUID()); await mkdir(taskRoot);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId: id, name: "Cache admission", cwd: taskRoot,
+        mode: "shared_workspace", strategyType: "task_directory" }).returning();
+      const [task] = await db.insert(issues).values({ companyId: id, title: "Cache admission", executionWorkspaceId: workspace.id }).returning();
+      const intent = await executionWorkspaceRepositoryService(db).request({ companyId: id, issueId: task.id, actor,
+        request: { repository: { kind: "url", url: repoUrl }, requestKey: randomUUID() } });
+      const trace = path.join(root, `${task.id}.pack`);
+      process.env.GIT_TRACE_PACKFILE = trace;
+      detail.mockClear(); materialize.mockClear();
+      const prepared = await prepareForAdmission({ companyId: id, issueId: task.id, workspaceId: workspace.id, cwd: taskRoot,
+        agentId: worker, runId: randomUUID(), responsibleUserId: "local-board" });
+      const pack = await readFile(trace).catch(() => Buffer.alloc(0));
+      const reference = detail.mock.calls.filter(([value]) => value.referenceSupplied !== undefined).map(([value]) => value.referenceSupplied);
+      const checkout = path.join(taskRoot, intent.repository.relativePath);
+      const owner = JSON.parse(await readFile(path.join(checkout, ".git", "paperclip-workspace-owner.json"), "utf8"));
+      expect(owner).toMatchObject({ repositoryId: intent.operationId, pinnedCommit: prepared[0].pinnedCommit });
+      expect(await lstat(path.join(checkout, ".git/objects/info/alternates")).catch(() => null)).toBeNull();
+      return { checkout, prepared, reference, bytes: pack.length, objects: pack.length ? pack.readUInt32BE(8) : 0 };
+    };
+    return { root, source, remote, repoUrl, git, detail, materialize, companyDirectory, admit,
+      cleanup: async () => {
+        detail.mockRestore(); materialize.mockRestore();
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        await rm(root, { recursive: true, force: true });
+      } };
+  }
+  it("uses a warm company object cache on the second admission while selecting current remote refs", async () => {
+    const f = await objectCacheFixture();
+    try {
+      const cold = await f.admit();
+      expect(cold.reference).toEqual([false]);
+      expect(cold.bytes).toBeGreaterThan(0); expect(cold.objects).toBeGreaterThan(0);
+      await writeFile(path.join(f.source, "new.txt"), "current remote content\n");
+      await f.git(f.source, "add", ".");
+      await f.git(f.source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "current");
+      await f.git(f.remote, "fetch", f.source, "main:main");
+      const current = await f.git(f.source, "rev-parse", "HEAD");
+      const warm = await f.admit();
+      console.log("admission object cache", JSON.stringify({ cold, warm }));
+      expect(warm.reference).toEqual([true]);
+      expect(warm.bytes).toBeLessThan(cold.bytes); expect(warm.objects).toBeLessThan(cold.objects);
+      expect(warm.prepared[0].pinnedCommit).toBe(current);
+      expect(await readFile(path.join(warm.checkout, "new.txt"), "utf8")).toBe("current remote content\n");
+      await rm(f.companyDirectory(companyId), { recursive: true, force: true });
+      await f.git(warm.checkout, "fsck", "--full");
+    } finally { await f.cleanup(); }
+  });
+  it("keeps a cold admission complete and independent", async () => {
+    const f = await objectCacheFixture();
+    try {
+      const cold = await f.admit();
+      expect(cold.reference).toEqual([false]);
+      expect(f.materialize.mock.calls[0][1].objectCacheCompanyDirectory).toBe(f.companyDirectory(companyId));
+      expect(await f.git(cold.checkout, "rev-parse", "HEAD")).toBe(await f.git(f.source, "rev-parse", "HEAD"));
+      expect(await readFile(path.join(cold.checkout, "data.bin"))).toEqual(await readFile(path.join(f.source, "data.bin")));
+      await f.git(cold.checkout, "fsck", "--full");
+    } finally { await f.cleanup(); }
+  });
+  it("refuses another origin's cache entry and falls back to the current remote", async () => {
+    const f = await objectCacheFixture();
+    try {
+      await f.admit();
+      // Resolve the same anonymous auth scope used by admission.
+      const { buildGitAuthInvocation } = await import("../services/git-credentials.js");
+      const auth = buildGitAuthInvocation({ token: "", source: "managed_connection", secretName: null });
+      auth.env = { ...auth.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+      const cache = (await resolveRepositoryObjectCache(f.companyDirectory(companyId), f.repoUrl, auth))!;
+      await f.git(cache.directory, "remote", "set-url", "origin", "https://github.com/other/origin");
+      const next = await f.admit();
+      expect(next.reference).toEqual([false]);
+      expect(await f.git(next.checkout, "remote", "get-url", "origin")).toBe(f.repoUrl);
+      expect(await f.git(next.checkout, "rev-parse", "HEAD")).toBe(await f.git(f.source, "rev-parse", "HEAD"));
+    } finally { await f.cleanup(); }
+  });
+  it("never reads a different company's warm object cache", async () => {
+    const f = await objectCacheFixture();
+    try {
+      await f.admit();
+      const warm = await f.admit(); expect(warm.reference).toEqual([true]);
+      const [other] = await db.insert(companies).values({ name: "Other cache company", issuePrefix: "OCACHE" }).returning();
+      const [worker] = await db.insert(agents).values({ companyId: other.id, name: "Other cache worker", adapterType: "process" }).returning();
+      const cold = await f.admit(other.id, worker.id);
+      expect(cold.reference).toEqual([false]); expect(cold.bytes).toBeGreaterThan(warm.bytes);
+      expect(f.materialize.mock.calls[0][1].objectCacheCompanyDirectory).toBe(f.companyDirectory(other.id));
+      expect(f.companyDirectory(other.id)).not.toBe(f.companyDirectory(companyId));
+    } finally { await f.cleanup(); }
+  });
+  it("rejects non-GitHub repository admission before supplying any cache option", async () => {
+    const f = await objectCacheFixture();
+    try {
+      for (const url of ["https://gitlab.com/public/repository", "http://github.com/public/repository", pathToFileURL(f.remote).href]) {
+        await expect(executionWorkspaceRepositoryService(db).request({ companyId, issueId, actor,
+          request: { repository: { kind: "url", url }, requestKey: randomUUID() } })).rejects.toThrow(/HTTPS GitHub/);
+      }
+      expect(f.materialize).not.toHaveBeenCalled();
+      expect(await lstat(f.companyDirectory(companyId)).catch(() => null)).toBeNull();
+    } finally { await f.cleanup(); }
+  });
   it("prepares a remote task repository through its current writer without opening a controller path", async () => {
     const runId = randomUUID(), taskId = randomUUID(), remoteWorkspaceId = randomUUID(), leaseId = randomUUID(), environmentId = randomUUID();
     const remoteCwd = `/workspaces/${remoteWorkspaceId}`;
