@@ -3717,10 +3717,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailFinishedAtMs = (tailStatus === "succeeded" && tailHasFinalResponse ? tailFinalRef.current.item?.atMs : undefined)
     ?? tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : tailFinalRef.current.item?.atMs ?? null);
-  // Read the existing Stop button's active-run signal. Its recovery fallback
-  // can also name an ended attempt; that must never light this working line.
-  // This is display-only: the Stop/Send control and all failure rows stay as-is.
-  const statusLineRun = liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun &&
+  // Status is readable even when this viewer cannot Stop. Execution authority
+  // and the existing Stop/Send controls remain unchanged; an ended attempt or
+  // an answered turn must never light the working line.
+  const statusLineRun = liveRun && !tailEnded && !tailHasFinalResponse &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
@@ -3737,6 +3737,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : [], [statusLineRun, transcriptByRun, statusLineTurn, statusLineStartedAt]);
   const statusLineFreshTurn = statusLineTurn.newTurn && statusLineItems.length === 0;
   const runStatusLine = statusLineRun ? <TaskChatStatusLine
+    agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
     startedAtMs={statusLineStartedAt}
     state={taskChatLineState({
@@ -3842,9 +3843,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const retryFooterNotice = retryMarker && retryMarker.retryable !== false ? onTryAgainNoLiveExecutionPath ??
       (retryMarker?.runId && retryFailedRunHandler ? () => retryFailedRunHandler(retryMarker.runId!) : undefined) : undefined;
     const footerRetry = receiptRetry ?? (retryFooterNotice ? <Button type="button" variant="outline" size="xs"
-      data-testid="task-chat-run-failed-try-again" disabled={!!liveRun || !!retryFailedRunId || props.retryPreparing || tryAgainNoLiveExecutionPathPending}
+      data-testid="task-chat-run-failed-try-again" disabled={retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending}
       onClick={() => { void Promise.resolve().then(retryFooterNotice).catch(() => undefined); }}>
-      {retryFailedRunId === retryMarker?.runId || tryAgainNoLiveExecutionPathPending ? "Trying again..." : "Try again"}</Button> : undefined);
+      {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatShimmerScope runId={segment.runId} items={presentation.items}>
       {presentation.items.length > 0 || !presentation.preparationLabel ?
@@ -4103,7 +4104,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     retryStartRef.current = { issueId, atMs: Date.now() };
   // Admission has no run owner yet. A send uses its captured recipient and
   // send time, while Retry belongs to the task's agent, not the next draft.
-  const runlessRequestPending = !liveRun && hasAgentAssignee && !composerPause &&
+  const runlessRequestPending = !liveRun && hasAgentAssignee && !composerPause && !heldRequestVisible &&
     (retryStartup || (!recoveryOwnsStatus && (runnerSubmissionPending ||
       (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
         (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))))));
@@ -4834,6 +4835,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         }
                                       />
                                       {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")}
+                                        duration={formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs)}
                                         state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
                                           failed: tailStatus !== "succeeded", personStopped: isUserStop(tailRunId ?? "") })}
                                         at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}
