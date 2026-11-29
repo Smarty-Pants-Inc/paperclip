@@ -104,6 +104,33 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
   return { byQuestion, hasInputs, opening };
 }
 
+/** A held-open run is idle after its answer until actual output starts again.
+ * ACK/input receipts and stale execution labels are not evidence of work.
+ * An unfinished tool remains active even if it started before the answer.
+ */
+export function hasPendingTurnWork(entries: readonly TranscriptEntry[], savedAnswerAtMs?: number): boolean {
+  const finalIndex = entries.findLastIndex(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
+  if (finalIndex < 0 && savedAnswerAtMs === undefined) return true;
+  const tools = new Set<string>();
+  const requests = new Map<string, string>();
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind === "tool_call") tools.add(entry.toolUseId ?? `tool-${index}`);
+    if (entry.kind === "tool_result" && !entry.delta) tools.delete(entry.toolUseId);
+    if (entry.kind === "runtime_request") requests.set(entry.requestId, entry.status);
+  }
+  if (tools.size > 0) return true;
+  return entries.some((entry, index) => {
+    const afterAnswer = finalIndex >= 0 ? index > finalIndex : Date.parse(entry.ts) > savedAnswerAtMs!;
+    if (!afterAnswer) return false;
+    // Output after the last answer is pending turn work until another answer
+    // settles it. Tool results alone can just close work from that answer.
+    return entry.kind === "tool_call" ||
+      ((entry.kind === "assistant" || entry.kind === "thinking") && Boolean(entry.text)) ||
+      (entry.kind === "runtime_request" && requests.get(entry.requestId) === "pending") ||
+      (entry.kind === "provider_activity" && ["pending", "running"].includes(entry.status));
+  });
+}
+
 export interface TranscriptTimeSegment {
   startMs: number;
   endMs: number;
@@ -111,15 +138,16 @@ export interface TranscriptTimeSegment {
 }
 
 /**
- * Split at session-read cursors, never ACK time. A final keeps its first
- * output position; saved attribution cannot move it. Tool updates keep their
- * call even when the result arrives after a read. Live and reload agree.
+ * Split activity at session-read cursors, never ACK time. Finals use the
+ * resolved reply owner when supplied (an unread slot alone cannot prove
+ * ownership). Tool updates keep their call even when the result arrives after
+ * a read. Live and reload agree.
  */
 export function splitTranscriptAtAnchors(
   entries: readonly TranscriptEntry[],
   startMs: number,
   rawAnchors: readonly number[],
-  _replySegments?: ReadonlyMap<string, number>,
+  replySegments?: ReadonlyMap<string, number>,
   anchorCursors?: readonly (number | undefined)[],
 ): TranscriptTimeSegment[] {
   // Callers supply ordered question slots, not unique clock values. Equal
@@ -159,7 +187,9 @@ export function splitTranscriptAtAnchors(
     }
     let index = low;
     if (entry.kind === "assistant" && entry.channel === "final" && entry.itemId) {
-      index = authoredSegments.get(entry.itemId) ?? index;
+      const replySegment = replySegments?.get(entry.itemId);
+      index = authoredSegments.get(entry.itemId) ??
+        (replySegment !== undefined && replySegment >= 0 && replySegment < segments.length ? replySegment : index);
       authoredSegments.set(entry.itemId, index);
     }
     if ((entry.kind === "tool_call" || entry.kind === "tool_result" || entry.kind === "diff") && entry.toolUseId) {

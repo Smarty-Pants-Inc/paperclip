@@ -8212,6 +8212,130 @@ describe("native opening placement and segment order", () => {
     expect(container.textContent!.split(answer.body)).toHaveLength(2);
   });
 
+  // Keep reason: saved native-final receipts identify later questions even when
+  // the durable transcript has no session-read layout or continuousReplies map.
+  describe("saved replies while the native run stays open", () => {
+    const fixture = (reads: boolean | "partial", single = false) => {
+      const request = { ...comment("m1", "m1 — opening request", 0), consumedByRunId: runId };
+      const m2 = { ...comment("m2", "m2 — second request", 11), consumedByRunId: runId, steeredIntoRunId: runId };
+      const m3 = { ...comment("m3", "m3 — third request", 13), consumedByRunId: runId, steeredIntoRunId: runId };
+      const answers = [reply("z-ok", "OK", 10), reply("a-pageone", "PAGEONE", 12), reply("b-second", "SECONDPAGE", 14)]
+        .map((answer, index) => ({ ...answer, clientRequestId: `${answer.clientRequestId}:${[request, m2, m3][index]!.id}` }));
+      const read = (second: number, eventSeq: number, id?: string) => [
+        ...(id ? [{ kind: "system", text: "", ts: at(second), eventSeq: eventSeq - 1,
+          steeringEvent: { kind: "ack", turnId: "turn", commentId: id } }] : []),
+        { kind: "system", text: "", ts: at(second), eventSeq, steeringEvent: { kind: "input", turnId: "turn" } },
+      ];
+      const entries = answers.slice(0, single ? 1 : 3).flatMap((answer, index) => [
+        ...(reads && !(reads === "partial" && index === 2)
+          ? read(index === 0 ? 1 : index === 1 ? 11 : 13, index * 5 + 1, index === 0 ? undefined : [m2, m3][index - 1]!.id) : []),
+        { kind: "assistant", channel: "final", text: answer.body, itemId: answer.id, ts: at(index === 0 ? 10 : index === 1 ? 12 : 14), eventSeq: index * 5 + 2, delta: false },
+      ]);
+      const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null,
+        invocationSource: "issue", triggerDetail: null };
+      return { entries, props: { issueId: "issue", companyId: "company", currentUserId: "viewer", conversationMode: true,
+        comments: single ? [request, answers[0]!] : [request, answers[0]!, m2, answers[1]!, m3, answers[2]!],
+        linkedRuns: [{ ...active, contextCommentId: request.id }], activeRun: active,
+        onAdd: async () => {}, onCancelRun: async () => {}, issueStatus: "in_progress" } };
+    };
+    const paint = async (data: ReturnType<typeof fixture>) => {
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
+    };
+    it.each([false, true, "partial"] as const)("interleaves each saved answer after its question on open and reload (reads=%s)", async reads => {
+      const data = fixture(reads);
+      for (let reload = 0; reload < 2; reload++) {
+        if (reload) render(<div />);
+        await paint(data);
+        const expected = ["m1 — opening request", "OK", "m2 — second request", "PAGEONE", "m3 — third request", "SECONDPAGE"];
+        for (let index = 1; index < expected.length; index++) assertBefore(expected[index - 1]!, expected[index]!);
+        for (const answer of ["OK", "PAGEONE", "SECONDPAGE"]) expect(container.textContent!.split(answer)).toHaveLength(2);
+      }
+    });
+    it.each([false, true, "partial"] as const)("keeps answer footers without working feedback while the open run is idle (reads=%s)", async reads => {
+      const data = fixture(reads);
+      await paint(data);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+      render(<TaskChatThread {...data.props} activeRun={null} linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(50) }]} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+      expect(footer?.textContent).toContain("Worked for");
+    });
+    it("does not call a steered message and its ACK actual work while the run is held open", async () => {
+      const data = fixture(false);
+      const followup = { ...comment("m4", "A later question.", 15), consumedByRunId: runId, steeredIntoRunId: runId };
+      data.props.comments = [...data.props.comments, followup];
+      data.entries.push({ kind: "system", text: "", ts: at(15), eventSeq: 20,
+        steeringEvent: { kind: "ack", turnId: "turn", commentId: "m4" } });
+      await paint(data);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+    });
+    it.each(["tool", "streaming"] as const)("returns working feedback only when actual %s work starts after an answer", async work => {
+      const data = fixture(false);
+      await paint(data);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries, work === "tool"
+        ? { kind: "tool_call", ts: at(15), eventSeq: 20, toolUseId: "new-work", name: "Bash", input: { command: "inspect" } }
+        : { kind: "assistant", ts: at(15), eventSeq: 20, itemId: "new-work", channel: "progress", text: "Continuing the review.", delta: true }]);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).not.toBeNull();
+      const current = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].at(-1);
+      expect(current?.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
+      expect(container.textContent!.split("SECONDPAGE")).toHaveLength(2);
+    });
+    it("shows the finished footer from the run terminal even when it is outside the answer slot", async () => {
+      const data = fixture(false);
+      await paint(data);
+      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries,
+        { kind: "run_terminal", ts: at(50), runState: "succeeded" }]);
+      render(<TaskChatThread {...data.props} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+      expect(container.textContent!.split("SECONDPAGE")).toHaveLength(2);
+    });
+    it("orders equal placement clocks by question then authored time, not comment ID", async () => {
+      const data = fixture(false);
+      // No native history: earlier saved replies share the opening slot.
+      // The IDs deliberately sort in the opposite order from their send times.
+      data.entries = [];
+      const first = data.props.comments[0]!;
+      data.props.comments = [first, ...data.props.comments.filter(row => row.authorType === "agent")
+        .map(row => ({ ...row, clientRequestId: row.clientRequestId!.replace(/:m[123]$/, ":m1") }))];
+      await paint(data);
+      assertBefore(first.body, "OK");
+      assertBefore("OK", "PAGEONE");
+      assertBefore("PAGEONE", "SECONDPAGE");
+    });
+    it("keeps later-question answers below earlier answers when question clocks tie", async () => {
+      const data = fixture(false);
+      data.props.comments = data.props.comments.map(row => row.id === "m3"
+        ? { ...row, createdAt: new Date(at(11)) } : row);
+      await paint(data);
+      assertBefore("OK", "PAGEONE");
+      assertBefore("PAGEONE", "SECONDPAGE");
+      assertBefore("m2 — second request", "PAGEONE");
+      assertBefore("m3 — third request", "SECONDPAGE");
+    });
+    it("keeps a single-message answer once before and after completion", async () => {
+      const data = fixture(false, true);
+      await paint(data);
+      assertBefore("m1 — opening request", "OK");
+      expect(container.textContent!.split("OK")).toHaveLength(2);
+      render(<TaskChatThread {...data.props} activeRun={null} linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(50) }]} />);
+      await settleThreadLayout();
+      assertBefore("m1 — opening request", "OK");
+      expect(container.textContent!.split("OK")).toHaveLength(2);
+      expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.textContent).toContain("Worked for");
+    });
+  });
+
   it("keeps the empty-transcript summary duration independent of opening placement", async () => {
     const request = comment("request", "Start the review.", 10);
     const answer = reply("opening", "The review is complete.", 40);
