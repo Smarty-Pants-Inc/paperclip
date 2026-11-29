@@ -6,7 +6,7 @@ import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport
 import { isRunnerResumeStateUnavailable, NativeRunnerResumeStateUnavailableError } from "../contracts/harness-driver.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
-it.each(["restore", "refuse", "foreign-state"] as const)(
+it.each(["restore", "refuse", "foreign-state", "unproven-projection"] as const)(
   "continues a completed warm handoff through external cold-state preparation: %s",
   async (mode) => {
     const root = await mkdtemp(join(tmpdir(), "runnerd-warm-cold-restore-"));
@@ -53,9 +53,10 @@ it.each(["restore", "refuse", "foreign-state"] as const)(
         if (prepared) return;
         if (mode === "refuse") throw new Error("fixture cold restore authority refused");
         await cp(savedRunner, join(root, "runner"), { recursive: true, errorOnExist: true });
-        if (mode === "foreign-state") {
+        if (mode === "foreign-state" || mode === "unproven-projection") {
           await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify({
-            ...savedState, normalizedSessionId: "another-session",
+            ...savedState, ...(mode === "foreign-state" ? { normalizedSessionId: "another-session" }
+              : { settledOwnDiskProjection: { schema: "paperclip.pi-own-disk-projection.v1" } }),
           }));
         }
         prepared = true;
@@ -82,8 +83,9 @@ it.each(["restore", "refuse", "foreign-state"] as const)(
         expect(archive).not.toHaveBeenCalled();
         expect(await readFile(callsPath, "utf8")).toBe(callsBefore);
         expect(await readFile(controlPath)).toEqual(controlBytes);
-      } else if (mode === "foreign-state") {
-        await expect(resumed.transport.request("thread/read", {})).rejects.toThrow("native_runner_authority_rotation_requires_settled_state");
+      } else if (mode === "foreign-state" || mode === "unproven-projection") {
+        await expect(resumed.transport.request("thread/read", {})).rejects.toThrow(mode === "foreign-state"
+          ? "native_runner_authority_rotation_requires_settled_state" : "native_runner_own_disk_projection_unproven");
         expect(read).toHaveBeenCalled();
         expect(archive).not.toHaveBeenCalled();
         expect(await readFile(callsPath, "utf8")).toBe(callsBefore);

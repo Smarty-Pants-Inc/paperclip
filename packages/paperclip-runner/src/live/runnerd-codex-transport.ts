@@ -68,6 +68,7 @@ import type {
   DurableRecoveryIdentity,
 } from "../contracts/durable-recovery.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
+import { assertSettledOwnDiskControllerState, assertSettledOwnDiskProjection, type SettledOwnDiskCut, type SettledOwnDiskProjection } from "../control-plane/settled-own-disk-cut.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
 import type {
@@ -234,6 +235,7 @@ function recoveryIdentityMatches(
 function assertSuspendedRunnerState(
   state: Record<string, unknown>,
   expected: DurableRecoveryIdentity,
+  ownDisk?: { proof: SettledOwnDiskProjection; targetRunId: string; provider: string },
 ): void {
   if (
     state.schema !== "paperclip.runner.durable.state.v1" ||
@@ -242,13 +244,16 @@ function assertSuspendedRunnerState(
   ) {
     throw new Error("native_runner_authority_rotation_requires_settled_state");
   }
+  assertSettledOwnDiskProjection({ state, source: expected, targetRunId: ownDisk?.targetRunId ?? "",
+    provider: ownDisk?.provider ?? "", cut: ownDisk?.proof });
 }
 
 export function isSettledReleasedRunnerCut(
   state: Record<string, unknown>,
   expected: DurableRecoveryIdentity,
 ): boolean {
-  if (state.schema !== "paperclip.runner.durable.state.v1" || !recoveryIdentityMatches(state, expected)) return false;
+  if (state.schema !== "paperclip.runner.durable.state.v1" || !recoveryIdentityMatches(state, expected)
+    || state.settledOwnDiskProjection !== undefined) return false;
   if (state.lifecycle === "suspended") return true;
   return state.lifecycle === "ready"
     && Array.isArray(state.outbox) && state.outbox.length === 0
@@ -427,6 +432,8 @@ function latestArchivedControlPlaneState(
  */
 interface RunnerStateArchive {
   archivedByLaunch?: true;
+  ownDisk?: { proof: SettledOwnDiskProjection; targetRunId: string; provider: string };
+  revalidate?: () => Promise<void>;
   /** Read the live Runner state before its control plane is archived. */
   read: () => Promise<Record<string, unknown>>;
   /**
@@ -501,6 +508,8 @@ async function rotateAuthorityEpoch(
       "PRP recovery identity does not match the durable session binding",
     );
   }
+  assertSettledOwnDiskControllerState(controlPlaneState, runnerState.ownDisk?.proof);
+  if (runnerState.revalidate) await runnerState.revalidate();
   const archive = authorityArchiveDirectory(root, priorIdentity);
   const archivedControlPlane = resolve(archive, "control-plane");
   const activeControlPlane = resolve(root, "control-plane");
@@ -527,11 +536,13 @@ async function rotateAuthorityEpoch(
       priorIdentity,
     );
   } else {
-    if (!runnerState.archivedByLaunch) assertSuspendedRunnerState(await runnerState.read(), priorIdentity);
+    if (!runnerState.archivedByLaunch) assertSuspendedRunnerState(await runnerState.read(), priorIdentity, runnerState.ownDisk);
     if (!existsSync(activeControlPlane)) {
       throw new Error("native_runner_authority_archive_incomplete");
     }
     assertRealDirectory(activeControlPlane);
+    if (runnerState.revalidate) await runnerState.revalidate();
+    if (runnerState.ownDisk) assertSettledOwnDiskControllerState(readControlPlaneState(activeControlPlane), runnerState.ownDisk.proof);
     renameSync(activeControlPlane, archivedControlPlane);
   }
   if (runnerState.archivedByLaunch) return resumedState ?? controlPlaneState;
@@ -539,7 +550,9 @@ async function rotateAuthorityEpoch(
     archiveKey: basename(archive).replace(/^epoch-/, ""),
     priorIdentity,
   });
-  assertSuspendedRunnerState(archivedRunnerState, priorIdentity);
+  assertSuspendedRunnerState(archivedRunnerState, priorIdentity, runnerState.ownDisk);
+  if (runnerState.revalidate) await runnerState.revalidate();
+  if (runnerState.ownDisk) assertSettledOwnDiskControllerState(readControlPlaneState(archivedControlPlane), runnerState.ownDisk.proof);
   return resumedState ?? controlPlaneState;
 }
 
@@ -1763,6 +1776,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   cursorCloudProxyPath?: string;
   cursorCloudProxySha256?: string;
   recoveryPurpose?: "execution" | "stop_cleanup";
+  /** Explicit server-checked Pi own-disk projection; never a generic ready-state/release exception. */
+  settledOwnDiskCut?: SettledOwnDiskCut;
   /** Cacheless preparation requires an authenticated authorityRunId throughout this transport's lifetime. */
   recoveryLaunch?: { requirements: RunnerProviderLaunchRequirements };
   opencodePermissionMode?: NativeOpenCodePermissionMode;
@@ -6699,8 +6714,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   /** Runner state held by an external Runner host (a plugin task or a sandbox). */
-  #externalRunnerStateArchive(source: Record<string, unknown>): RunnerStateArchive {
+  #externalRunnerStateArchive(source: Record<string, unknown>, desired: DurableRecoveryIdentity): RunnerStateArchive {
     const relaunched = this.options.relaunchReleasedRunner;
+    const admission = this.options.settledOwnDiskCut;
+    if (admission && (relaunched || this.options.provider !== "pi_rpc" || typeof admission.revalidate !== "function"
+      || admission.proof.targetRunId !== desired.runId
+      || !recoveryIdentityMatches(controlPlaneIdentity(source), admission.proof.source))) {
+      throw new Error("native_runner_own_disk_projection_unproven");
+    }
     if (relaunched) {
       if (!this.options.runnerProcessLauncher || !recoveryIdentityMatches(controlPlaneIdentity(source), relaunched)) {
         throw new Error("native_runner_released_source_mismatch");
@@ -6713,6 +6734,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("native_runner_prp_run_rotation_unavailable");
     }
     return {
+      ...(admission ? { ownDisk: { proof: admission.proof, targetRunId: desired.runId, provider: "pi_rpc" },
+        revalidate: () => admission.revalidate() } : {}),
       // Prepare the host only to read live state. A resumed rotation finds
       // that state already archived, and preparing again could re-stage it.
       read: async () => {
@@ -7231,7 +7254,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#root,
           rotationSource,
           desiredIdentity,
-          localStateOwner ? localRunnerStateArchive(this.#root) : this.#externalRunnerStateArchive(rotationSource),
+          localStateOwner ? localRunnerStateArchive(this.#root) : this.#externalRunnerStateArchive(rotationSource, desiredIdentity),
         );
       } catch (error) {
         // Locally owned state is preserved aside for operator recovery.

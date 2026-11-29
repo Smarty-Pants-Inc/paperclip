@@ -49,6 +49,25 @@ describe("exact idle Pi receipt on its carried own disk", () => {
     expect(await readFile(f.trace)).toEqual(before);
     expect(JSON.stringify(proof)).not.toContain("settled answer");
   });
+  it("declines a producer-valid optional lastEntryId absence; road (a) requires that binding", async () => {
+    const f = await fixture(); const text = f.text.replace('"id":"last-entry",', "");
+    const { lastEntryId: _unused, ...withoutId } = f.receipt;
+    await writeFile(f.trace, text); await f.saveReceipt({ ...withoutId, sessionBytes: Buffer.byteLength(text), sessionSha256: hash(text) });
+    await expect(f.inspect()).rejects.toMatchObject({ reason: "session_entry_mismatch" });
+    expect(await readFile(f.trace, "utf8")).toBe(text);
+  });
+  it.each(["receipt-only", "entry-only"])("never infers an optional lastEntryId from its %s counterpart", async mode => {
+    const f = await fixture();
+    if (mode === "receipt-only") {
+      const text = f.text.replace('"id":"last-entry",', ""); await writeFile(f.trace, text);
+      await f.saveReceipt({ ...f.receipt, sessionBytes: Buffer.byteLength(text), sessionSha256: hash(text) });
+    } else { const { lastEntryId: _unused, ...withoutId } = f.receipt; await f.saveReceipt(withoutId); }
+    await expect(f.inspect()).rejects.toMatchObject({ reason: "session_entry_mismatch" });
+  });
+  it("requires the producer's lowercase, unprefixed SHA256 field", async () => {
+    const f = await fixture(); await f.saveReceipt({ ...f.receipt, sessionSha256: `sha256:${f.receipt.sessionSha256}` });
+    await expect(f.inspect()).rejects.toMatchObject({ reason: "receipt_invalid" });
+  });
   it.each(["piSessionId", "runnerInstanceId", "runId", "turnId"] as const)("refuses a foreign %s without rewriting the disk", async field => {
     const f = await fixture(); await f.saveReceipt({ ...f.receipt, [field]: "foreign" });
     await expect(f.inspect()).rejects.toMatchObject({ reason: "receipt_identity_mismatch" });
@@ -71,6 +90,12 @@ describe("exact idle Pi receipt on its carried own disk", () => {
     const f = await fixture(); const newer = f.text + (mode === "complete" ? '{"type":"message","id":"newer","message":{"role":"user"}}\n' : '{"type":"message"');
     await writeFile(f.trace, newer, { mode: 0o600 });
     await expect(f.inspect()).rejects.toMatchObject({ reason: "session_size_mismatch" });
+    expect(await readFile(f.trace, "utf8")).toBe(newer);
+  });
+  it("retains every byte and records tail size when an old-turn receipt sits beside a longer journal", async () => {
+    const f = await fixture(), tail = '{"type":"message","id":"accepted-later-turn"}\n', newer = f.text + tail;
+    await f.saveReceipt({ ...f.receipt, turnId: "older-than-last-accepted-turn" }); await writeFile(f.trace, newer);
+    await expect(f.inspect()).rejects.toMatchObject({ reason: "session_size_mismatch", diskTailBytes: Buffer.byteLength(tail) });
     expect(await readFile(f.trace, "utf8")).toBe(newer);
   });
   it("refuses a shorter trace rather than filling it or creating a session", async () => {
