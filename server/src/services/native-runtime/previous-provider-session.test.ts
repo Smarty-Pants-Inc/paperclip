@@ -275,6 +275,116 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.execute(sql`drop function previous_session_notice_generation_change()`);
     }
   });
+  // F3-1: port Astra's a8_current_nonwriter_self_inventory, including both alias controls.
+  // Real DB regression requested by the fix4 brief; no new unit-test seam.
+  async function a8Row(chat: boolean, legacyAlias = false) {
+    const r = await row(chat), providerId = `old-file-${r.runId}`;
+    const execution = { ...r.execution, binding: { ...r.execution.binding, runId: r.runId } };
+    await db.update(heartbeatRuns).set({ sessionIdBefore: null, sessionIdAfter: legacyAlias ? r.sessionId : null,
+      runnerProfileJson: { nativeExecutionInput: r.execution, sessionCheckpoint: { providerSessionId: providerId } },
+    }).where(eq(heartbeatRuns.id, r.oldRunId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeSessionId: r.sessionId, sessionIdBefore: r.sessionId,
+      contextSnapshot: { issueId: r.issueId, ...(chat ? { conversationSessionGeneration: 2 } : {}) },
+      runnerProfileJson: { nativeExecutionInput: execution },
+    }).where(eq(heartbeatRuns.id, r.runId));
+    const reader: PreviousSessionReader = async () => ({ bytes: session("A8_UNRESOLVED_SOURCE_MARKER", 1, providerId), source: "same_sandbox" });
+    const handoff = { descriptor: r.descriptor, runId: r.runId, reason: "provider_state_unavailable", storage: r.storage };
+    const deliver = () => r.api.buildPreviousProviderSessionHandoff({ db, handoff, maxBytes: 48_000, reader });
+    return { ...r, execution, providerId, reader, handoff, deliver };
+  }
+  async function carriedBody(r: Awaited<ReturnType<typeof a8Row>>, packet: string | null) {
+    const attachments = await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId));
+    if (!attachments[0]) return packet ?? "";
+    const [asset] = await db.select().from(assets).where(eq(assets.id, attachments[0].assetId));
+    const object = await r.storage.getObject(companyId, asset.objectKey), chunks: Buffer[] = [];
+    for await (const chunk of object.stream) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString();
+  }
+  it.each([false, true].flatMap(chat => [false, true].map(legacyAlias => ({ chat, legacyAlias }))))(
+    "fix4 F3-1 public A8 current nonwriter carries, chat=$chat sourceLegacyNormalizedAlias=$legacyAlias", async ({ chat, legacyAlias }) => {
+      const r = await a8Row(chat, legacyAlias), packet = await r.deliver();
+      console.log("FIX4_A8_PUBLIC", JSON.stringify({ chat, sourceLegacyNormalizedAlias: legacyAlias, currentRunId: r.runId,
+        normalizedSessionId: r.sessionId, providerId: r.providerId, packet, body: await carriedBody(r, packet) }));
+      expect(packet).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+      expect(packet).not.toContain("previous_session_provenance_unavailable");
+      expect(await carriedBody(r, packet)).toContain("A8_UNRESOLVED_SOURCE_MARKER");
+    });
+  it.each([false, true].flatMap(chat => ["provider_event", "turn_event", "process", "work_receipt", "active_checkpoint", "controller_recovery",
+    "foreign_task", "unknown_binding", "unknown_checkpoint", "foreign_checkpoint", "own_checkpoint_with_work", "dangling", "exact_old_file_quarantined"].map(evidence => ({ chat, evidence }))))(
+    "fix4 F3-1 refuses current real/foreign/unknown contributor $evidence, chat=$chat", async ({ chat, evidence }) => {
+      const r = await a8Row(chat);
+      if (["provider_event", "turn_event", "own_checkpoint_with_work"].includes(evidence)) await db.insert(heartbeatRunEvents).values({ companyId,
+        runId: r.runId, agentId, seq: 1, eventType: evidence === "turn_event" ? "turn.started" : "provider.event" });
+      if (evidence === "process") await db.update(heartbeatRuns).set({ processPid: 1234 }).where(eq(heartbeatRuns.id, r.runId));
+      if (evidence === "work_receipt") await db.update(heartbeatRuns).set({ resultJson: { executionRecovery: { providerWorkStarted: true } } }).where(eq(heartbeatRuns.id, r.runId));
+      const profile = { nativeExecutionInput: evidence === "foreign_task" ? { ...r.execution, binding: { ...r.execution.binding, issueId: randomUUID() } } : r.execution,
+        ...(evidence === "active_checkpoint" ? { sessionCheckpoint: { activeTurnId: "prior-provider-turn" } } : {}),
+        ...(evidence === "unknown_checkpoint" ? { sessionCheckpoint: { providerSessionId: "unattributed-other-file" } } : {}),
+        ...(["foreign_checkpoint", "own_checkpoint_with_work"].includes(evidence) ? { sessionCheckpoint: { providerSessionId: "unattributed-other-file",
+          identity: { companyId, agentId, issueId: r.issueId, sessionId: r.sessionId, runId: evidence === "foreign_checkpoint" ? r.oldRunId : r.runId } } } : {}),
+        ...(evidence === "controller_recovery" ? { nativeControllerRecovery: { schema: "paperclip.native-controller-recovery.v1" } } : {}),
+        ...(evidence === "dangling" ? { lineage: { runId: randomUUID() } } : {}),
+        ...(evidence === "exact_old_file_quarantined" ? { sessionCheckpoint: { providerSessionId: r.providerId } } : {}),
+      };
+      if (["active_checkpoint", "unknown_checkpoint", "foreign_checkpoint", "own_checkpoint_with_work", "controller_recovery", "foreign_task", "dangling", "exact_old_file_quarantined"].includes(evidence))
+        await db.update(heartbeatRuns).set({ runnerProfileJson: profile }).where(eq(heartbeatRuns.id, r.runId));
+      if (evidence === "unknown_binding") await db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, r.runId));
+      if (evidence === "exact_old_file_quarantined") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: r.issueId,
+        ...(chat ? { conversationSessionGeneration: 2 } : {}), executionPolicy: { trustPreset: "low_trust_review", authorizationPolicy: {
+          trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId, issueIds: [r.issueId] } } },
+      } }).where(eq(heartbeatRuns.id, r.runId));
+      const packet = await r.deliver();
+      expect(packet).toContain(evidence === "exact_old_file_quarantined" ? "previous_session_historical_output_quarantined" : "previous_session_provenance_unavailable");
+      expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+      expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+    });
+  it.each([false, true])("fix4 F3-1 also classifies a genuine unused native bootstrap, chat=%s", async chat => {
+    const r = await a8Row(chat), bootstrapId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: bootstrapId, companyId, agentId, nativeIssueId: r.issueId, nativeSessionId: r.sessionId,
+      runtimeMode: "native", status: "failed", responsibleUserId: r.descriptor.responsibleUserId,
+      contextSnapshot: { issueId: r.issueId, ...(chat ? { conversationSessionGeneration: 2 } : {}) },
+      runnerProfileJson: { nativeExecutionInput: { ...r.execution, binding: { ...r.execution.binding, runId: bootstrapId } } } });
+    expect(await r.deliver()).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+  });
+  it.each([false, true])("fix4 F3-1 kept-N replacement reaches the recording provider with its saved question, chat=%s", async chat => {
+    const r = await a8Row(chat), question = `A8_STILL_OWED_QUESTION_${r.runId}`;
+    await db.insert(issueComments).values({ companyId, issueId: r.issueId, authorUserId: "person", body: question, createdAt: new Date(30_000) });
+    const runnerInstanceId = randomUUID(), controlPlaneInstanceId = randomUUID();
+    await db.update(heartbeatRuns).set({ runnerInstanceId, completionContractId: r.execution.completionContract.id,
+      completionContractSha256: r.execution.completionContract.sha256 }).where(eq(heartbeatRuns.id, r.runId));
+    const identity = { companyId, agentId, issueId: r.issueId, runId: r.runId, sessionId: r.sessionId };
+    const capabilities = { resume: false, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    let firstInput: { task: { prompt: string } } | undefined, replacementOpened = false;
+    const provider: NativeSession = { identity: () => identity, capabilities: async () => capabilities, async *events() {},
+      async startTurn(turn) { firstInput = JSON.parse(turn.message.text); throw new Error("recorded-A8-first-input"); },
+      async result() { return null; }, async close() {},
+      async snapshot() { return { backendKind: "remote", sessionId: "a8-new-driver", identity, providerSessionId: "a8-new-provider",
+        cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }; } };
+    const backend: NativeSessionBackend = { async descriptor() { return { kind: "remote", name: "A8-recorder", version: "1", capabilities,
+      runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }; },
+      async recoverSession() { return { recovered: false, resumeStateUnavailable: true }; },
+      async openSession() { throw new Error("A8 must use replacement"); },
+      async openReplacementSession() { replacementOpened = true; return provider; } };
+    const loader = createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(), previousProviderSession: r.handoff });
+    const controlPlane = new PaperclipControlPlanePort(db, { ...identity, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: controlPlaneInstanceId,
+      completionContractId: r.execution.completionContract.id, completionContractSha256: r.execution.completionContract.sha256 });
+    await expect(executeNativeSession({ input: r.execution, backend, controlPlane, runnerInstanceId, controlPlaneInstanceId,
+      persistedSession: { ...await provider.snapshot(), sessionId: "a8-inherited-driver", providerSessionId: r.providerId,
+        providerRecoveryPolicy: "allow_replacement_after_resume_failure" },
+      getFreshSessionHandoff: cause => loader.loadParts!(48_000, r.reader, cause), requireSessionCloseBeforeReturn: true,
+    })).rejects.toThrow("recorded-A8-first-input");
+    expect(replacementOpened).toBe(true);
+    expect(firstInput!.task.prompt).toContain(question);
+    expect(firstInput!.task.prompt).toContain("Finish draft");
+    expect(firstInput!.task.prompt).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+    expect(await carriedBody(r, firstInput!.task.prompt)).toContain("A8_UNRESOLVED_SOURCE_MARKER");
+    const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r.runId));
+    expect(current.nativeSessionId).toBe(r.sessionId);
+    console.log("FIX4_A8_RECORDING", JSON.stringify({ chat, replacementOpened, currentRunId: r.runId,
+      oldNormalizedSessionId: r.sessionId, currentNormalizedSessionId: current.nativeSessionId,
+      question, firstInput, body: await carriedBody(r, firstInput!.task.prompt) }));
+  });
+
   // fix3: execute stock dispatch retention, not a hand-manufactured standard receipt.
   it.each([false, true])("fix3 R1 carries the real standard retention road, chat=%s", async chat => {
     const r = await row(chat);

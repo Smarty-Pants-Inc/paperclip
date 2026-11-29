@@ -10,6 +10,7 @@ import { getStorageService, type StorageService } from "../../storage/index.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { commandTextBytes } from "./native-turn-budget.js";
 import { runnerApiToolsEnabled } from "./runner-api-rollout.js";
+import { nativeRunHasNoProviderWork } from "./native-session-resume.js";
 import { PREVIOUS_SESSION_MAX_BYTES, PREVIOUS_SESSION_RENDER_VERSION, renderPreviousPiSession } from "./previous-pi-session.js";
 export { readPreviousPiSessionFile, renderPreviousPiSession } from "./previous-pi-session.js";
 
@@ -203,7 +204,7 @@ async function previousSessionContributors(db: Db, source: PreviousProviderSessi
   return db.transaction(async tx => {
     await tx.execute(sql`set transaction isolation level repeatable read read only`);
     const projection = sql<StoredSessionLineage | null>`public.heartbeat_run_session_lineage(${heartbeatRuns.runnerProfileJson})`;
-    const columns = { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
+    const columns = { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId, runtimeMode: heartbeatRuns.runtimeMode,
       before: heartbeatRuns.sessionIdBefore, after: heartbeatRuns.sessionIdAfter, identities: projection,
       agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
       nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
@@ -212,6 +213,7 @@ async function previousSessionContributors(db: Db, source: PreviousProviderSessi
       chatConversationId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'chatConversationId'`,
       binding: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,binding}'`,
       checkpointIdentity: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} #> '{sessionCheckpoint,identity}'`,
+      hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`,
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
     };
     const selectRuns = () => tx.select(columns).from(heartbeatRuns);
@@ -274,10 +276,31 @@ async function previousSessionContributors(db: Db, source: PreviousProviderSessi
         }
       }
     }
-    // Enumerate foreign/unknown writers too, then refuse the WHOLE carrier.
+    const writers: Contributor[] = [];
+    for (const run of contributing.values()) {
+      // Selection can persist N and its launch binding before this run writes
+      // any provider file (including A8's current requester). N alone is not
+      // contribution. Classify only an authorized, exactly bound native
+      // bootstrap with the existing strict negative-work proof, in this SAME
+      // snapshot. Never exempt a file/custody-attributed writer or a retry that
+      // has provider work; foreign/unknown rows and dangling receipts still veto.
+      const binding = run.binding, checkpoint = run.checkpointIdentity;
+      // A8 can already have checkpointed the newly opened, still-unused
+      // provider. An absent checkpoint or one bound exactly to this run is
+      // eligible for the negative-work proof; an unknown/inherited one is not.
+      const ownCheckpoint = checkpoint?.runId === run.id && checkpoint.companyId === source.companyId &&
+        checkpoint.agentId === source.agentId && checkpoint.issueId === source.issueId && checkpoint.sessionId === run.nativeSessionId;
+      if (!attributed.has(run.id) && (!run.hasCheckpoint || ownCheckpoint) && authorityMatches(run) && run.runtimeMode === "native" &&
+          binding?.runId === run.id && binding.companyId === source.companyId &&
+          binding.agentId === source.agentId && binding.issueId === source.issueId &&
+          await nativeRunHasNoProviderWork(tx as unknown as Db, source, run.id)) continue;
+      writers.push(run);
+    }
+    // Enumeration and its complete identity closure stay intact, including
+    // nonwriters' run IDs for dangling-receipt and secret-registry checks.
     const complete = Boolean(fileId) && [...known.runs].every(id => contributing.has(id)) &&
-      [...contributing.values()].every(run => attributed.has(run.id) && authorityMatches(run));
-    return { runs: [...contributing.values()], runIds: [...known.runs], complete };
+      writers.every(run => attributed.has(run.id) && authorityMatches(run));
+    return { runs: writers, runIds: [...known.runs], complete };
   });
 }
 
