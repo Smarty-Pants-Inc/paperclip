@@ -1,10 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, writeFile, rm, mkdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
-import { agents, assets, chatActions, chatConversations, chatEndpoints, chatExternalPrincipals, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeHarnessBackups, toolApplications, toolConnections } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { agents, assets, chatActions, chatConversations, chatEndpoints, chatExternalPrincipals, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
@@ -13,6 +13,10 @@ import { buildNativeSessionHandoff, createNativeSessionHandoffLoader, renderNati
 import { commandTextBytes } from "./native-turn-budget.js";
 import { executeNativeSession, type NativeSession, type NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { captureLegacyDurablePrpCheckpoint, DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { resolveAndRetainRunTrustPreset } from "../run-trust-preset.js";
 import type { FreshSessionHandoffLoader, PreviousSessionReader } from "./previous-provider-session.js";
@@ -383,6 +387,245 @@ const support = await getEmbeddedPostgresTestSupport();
     console.log("FIX4_A8_RECORDING", JSON.stringify({ chat, replacementOpened, currentRunId: r.runId,
       oldNormalizedSessionId: r.sessionId, currentNormalizedSessionId: current.nativeSessionId,
       question, firstInput, body: await carriedBody(r, firstInput!.task.prompt) }));
+  });
+
+  // fix5 / F4-1: the handover reads the row AFTER dispatch, admission and
+  // replacement checkpointing. These cells are additive: fix4 is unchanged.
+  const fix5OriginalMasterKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+  afterAll(() => {
+    if (fix5OriginalMasterKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    else process.env.PAPERCLIP_SECRETS_MASTER_KEY = fix5OriginalMasterKey;
+  });
+  async function fix5Controller(r: Awaited<ReturnType<typeof a8Row>>, runnerInstanceId = randomUUID(), providerId = `new-provider-${r.runId}`,
+    owner = { companyId, issueId: r.issueId, runId: r.runId, authorityRunId: r.runId, bootId: randomUUID(), generation: 1, leaseOwner: randomUUID() }) {
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("base64");
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: r.issueId, runId: r.runId, phase: "observed",
+      controllerBootId: owner.bootId, controllerGeneration: 1, controllerPid: process.pid, leaseOwner: owner.leaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 600_000) }).onConflictDoNothing();
+    await db.update(heartbeatRuns).set({ runnerInstanceId, processPid: 4242, processGroupId: 4242,
+      processStartedAt: new Date(stamp) }).where(eq(heartbeatRuns.id, r.runId));
+    const identity = { runId: r.runId, runnerInstanceId, normalizedSessionId: r.sessionId,
+      environmentLeaseId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
+    const artifact = { version: "fix5-journal-fixture", digest: `sha256:${"a".repeat(64)}` };
+    const core = new DurablePrpControlPlane({ stateDirectory: join(directory, randomUUID()), identity,
+      expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+    try {
+      core.queueCommand("run.prepare", { provider: { provider: "pi_rpc", command: "fixture" }, authorizedTools: {} });
+      core.queueCommand("session.open", { reuse: "same_session" });
+      const state = structuredClone(core.store.state);
+      state.connectionCount = 1;
+      // The actual runner's open_session emits these three pre-turn events.
+      state.committedEvents = ["session.started", "session.capabilities.updated", "session.goal.snapshot"].map((eventType, index) => {
+        const event = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
+          sourceEventId: randomUUID(), sourceSeq: index + 1, runId: r.runId, normalizedSessionId: r.sessionId,
+          turnId: identity.turnId, itemId: identity.itemId, eventType, priority: 0 as const, emittedAt: stamp,
+          payload: eventType === "session.started" ? { providerSessionId: providerId, processId: 4242 } : {} };
+        return { sourceSeq: event.sourceSeq, sourceEventId: event.sourceEventId, eventType, priority: event.priority,
+          envelope: { kind: "event", ...identity, payload: event }, deliveryCount: 1, logicalEffectCount: 1 };
+      });
+      state.ackedSourceSeq = state.committedEvents.length;
+      for (const command of state.commands) {
+        command.status = "completed";
+        command.result = { commandId: command.commandId, controllerSeq: command.controllerSeq, commandType: command.type, status: "completed",
+          result: command.type === "session.open" ? { status: "started", providerSessionId: providerId, processId: 4242 } : {} } as typeof command.result;
+      }
+      const checkpoint = captureLegacyDurablePrpCheckpoint(JSON.stringify(state), identity, artifact);
+      const write = nativeRunnerCheckpointWriter(db, owner);
+      await write(checkpoint);
+      return { owner, identity, checkpoint, write };
+    } finally { await core.stop(); }
+  }
+  async function fix5ReplacementRow(chat: boolean, legacyAlias = false) {
+    const r = await a8Row(chat, legacyAlias);
+    const identity = { companyId, agentId, issueId: r.issueId, runId: r.runId, sessionId: r.sessionId };
+    const replacement = { backendKind: "remote" as const, sessionId: `new-driver-${r.runId}`, providerSessionId: `new-provider-${r.runId}`,
+      identity, cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: r.execution, sessionCheckpoint: replacement },
+      sessionIdAfter: replacement.providerSessionId }).where(eq(heartbeatRuns.id, r.runId));
+    const controller = await fix5Controller(r);
+    return { ...r, identity, replacement, controller };
+  }
+  it.each([false, true].flatMap(chat => [false, true].flatMap(legacyAlias =>
+    ["handedOffAt", "process_start_requested", "replacement_checkpoint"].map(mark => ({ chat, legacyAlias, mark })))))(
+    "fix5 F4-1 carries the dispatched A8 row, chat=$chat alias=$legacyAlias mark=$mark", async ({ chat, legacyAlias, mark }) => {
+      const r = await fix5ReplacementRow(chat, legacyAlias);
+      if (mark === "handedOffAt") await db.update(heartbeatRuns).set({ usageJson: { budgetDispatch: { reservationId: randomUUID(),
+        recoveryLeaseOwner: null, admittedAt: stamp, handedOffAt: stamp } } }).where(eq(heartbeatRuns.id, r.runId));
+      if (mark === "process_start_requested") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId,
+        seq: 1, eventType: "native.process_start_requested" });
+      if (mark === "replacement_checkpoint") {
+        const controller = r.controller;
+        await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({
+          nativeControllerRecovery: createNativeControllerRecovery(r.replacement, { configDigest: `sha256:${"b".repeat(64)}`, processConfigDigest: null },
+            { runId: r.runId, runnerInstanceId: controller.identity.runnerInstanceId, normalizedSessionId: r.sessionId }),
+        })}::jsonb` }).where(eq(heartbeatRuns.id, r.runId));
+      }
+      const packet = await r.deliver();
+      console.log("FIX5_PUBLIC", JSON.stringify({ chat, legacyAlias, mark, runId: r.runId, packet, body: await carriedBody(r, packet) }));
+      expect(packet).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+      expect(await carriedBody(r, packet)).toContain("A8_UNRESOLVED_SOURCE_MARKER");
+    });
+  it.each([false, true].flatMap(chat => ["session.resumed", "session.reconciled", "turn.started", "item.completed", "checkpoint_P"].map(touch => ({ chat, touch })) ))(
+    "fix5 F4-1 refuses P touched before replacement, chat=$chat touch=$touch", async ({ chat, touch }) => {
+      const r = await fix5ReplacementRow(chat);
+      if (touch === "checkpoint_P") await db.update(heartbeatRuns).set({ runnerProfileJson: {
+        nativeExecutionInput: r.execution, sessionCheckpoint: { ...r.replacement, providerSessionId: r.providerId },
+      } }).where(eq(heartbeatRuns.id, r.runId));
+      else await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 1, eventType: touch,
+        payload: { prpEvent: { eventType: touch, runId: r.runId, normalizedSessionId: r.sessionId,
+          payload: { providerSessionId: r.providerId } } } });
+      if (touch === "checkpoint_P") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: r.issueId,
+        ...(chat ? { conversationSessionGeneration: 2 } : {}), executionPolicy: { trustPreset: "low_trust_review", authorizationPolicy: {
+          trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId, issueIds: [r.issueId] } } },
+      } }).where(eq(heartbeatRuns.id, r.runId));
+      const packet = await r.deliver();
+      expect(packet).toContain(touch === "checkpoint_P" ? "previous_session_historical_output_quarantined" : "previous_session_provenance_unavailable");
+      expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+      expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+    });
+  it.each([false, true])("fix5 F4-1 accepts only NEW provider setup events, chat=%s", async chat => {
+    const r = await fix5ReplacementRow(chat);
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 1, eventType: "session.started",
+      payload: { prpEvent: { eventType: "session.started", runId: r.runId, normalizedSessionId: r.sessionId,
+        payload: { providerSessionId: r.replacement.providerSessionId } } } });
+    expect(await r.deliver()).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+  });
+  it.each([false, true])("fix5 F4-1 also rejects a P recovery event without a replacement checkpoint, chat=%s", async chat => {
+    const r = await a8Row(chat);
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 1, eventType: "session.reconciled",
+      payload: { prpEvent: { eventType: "session.reconciled", runId: r.runId, normalizedSessionId: r.sessionId,
+        payload: { providerSessionId: r.providerId } } } });
+    const packet = await r.deliver();
+    expect(packet).toContain("previous_session_provenance_unavailable");
+    expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+  });
+  it.each([false, true].flatMap(chat => ["recovery_then_replacement", "cleared_journal_then_replacement", "later_generation_without_journal", "uncheckpointed_command_P", "unknown_command", "missing_part", "legacy_journal", "without_journal", "foreign_binding", "dangling_custody", "provider_work_receipt"].map(evidence => ({ chat, evidence })) ))(
+    "fix5 F4-1 refuses unknown or earlier controller custody, chat=$chat evidence=$evidence", async ({ chat, evidence }) => {
+      const r = await fix5ReplacementRow(chat);
+      const controller = r.controller;
+      if (["recovery_then_replacement", "cleared_journal_then_replacement"].includes(evidence)) {
+        const touched = new Map(controller.checkpoint.records), recoveryOpen = JSON.parse(touched.get("command:2")!);
+        recoveryOpen.result.result.providerSessionId = r.providerId;
+        touched.set("command:2", JSON.stringify(recoveryOpen));
+        const [prior] = await db.update(heartbeatRuns).set({ sessionIdAfter: r.providerId,
+          runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ sessionCheckpoint: { ...r.replacement, providerSessionId: r.providerId } })}::jsonb`,
+        }).where(eq(heartbeatRuns.id, r.runId)).returning({ profile: heartbeatRuns.runnerProfileJson });
+        console.log("FIX5_BEFORE_REPLACEMENT", JSON.stringify({ chat, runId: r.runId, profile: prior.profile }));
+        await controller.write({ ...controller.checkpoint, records: touched, changedRecords: new Map([["command:2", touched.get("command:2")!]]), reset: false });
+        // P was opened during recovery, but no P event reached the heartbeat
+        // projection before replacement. The old controller generation is
+        // replaced by a journal naming ONLY NEW: its barrier must survive.
+        const records = new Map(controller.checkpoint.records);
+        const opening = JSON.parse(records.get("command:2")!);
+        opening.result.result.providerSessionId = r.replacement.providerSessionId;
+        records.set("command:2", JSON.stringify(opening));
+        if (evidence === "cleared_journal_then_replacement") await db.delete(nativeRunnerCheckpoints)
+          .where(and(eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.runId, r.runId)));
+        await controller.write({ ...controller.checkpoint, records, changedRecords: records, reset: true });
+        await db.update(heartbeatRuns).set({ sessionIdAfter: r.replacement.providerSessionId,
+          runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ sessionCheckpoint: r.replacement })}::jsonb`,
+        }).where(eq(heartbeatRuns.id, r.runId));
+        const finalJournal = await loadNativeRunnerCheckpoint(db, { companyId, issueId: r.issueId, runId: r.runId });
+        expect(JSON.stringify([...finalJournal!.records])).not.toContain(r.providerId);
+        const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r.runId));
+        expect(current.runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: r.replacement.providerSessionId });
+        console.log("FIX5_RECOVERY_THEN_REPLACEMENT", JSON.stringify({ chat, runId: r.runId, profile: current.runnerProfileJson,
+          finalJournal: [...finalJournal!.records] }));
+      }
+      if (evidence === "later_generation_without_journal") {
+        await db.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.runId, r.runId)));
+        await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'previousProviderSessionControllerHistory'` })
+          .where(eq(heartbeatRuns.id, r.runId));
+        await db.update(nativeRunFinalizations).set({ controllerGeneration: 2 }).where(eq(nativeRunFinalizations.runId, r.runId));
+        await nativeRunnerCheckpointWriter(db, { ...controller.owner, generation: 2 })(controller.checkpoint);
+      }
+      if (["uncheckpointed_command_P", "unknown_command"].includes(evidence)) {
+        const records = new Map(controller.checkpoint.records), opening = JSON.parse(records.get("command:2")!);
+        opening.status = "pending"; opening.result = null;
+        opening.payload = { providerSessionId: r.providerId };
+        if (evidence === "unknown_command") opening.type = "future.provider.mutate";
+        records.set("command:2", JSON.stringify(opening));
+        await controller.write({ ...controller.checkpoint, records, changedRecords: new Map([["command:2", records.get("command:2")!]]), reset: false });
+      }
+      if (evidence === "missing_part") await db.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, companyId),
+        eq(nativeRunnerCheckpoints.runId, r.runId), eq(nativeRunnerCheckpoints.part, "command:2")));
+      if (evidence === "legacy_journal") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'previousProviderSessionControllerHistory'` })
+        .where(eq(heartbeatRuns.id, r.runId));
+      if (evidence === "without_journal") {
+        await db.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.runId, r.runId)));
+        await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'previousProviderSessionControllerHistory'`,
+          usageJson: { budgetDispatch: { handedOffAt: stamp } } }).where(eq(heartbeatRuns.id, r.runId));
+      }
+      if (evidence === "foreign_binding") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({
+        nativeExecutionInput: { ...r.execution, binding: { ...r.execution.binding, issueId: randomUUID() } },
+      })}::jsonb` }).where(eq(heartbeatRuns.id, r.runId));
+      if (evidence === "dangling_custody") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({
+        unaccountedCustody: { runId: randomUUID() },
+      })}::jsonb` }).where(eq(heartbeatRuns.id, r.runId));
+      if (evidence === "provider_work_receipt") await db.update(heartbeatRuns).set({ resultJson: { executionRecovery: { providerWorkStarted: true } } })
+        .where(eq(heartbeatRuns.id, r.runId));
+      const packet = await r.deliver();
+      expect(packet).toMatch(/previous_session_(provenance_unavailable|source_or_carrier_unavailable)/);
+      expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+      expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+    });
+  it.each([false, true])("fix5 F4-1 recording replacement sees every mandatory admission fact, chat=%s", async chat => {
+    const r = await a8Row(chat), question = `FIX5_STILL_OWED_${r.runId}`;
+    await db.insert(issueComments).values({ companyId, issueId: r.issueId, authorUserId: "person", body: question, createdAt: new Date(30_000) });
+    const runnerInstanceId = randomUUID(), controlPlaneInstanceId = randomUUID();
+    await db.update(heartbeatRuns).set({ runnerInstanceId, completionContractId: r.execution.completionContract.id,
+      completionContractSha256: r.execution.completionContract.sha256 }).where(eq(heartbeatRuns.id, r.runId));
+    const identity = { companyId, agentId, issueId: r.issueId, runId: r.runId, sessionId: r.sessionId };
+    const capabilities = { resume: false, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    let firstInput: { task: { prompt: string } } | undefined, replacementOpened = false;
+    const owner = { companyId, issueId: r.issueId, runId: r.runId, authorityRunId: r.runId, bootId: randomUUID(), generation: 1, leaseOwner: randomUUID() };
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: r.issueId, runId: r.runId, phase: "observed", controllerBootId: owner.bootId,
+      controllerGeneration: 1, controllerPid: process.pid, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 600_000) });
+    const provider: NativeSession = { identity: () => identity, capabilities: async () => capabilities, async *events() {},
+      async startTurn(turn) { firstInput = JSON.parse(turn.message.text); throw new Error("recorded-fix5-first-input"); },
+      async result() { return null; }, async close() {},
+      async snapshot() { return { backendKind: "remote", sessionId: `fix5-new-driver-${r.runId}`, identity,
+        providerSessionId: `fix5-new-provider-${r.runId}`, cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }; } };
+    const backend: NativeSessionBackend = { async descriptor() { return { kind: "remote", name: "fix5-recorder", version: "1", capabilities,
+      runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }; },
+      async recoverSession() { return { recovered: false, resumeStateUnavailable: true }; },
+      async openSession() { throw new Error("must use replacement"); },
+      async openReplacementSession() { replacementOpened = true; await fix5Controller(r, runnerInstanceId, `fix5-new-provider-${r.runId}`, owner); return provider; } };
+    const loader = createNativeSessionHandoffLoader({ db, companyId, issueId: r.issueId, agentId, before: new Date(), previousProviderSession: r.handoff });
+    const controlPlane = new PaperclipControlPlanePort(db, { ...identity, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: controlPlaneInstanceId,
+      completionContractId: r.execution.completionContract.id, completionContractSha256: r.execution.completionContract.sha256 },
+      { nativeRecovery: { compatibility: { configDigest: `sha256:${"b".repeat(64)}`, processConfigDigest: null }, owner } });
+    // Faithful persisted gate projection, NOT a claim to invoke the server gate:
+    // its ownership-locked budgetDispatch claim commits before input.dispatch.
+    await db.update(heartbeatRuns).set({ usageJson: { budgetDispatch: { reservationId: randomUUID(), recoveryLeaseOwner: null,
+      admittedAt: stamp, handedOffAt: stamp } } }).where(eq(heartbeatRuns.id, r.runId));
+    const inherited = { ...await provider.snapshot(), sessionId: "fix5-inherited-driver", providerSessionId: r.providerId,
+      providerRecoveryPolicy: "allow_replacement_after_resume_failure" as const };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: r.execution, sessionCheckpoint: inherited } })
+      .where(eq(heartbeatRuns.id, r.runId));
+    await expect(executeNativeSession({ input: r.execution, backend, controlPlane, runnerInstanceId, controlPlaneInstanceId,
+      persistedSession: inherited,
+      onSessionAdmission: async () => { await appendHeartbeatRunEvent(db, { companyId, agentId, runId: r.runId,
+        eventType: "native.process_start_requested", stream: "system", level: "info",
+        message: "Native execution requested; prior local stop evidence no longer applies.",
+        payload: { hostname: hostname(), providerAttempt: 1, requestedAt: new Date().toISOString() } }); },
+      getFreshSessionHandoff: async cause => {
+        const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r.runId));
+        const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, r.runId));
+        expect(current.usageJson).toMatchObject({ budgetDispatch: { handedOffAt: stamp } });
+        expect(events.some(event => event.eventType === "native.process_start_requested")).toBe(true);
+        expect(current.runnerProfileJson?.sessionCheckpoint).toMatchObject({ identity, providerSessionId: `fix5-new-provider-${r.runId}` });
+        const parts = await loader.loadParts!(48_000, r.reader, cause);
+        console.log("FIX5_RESULTING_ROW", JSON.stringify({ chat, current, events, parts }));
+        return parts;
+      }, requireSessionCloseBeforeReturn: true,
+    })).rejects.toThrow("recorded-fix5-first-input");
+    expect(replacementOpened).toBe(true);
+    expect(firstInput!.task.prompt).toContain(question);
+    expect(firstInput!.task.prompt).toContain("Finish draft");
+    expect(firstInput!.task.prompt).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+    expect(await carriedBody(r, firstInput!.task.prompt)).toContain("A8_UNRESOLVED_SOURCE_MARKER");
+    console.log("FIX5_FIRST_INPUT", JSON.stringify({ chat, runId: r.runId, firstInput, body: await carriedBody(r, firstInput!.task.prompt) }));
   });
 
   // fix3: execute stock dispatch retention, not a hand-manufactured standard receipt.

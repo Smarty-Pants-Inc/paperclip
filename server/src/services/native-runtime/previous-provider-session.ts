@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, exists, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
-import { chatActions, chatConversations, chatEndpoints, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { chatActions, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { NATIVE_FRESH_SESSION_REASONS, parseNativeExecutionInput, type NativeExecutionInput, type NativeFreshSessionReason } from "@paperclipai/paperclip-runner";
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -11,6 +11,9 @@ import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { commandTextBytes } from "./native-turn-budget.js";
 import { runnerApiToolsEnabled } from "./runner-api-rollout.js";
 import { nativeRunHasNoProviderWork } from "./native-session-resume.js";
+import { loadNativeRunnerCheckpoint, NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES } from "./native-runner-checkpoint.js";
+import { runnerdStateHasNoProviderTurn } from "./native-bootstrap-proof.js";
+import { readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { PREVIOUS_SESSION_MAX_BYTES, PREVIOUS_SESSION_RENDER_VERSION, renderPreviousPiSession } from "./previous-pi-session.js";
 export { readPreviousPiSessionFile, renderPreviousPiSession } from "./previous-pi-session.js";
 
@@ -181,6 +184,95 @@ type StoredSessionLineage = { normalized: string[]; provider: string[]; runs: st
 // Compare UUID-backed columns only with their canonical textual identities.
 // Non-UUID receipts still remain in known.runs and therefore fail completeness.
 const canonicalUuid = (id: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
+const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const freshProviderSetupEvents = new Set(["harness.ready", "harness.starting", "harness.diagnostic", "session.starting",
+  "session.started", "session.capabilities.updated", "session.goal.snapshot"]);
+const namesOldProvider = (value: unknown, providers: Set<string>): boolean => typeof value === "string" ? providers.has(value)
+  : Array.isArray(value) ? value.some(item => namesOldProvider(item, providers))
+  : Boolean(value && typeof value === "object" && Object.values(value).some(item => namesOldProvider(item, providers)));
+
+/** Exact-file proof, NOT Stop's no-provider-work proof with startup relaxed.
+ * Admission/process ownership is expected here. Positively require a NEW own
+ * checkpoint and account for provider events AND write-ahead commands, including
+ * erased controller generations. Unknown evidence remains a whole-file veto. */
+async function nativeRunOnlyOpenedReplacement(db: Db, source: PreviousProviderSession, runId: string, oldProviders: Set<string>) {
+  const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson, result: heartbeatRuns.resultJson,
+    nativeSessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
+    phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
+    hasResult: sql<boolean>`exists (select 1 from ${nativeRunResults} where ${nativeRunResults.companyId} = ${heartbeatRuns.companyId}
+      and ${nativeRunResults.runId} = ${heartbeatRuns.id})`,
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id))).where(and(eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, runId)));
+  if (!run?.profile) return false;
+  const checkpoint = record(run.profile.sessionCheckpoint), identity = record(checkpoint.identity), binding = record(record(run.profile.nativeExecutionInput).binding);
+  const provider = checkpoint.providerSessionId, history = run.profile.previousProviderSessionControllerHistory;
+  if (run.profile.nativeControllerRecovery != null) {
+    const recovery = readNativeControllerRecovery(run.profile.nativeControllerRecovery, checkpoint);
+    if (!recovery || recovery.checkpoint?.runId !== runId || recovery.checkpoint.normalizedSessionId !== run.nativeSessionId ||
+        recovery.checkpoint.runnerInstanceId !== run.runnerInstanceId) return false;
+  }
+  if (typeof provider !== "string" || !provider || oldProviders.has(provider) || run.profile.previousProviderSessionControllerHistory === "unknown_previous_controller" ||
+      (history !== undefined && history !== "fresh_bootstrap") ||
+      identity.runId !== runId || identity.companyId !== source.companyId || identity.agentId !== source.agentId || identity.issueId !== source.issueId ||
+      identity.sessionId !== run.nativeSessionId || binding.runId !== runId || binding.companyId !== source.companyId || binding.agentId !== source.agentId || binding.issueId !== source.issueId ||
+      checkpoint.activeTurnId != null || checkpoint.semanticResult != null || checkpoint.terminal != null || checkpoint.governedWait != null || checkpoint.goal != null ||
+      (checkpoint.pendingRuntimeRequests != null && (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length > 0)) ||
+      (checkpoint.terminalTurns != null && (!Array.isArray(checkpoint.terminalTurns) || checkpoint.terminalTurns.length > 0)) ||
+      record(run.result?.executionRecovery).providerWorkStarted === true ||
+      (run.result?.continuousReplies != null && JSON.stringify(run.result.continuousReplies) !== "{}") ||
+      (run.phase !== null && !["observed", "terminal_failure"].includes(run.phase)) || run.resultId !== null || run.hasResult) return false;
+
+  const parts = await db.select({ bytes: sql<number>`octet_length(${nativeRunnerCheckpoints.material}::text)` }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, source.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(33);
+  // No DB journal is not proof of no commands (notably for local runners).
+  // Bound encrypted bytes before loading/decrypting, not after materialization.
+  if (parts.length === 0 || parts.length > 32 || parts.reduce((sum, part) => sum + part.bytes, 0) > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
+  if (parts.length) {
+    // Only a fresh, fully accounted controller can prove command absence. An
+    // old/replaced/legacy journal without lifetime coverage is unknown.
+    if (history !== "fresh_bootstrap") return false;
+    const stored = await loadNativeRunnerCheckpoint(db, { companyId: source.companyId, issueId: source.issueId, runId });
+    if (!stored || stored.predecessor || stored.recoveryEvidence.normalizedSessionId !== run.nativeSessionId ||
+        stored.recoveryEvidence.runnerInstanceId !== run.runnerInstanceId) return false;
+    const read = (part: string) => record(JSON.parse(stored.records.get(part) ?? "null"));
+    const header = read("header"), cursor = read("cursor");
+    const commands = [...stored.records.keys()].filter(key => key.startsWith("command:")).sort((a, b) => Number(a.slice(8)) - Number(b.slice(8))).map(read);
+    const events = [...stored.records.keys()].filter(key => key.startsWith("event:")).sort((a, b) => Number(a.slice(6)) - Number(b.slice(6))).map(read);
+    const state = { ...record(header.state), ackedSourceSeq: cursor.ackedSourceSeq, commands, committedEvents: events };
+    const stateIdentity = record(record(header.state).identity);
+    const opens = commands.filter(command => command.type === "session.open"), prepares = commands.filter(command => command.type === "run.prepare");
+    const opened = record(record(opens[0]?.result).result);
+    if (!runnerdStateHasNoProviderTurn(state) || stateIdentity.runId !== runId || stateIdentity.normalizedSessionId !== run.nativeSessionId ||
+        commands.some(command => !["run.prepare", "session.open"].includes(String(command.type)) || command.status !== "completed" || namesOldProvider(command, oldProviders)) ||
+        opens.length !== 1 || prepares.length !== 1 || opened.status !== "started" || opened.providerSessionId !== provider ||
+        events.some(event => !freshProviderSetupEvents.has(String(event.eventType)) || namesOldProvider(event, oldProviders))) return false;
+  }
+
+  return nativeRunProviderEventsMatch(db, source, runId, run.nativeSessionId, oldProviders, provider, parts.length > 0);
+}
+
+// A recovery may touch P BEFORE replacement/checkpointing. Both the strict
+// bootstrap path and the new exact-file path must inspect this wider evidence;
+// Stop's deliberately unchanged event vocabulary is not an old-file proof.
+async function nativeRunProviderEventsMatch(db: Db, source: PreviousProviderSession, runId: string, normalized: string | null,
+  oldProviders: Set<string>, replacementProvider?: string, completeController = false) {
+  const events = await db.select({ type: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload,
+    agentId: heartbeatRunEvents.agentId, sourceEventId: heartbeatRunEvents.sourceEventId }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, source.companyId), eq(heartbeatRunEvents.runId, runId))).limit(129);
+  if (events.length > 128) return false;
+  for (const event of events) {
+    if (event.agentId !== source.agentId || namesOldProvider(event.payload, oldProviders)) return false;
+    if (event.sourceEventId !== null || /^(?:harness|session|turn|item|provider|tool|runtime_request|run|usage|context|semantic_tool|mcp_app)\./.test(event.type)) {
+      const prp = record(event.payload?.prpEvent), payload = record(prp.payload);
+      if (!replacementProvider || !freshProviderSetupEvents.has(event.type) || prp.runId !== runId || prp.normalizedSessionId !== normalized ||
+          (payload.providerSessionId != null && payload.providerSessionId !== replacementProvider) ||
+          (!completeController && payload.providerSessionId !== replacementProvider) ||
+          (event.type === "session.started" && payload.providerSessionId !== replacementProvider)) return false;
+    }
+  }
+  return true;
+}
+
 /** Indexed fixed-point inventory in ONE repeatable-read snapshot. No LIMIT,
  * agent/task/status exclusion or inner join can hide a foreign/dangling writer.
  * Only newly discovered identity frontiers are queried. The immutable indexed
@@ -214,6 +306,7 @@ async function previousSessionContributors(db: Db, source: PreviousProviderSessi
       binding: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,binding}'`,
       checkpointIdentity: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} #> '{sessionCheckpoint,identity}'`,
       hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`,
+      controllerHistory: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'previousProviderSessionControllerHistory'`,
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
     };
     const selectRuns = () => tx.select(columns).from(heartbeatRuns);
@@ -279,21 +372,23 @@ async function previousSessionContributors(db: Db, source: PreviousProviderSessi
     const writers: Contributor[] = [];
     for (const run of contributing.values()) {
       // Selection can persist N and its launch binding before this run writes
-      // any provider file (including A8's current requester). N alone is not
-      // contribution. Classify only an authorized, exactly bound native
-      // bootstrap with the existing strict negative-work proof, in this SAME
-      // snapshot. Never exempt a file/custody-attributed writer or a retry that
-      // has provider work; foreign/unknown rows and dangling receipts still veto.
+      // any provider file. N alone is not contribution. Keep fix4's strict
+      // bootstrap proof, and separately prove A8's dispatched requester only
+      // opened a NEW provider, in this SAME snapshot. Never exempt old-file or
+      // custody attribution; foreign/unknown rows and dangling receipts veto.
       const binding = run.binding, checkpoint = run.checkpointIdentity;
       // A8 can already have checkpointed the newly opened, still-unused
-      // provider. An absent checkpoint or one bound exactly to this run is
-      // eligible for the negative-work proof; an unknown/inherited one is not.
+      // provider. An absent checkpoint keeps the strict bootstrap road; an
+      // exactly own checkpoint can also reach the separate exact-file proof.
+      // An unknown/inherited checkpoint is never eligible.
       const ownCheckpoint = checkpoint?.runId === run.id && checkpoint.companyId === source.companyId &&
         checkpoint.agentId === source.agentId && checkpoint.issueId === source.issueId && checkpoint.sessionId === run.nativeSessionId;
       if (!attributed.has(run.id) && (!run.hasCheckpoint || ownCheckpoint) && authorityMatches(run) && run.runtimeMode === "native" &&
           binding?.runId === run.id && binding.companyId === source.companyId &&
           binding.agentId === source.agentId && binding.issueId === source.issueId &&
-          await nativeRunHasNoProviderWork(tx as unknown as Db, source, run.id)) continue;
+          (run.controllerHistory == null && await nativeRunHasNoProviderWork(tx as unknown as Db, source, run.id) &&
+            await nativeRunProviderEventsMatch(tx as unknown as Db, source, run.id, run.nativeSessionId, known.provider) ||
+            ownCheckpoint && await nativeRunOnlyOpenedReplacement(tx as unknown as Db, source, run.id, known.provider))) continue;
       writers.push(run);
     }
     // Enumeration and its complete identity closure stay intact, including

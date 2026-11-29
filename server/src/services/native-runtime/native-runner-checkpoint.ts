@@ -247,8 +247,22 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         if (!prior) throw new Error("native_runner_checkpoint_binding_mismatch");
       }
       await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
-      if (checkpoint.reset) await tx.delete(nativeRunnerCheckpoints).where(and(
-        eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
+      if (checkpoint.reset) {
+        // Handover must not mistake a replacement's fresh journal for proof
+        // that an earlier controller never touched the old provider file.
+        // Keep a monotonic, content-free barrier BEFORE erasing any parts.
+        const [prior] = await tx.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId))).limit(1);
+        const [run] = await tx.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.id, owner.runId))).for("update");
+        const history = run?.profile?.previousProviderSessionControllerHistory;
+        const fresh = !prior && owner.generation === 1 && history === undefined && run?.profile?.nativeControllerRecovery == null;
+        await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ||
+          ${JSON.stringify({ previousProviderSessionControllerHistory: fresh ? "fresh_bootstrap" : "unknown_previous_controller" })}::jsonb` })
+          .where(and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.id, owner.runId)));
+        await tx.delete(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
+      }
       else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
         inArray(nativeRunnerCheckpoints.part, [...checkpoint.removedRecords])));
