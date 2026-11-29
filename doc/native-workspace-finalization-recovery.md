@@ -701,3 +701,9 @@ to the worker (a spent budget gets one new generation). It accepts no result and
 starts no agent turn. The waiting Retry then continues through its normal path.
 If the recovery window ends first, the board handoff names the same confirmation
 instead of advising another Retry.
+
+A copy-back that ends 'incomplete' (three failed attempts) keeps its owner-stop
+hold, and so stays visible on the task, until a later admission recovery saves it.
+This hold relies on the existing ordering rule that a successor's copy-back waits
+until its predecessor's is SAVED (`native-workspace-finalizer.ts` :128-131).
+A change to that rule must re-read the captured-copy hold.
