@@ -7925,22 +7925,22 @@ describe("TaskChatThread live transcript", () => {
   });
 });
 
-// Keep reason: a read-only viewer and an answered-but-open run have no dock
-// status; suppressing their session header must not hide the run's only status.
+// Keep reason: status remains readable without granting Stop, and a finished
+// answer owns its end state even while its underlying run remains open.
 describe("TaskChatThread status surface ownership", () => {
   const run = { runModel: null, id: "status-run", status: "running", runtimeMode: "native" as const,
     invocationSource: "issue", triggerDetail: null, startedAt: "2026-11-25T10:00:00Z", finishedAt: null,
     createdAt: "2026-11-25T10:00:00Z", agentId: "agent-1", agentName: "Assistant", adapterType: "paperclip_runner" };
   const base = { comments: [], onAdd: async () => {}, issueStatus: "in_progress" };
 
-  it("shows the log status for a running run without a Stop control", async () => {
+  it("shows the pinned status for a running run without granting a Stop control", async () => {
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
     render(<TaskChatThread {...base} activeRun={run} />);
     await settleThreadLayout();
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
-    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Preparing run…");
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
   });
 
@@ -7953,7 +7953,17 @@ describe("TaskChatThread status surface ownership", () => {
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
   });
 
-  it("shows the log status when a final answer leaves the run open without a status line", async () => {
+  it.each([false, true])("keeps history failure and pins current reconnect feedback without changing Stop (Stop=%s)", async canStop => {
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    nativeTranscriptState.errorsByRun.set(run.id, new Error("Connection interrupted"));
+    render(<TaskChatThread {...base} activeRun={run} initialHistoryError onCancelRun={canStop ? async () => {} : undefined} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("Some task history could not be loaded.");
+    expect(container.querySelector('[data-testid="task-chat-activity-unavailable"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Reconnecting");
+  });
+
+  it("shows the answer footer when a final answer leaves the run open without a status line", async () => {
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
     nativeTranscriptState.transcriptByRun.set(run.id, [{ kind: "assistant", channel: "final", text: "The review is complete.",
       ts: "2026-11-25T10:00:08Z", itemId: "answer" }]);
@@ -7977,15 +7987,9 @@ describe("TaskChatThread status surface ownership", () => {
     render(<TaskChatThread {...base} activeRun={{ ...run, status: "queued", startedAt: null, execution }}
       onCancelRun={canStop ? async () => {} : undefined} />);
     await settleThreadLayout();
-    if (canStop) {
-      expect(container.textContent?.match(/2 ahead/g)).toHaveLength(1);
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting · 2 ahead");
-      expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
-    } else {
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
-      expect(container.querySelectorAll('[data-testid="agent-queue-wait"]')).toHaveLength(1);
-      expect(container.textContent?.match(/3 of 4 in line/g)).toHaveLength(1);
-    }
+    expect(container.textContent?.match(/2 ahead/g)).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Waiting in line · 2 ahead");
+    expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
   });
 });
 
