@@ -3310,9 +3310,9 @@ export function resolveTaskSessionConfigFreshness(input: {
         next: input.configMetadata.categoryFingerprints,
       });
       changedCategories = changed.filter(category =>
-        // These two categories changed composition across releases. Compare
-        // their old forms independently when another category also changed.
-        !(category === "adapterConfig" || category === "issueOverrides") ||
+        // Compare proven old compositions independently when another category
+        // also changed. Workspace projections require prior isolation evidence.
+        !(category === "adapterConfig" || category === "issueOverrides" || category === "workspaceConfig") ||
         !input.compatibleCategoryMetadata?.some(candidate => candidate.version === storedConfig.version &&
           candidate.categoryFingerprints[category] === storedConfig.categoryFingerprints?.[category]),
       );

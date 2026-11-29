@@ -312,7 +312,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // NO KEY UPDATE serializes reset/admission fields while remaining compatible
       // with completeRun's parent KEY SHARE. Keep coordinator → issue → run order.
       const publicationIssue = publication ? tx.$with("publication_issue").as(tx.select({
-        id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId,
+        id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId,
         conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
       }).from(issues).where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId),
         ownerLock ? sql`exists (select 1 from ${ownerLock})` : undefined)).for("no key update")) : null;
@@ -357,7 +357,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             and ${nativeRunnerCheckpoints.part} = 'header')`,
         } : {}), ...(publicationIssue ? { publicationIssue: sql<NativeTaskSessionPublicationIssue>`(select jsonb_build_object(
           'id', ${publicationIssue.id}, 'companyId', ${publicationIssue.companyId}, 'executionRunId', ${publicationIssue.executionRunId},
-          'conversationAgentId', ${publicationIssue.conversationAgentId}, 'conversationSessionGeneration', ${publicationIssue.conversationSessionGeneration}) from ${publicationIssue})` } : {}),
+          'assigneeAgentId', ${publicationIssue.assigneeAgentId}, 'conversationAgentId', ${publicationIssue.conversationAgentId}, 'conversationSessionGeneration', ${publicationIssue.conversationSessionGeneration}) from ${publicationIssue})` } : {}),
       }).from(lockedRun).limit(1)
         .then((rows) => rows[0] ?? null);
       const run = selected?.run;

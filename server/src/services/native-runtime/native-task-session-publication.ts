@@ -1,15 +1,18 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { canReplaceRunnerGoalSession } from "../runner-goals.js";
 
 /** Prepared once by heartbeat; never copied into recovery metadata or receipts. */
 export interface NativeTaskSessionPublicationContext {
   taskKey: string;
   adapterType: string;
   sessionParamsJson: Record<string, unknown> | null;
+  /** Exact baseline discarded by preparation for configuration freshness only. */
+  configFreshnessReset?: { rowId: string; sessionId: string; lastRunId: string; goalSourceId: string | null };
 }
 
 export const NATIVE_TASK_SESSION_PUBLICATION_KEY = "nativeTaskSessionPublication";
@@ -65,7 +68,7 @@ export function eligibleNativeTaskSessionPublication(snapshot: PersistedNativeSe
 export type NativeTaskSessionPublicationRun = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "status" | "resultJson" | "contextSnapshot" | "startedAt" | "createdAt" | "runnerProfileJson">;
 export type NativeTaskSessionPublicationIssue = Pick<typeof issues.$inferSelect,
-  "id" | "companyId" | "executionRunId" | "conversationAgentId" | "conversationSessionGeneration">;
+  "id" | "companyId" | "executionRunId" | "assigneeAgentId" | "conversationAgentId" | "conversationSessionGeneration">;
 
 /** Caller holds coordinator → issue NO KEY UPDATE → run. This helper owns only
  * the task-row lock and UPDATE; never starts a transaction or creates a stub. */
@@ -117,7 +120,8 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
       && run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return receipt("suppressed_reset");
   if (issue.executionRunId && issue.executionRunId !== binding.runId) return receipt("suppressed_newer");
   const [session] = await tx.select({ id: agentTaskSessions.id, goalSourceId: agentTaskSessions.goalSourceId,
-    lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+    lastRunId: agentTaskSessions.lastRunId, sessionParamsJson: agentTaskSessions.sessionParamsJson,
+    goalJson: agentTaskSessions.goalJson }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, binding.companyId), eq(agentTaskSessions.agentId, binding.agentId),
     eq(agentTaskSessions.adapterType, context.adapterType), eq(agentTaskSessions.taskKey, context.taskKey),
   )).for("update").limit(1);
@@ -127,8 +131,32 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
   const boundSources = [binding.sourceInstanceId, binding.controlPlaneSourceInstanceId]
     .filter((value): value is string => typeof value === "string" && value.length > 0)
     .map(source => `${source}:${binding.runId}`);
-  if (!session.goalSourceId || !boundSources.includes(session.goalSourceId)) return receipt("suppressed_newer");
-  if (session.lastRunId && session.lastRunId !== binding.runId) {
+  const resetSource = `${binding.sourceInstanceId}:${binding.runId}`;
+  let replacingResetBaseline = false;
+  if (!session.goalSourceId || !boundSources.includes(session.goalSourceId)) {
+    const reset = context.configFreshnessReset;
+    if (!reset || issue.executionRunId !== binding.runId || issue.assigneeAgentId !== binding.agentId || !boundSources.includes(resetSource)
+        || session.id !== reset.rowId || session.lastRunId !== reset.lastRunId || session.goalSourceId !== reset.goalSourceId
+        || record(session.sessionParamsJson).sessionId !== reset.sessionId || reset.sessionId === snapshot.identity.sessionId
+        || !eligibleNativeTaskSessionPublication(snapshot) || !run.startedAt
+        || !canReplaceRunnerGoalSession(session)) return receipt("suppressed_newer");
+    const predecessors = [...new Set([reset.lastRunId, ...(session.goalSourceId ? [session.goalSourceId.split(":").at(-1)] : [])])];
+    if (!predecessors.every(uuid) || predecessors.includes(binding.runId)) return receipt("suppressed_newer");
+    const owners = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
+      status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+    }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, predecessors)).limit(predecessors.length);
+    if (owners.length !== predecessors.length || owners.some(prior => prior.companyId !== binding.companyId
+        || prior.agentId !== binding.agentId || (prior.nativeIssueId ?? prior.issueId) !== binding.issueId
+        || !["succeeded", "failed", "cancelled", "timed_out"].includes(prior.status)
+        || !prior.finishedAt || prior.finishedAt > run.startedAt!)) return receipt("suppressed_newer");
+    // A prepared reset plus an accepted successful fresh turn establishes the
+    // next baseline, not a replay. Stock's goal-custody fence also applies:
+    // an unfinished old goal must not enter the fresh session's projection epoch.
+    // Advance only this exact old epoch; never replace a newer pointer or epoch.
+    replacingResetBaseline = true;
+  }
+  if (!replacingResetBaseline && session.lastRunId && session.lastRunId !== binding.runId) {
     const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
     }).from(heartbeatRuns).where(eq(heartbeatRuns.id, session.lastRunId)).limit(1);
@@ -140,6 +168,7 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
     sessionParamsJson: { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,
     lastError: null, updatedAt: new Date(),
+    ...(replacingResetBaseline ? { goalSourceId: resetSource, goalSourceCursor: null } : {}),
   }).where(eq(agentTaskSessions.id, session.id));
   return receipt("published");
 }

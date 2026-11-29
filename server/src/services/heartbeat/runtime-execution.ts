@@ -167,6 +167,7 @@ export interface HeartbeatRuntimeExecutionInput {
     runtimeSessionParamsForAdapter: Record<string, unknown> | null;
     configuredModel: string | null;
     sessionConfigMetadata: EffectiveRunSessionConfigMetadata;
+    configFreshnessReset?: NonNullable<NativeSessionInput["taskSessionPublication"]>["configFreshnessReset"];
     goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
   };
   instructions: {
@@ -256,7 +257,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, workspaceOperationRecorder, nativeWorkspaceSync, workspaceRestoreSource, remoteExecution } = input.workspace;
   const remoteWorkspaceAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
   const { runtimeConfig, resolvedConfig, resolvedInstanceSettings, configuredTaskEnvironment, secretKeys, adapterEnv, agentIdentity, observability, managedAiRuntime, runtimeEnv, useHostGitHub, githubSelection } = input.config;
-  const { runtimeSessionParamsForAdapter, configuredModel, sessionConfigMetadata, goalCheckpointSession } = input.session;
+  const { runtimeSessionParamsForAdapter, configuredModel, sessionConfigMetadata, configFreshnessReset, goalCheckpointSession } = input.session;
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
@@ -614,6 +615,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         ? {
             taskKey,
             adapterType: agent.adapterType,
+            configFreshnessReset,
             sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
               { ...runtimeSessionParamsForAdapter, cwd: executionWorkspace.cwd },
               configuredModel,

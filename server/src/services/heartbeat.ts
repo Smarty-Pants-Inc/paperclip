@@ -2883,12 +2883,12 @@ export function heartbeatService(
         legacyUseProjectWorkspace:
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
       });
+      const configuredExecutionWorkspaceMode = trustPreset.kind === "low_trust_review" &&
+        resolvedExecutionWorkspaceMode === "shared_workspace" ? "isolated_workspace" : resolvedExecutionWorkspaceMode;
       const workspaceInputs = () => {
-        const requestedExecutionWorkspaceMode = freshWorkspace?.mode === "fresh_isolated_workspace"
-          ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
-          resolvedExecutionWorkspaceMode === "shared_workspace"
-            ? "isolated_workspace"
-            : resolvedExecutionWorkspaceMode;
+        const freshIsolationOverrideApplied = freshWorkspace?.mode === "fresh_isolated_workspace";
+        const requestedExecutionWorkspaceMode = freshIsolationOverrideApplied
+          ? "isolated_workspace" : configuredExecutionWorkspaceMode;
         const issueRef = issueContext
           ? {
               id: issueContext.id,
@@ -2907,9 +2907,9 @@ export function heartbeatService(
               executionWorkspacePreference: freshWorkspace?.mode === "fresh_isolated_workspace" ? "create_new" : issueContext.executionWorkspacePreference,
             }
           : null;
-        return { requestedExecutionWorkspaceMode, issueRef };
+        return { requestedExecutionWorkspaceMode, freshIsolationOverrideApplied, issueRef };
       };
-      let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
+      let { requestedExecutionWorkspaceMode, freshIsolationOverrideApplied, issueRef } = workspaceInputs();
       const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
       const runLedgerScope = Object.keys(storedLedgerScope).length > 0
         ? storedLedgerScope
@@ -2988,7 +2988,8 @@ export function heartbeatService(
           managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext,
         },
         workspace: {
-          ...workspaceSelection, requestedExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
+          ...workspaceSelection, requestedExecutionWorkspaceMode, configuredExecutionWorkspaceMode, freshIsolationOverrideApplied,
+          projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
         },
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
@@ -3049,7 +3050,7 @@ export function heartbeatService(
         if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
         retryWorkspaceCandidate = undefined;
         freshWorkspace = freshRetryFallback;
-        ({ requestedExecutionWorkspaceMode, issueRef } = workspaceInputs());
+        ({ requestedExecutionWorkspaceMode, freshIsolationOverrideApplied, issueRef } = workspaceInputs());
         const selected = await selectWorkspace();
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
           throw new Error("Retry environment changed during workspace verification");
@@ -3798,6 +3799,7 @@ export function heartbeatService(
             runtimeSessionParamsForAdapter,
             configuredModel,
             sessionConfigMetadata,
+            configFreshnessReset: preparedSession.configFreshnessReset,
             goalCheckpointSession,
           },
           instructions: {

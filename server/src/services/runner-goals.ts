@@ -163,7 +163,7 @@ function storedCapability(session: TaskSession | null, fallback: RunnerGoalCapab
   };
 }
 
-function storedGoal(session: TaskSession | null): RunnerGoalSnapshot | null {
+function storedGoal(session: Pick<TaskSession, "goalJson"> | null): RunnerGoalSnapshot | null {
   const goal = asRecord(session?.goalJson);
   if (!goal || typeof goal.objective !== "string" || typeof goal.status !== "string") return null;
   return {
@@ -179,6 +179,11 @@ function storedGoal(session: TaskSession | null): RunnerGoalSnapshot | null {
     completedAt: typeof goal.completedAt === "string" && goal.completedAt ? goal.completedAt : null,
     workingNow: goal.workingNow === true,
   };
+}
+
+/** A different native session may take custody only after the old goal is gone or complete. */
+export function canReplaceRunnerGoalSession(session: Pick<TaskSession, "goalJson">): boolean {
+  return session.goalJson === null || storedGoal(session)?.status === "complete";
 }
 
 function pendingAction(action: string | null): RunnerGoalPendingAction | null {
@@ -706,11 +711,10 @@ export async function applyRunnerGoalPrpEvent(
       ));
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
-      const priorGoal = storedGoal(session);
       const currentFreshSession = issue?.executionRunId === nextRunId &&
         issue.assigneeAgentId === binding.agentId && issue.status === "in_progress" &&
         next?.runtimeMode === "native" && prior?.runtimeMode === "native" &&
-        !!prior.nativeSessionId && (session.goalJson === null || priorGoal?.status === "complete");
+        !!prior.nativeSessionId && canReplaceRunnerGoalSession(session);
       if (
         !prior || !next || next.status !== "running" ||
         next.runnerInstanceId !== event.sourceInstanceId ||

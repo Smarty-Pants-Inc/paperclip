@@ -564,6 +564,72 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     return { ...f, incident, input };
   }
 
+  it.each([false, true])("recovery isolation is not a durable session setting (old stored composition=%s)", async historical => {
+    const f = await recoveryNoticeFixture();
+    const input = { ...f.input, agent: { ...f.input.agent, adapterType: "paperclip_runner" },
+      task: { ...f.input.task, context: { wakeReason: "issue_commented" } } };
+    const recovery = await prepareHeartbeatSession(db, { ...input, workspace: { ...input.workspace,
+      requestedExecutionWorkspaceMode: "isolated_workspace", effectiveExecutionWorkspaceMode: "isolated_workspace",
+      ...(historical ? {} : { configuredExecutionWorkspaceMode: "shared_workspace" as const }) } });
+    const actionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({ id: actionId, companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", status: "resolved", ownerType: "system", returnOwnerAgentId: f.agentId,
+      cause: "native_continuation_requires_reconciliation", fingerprint: actionId, nextAction: "Continue saved work",
+      evidence: { freshContinuation: { isolation: "fresh_isolated_workspace", sourceRunId: randomUUID() } } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", contextSnapshot: { freshContinuationIsolation: actionId } })
+      .where(eq(heartbeatRuns.id, f.incident.id));
+    const sessionId = f.incident.nativeSessionId!;
+    const [saved] = await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId,
+      adapterType: "paperclip_runner", taskKey: f.issueId, lastRunId: f.incident.id, sessionParamsJson:
+        sessionMetadata.attachPaperclipSessionMetadataToSessionParams({ sessionId }, recovery.configuredModel, recovery.sessionConfigMetadata),
+    }).returning();
+    const withSession = { ...input, session: { ...input.session, taskSession: saved, taskSessionDecodedParams: { sessionId } },
+      workspace: { ...input.workspace, configuredExecutionWorkspaceMode: "shared_workspace" as const } };
+    const comment = await prepareHeartbeatSession(db, withSession);
+    expect(comment).toMatchObject({ resetTaskSession: false, taskResumeSessionId: sessionId,
+      sessionConfigFreshness: { changedCategories: [] } });
+    const environmentChanged = await prepareHeartbeatSession(db, { ...withSession,
+      environment: { ...withSession.environment, selectedEnvironmentId: randomUUID() } });
+    expect(environmentChanged).toMatchObject({ resetTaskSession: false,
+      sessionConfigFreshness: { changedCategories: ["environment"] } });
+    // A genuine durable mode/settings change must not match the historical projection.
+    const changed = await prepareHeartbeatSession(db, { ...withSession, workspace: { ...withSession.workspace,
+      requestedExecutionWorkspaceMode: "operator_branch", effectiveExecutionWorkspaceMode: "operator_branch",
+      issueExecutionWorkspaceSettings: { mode: "operator_branch" }, configuredExecutionWorkspaceMode: "operator_branch" } });
+    expect(changed).toMatchObject({ resetTaskSession: true, taskResumeSessionId: null,
+      sessionConfigFreshness: { changedCategories: ["workspaceConfig"] } });
+    // No verified isolation evidence means no historical exemption.
+    if (historical) {
+      await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, f.incident.id));
+      expect(await prepareHeartbeatSession(db, withSession)).toMatchObject({ resetTaskSession: true });
+    }
+  });
+
+  it("authorizes a fresh publication baseline only for an actual configuration-freshness reset", async () => {
+    const f = await recoveryNoticeFixture();
+    const input = { ...f.input, agent: { ...f.input.agent, adapterType: "paperclip_runner" },
+      task: { ...f.input.task, context: { wakeReason: "issue_commented" } } };
+    const first = await prepareHeartbeatSession(db, input);
+    const sessionId = f.incident.nativeSessionId!;
+    const [saved] = await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId,
+      adapterType: "paperclip_runner", taskKey: f.issueId, lastRunId: f.incident.id,
+      goalSourceId: `${randomUUID()}:${f.incident.id}`, sessionParamsJson:
+        sessionMetadata.attachPaperclipSessionMetadataToSessionParams({ sessionId }, first.configuredModel, first.sessionConfigMetadata),
+    }).returning();
+    const withSession = { ...input, session: { ...input.session, taskSession: saved, taskSessionDecodedParams: { sessionId } } };
+    const unchanged = await prepareHeartbeatSession(db, withSession);
+    expect(unchanged).toMatchObject({ resetTaskSession: false, taskResumeSessionId: sessionId });
+    expect(Reflect.get(unchanged, "configFreshnessReset")).toBeUndefined();
+    const changed = await prepareHeartbeatSession(db, { ...withSession, workspace: { ...input.workspace,
+      requestedExecutionWorkspaceMode: "isolated_workspace", effectiveExecutionWorkspaceMode: "isolated_workspace" } });
+    expect(changed).toMatchObject({ resetTaskSession: true, taskResumeSessionId: null,
+      sessionConfigFreshness: { changedCategories: ["workspaceConfig"] },
+      configFreshnessReset: { rowId: saved.id, sessionId, lastRunId: f.incident.id, goalSourceId: saved.goalSourceId } });
+    const wakeOnly = await prepareHeartbeatSession(db, { ...withSession,
+      task: { ...input.task, context: { wakeReason: "issue_commented", explicitFreshSession: true, forceFreshSession: true } } });
+    expect(Reflect.get(wakeOnly, "configFreshnessReset")).toBeUndefined();
+  });
+
   it("publishes the incident notice only after commit, never after rollback", async () => {
     const f = await recoveryNoticeFixture();
     const events: unknown[] = [];

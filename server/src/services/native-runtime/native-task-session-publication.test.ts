@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { agents, agentTaskSessions, companies, completionContracts, createDb, heartbeatRuns, issueComments, issues,
-  nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+  nativeRunFinalizations, nativeRunResults, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
   CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -18,6 +18,9 @@ import { nativeTaskSessionPublicationHandled, publishNativeTaskSessionInTransact
   type NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 
 import { publishContinuousNativeReply } from "./native-continuous-reply.js";
+import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "../heartbeat/session-preparation.js";
+import { getAdapterSessionCodec } from "../heartbeat/run-state.js";
+import { attachPaperclipSessionMetadataToSessionParams } from "../heartbeat/workspaces.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NATIVE_PUBLICATION_TEST_DATABASE_URL");
 describe("accepted native task session publication", () => {
@@ -140,6 +143,250 @@ describe("accepted native task session publication", () => {
       sessionParamsJson: { ...f.context.sessionParamsJson, sessionId: f.binding.sessionId },
       sessionDisplayId: "provider-thread", goalSourceId: `${f.binding.sourceInstanceId}:${f.binding.runId}` });
     expect(run.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
+  });
+
+  it.each(["authorized", "missing_epoch", "not_prepared", "newer_pointer", "newer_epoch", "unsettled_epoch", "late_epoch", "newer_execution", "reassigned", "live_predecessor", "late_predecessor", "foreign_predecessor", "foreign_agent_predecessor", "replaced_stub", "same_session"] as const)("configuration-reset baseline: %s", async kind => {
+    const f = await fixture();
+    const priorRunId = randomUUID(), priorSessionId = kind === "same_session" ? f.binding.sessionId : randomUUID(), priorRunnerId = randomUUID();
+    const startedAt = (await f.read()).run.startedAt!;
+    const priorIssueId = kind === "foreign_predecessor" ? randomUUID() : f.binding.issueId;
+    const priorAgentId = kind === "foreign_agent_predecessor" ? randomUUID() : f.binding.agentId;
+    if (priorIssueId !== f.binding.issueId) await db.insert(issues).values({ id: priorIssueId, companyId: f.binding.companyId, title: "Other task" });
+    if (priorAgentId !== f.binding.agentId) await db.insert(agents).values({ id: priorAgentId, companyId: f.binding.companyId,
+      name: "Other owner", adapterType: f.context.adapterType, status: "running" });
+    await db.insert(heartbeatRuns).values({ id: priorRunId, companyId: f.binding.companyId,
+      agentId: priorAgentId, nativeIssueId: priorIssueId, nativeSessionId: priorSessionId,
+      runnerInstanceId: priorRunnerId, runtimeMode: "native", status: "succeeded",
+      createdAt: new Date(startedAt.getTime() - 10_000), finishedAt: new Date(startedAt.getTime() - 5_000) });
+    const epochRunId = kind === "unsettled_epoch" || kind === "late_epoch" ? randomUUID() : priorRunId;
+    if (epochRunId !== priorRunId) await db.insert(heartbeatRuns).values({ id: epochRunId, companyId: f.binding.companyId,
+      agentId: f.binding.agentId, nativeIssueId: f.binding.issueId, nativeSessionId: randomUUID(), runtimeMode: "native",
+      status: kind === "unsettled_epoch" ? "running" : "succeeded", finishedAt: kind === "late_epoch" ? new Date() : null });
+    const goalSourceId = kind === "missing_epoch" ? null : `${priorRunnerId}:${epochRunId}`;
+    const oldGoal = { status: "complete", objective: "Completed predecessor goal" };
+    await db.update(agentTaskSessions).set({ lastRunId: priorRunId,
+      sessionParamsJson: { sessionId: priorSessionId, fingerprint: "old-workspace" },
+      sessionDisplayId: "prior-provider-thread", goalSourceId, goalSourceCursor: 1_000,
+      goalJson: oldGoal, goalStatus: "complete", goalRevision: 1,
+    }).where(eq(agentTaskSessions.taskKey, f.binding.issueId));
+    const before = (await f.read()).session;
+    const context = { ...f.context, ...(kind === "not_prepared" ? {} : { configFreshnessReset: {
+      rowId: before.id, sessionId: priorSessionId, lastRunId: priorRunId, goalSourceId,
+    } }) };
+    if (kind === "newer_pointer") {
+      const newerRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: newerRunId, companyId: f.binding.companyId, agentId: f.binding.agentId,
+        nativeIssueId: f.binding.issueId, runtimeMode: "native", status: "succeeded", finishedAt: new Date() });
+      await db.update(agentTaskSessions).set({ lastRunId: newerRunId }).where(eq(agentTaskSessions.id, before.id));
+    }
+    if (kind === "newer_epoch") await db.update(agentTaskSessions).set({ goalSourceId: `${randomUUID()}:${randomUUID()}` }).where(eq(agentTaskSessions.id, before.id));
+    if (kind === "newer_execution") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.binding.issueId));
+    if (kind === "reassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.binding.issueId));
+    if (kind === "live_predecessor") await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, priorRunId));
+    if (kind === "late_predecessor") await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, priorRunId));
+    if (kind === "replaced_stub") {
+      await db.delete(agentTaskSessions).where(eq(agentTaskSessions.id, before.id));
+      await db.insert(agentTaskSessions).values({ companyId: f.binding.companyId, agentId: f.binding.agentId,
+        adapterType: f.context.adapterType, taskKey: f.binding.issueId, lastRunId: priorRunId, goalSourceId });
+    }
+    const port = new PaperclipControlPlanePort(measured, f.binding, { taskSessionPublication: context, taskSessionPublicationOwner: f.owner });
+    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: f.snapshot.identity, sourceInstanceId: f.binding.sourceInstanceId });
+    const protectedSession = (await f.read()).session;
+    await port.checkpointSession(f.snapshot);
+    const { run, session } = await f.read();
+    const published = kind === "authorized" || kind === "missing_epoch";
+    expect(run.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: published ? "published" : "suppressed_newer" });
+    if (published) {
+      expect(session).toMatchObject({ lastRunId: f.binding.runId,
+        sessionParamsJson: { ...f.context.sessionParamsJson, sessionId: f.binding.sessionId },
+        sessionDisplayId: "provider-thread", goalSourceId: `${f.binding.sourceInstanceId}:${f.binding.runId}`,
+        goalSourceCursor: null, goalRevision: 1, goalJson: oldGoal });
+    } else expect(session).toEqual(protectedSession);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, priorRunId)))[0].nativeSessionId).toBe(priorSessionId);
+  });
+
+  // Never-OK regression from BUGS36-FIX-VERDICT.md, B36-B: publication must
+  // not move an unfinished goal into a new session's ordinary projection epoch.
+  it.each([
+    ["prepared", "active"], ["prepared", "paused"], ["prepared", "absent"], ["prepared", "complete"],
+    ["ordinary", "active"], ["ordinary", "paused"], ["ordinary", "absent"], ["ordinary", "complete"],
+  ] as const)("goal custody after accepted fresh publication: %s / %s", async (kind, status) => {
+    const f = await fixture();
+    const priorRunId = randomUUID(), priorSessionId = randomUUID(), priorRunnerId = randomUUID();
+    const startedAt = (await f.read()).run.startedAt!;
+    const [prior] = await db.insert(heartbeatRuns).values({ id: priorRunId, companyId: f.binding.companyId,
+      agentId: f.binding.agentId, nativeIssueId: f.binding.issueId, nativeSessionId: priorSessionId,
+      runnerInstanceId: priorRunnerId, runtimeMode: "native", status: "succeeded",
+      createdAt: new Date(startedAt.getTime() - 10_000), finishedAt: new Date(startedAt.getTime() - 5_000),
+      runnerProfileJson: { retainedTrace: "old goal remains in its own session" } }).returning();
+    const oldGoal = status === "absent" ? null : { objective: "Retained predecessor goal", status,
+      tokenBudget: null, tokensUsed: 0, elapsedSeconds: 0, iterations: 0, lastReason: null,
+      createdAt: null, updatedAt: null, completedAt: null, workingNow: false };
+    const [before] = await db.update(agentTaskSessions).set({ lastRunId: priorRunId,
+      sessionParamsJson: { sessionId: priorSessionId, fingerprint: "old-workspace" },
+      sessionDisplayId: "prior-provider-thread", goalSourceId: `${priorRunnerId}:${priorRunId}`,
+      goalSourceCursor: 1_000, goalJson: oldGoal, goalStatus: status === "absent" ? null : status,
+      goalDesiredState: status === "active" ? "active" : status === "paused" ? "paused" : null,
+      goalRevision: 1,
+    }).where(eq(agentTaskSessions.taskKey, f.binding.issueId)).returning();
+    const context: NativeTaskSessionPublicationContext = { ...f.context,
+      ...(kind === "prepared" ? { configFreshnessReset: { rowId: before.id, sessionId: priorSessionId,
+        lastRunId: priorRunId, goalSourceId: before.goalSourceId } } : {}) };
+    const port = new PaperclipControlPlanePort(db, f.binding,
+      { taskSessionPublication: context, taskSessionPublicationOwner: f.owner });
+    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: f.snapshot.identity,
+      sourceInstanceId: f.binding.sourceInstanceId });
+    await port.checkpointSession(f.snapshot);
+    const published = await f.read();
+    const mayReplace = kind === "prepared" && (status === "absent" || status === "complete");
+    // Finish the accepted fresh run, then deliver the next ordinary run's
+    // empty provider snapshot through the real stock PostgreSQL projector.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.binding.runId));
+    const nextRunId = randomUUID(), nextRunnerId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: f.binding.companyId,
+      agentId: f.binding.agentId, nativeIssueId: f.binding.issueId, nativeSessionId: f.binding.sessionId,
+      runnerInstanceId: nextRunnerId, runtimeMode: "native", status: "running", startedAt: new Date() });
+    await db.update(issues).set({ executionRunId: nextRunId }).where(eq(issues.id, f.binding.issueId));
+    await applyRunnerGoalPrpEvent(db, { ...f.binding, adapterType: f.context.adapterType }, {
+      eventType: "session.goal.snapshot", sourceInstanceId: nextRunnerId, sourceRunId: nextRunId,
+      sourceSeq: 1, payload: { goal: null, workingNow: false },
+    });
+    const after = (await f.read()).session;
+    process.stdout.write(`GOAL-CUSTODY ${JSON.stringify({ kind, status,
+      publication: (published.run.runnerProfileJson?.nativeTaskSessionPublication as { outcome: string }).outcome,
+      baselineReplaced: after.lastRunId === f.binding.runId, goalBefore: before.goalStatus, goalAfter: after.goalStatus,
+      revisionBefore: before.goalRevision, revisionAfter: after.goalRevision })}\n`);
+    expect(after).toMatchObject({ goalJson: before.goalJson, goalStatus: before.goalStatus,
+      goalRevision: before.goalRevision, goalDesiredState: before.goalDesiredState });
+    expect(published.run.runnerProfileJson?.nativeTaskSessionPublication)
+      .toMatchObject({ outcome: mayReplace ? "published" : "suppressed_newer" });
+    if (mayReplace) expect(published.session).toMatchObject({ lastRunId: f.binding.runId,
+      sessionParamsJson: { ...f.context.sessionParamsJson, sessionId: f.binding.sessionId },
+      goalSourceId: `${f.binding.sourceInstanceId}:${f.binding.runId}`, goalSourceCursor: null });
+    else expect(published.session).toEqual(before);
+    if (status === "active" || status === "paused") expect(after).toEqual(before);
+    else expect(after).toMatchObject({ goalSourceId: `${nextRunnerId}:${nextRunId}`, goalSourceCursor: 1 });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, priorRunId)))[0]).toEqual(prior);
+  });
+
+  it("isolated recovery starts fresh; two ordinary comments continue its published session", async () => {
+    const f = await fixture();
+    const runtimeConfig = { provider: "pi_rpc", model: "fixture/model", sessionContinuity: "continuous" };
+    const [agent] = await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: runtimeConfig })
+      .where(eq(agents.id, f.binding.agentId)).returning();
+    const { run } = await f.read();
+    const input: HeartbeatSessionPreparationInput = { run, agent,
+      task: { context: { wakeReason: "issue_commented" }, issueRef: { id: f.binding.issueId }, issueContext: null,
+        taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null,
+        acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
+      session: { taskSession: null, taskSessionDecodedParams: null, explicitResumeSessionParams: null,
+        explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec(agent.adapterType) },
+      config: { runtimeConfig, agentIdentity: undefined, issueAssigneeOverrides: null, originalAiIssueOverrides: null,
+        managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined, secretManifest: [],
+        runtimeSkillEntries: [], routineEnvContext: { env: null } },
+      workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
+        configuredExecutionWorkspaceMode: "shared_workspace", projectExecutionWorkspacePolicy: null,
+        issueExecutionWorkspaceSettings: null, executionPolicy: {} as never,
+        requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
+      environment: { environmentResolution: { environmentId: null, source: "default" }, selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null },
+      getLatestAgentConfigRevision: async () => ({ id: agent.id, changedKeys: [], createdAt: run.createdAt }),
+    };
+    const original = await prepareHeartbeatSession(db, input);
+    const priorRunId = randomUUID(), priorSessionId = randomUUID(), priorRunnerId = randomUUID();
+    const [prior] = await db.insert(heartbeatRuns).values({ id: priorRunId, companyId: agent.companyId, agentId: agent.id,
+      nativeIssueId: f.binding.issueId, nativeSessionId: priorSessionId, runtimeMode: "native", status: "succeeded",
+      createdAt: new Date(run.startedAt!.getTime() - 2_000), finishedAt: new Date(run.startedAt!.getTime() - 1_000),
+      runnerProfileJson: { retainedTrace: "unchanged" } }).returning();
+    const [history] = await db.insert(issueComments).values({ companyId: agent.companyId, issueId: f.binding.issueId,
+      authorAgentId: agent.id, body: "Earlier completed work remains available." }).returning();
+    const [saved] = await db.update(agentTaskSessions).set({ adapterType: agent.adapterType, lastRunId: priorRunId,
+      goalSourceId: `${priorRunnerId}:${priorRunId}`, sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+        { sessionId: priorSessionId }, original.configuredModel, original.sessionConfigMetadata),
+    }).where(eq(agentTaskSessions.taskKey, f.binding.issueId)).returning();
+    const actionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({ id: actionId, companyId: agent.companyId, sourceIssueId: f.binding.issueId,
+      kind: "active_run_watchdog", status: "resolved", ownerType: "system", returnOwnerAgentId: agent.id,
+      cause: "native_continuation_requires_reconciliation", fingerprint: actionId, nextAction: "Continue saved work",
+      evidence: { freshContinuation: { isolation: "fresh_isolated_workspace", sourceRunId: priorRunId } } });
+    const recoveryContext = { forceFreshSession: true, wakeReason: "issue_recovery_action_restored", freshContinuationIsolation: actionId };
+    await db.update(heartbeatRuns).set({ contextSnapshot: recoveryContext }).where(eq(heartbeatRuns.id, run.id));
+    const recovery = await prepareHeartbeatSession(db, { ...input,
+      task: { ...input.task, context: recoveryContext },
+      session: { ...input.session, taskSession: saved, taskSessionDecodedParams: { sessionId: priorSessionId } },
+      workspace: { ...input.workspace, requestedExecutionWorkspaceMode: "isolated_workspace",
+        effectiveExecutionWorkspaceMode: "isolated_workspace", freshIsolationOverrideApplied: true },
+    });
+    expect(recovery).toMatchObject({ resetTaskSession: true, taskResumeSessionId: null, previousSessionParams: null,
+      sessionConfigFreshness: { changedCategories: ["workspaceConfig"] },
+      configFreshnessReset: { rowId: saved.id, sessionId: priorSessionId, lastRunId: priorRunId, goalSourceId: saved.goalSourceId } });
+    expect(recovery.sessionConfigMetadata.categoryFingerprints.workspaceConfig)
+      .not.toBe(original.sessionConfigMetadata.categoryFingerprints.workspaceConfig);
+    // Fresh isolation is a boundary even if the old fingerprint was already isolated.
+    const alreadyIsolated = await prepareHeartbeatSession(db, { ...input,
+      task: { ...input.task, context: recoveryContext },
+      session: { ...input.session, taskSession: { ...saved, sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+        { sessionId: priorSessionId }, recovery.configuredModel, recovery.sessionConfigMetadata) },
+        taskSessionDecodedParams: { sessionId: priorSessionId } },
+      workspace: { ...input.workspace, requestedExecutionWorkspaceMode: "isolated_workspace",
+        effectiveExecutionWorkspaceMode: "isolated_workspace", freshIsolationOverrideApplied: true },
+    });
+    expect(alreadyIsolated).toMatchObject({ resetTaskSession: true, taskResumeSessionId: null,
+      sessionConfigFreshness: { changedCategories: [] } });
+    const publication = { ...f.context, adapterType: agent.adapterType, configFreshnessReset: recovery.configFreshnessReset,
+      sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({}, recovery.configuredModel, recovery.sessionConfigMetadata) };
+    const recoveryPort = new PaperclipControlPlanePort(db, f.binding,
+      { taskSessionPublication: publication, taskSessionPublicationOwner: f.owner });
+    await recoveryPort.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: f.snapshot.identity,
+      sourceInstanceId: f.binding.sourceInstanceId });
+    await recoveryPort.checkpointSession(f.snapshot);
+    expect((await f.read()).run.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+
+    const turns: unknown[] = [{ runId: run.id, reset: recovery.resetTaskSession, resume: recovery.taskResumeSessionId }];
+    for (let comment = 1; comment <= 2; comment++) {
+      const runId = randomUUID(), runnerId = randomUUID();
+      const [nextRun] = await db.insert(heartbeatRuns).values({ id: runId, companyId: agent.companyId, agentId: agent.id,
+        nativeIssueId: f.binding.issueId, nativeSessionId: f.binding.sessionId, runtimeMode: "native", status: "running",
+        runnerInstanceId: runnerId, startedAt: new Date(), completionContractId: f.binding.completionContractId,
+        completionContractSha256: f.binding.completionContractSha256, runnerProfileJson: {} }).returning();
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, f.binding.issueId));
+      const [current] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, saved.id));
+      const prepared = await prepareHeartbeatSession(db, { ...input, run: nextRun,
+        session: { ...input.session, taskSession: current, taskSessionDecodedParams: { sessionId: f.binding.sessionId } } });
+      expect(prepared).toMatchObject({ resetTaskSession: false, taskResumeSessionId: f.binding.sessionId,
+        previousSessionParams: { sessionId: f.binding.sessionId }, sessionConfigFreshness: { changedCategories: [] } });
+      expect(current.sessionDisplayId).toBe(f.snapshot.providerSessionId);
+      const binding = { ...f.binding, runId, sourceInstanceId: runnerId };
+      const owner = { ...f.owner, runId, authorityRunId: runId };
+      await db.insert(nativeRunFinalizations).values({ runId, companyId: agent.companyId, issueId: f.binding.issueId,
+        phase: "observed", controllerBootId: owner.bootId, controllerGeneration: owner.generation,
+        leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
+      const port = new PaperclipControlPlanePort(db, binding, { taskSessionPublicationOwner: owner,
+        taskSessionPublication: { ...publication, configFreshnessReset: undefined,
+          sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({}, prepared.configuredModel, prepared.sessionConfigMetadata) } });
+      const snapshot = { ...f.snapshot, identity: { ...f.snapshot.identity, runId } };
+      await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: snapshot.identity, sourceInstanceId: runnerId });
+      // The ordinary goal-less turn advances its epoch through the existing PRP path.
+      await applyRunnerGoalPrpEvent(db, { ...binding, adapterType: agent.adapterType }, {
+        eventType: "session.goal.snapshot", sourceInstanceId: runnerId, sourceRunId: runId, sourceSeq: 1,
+        payload: { goal: null, workingNow: false } });
+      await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        turnId: `ordinary-comment-${comment}` });
+      await port.checkpointSession(snapshot);
+      const [published] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, saved.id));
+      const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(finished.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
+      expect(published).toMatchObject({ lastRunId: runId, sessionDisplayId: f.snapshot.providerSessionId,
+        sessionParamsJson: { sessionId: f.binding.sessionId }, goalJson: saved.goalJson });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      turns.push({ runId, reset: prepared.resetTaskSession, resume: prepared.taskResumeSessionId,
+        providerSessionId: published.sessionDisplayId });
+    }
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, priorRunId)))[0]).toEqual(prior);
+    expect((await db.select().from(issueComments).where(eq(issueComments.id, history.id)))[0]).toEqual(history);
+    process.stdout.write(`ISOLATED-RECOVERY-CONTINUITY ${JSON.stringify({ priorSessionId, freshSessionId: f.binding.sessionId, turns })}\n`);
   });
 
   it("persists a pre-acceptance terminal observation and publishes only at the existing accepted checkpoint", async () => {

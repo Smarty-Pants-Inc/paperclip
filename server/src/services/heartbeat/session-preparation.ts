@@ -8,6 +8,7 @@ import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompati
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { decideNativeContinuation, isWarmRecoveryRefusal, resolveSessionContinuity, sessionCannotContinue } from "../native-runtime/continued-session.js";
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
+import { readFreshContinuationReadiness } from "../fresh-continuation-fallback.js";
 import { issueService } from "../issues.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -71,6 +72,10 @@ export interface HeartbeatSessionPreparationInput {
     routineEnvContext: { env: unknown };
   };
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
+    /** Durable mode before a one-attempt fresh-continuation isolation override. */
+    configuredExecutionWorkspaceMode?: WorkspaceInput["policy"]["requestedExecutionWorkspaceMode"];
+    /** Workspace selection applied a fresh isolated attempt, not merely a context marker. */
+    freshIsolationOverrideApplied?: boolean;
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
     reusableExistingExecutionWorkspace: WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"];
   };
@@ -90,6 +95,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
+  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  const continuousPi = runtimeConfig.provider === "pi_rpc" &&
+    resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous";
+  const freshIsolationOverrideApplied = input.workspace.freshIsolationOverrideApplied === true;
+  // The isolated turn must start fresh: its new workspace lacks the old files.
+  // Only later ordinary wakes normalize the one-attempt mode for comparison.
+  const configuredWorkspaceMode = agent.adapterType === "paperclip_runner" && continuousPi && !freshIsolationOverrideApplied
+    ? input.workspace.configuredExecutionWorkspaceMode : undefined;
   const latestAgentConfigRevision = await getLatestAgentConfigRevision(
     agent.companyId,
     agent.id,
@@ -103,8 +116,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       agentRuntimeConfig: agent.runtimeConfig,
       issueOverrides: issueAssigneeOverrides,
       workspaceConfig: {
-        requestedMode: requestedExecutionWorkspaceMode,
-        effectiveMode: effectiveExecutionWorkspaceMode,
+        requestedMode: configuredWorkspaceMode ?? requestedExecutionWorkspaceMode,
+        effectiveMode: configuredWorkspaceMode ?? effectiveExecutionWorkspaceMode,
         issueConfigRevisionAt:
           issueContext?.updatedAt instanceof Date
             ? issueContext.updatedAt.toISOString()
@@ -162,7 +175,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         : null,
     };
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
-  const storedFingerprint = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson)?.fingerprint : undefined;
+  const storedConfig = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson) : null;
+  const storedFingerprint = storedConfig?.fingerprint;
   const storedFingerprintDiffers = Boolean(taskSession) && storedFingerprint !== sessionConfigMetadata.fingerprint;
   const compatibleInputs: SessionMetadataInput[] = [];
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
@@ -186,8 +200,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...(importedManagedInstructions ? [{ ...sessionConfigMetadataInput, ...candidate, retainManagedInstructionPaths: true }] : []),
     ]));
   }
-  const continuousPi = runtimeConfig.provider === "pi_rpc" &&
-    resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous";
   const historicalInputs: SessionMetadataInput[] = [];
   if (storedFingerprintDiffers && agent.adapterType === "paperclip_runner" && continuousPi) {
     const previousCompositions = [
@@ -199,6 +211,25 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // Category compatibility uses only old shapes of the current inputs, never
     // alternate account/revision candidates that could mask a real change.
     historicalInputs.push(...previousCompositions.map(composition => ({ ...sessionConfigMetadataInput, ...composition })));
+    if (configuredWorkspaceMode && taskSession?.lastRunId && issueRef && isNativeSessionId(taskSessionId) &&
+        storedConfig?.categoryFingerprints?.workspaceConfig !== sessionConfigMetadata.categoryFingerprints.workspaceConfig) {
+      const [prior] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId),
+        eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "succeeded"), eq(heartbeatRuns.nativeSessionId, taskSessionId),
+        or(eq(heartbeatRuns.nativeIssueId, issueRef.id), and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, issueRef.id))),
+      )).limit(1);
+      // Older recovery turns hashed their forced isolated mode, not the durable
+      // selection. Reproduce only that old shape, with all current policies and
+      // settings intact, and only with the prior turn's committed isolation proof.
+      if (prior && await readFreshContinuationReadiness(db, prior, issueRef.id)) {
+        historicalInputs.push(...[{}, ...previousCompositions].map(composition => ({
+          ...sessionConfigMetadataInput, ...composition,
+          workspaceConfig: { ...sessionConfigMetadataInput.workspaceConfig,
+            requestedMode: "isolated_workspace", effectiveMode: "isolated_workspace" },
+        })));
+      }
+    }
     compatibleInputs.push(...compatibleInputs.flatMap(candidate =>
       previousCompositions.map(composition => ({ ...candidate, ...composition })),
     ));
@@ -364,10 +395,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     }
   }
   let resetTaskSession =
-    context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
+    freshIsolationOverrideApplied || context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
   if (decideNativeContinuation({
     provider: runtimeConfig.provider, sessionContinuity: runtimeConfig.sessionContinuity, hasSession: taskSession != null || warmRecoveryRetainSessionId != null, wakeReset: true,
-    resetRequired: warmRecoveryResetRequired || context.explicitFreshSession === true || context.conversationReset === true ||
+    resetRequired: freshIsolationOverrideApplied || warmRecoveryResetRequired || context.explicitFreshSession === true || context.conversationReset === true ||
       (context.workspaceSelectionChanged === true && (agent.adapterType !== "paperclip_runner" || runtimeConfig.provider !== "pi_rpc")) ||
       sessionConfigFreshness.reasons.some(reason => reason !== wakeSessionResetReason &&
         !(continuableConfigChange && reason.startsWith("effective run configuration changed: "))) ||
@@ -392,7 +423,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Boundary recognition must reach dispatch, not only refusal classification.
   // Stock reset and credential compatibility still decide whether any resume is safe.
   const warmRecoveryResumeSessionId = warmRecoveryReplacementSessionId ?? warmRecoveryRetainSessionId;
-  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  const configFreshnessReset = resetTaskSession && taskSession?.lastRunId && isNativeSessionId(taskSessionId) &&
+    sessionConfigFreshness.reasons.some(reason => reason !== wakeSessionResetReason)
+    ? { rowId: taskSession.id, sessionId: taskSessionId, lastRunId: taskSession.lastRunId, goalSourceId: taskSession.goalSourceId }
+    : undefined;
   const taskResumeSessionId = !resetTaskSession && taskSessionCredentialCompatible && isNativeSessionId(warmRecoveryResumeSessionId)
     ? warmRecoveryResumeSessionId
     : taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
@@ -430,7 +464,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, taskSessionForRun,
+  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, configFreshnessReset, sessionResetReason, taskSessionForRun,
     taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, warmRecoveryRetainSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
