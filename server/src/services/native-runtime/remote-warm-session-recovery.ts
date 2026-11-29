@@ -10,6 +10,7 @@ import { readyPortableTaskSource } from "../plugin-task-ownership.js";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
+import { canonicalNativeJson } from "./canonical.js";
 
 export const WARM_OWNER_RECHECK_MS = 5_000;
 const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
@@ -69,7 +70,7 @@ export type RemoteWarmSessionRecovery = {
   releasedSourceRunner?: { version: string; digest: string };
   portableSourceTaskId?: string;
   remote: { providerLeaseId: string; remoteCwd: string };
-  revalidate: (leaseOwner: string) => Promise<void>;
+  revalidate: (leaseOwner: string, expectedAttempt?: number) => Promise<void>;
 };
 
 /** Protocol events that mean work started and may still be live or waiting. */
@@ -271,11 +272,12 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       !["released", "expired", "active", ...(input.portableSourceTaskId ? ["retained"] : [])].includes(priorLeases[0].status)) {
     return deny("prior_lease_mismatch");
   }
+  let claimedEpoch: string | undefined;
   return {
     identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
-    revalidate: async leaseOwner => {
+    revalidate: async (leaseOwner, expectedAttempt) => {
       await assertPriorStopped();
       if (input.portableSourceTaskId &&
           (await readyPortableTaskSource(input.db, binding.companyId, target.leaseId!, identity))?.taskId !== input.portableSourceTaskId) {
@@ -304,12 +306,34 @@ export async function inspectRemoteWarmSessionRecovery(input: {
           current.issue.status !== "in_progress") return refuseCurrentRun("current_run_not_admitted");
       if (current.owner.leaseOwner !== leaseOwner || !current.owner.leaseExpiresAt ||
           current.owner.leaseExpiresAt <= new Date() || current.owner.resultId ||
-          current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid) {
+          current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid ||
+          (expectedAttempt !== undefined && current.owner.attempt !== expectedAttempt)) {
         return refuseCurrentRun("current_owner_changed");
       }
+      if (expectedAttempt !== undefined) {
+        const epoch = canonicalNativeJson({ leaseOwner, attempt: current.owner.attempt, generation: current.owner.controllerGeneration,
+          bootId: current.owner.controllerBootId, pid: current.owner.controllerPid, host: current.owner.controllerHostHash,
+          startedAt: current.owner.controllerProcessStartedAt?.toISOString() ?? null });
+        if (claimedEpoch !== undefined && epoch !== claimedEpoch) return refuseCurrentRun("current_owner_changed");
+        claimedEpoch = epoch;
+      }
       if (!priorOwner || priorOwner.leaseOwner || priorOwner.phase !== "committed" ||
-          priorOwner.resultId !== prior.owner.resultId || priorOwner.controllerBootId !== prior.owner.controllerBootId) {
+          priorOwner.resultId !== prior.owner.resultId || priorOwner.controllerBootId !== prior.owner.controllerBootId ||
+          priorOwner.controllerPid !== prior.owner.controllerPid || priorOwner.controllerGeneration !== prior.owner.controllerGeneration ||
+          priorOwner.attempt !== prior.owner.attempt) {
         return deny("owner_changed");
+      }
+      if (expectedAttempt !== undefined) {
+        const [priorRun] = await input.db.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, identity.runId), eq(heartbeatRuns.companyId, binding.companyId),
+          eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+        )).limit(1);
+        if (!priorRun || priorRun.status !== "succeeded" || priorOwner.controllerPid !== prior.owner.controllerPid
+          || priorOwner.controllerGeneration !== prior.owner.controllerGeneration || priorOwner.attempt !== prior.owner.attempt
+          || priorOwner.controllerProcessStartedAt?.getTime() !== prior.owner.controllerProcessStartedAt?.getTime()
+          || canonicalNativeJson(record(priorRun.runnerProfileJson).nativeExecutionInput) !== canonicalNativeJson(previous)) return deny("owner_changed");
+        if (!isSettledRemoteWarmControlState(input.readControlState(), identity, completedPiConversation)
+          || canonicalNativeJson(input.loadCheckpoint(previous)) !== canonicalNativeJson(checkpoint)) return deny("checkpoint_unsettled");
       }
       if (!lease || lease.status !== "active" ||
           lease.environmentId !== target.environmentId || lease.provider !== target.providerKey ||
