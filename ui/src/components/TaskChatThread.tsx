@@ -35,6 +35,7 @@ import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
 import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
+  cloneElement,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -60,6 +61,7 @@ import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
+import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
 import { isRetainedSandboxRecoveryStopped } from "../lib/recovery-display";
@@ -2465,7 +2467,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           !paperclipRunnerFinalResponse(parsedSource, { runId: source.id, fallbackSummary: acceptedSummary })) {
         settledRunIds.add(source.id);
         emptyStoppedRunIds.add(source.id);
-        continue;
+        // The empty answer still owns a terminal footer. Keep assembling it.
       }
       // A workspace admission attempt never started provider work. Its live
       // successor owns the waiting indicator; retain this attempt in the run log.
@@ -2775,10 +2777,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         });
       }
       if (entries.length === 0 && !(sourceIsPaperclipRunner && (openSegments || steeringAnchorsByRun.has(source.id)))) {
-        if (sourceIsPaperclipRunner && sourceYielded) {
-          settledRunIds.add(source.id);
-          continue;
-        }
         if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback) continue;
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
         if (
@@ -2816,9 +2814,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ? agentMap?.get(meta.agentId)?.icon
                 : undefined,
               standaloneHeader: true,
+              finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
+              waitingLabel: sourceYielded ? acceptedSummary : null,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
-              finalResponse: sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
+              finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
                 runId: source.id,
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
@@ -3089,7 +3089,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         };
         const children = settledRunChildren(runHealth.rest);
         // Reserved/read input is not work. Empty slots draw no group.
-        if (children.length === 0 && !finalResponse && runHealth.failures.length === 0) {
+        if (children.length === 0 && !finalResponse && runHealth.failures.length === 0 && !(sourceIsPaperclipRunner && isTerminalRunStatus(source.status))) {
           if (sourceIsPaperclipRunner || compactionMarkers.length > 0) settledRunIds.add(source.id);
           continue;
         }
@@ -3152,6 +3152,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               ? agentMap?.get(meta.agentId)?.icon
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
+            finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
+            waitingLabel: sourceYielded ? acceptedSummary : null,
             continuedAfterSteering,
             animateFold: liveSeenRef.current.has(source.id),
             items: children,
@@ -3238,6 +3240,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const retained = out.filter(item => !moved.has(item));
       const afterPrevious = retained.findLastIndex(item => belongsToRun(item, previous)) + 1;
       out.splice(0, out.length, ...retained.slice(0, afterPrevious), ...following, ...retained.slice(afterPrevious));
+    }
+
+    // Keep provenance on saved end-state receipts. The render layer moves the
+    // surviving notice only AFTER adjacent-error compaction chooses its owner.
+    for (const [runId, noticeId] of failureNoticeIds) {
+      const notice = out.find(item => item.id === noticeId);
+      if (notice?.kind === "message" && !retryRefusedRunIds.has(runId)) notice.endStateRunId = runId;
     }
 
     // Put the bounded-log note before the first drawn work owned by that run,
@@ -3808,12 +3817,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityUnavailable: tailActivityUnavailable,
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
     } : segment;
+    const retryMarker = item.footerRetryMarker;
+    const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
+    const retryFooterNotice = retryMarker && retryMarker.retryable !== false ? onTryAgainNoLiveExecutionPath ??
+      (retryMarker?.runId && retryFailedRunHandler ? () => retryFailedRunHandler(retryMarker.runId!) : undefined) : undefined;
+    const footerRetry = receiptRetry ?? (retryFooterNotice ? <Button type="button" variant="outline" size="xs"
+      data-testid="task-chat-run-failed-try-again" disabled={!!liveRun || !!retryFailedRunId || props.retryPreparing || tryAgainNoLiveExecutionPathPending}
+      onClick={() => { void Promise.resolve().then(retryFooterNotice).catch(() => undefined); }}>
+      {retryFailedRunId === retryMarker?.runId || tryAgainNoLiveExecutionPathPending ? "Trying again..." : "Try again"}</Button> : undefined);
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatShimmerScope runId={segment.runId} items={presentation.items}>
       <TaskChatRunnerHeader hasContent={taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(item.finalResponse?.text.trim())} {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
         personStopped={item.summary.personStopped === true} />
       {presentation.items.length > 0 || !presentation.preparationLabel ?
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+          personStopped={item.summary.personStopped}
+          footerNotice={item.footerNotice}
+          footerRetry={footerRetry}
           onRuntimeRequestDecision={handleRuntimeRequestDecision} /> : null}
       </TaskChatShimmerScope>
     </div>;
@@ -4104,6 +4124,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         canRetry={stoppedSandbox && !!onTryAgainNoLiveExecutionPath} onRetry={() => { void Promise.resolve().then(onTryAgainNoLiveExecutionPath).catch(() => undefined); }}
         optimistic={props.retryPreparing} issueId={issueId ?? undefined}
         conversationMode={conversationMode} /> } : undefined;
+
+  const failureNotice = refusedReceiptNotice ?? (blockedChatNotice ? { itemId: blockedNoticeItem?.id, content: blockedChatNotice } : undefined);
+  const failureFooterRunId = refusedReceiptNotice ? noticeOwnedRunId : blockedNoticeItem?.kind === "marker" ? blockedNoticeItem.runId
+    : props.interruption?.observedRunId ?? latestRun?.id;
+  const failureHasAnswer = failureFooterRunId && threadItems.some(item => {
+    const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+    return turn?.standaloneHeader && turn.settled && turn.summary.failed && !turn.summary.personStopped && turn.id.startsWith(`${failureFooterRunId}:turn`);
+  });
+  const answerNotice = failureNotice && failureFooterRunId && failureHasAnswer
+    ? { runId: failureFooterRunId, content: cloneElement(failureNotice.content, { compact: true }) } : null;
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -4597,7 +4627,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 )}
                 inert={!historyRevealed}
               >
-                <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}>
+                <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}><TaskChatAnswerNoticeContext.Provider value={answerNotice}>
                 {prepareInitialContent ? (
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
@@ -4643,7 +4673,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
-                        executionNotice={refusedReceiptNotice ?? (blockedChatNotice ? { itemId: blockedNoticeItem?.id, content: blockedChatNotice } : undefined)}
+                        executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
                         onTryAgainNoLiveExecutionPath={
                           retryAllowed && issueStatus === "blocked" &&
                           !requiresExecutionReconciliation(
@@ -4713,6 +4743,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       allowSummaryFallback={!paperclipRunnerTail ||
                                         terminalHydratedRunIds.has(tailRunId ?? "") ||
                                         tailEntries.some((entry) => entry.kind === "run_terminal")}
+                                      personStopped={isUserStop(tailRunId ?? "")}
                                       status={
                                         optimisticRunnerStartup
                                           ? "queued"
@@ -4750,6 +4781,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                                 : "Waiting for transcript...")
                                         }
                                       />
+                                      {isTerminalRunStatus(tailStatus) ? <TaskChatAnswerFooter runId={tailRunId} failed={tailStatus !== "succeeded" && !isUserStop(tailRunId ?? "")}
+                                        state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
+                                          failed: tailStatus !== "succeeded", personStopped: isUserStop(tailRunId ?? "") })}
+                                        at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}
                                     </TaskChatShimmerScope>
                                   )}
                                   </TaskChatShimmerScope>
@@ -4778,7 +4813,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     )}
                   </>
                 ) : null}
-                </TaskChatSessionLogContext.Provider>
+                </TaskChatAnswerNoticeContext.Provider></TaskChatSessionLogContext.Provider>
               </div>
             </div>
             {assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (

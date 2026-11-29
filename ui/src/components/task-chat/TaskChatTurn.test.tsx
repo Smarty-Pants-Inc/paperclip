@@ -215,7 +215,8 @@ describe("TaskChatTurn", () => {
       agentName: "Codex",
       agentIcon: "code",
     });
-    expect(summaryBtn()?.textContent).toContain("Worked for 38s");
+    expect(summaryBtn()?.textContent).not.toContain("Worked");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 38s");
     expect(summaryBtn()?.textContent).toContain("Codex");
     expect(summaryBtn()?.textContent).not.toContain("3 tools");
     expect(
@@ -243,9 +244,8 @@ describe("TaskChatTurn", () => {
       agentName: "Codex",
     });
 
-    expect(summaryBtn()?.textContent).toContain(
-      "Continued after steering · Worked for 38s",
-    );
+    expect(summaryBtn()?.textContent).toBe("Codex");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 38s");
   });
 
   it("keeps a yielded runner summary after the settled timeline", () => {

@@ -257,8 +257,8 @@ function ActivityRowContent({
   const shimmer = useTaskChatShimmer(item.id);
   const dockRunId = useTaskChatSessionRun();
   if (!presented) return null;
-  // Tool actions and subjects stay informative; the dock owns their motion.
-  const row = dockRunId && presented.running && item.kind !== "tool" ? { ...presented, running: false,
+  // The pinned line owns the live verb and motion; retain the icon and subject.
+  const row = dockRunId && presented.running ? { ...presented, running: false,
     label: presented.target ? "" : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
