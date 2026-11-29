@@ -10,6 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { MemoryRouter } from "@/lib/router";
 import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
+import { TaskChatSessionLogContext } from "./TaskChatSessionLog";
+import { TaskChatThreadView } from "./TaskChatThreadView";
+import { TaskChatAnswerNoticeContext } from "./TaskChatAnswerFooter";
 import { TaskChatRequestHistoryContext } from "./TaskChatComposerTakeoverContext";
 import { transcriptToTaskChatItems } from "./transcript-adapter";
 import type {
@@ -70,6 +73,83 @@ describe("TaskChatRunnerTurn", () => {
         </MemoryRouter>,
       ),
     );
+
+  // Keep reason: one footer per answer is the terminal-state presentation contract.
+  it.each([
+    { name: "finished", status: "succeeded", personStopped: false, label: "Worked for 3m 38s", text: "The changes are ready." },
+    { name: "person-stopped", status: "cancelled", personStopped: true, label: "Stopped after 3m 38s", text: "The first part is ready." },
+    { name: "failed", status: "failed", personStopped: false, label: "Couldn't finish after 3m 38s", text: "The first part is ready." },
+    { name: "empty", status: "succeeded", personStopped: false, label: "Worked for 3m 38s", text: "" },
+    { name: "stopped-before-content", status: "cancelled", personStopped: true, label: "Stopped after 3m 38s", text: "" },
+  ])("owns the $name end state once in the answer footer", ({ status, personStopped, label, text }) => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
+      <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
+        startedAtMs={start} finishedAtMs={start + 218_000} items={text ? [{ id: "final", kind: "message", author: "agent", text, channel: "final" }] : []} />
+    </TaskChatSessionLogContext.Provider></ThemeProvider></MemoryRouter>));
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    expect(footer?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(label);
+    expect(container.textContent?.split(label)).toHaveLength(2);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(footer?.querySelector('[aria-label="Copy message"]') !== null).toBe(Boolean(text));
+    expect(footer?.querySelector("time")?.getAttribute("dateTime")).toBe("2026-11-28T10:03:38.000Z");
+  });
+
+  it("gives tool-only and waiting-on-person answers a footer, but not a live run", () => {
+    const items: TaskChatItem[] = [{ id: "tool", kind: "tool", name: "Bash", target: "git status", status: "completed" }];
+    const paint = (status: string, waiting = false) => act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} items={items}
+        startedAtMs={0} finishedAtMs={4_320_000} awaitingContinuation={waiting} waitSummary={waiting ? "Waiting for your approval." : null} />
+    </ThemeProvider></MemoryRouter>));
+    paint("succeeded");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 1h 12m");
+    expect(container.querySelector('[aria-label="Copy message"]')).toBeNull();
+    paint("succeeded", true);
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Waiting for your approval.");
+    paint("running");
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
+  });
+
+  it("moves a failed run's existing notice and Retry into its one footer", () => {
+    const retry = vi.fn();
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} onRetryFailedRun={retry} items={[
+      { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [], finishedAtMs: 218_000,
+        summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0, failed: true } },
+      { id: "run-1:failure", kind: "marker", runId: "run-1", variant: "interrupted", tone: "error", label: "Run failed", detail: "The provider stopped before it could finish.", retryable: true, collapsible: true },
+    ]} /></ThemeProvider></MemoryRouter>));
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
+    expect(footer.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Run failed");
+    expect(container.textContent?.split("Run failed")).toHaveLength(2);
+    expect(container.textContent).not.toContain("Couldn't finish");
+    act(() => (footer.querySelector('[data-testid="task-chat-run-failed-try-again"]') as HTMLButtonElement).click());
+    return vi.waitFor(() => expect(retry).toHaveBeenCalledWith("run-1"));
+  });
+
+  it("keeps both steered segments' durations in their own footer, including history", () => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} items={[
+      { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, historical: true, settled: true, agentName: "Assistant", items: [],
+        finalResponse: { id: "first", kind: "message", author: "agent", text: "The first answer." },
+        summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0 } },
+      { id: "steer", kind: "message", author: "human", text: "Now check the other file." },
+      { id: "run-1:turn:1", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [],
+        finalResponse: { id: "second", kind: "message", author: "agent", text: "The second answer." },
+        summary: { durationLabel: "1h 12m", toolCount: 0, added: 0, removed: 0 } },
+    ]} /></ThemeProvider></MemoryRouter>));
+    expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent)).toEqual(["Worked for 3m 38s", "Worked for 1h 12m"]);
+    expect(container.querySelectorAll('[aria-label="Copy message"]')).toHaveLength(2);
+  });
+
+  it("does not lend a later failure notice to earlier successful steering segments", () => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatAnswerNoticeContext.Provider value={{ runId: "run-1", content: <span>Existing failure wording</span> }}>
+      <TaskChatThreadView scroll={false} items={[
+        { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, historical: true, settled: true, items: [], summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0 } },
+        { id: "steer", kind: "message", author: "human", text: "Continue with the other file." },
+        { id: "run-1:turn:1", kind: "turn", standaloneHeader: true, settled: true, items: [], summary: { failed: true, durationLabel: "1m", toolCount: 0, added: 0, removed: 0 } },
+      ]} />
+    </TaskChatAnswerNoticeContext.Provider></ThemeProvider></MemoryRouter>));
+    expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent))
+      .toEqual(["Worked for 3m 38s", "Existing failure wording"]);
+  });
 
   it.each([null, "run-1"].flatMap(runId => [false, true].map(projected => ({ runId, projected }))))(
     "shows Working and Thinking during ordinary admission (runId=$runId, projected=$projected)",
@@ -1024,7 +1104,7 @@ describe("TaskChatRunnerTurn", () => {
       container.querySelectorAll('[data-testid="task-chat-agent-avatar"]'),
     ).toHaveLength(1);
     expect(
-      container.querySelector('[data-testid="task-chat-turn-status-header"]')
+      container.querySelector('[data-testid="task-chat-answer-end-state"]')
         ?.textContent,
     ).toContain("Worked for");
     expect(
@@ -1241,7 +1321,7 @@ describe("TaskChatRunnerTurn", () => {
       container.querySelector('[data-testid="task-chat-live-narration"]'),
     ).toBeNull();
     expect(
-      container.querySelector('[data-testid="task-chat-turn-status-header"]')
+      container.querySelector('[data-testid="task-chat-answer-end-state"]')
         ?.textContent,
     ).toContain("Worked for");
     expect(
@@ -1552,7 +1632,7 @@ describe("TaskChatRunnerTurn", () => {
     expect(rows[3]?.textContent).toContain("Searched the web");
     expect(rows[5]?.textContent).toContain("Ran commands");
     const worked = container.querySelector(
-      '[data-testid="task-chat-turn-status-header"]',
+      '[data-testid="task-chat-answer-footer"]',
     );
     const identityRow = container.querySelector(
       '[data-testid="task-chat-runner-identity-row"]',
@@ -1563,12 +1643,12 @@ describe("TaskChatRunnerTurn", () => {
     const final = container.querySelector(
       '[data-testid="task-chat-final-response"]',
     );
-    expect(worked?.getAttribute("data-turn-position")).toBe("identity");
-    expect(worked?.parentElement).toBe(identityRow);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(worked?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked for");
     expect(identity?.parentElement).toBe(identityRow);
     expect(identityRow?.classList.contains("items-center")).toBe(true);
     expect(worked?.classList.contains("border-b")).toBe(false);
-    expect(worked?.compareDocumentPosition(timeline!)).toBe(
+    expect(final?.compareDocumentPosition(worked!)).toBe(
       Node.DOCUMENT_POSITION_FOLLOWING,
     );
     expect(timeline?.compareDocumentPosition(final!)).toBe(
@@ -1653,7 +1733,7 @@ describe("TaskChatRunnerTurn", () => {
     );
     expect(settled?.getAttribute("aria-expanded")).toBe("true");
     expect(
-      container.querySelector('[data-testid="task-chat-turn-status-header"]')
+      container.querySelector('[data-testid="task-chat-answer-end-state"]')
         ?.textContent,
     ).toContain("Worked for");
   });
