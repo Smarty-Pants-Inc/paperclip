@@ -3817,6 +3817,98 @@ it.each(["installed", "explicit"] as const)("records the selected %s Codex comma
   }
 });
 
+// Keep reason: a full journal must not strand the same Pi conversation at run hand-over.
+it("continues the same Pi conversation from 500 commands with nothing staged", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-journal-500-continuation-"));
+  const proxy = join(root, "pi-proxy.mjs");
+  // Use the existing protocol fixture, but make each of its repeated calls a
+  // distinct business input. The real transport, PRP and Rust runner are used.
+  await writeFile(proxy, `#!${process.execPath}\n` + [
+    'import { spawn } from "node:child_process";',
+    'import { createInterface } from "node:readline";',
+    `const child = spawn(${JSON.stringify(fakeCodex)}, ${JSON.stringify(fakeCodexArgs(root,
+      "--emit-tool-call", "--replay-completed-tool-call-count", "4"))}, { stdio: ["pipe", "pipe", "inherit"] });`,
+    'let call = 0; process.stdin.pipe(child.stdin);',
+    'createInterface({ input: child.stdout }).on("line", line => { const frame = JSON.parse(line);',
+    'if (frame.method === "item/tool/call") frame.params.callId = "journal-call-" + (++call);',
+    'process.stdout.write(JSON.stringify(frame) + "\\n"); });',
+    'child.on("exit", code => process.exit(code ?? 1));',
+  ].join("\n"), { mode: 0o700 });
+  let core!: DurablePrpControlPlane;
+  const trace: PrpEvent[] = [];
+  const bundle = createCapabilityRunnerdCodexTransport({
+    provider: "pi_rpc", piProxyPath: proxy, runnerBinary: defaultCapabilityRunnerdBinary(),
+    stateDirectory: root, sourceCodexHome: "", environment: { PAPERCLIP_PI_CONTINUOUS: "1" },
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+    controlPlaneRegistration: async authority => {
+      if (!core) { core = authority; await core.start(); }
+      expect(authority).toBe(core);
+      return { connectUrl: core.connectUrl, release: async () => {} };
+    },
+    onAccountingEvent: async event => { trace.push(structuredClone(event)); },
+    onRecoveryAccountingEvent: async event => { trace.push(structuredClone(event)); },
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true,
+    contentItems: [{ type: "text", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] }));
+  const events = bundle.transport.notifications()[Symbol.asyncIterator]();
+  const completed = async () => {
+    for (;;) { const next = await events.next(); if (next.done) throw new Error("closed before completion");
+      if (next.value.method === "turn/completed") return; }
+  };
+  let completedSuccessfully = false;
+  try {
+    const opened = await bundle.transport.request("thread/start", { cwd: root, model: "provider/model", dynamicTools: [
+      { name: "get_task_context", description: "Read the active task.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+      ...codexSemanticToolSpecs(),
+    ] });
+    await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Fill this run's journal." }] });
+    await completed();
+    // Real read-only controller commands fill the rest of this run. The five
+    // delivered tool results are eligible; none of the snapshots may be dropped.
+    let lastSnapshot: ReturnType<DurablePrpControlPlane["queueCommand"]> | undefined;
+    while (core.store.state.commands.length < 500) {
+      lastSnapshot = core.queueCommand("session.snapshot", {}, `pi-capacity-${core.store.state.commands.length}`);
+    }
+    // Queue the batch before waking delivery; repeatedly waking the same
+    // in-flight command would only manufacture duplicate network traffic.
+    core.queueCommand(lastSnapshot!.type, lastSnapshot!.payload, lastSnapshot!.commandId, true);
+    await vi.waitFor(() => expect(core.store.state.commands.every(command => command.status === "completed")).toBe(true), { timeout: 120_000 });
+    expect(core.store.state.commands).toHaveLength(500);
+    expect(core.store.state.commands.at(-1)?.controllerSeq).toBe(500);
+    expect(core.store.state.stagedRunAttachment).toBeUndefined();
+    expect(core.store.state.warmTransition).toBeUndefined();
+    const providerPid = bundle.evidence().providerPid;
+    const runnerPid = bundle.evidence().runnerPid;
+    const conversationId = (opened.thread as { id: string }).id;
+    expect(providerPid).toBeGreaterThan(0);
+    expect(runnerPid).toBeGreaterThan(0);
+    expect(typeof conversationId).toBe("string");
+    expect(conversationId).not.toBe("");
+    await bundle.transport.attachRun!({ runId: "pi-continuation-run", turnId: "pi-continuation-turn", itemId: "pi-continuation-item" });
+    expect(core.store.state.identity.runId).toBe("pi-continuation-run");
+    expect(bundle.evidence().providerPid).toBe(providerPid);
+    expect(bundle.evidence().runnerPid).toBe(runnerPid);
+    const read = await bundle.transport.request("thread/read", {});
+    expect((read.thread as { id: string }).id).toBe(conversationId);
+    await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Continue the same conversation." }] });
+    await completed();
+    expect(bundle.evidence().diagnostics.join("\n")).not.toContain("command_journal_full");
+    expect(trace.filter(event => event.eventType === "semantic_tool.input")).toHaveLength(6);
+    if (process.env.PAPERCLIP_JOURNAL_PROOF_OUT) await writeFile(process.env.PAPERCLIP_JOURNAL_PROOF_OUT, JSON.stringify({
+      reachedCommands: 500, stagedBeforeAttachment: false, runnerPid, providerPid,
+      originalConversationId: conversationId, continuedConversationId: (read.thread as { id: string }).id,
+      attachedRunId: core.store.state.identity.runId, completedTurns: 2, committedToolInputs: 6,
+    }, null, 2));
+    completedSuccessfully = true;
+  } finally {
+    // Preserve a primary admission failure if its cleanup also hits the cap.
+    try {
+      if (completedSuccessfully) await bundle.transport.close();
+      else await bundle.transport.close().catch(() => undefined);
+    } finally { await core?.stop(); await rm(root, { recursive: true, force: true }); }
+  }
+}, 180_000);
+
 it.each([true, false])("applies current Pi instructions through local cold rotation only when continuous=%s", async continuous => {
   const root = await mkdtemp(join(tmpdir(), "pi-local-instruction-refresh-"));
   const proxy = join(root, "provider-proxy"), requests = join(root, "requests.jsonl");

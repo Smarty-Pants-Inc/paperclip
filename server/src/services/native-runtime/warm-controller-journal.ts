@@ -38,9 +38,20 @@ function sameIdentity(left: unknown, right: unknown): boolean {
   return IDENTITY_FIELDS.every(field => typeof a[field] === "string" && a[field] === b[field]);
 }
 
-export function controllerJournalExtends(saved: readonly JournalEntry[], projected: readonly JournalEntry[]): boolean {
-  return saved.length >= projected.length && projected.every((entry, index) =>
-    saved[index]?.commandId === entry.commandId && saved[index]?.controllerSeq === entry.controllerSeq);
+export function controllerJournalExtends(saved: readonly JournalEntry[], projected: readonly JournalEntry[],
+  savedCompactedCount: unknown = 0, projectedCompactedCount: unknown = 0): boolean {
+  const valid = (entries: readonly JournalEntry[], compacted: unknown) => Number.isSafeInteger(compacted)
+    && (compacted as number) >= 0 && Number.isSafeInteger(entries.length + (compacted as number))
+    && highestSeq(entries) === entries.length + (compacted as number)
+    && new Set(entries.map(entry => entry.commandId)).size === entries.length
+    && entries.every((entry, index) => Number.isSafeInteger(entry.controllerSeq) && entry.controllerSeq > 0
+      && (index === 0 || entry.controllerSeq > entries[index - 1]!.controllerSeq));
+  if (!valid(saved, savedCompactedCount) || !valid(projected, projectedCompactedCount)
+    || saved.length + (savedCompactedCount as number) < projected.length + (projectedCompactedCount as number)) return false;
+  const bySequence = new Map(saved.map(entry => [entry.controllerSeq, entry.commandId]));
+  // A count proves missing history exists, not what its command ids were. Every
+  // retained projected command still needs its exact saved sequence/id witness.
+  return projected.every(entry => bySequence.get(entry.controllerSeq) === entry.commandId);
 }
 
 async function readCanonicalControlState(db: Db, binding: Binding, normalizedSessionId: string) {
@@ -51,7 +62,7 @@ async function readCanonicalControlState(db: Db, binding: Binding, normalizedSes
     const commands = [...checkpoint.records].filter(([part]) => /^command:\d+$/.test(part))
       .map(([, contents]) => record(JSON.parse(contents)))
       .sort((left, right) => Number(left.controllerSeq) - Number(right.controllerSeq));
-    return { checkpoint, state: { identity: record(header.state).identity, commands } as Record<string, unknown> };
+    return { checkpoint, state: { ...record(header.state), commands } as Record<string, unknown> };
   } catch {
     return null;
   }
@@ -72,10 +83,12 @@ export async function refreshRetiredWarmOwnerProjection(input: ControllerProject
   const canonical = await readCanonicalControlState(input.db, input.binding, input.normalizedSessionId);
   if (!canonical) return "unchanged";
   if (!sameIdentity(canonical.state.identity, projected.identity)
-    || !controllerJournalExtends(journal(canonical.state), journal(projected))) {
+    || !controllerJournalExtends(journal(canonical.state), journal(projected),
+      canonical.state.compactedCommandCount, projected.compactedCommandCount)) {
     throw new Error("native_runner_checkpoint_projection_held:retired_owner_journal_diverged");
   }
-  if (journal(canonical.state).length === journal(projected).length) return "unchanged";
+  if (journal(canonical.state).length === journal(projected).length
+    && (canonical.state.compactedCommandCount ?? 0) === (projected.compactedCommandCount ?? 0)) return "unchanged";
   if (input.readControlState() !== projectedText) throw new Error("native_runner_checkpoint_projection_held:journal_changed");
   canonical.checkpoint.restoreSessionDirectory(input.root);
   return "refreshed";
@@ -109,7 +122,8 @@ export async function reconcileControllerJournalWithRunner(input: ControllerProj
   if (!missing) return "unchanged";
   const canonical = await readCanonicalControlState(input.db, input.binding, input.normalizedSessionId);
   if (!canonical || !sameIdentity(canonical.state.identity, projected.identity)
-    || !controllerJournalExtends(journal(canonical.state), [...projectedJournal, ...missing])
+    || !controllerJournalExtends(journal(canonical.state), [...projectedJournal, ...missing],
+      canonical.state.compactedCommandCount, projected.compactedCommandCount)
     || highestSeq(journal(canonical.state)) !== runnerSeq) {
     throw new Error(CONTROLLER_JOURNAL_BEHIND_RUNNER);
   }

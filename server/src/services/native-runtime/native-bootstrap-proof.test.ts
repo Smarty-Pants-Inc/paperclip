@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { attemptLaunchesFreshBootstrap } from "./native-bootstrap-proof.js";
+import { attemptLaunchesFreshBootstrap, runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap,
+  runnerdStateIsUnconnectedBootstrap, runnerdStateIsOpenedSessionBeforeTurn } from "./native-bootstrap-proof.js";
+
+// Keep reason: a shortened journal can never authorize replacement of a conversation as fresh bootstrap.
+it("refuses every bootstrap proof when durable compaction marks hidden work", () => {
+  const state = { schema: "paperclip.runner.durable.control-plane-state.v1", connectionCount: 0,
+    commands: [], committedEvents: [], ackedSourceSeq: 0, compactedCommandCount: 372, highestCompactedControllerSeq: 373 };
+  expect(runnerdStateIsUnconnectedBootstrap(state)).toBe(false);
+  expect(runnerdStateIsIncompleteBootstrap(state)).toBe(false);
+  expect(runnerdStateHasNoProviderTurn(state)).toBe(false);
+  expect(runnerdStateIsOpenedSessionBeforeTurn(state, {}, { localProcesses: true, processGone: () => true })).toBe(false);
+});
 
 describe("attemptLaunchesFreshBootstrap", () => {
   it("accepts a first attempt", () => {

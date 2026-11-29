@@ -11,7 +11,7 @@ vi.mock("./native-runner-checkpoint.js", () => ({
     const parsed = JSON.parse(state) as { identity: unknown; commands: Array<{ controllerSeq: number }> };
     return {
       recoveryEvidence: { normalizedSessionId: "session" },
-      records: new Map<string, string>([["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", state: { identity: parsed.identity } })],
+      records: new Map<string, string>([["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", state: { ...parsed, commands: undefined } })],
         ...parsed.commands.map(entry => [`command:${entry.controllerSeq}`, JSON.stringify(entry)] as [string, string])]),
       restoreSessionDirectory(root: string) {
         mkdirSync(join(root, "control-plane"), { recursive: true });
@@ -71,6 +71,46 @@ describe("warm controller journal", () => {
     checkpoints.set("run-a", control(closed));
     await expect(refreshRetiredWarmOwnerProjection(input())).resolves.toBe("refreshed");
     expect(projectedTypes().slice(-2)).toEqual(["runner.drain", "runner.suspend"]);
+  });
+
+  // Keep reason: compaction must not hide divergent authority or falsely hold its valid projection.
+  it("matches a compacted projection by sequence, not retained index", async () => {
+    writeFileSync(statePath, JSON.stringify({ ...JSON.parse(control([opened[0]!, opened[2]!])), compactedCommandCount: 1 }));
+    checkpoints.set("run-a", control(closed));
+    await expect(refreshRetiredWarmOwnerProjection(input())).resolves.toBe("refreshed");
+    expect(projectedTypes()).toEqual(closed.map(entry => entry.type));
+  });
+
+  it("refreshes from a compacted canonical journal and preserves its mark", async () => {
+    writeFileSync(statePath, control([opened[0]!]));
+    checkpoints.set("run-a", JSON.stringify({ ...JSON.parse(control([opened[0]!, closed[3]!, closed[4]!])),
+      compactedCommandCount: 2, highestCompactedControllerSeq: 3 }));
+    await expect(refreshRetiredWarmOwnerProjection(input())).resolves.toBe("refreshed");
+    expect(JSON.parse(readFileSync(statePath, "utf8"))).toMatchObject({ compactedCommandCount: 2, highestCompactedControllerSeq: 3 });
+  });
+
+  it("does not use a compacted count as evidence for a missing projected command id", async () => {
+    writeFileSync(statePath, control(opened));
+    checkpoints.set("run-a", JSON.stringify({ ...JSON.parse(control([opened[0]!, closed[3]!, closed[4]!])), compactedCommandCount: 2 }));
+    await expect(refreshRetiredWarmOwnerProjection(input())).rejects.toThrow("retired_owner_journal_diverged");
+  });
+
+  it.each([null, -1, 0.5, Number.MAX_SAFE_INTEGER])("refuses an invalid projection compaction count: %s", async compactedCommandCount => {
+    writeFileSync(statePath, JSON.stringify({ ...JSON.parse(control(opened)), compactedCommandCount }));
+    checkpoints.set("run-a", control(closed));
+    await expect(refreshRetiredWarmOwnerProjection(input())).rejects.toThrow("retired_owner_journal_diverged");
+  });
+
+  it("accounts for compacted commands rather than accepting a shorter saved history", async () => {
+    writeFileSync(statePath, JSON.stringify({ ...JSON.parse(control([opened[0]!, opened[2]!])), compactedCommandCount: 8 }));
+    checkpoints.set("run-a", control(closed));
+    await expect(refreshRetiredWarmOwnerProjection(input())).rejects.toThrow("retired_owner_journal_diverged");
+  });
+
+  it("rejects a real id divergence at a retained compacted sequence", async () => {
+    writeFileSync(statePath, JSON.stringify({ ...JSON.parse(control([opened[0]!, command(3, "turn.start", "foreign")])), compactedCommandCount: 1 }));
+    checkpoints.set("run-a", control(closed));
+    await expect(refreshRetiredWarmOwnerProjection(input())).rejects.toThrow("retired_owner_journal_diverged");
   });
 
   it("holds a retired owner's projection whose saved journal diverges instead of choosing one", async () => {

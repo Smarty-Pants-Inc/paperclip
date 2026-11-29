@@ -4074,6 +4074,9 @@ export async function verifyStoppedNativeSessionForReplacement(
     if (!stopped) return null;
     const root = scopedRunnerdStateRoot(execution);
     const snapshot = cleanupStateSnapshot(root);
+    // This proof excludes every prior external effect, not only unsettled work.
+    // Compaction may have removed ordinary tool inputs that would refuse it.
+    if (snapshot.control.compactedCommandCount !== undefined && snapshot.control.compactedCommandCount !== 0) return null;
     const identity = record(snapshot.control.identity);
     if (!durableIdentityMatchesExecution(identity, execution) || identity.runnerInstanceId !== run.runnerInstanceId ||
         !["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"].every(key =>

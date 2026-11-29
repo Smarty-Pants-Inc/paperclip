@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { createCapabilityRunnerdCodexTransport, runnerdRecoveryInternals } from "./runnerd-codex-transport.js";
-import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
+import { committableStore, defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
+import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 
 /**
  * A server freeze while the controller suspends a finished turn can stop the
@@ -115,6 +116,76 @@ it.each(["journaled", "fenced"] as const)("restarts in place only a runner that 
   }
 }, 60_000);
 
+it("proves a carried suspend from a persisted compacted controller journal", async () => {
+  // Regression for paperclipai/paperclip#21908: the retained count is 129,
+  // but the carried suspend is controller sequence 501.
+  const root = await mkdtemp(join(tmpdir(), "runnerd-compacted-carried-suspend-"));
+  const identity = { runnerInstanceId: "compacted-runner", environmentLeaseId: "compacted-lease",
+    runId: "compacted-run", normalizedSessionId: "compacted-session", turnId: "compacted-turn", itemId: "compacted-item" };
+  const options = { stateDirectory: root, identity, expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` };
+  let core = new DurablePrpControlPlane(options);
+  try {
+    core.store.state.commands = Array.from({ length: 500 }, (_, index) => {
+      const controllerSeq = index + 1, commandId = `compacted-command-${controllerSeq}`;
+      const type = index === 0 ? "run.prepare" : "semantic_tool.result";
+      core.store.state.commandDeliveryCounts[commandId] = 1;
+      const payload = { callId: `call-${controllerSeq}`, operationId: "get_task_context",
+        correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId } };
+      if (type === "semantic_tool.result") {
+        const sourceSeq = index;
+        const event = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceSeq, sourceEventId: `result-${sourceSeq}`,
+          eventType: "semantic_tool.result", priority: 0, sourceKind: "runner", sourceInstanceId: identity.runnerInstanceId,
+          ...identity, emittedAt: "2026-11-28T00:00:00.000Z", payload: { semantic_tool: { ...payload, phase: "result" } } };
+        core.store.state.committedEvents.push({ sourceSeq, sourceEventId: event.sourceEventId, eventType: event.eventType,
+          priority: 0, deliveryCount: 1, logicalEffectCount: 1, envelope: { ...identity, payload: event } });
+        core.store.state.ackedSourceSeq = sourceSeq;
+      }
+      return { schema: "paperclip.prp.command.v1", commandId, controllerSeq, type,
+        issuedAt: "2026-11-28T00:00:00.000Z", payload, status: "completed",
+        result: { commandId, controllerSeq, commandType: type, status: "completed", result: {} } };
+    });
+    // Pruning requires provider observation or a closed turn, not delivery alone.
+    const closed = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceSeq: 500, sourceEventId: "compacted-turn-closed",
+      eventType: "turn.completed", priority: 0, sourceKind: "runner", sourceInstanceId: identity.runnerInstanceId,
+      ...identity, emittedAt: "2026-11-28T00:00:00.000Z", payload: { provider: "codex", providerTurnId: "closed-provider-turn", status: "completed" } };
+    core.store.state.committedEvents.push({ sourceSeq: 500, sourceEventId: closed.sourceEventId, eventType: closed.eventType,
+      priority: 0, deliveryCount: 1, logicalEffectCount: 1, envelope: { ...identity, payload: closed } });
+    core.store.state.ackedSourceSeq = 500;
+    const suspend = core.queueCommand("runner.suspend");
+    suspend.status = "failed";
+    suspend.result = { commandId: suspend.commandId, commandType: suspend.type, controllerSeq: suspend.controllerSeq,
+      status: "failed", result: { code: "execution_indeterminate" } };
+    committableStore(core).commit(structuredClone(core.store.state));
+    await core.stop();
+    core = new DurablePrpControlPlane(options);
+    expect(core.store.state.commands).toHaveLength(129);
+    expect(core.store.state.compactedCommandCount).toBe(372);
+    expect(suspend.controllerSeq).toBe(501);
+    expect(core.store.state.commands[0]?.type).toBe("run.prepare");
+    const carriedControllerCommandSeq = runnerdRecoveryInternals.controllerJournalHighWater(core.store.state.commands);
+    expect(carriedControllerCommandSeq).toBe(501);
+    const runnerState = { schema: "paperclip.runner.durable.state.v1", ...identity, lifecycle: "suspended",
+      pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null,
+      lastControllerCommandSeq: suspend.controllerSeq,
+      processedCommands: { [suspend.commandId]: { commandId: suspend.commandId, controllerSeq: suspend.controllerSeq,
+        commandType: suspend.type, status: "indeterminate" } } };
+    const prove = (carriedControllerCommandSeq: number) => runnerdRecoveryInternals.carriedSuspendSettlementProven({
+      runnerState, identity, commands: core.store.state.commands, carriedControllerCommandSeq,
+    });
+    expect(prove(core.store.state.commands.length)).toBe(false);
+    expect(prove(carriedControllerCommandSeq)).toBe(true);
+    // New work may be pending, but any result past the carried boundary must
+    // still refute the proof that this attempt executed only the old suspend.
+    const next = core.queueCommand("session.open");
+    expect(prove(carriedControllerCommandSeq)).toBe(true);
+    next.status = "completed";
+    expect(prove(carriedControllerCommandSeq)).toBe(false);
+  } finally {
+    await core.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("restarts only for the exact settled suspend left by an earlier attempt", () => {
   const prove = runnerdRecoveryInternals.carriedSuspendSettlementProven;
   const identity = {
@@ -134,8 +205,8 @@ it("restarts only for the exact settled suspend left by an earlier attempt", () 
     { commandId: "probe", controllerSeq: 4, type: "runner.drain", status: "pending" },
     ...later,
   ] as { commandId: string; controllerSeq: number; type: string; status: string }[];
-  const proven = (state = runnerState(), journal = commands(), carriedCommandCount = 3) =>
-    prove({ runnerState: state, identity, commands: journal, carriedCommandCount });
+  const proven = (state = runnerState(), journal = commands(), carriedControllerCommandSeq = 3) =>
+    prove({ runnerState: state, identity, commands: journal, carriedControllerCommandSeq });
 
   expect(proven()).toBe(true);
   // This attempt queued the suspend, as a normal close does.

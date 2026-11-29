@@ -512,6 +512,7 @@ import {
   nativeSessionFailureDisposition,
   nativeFailedRunRetryStateIsSafe,
   verifyStoppedNativeSessionForContinuation,
+  verifyStoppedNativeSessionForReplacement,
   nativePreProviderRetryAfterCleanupStateIsSafe,
   reconcileRetainedNativeSessionCleanup,
   retainedNativeCleanupJournalMatches,
@@ -6040,6 +6041,189 @@ const execution = {
 } as NativeExecutionInputV1;
 
 describe("retained native cleanup activation", () => {
+  it("does not manufacture a stopped text-only replacement proof by compacting ordinary tool work", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "stopped-text-compaction-"));
+    const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = directory;
+    const input = parseNativeExecutionInput(execution);
+    const root = join(directory, nativeSha256({ schema: "paperclip.native-session-scope.v2", companyId: input.binding.companyId,
+      agentId: input.binding.agentId, workspace: { kind: "managed", executionWorkspaceId: input.binding.executionWorkspaceId },
+      provider: { driverKind: input.session.driverKind, identity: { kind: "codex" } }, normalizedSessionId: input.session.normalizedSessionId }));
+    const identity = { runId: input.binding.runId, runnerInstanceId: "runner-text-compaction", environmentLeaseId: "lease-text-compaction",
+      normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-text-compaction", itemId: "item-text-compaction" };
+    const core = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity,
+      expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+    try {
+      const raw = (sourceSeq: number, eventType: string, payload: Record<string, unknown>) => ({ schema: "paperclip.prp.event.v1",
+        schemaVersion: 1, sourceKind: "runner", sourceSeq, priority: 0, emittedAt: "2026-11-29T00:00:00.000Z", ...identity,
+        sourceEventId: `text-compaction-${sourceSeq}`, sourceInstanceId: identity.runnerInstanceId, eventType, payload });
+      const providerEvent = raw(1, "session.resumed", { providerSessionId: "text-thread", processId: 99_999_998 });
+      const normalized = { ...providerEvent, sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:1`,
+        payload: { driverSessionId: "text-thread", providerSessionId: "text-thread", context: {} } };
+      const receipt = { sourceEventId: normalized.sourceEventId, sourceSeq: 1, sourceInstanceId: identity.runnerInstanceId,
+        eventType: normalized.eventType, sourcePayloadSha256: nativeSha256(normalized), payload: { prpEvent: normalized } };
+      for (let i = 0; i < 500; i++) {
+        const command = core.queueCommand(i === 0 ? "run.prepare" : i === 1 ? "turn.start" : i === 2 ? "semantic_tool.result" : "session.snapshot");
+        command.status = "completed";
+        command.result = { commandId: command.commandId, controllerSeq: command.controllerSeq, commandType: command.type,
+          status: "completed", result: i === 1 ? { providerTurnId: "text-turn" } : {} };
+        core.store.state.commandDeliveryCounts[command.commandId] = 1;
+      }
+      const command = core.store.state.commands[2]!;
+      const correlation = { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId };
+      const semantic = { ...createPrpSemanticToolInputEnvelope({ callId: "ordinary-work", operationId: "get_task_context", correlation, content: {} }), input: {} };
+      const inputEvent = raw(3, "semantic_tool.input", { semantic_tool: semantic });
+      const resultEvent = raw(4, "semantic_tool.result", { semantic_tool: createPrpSemanticToolResultEnvelope({
+        callId: semantic.callId, operationId: semantic.operationId, correlation, content: {}, outcome: "succeeded", code: "semantic_tool_succeeded",
+        operationReceiptId: "operation_ordinary-work", retryable: false, authorizationBoundary: "active_task" }) });
+      command.commandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+      command.result!.commandId = command.commandId;
+      core.store.state.commandDeliveryCounts[command.commandId] = 1;
+      command.payload = { callId: semantic.callId, operationId: semantic.operationId, correlation, sourceEventId: inputEvent.sourceEventId,
+        sourceEventType: inputEvent.eventType, inputDigest: nativeSha256({}), isError: false };
+      const events = [providerEvent, raw(2, "turn.accepted", { providerSessionId: "text-thread", providerTurnId: "text-turn" }), inputEvent, resultEvent,
+        raw(5, "tool.execution.completed", { schema: "paperclip.tool.execution.v1", executionId: semantic.callId, transport: "dynamic",
+          operation: "read", name: "get_task_context", status: "completed", output: null, outputBytes: 0, outputTruncated: false, outputDigest: null })];
+      for (const event of [...events, normalized]) expect(validatePrpEvent(event).ok).toBe(true);
+      core.store.state.committedEvents = events.map(event => ({ sourceSeq: event.sourceSeq, sourceEventId: event.sourceEventId,
+        eventType: event.eventType, priority: 0, envelope: { ...identity, payload: event }, deliveryCount: 1, logicalEffectCount: 1 }));
+      core.store.state.ackedSourceSeq = 5;
+      core.store.state.connectionCount = 1;
+      await mkdir(join(root, "runner"), { recursive: true });
+      await mkdir(join(root, "codex-home/sessions"), { recursive: true });
+      await writeFile(join(root, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+      await writeFile(join(root, "runner/codex-provider-state.json"), JSON.stringify({ lifecycle: "turn_active", threadId: "text-thread",
+        config: { provider: "codex", cwd: input.workspace.cwd }, activeProviderTurnId: "text-turn" }));
+      const rollout = [{ type: "session_meta", payload: { id: "text-thread", cwd: input.workspace.cwd } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "text-turn" } },
+        { type: "turn_context", payload: { turn_id: "text-turn", cwd: input.workspace.cwd } },
+        { type: "event_msg", payload: { type: "turn_aborted", turn_id: "text-turn", reason: "interrupted" } }];
+      await writeFile(join(root, "codex-home/sessions/rollout-text-thread.jsonl"), rollout.map(row => JSON.stringify(row)).join("\n") + "\n");
+      const run = { id: input.binding.runId, companyId: input.binding.companyId, agentId: input.binding.agentId, nativeIssueId: input.binding.issueId,
+        runtimeMode: "native", status: "failed", finishedAt: new Date(), nativeSessionId: input.session.normalizedSessionId,
+        runnerInstanceId: identity.runnerInstanceId, runnerProfileJson: { nativeExecutionInput: input,
+          nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local") } } as unknown as typeof heartbeatRuns.$inferSelect;
+      const proves = async (control: unknown) => {
+        await writeFile(core.store.path, JSON.stringify(control));
+        let eventRead = 0;
+        const db = { select() { const q: any = { from: (table: unknown) => {
+          const rows = table === environmentLeases ? [] : eventRead++ === 0
+            ? [{ eventType: "native.local_process_stopped", payload: { processPid: 99_999_999, processGroupId: 99_999_999 } }] : [receipt];
+          q.then = Promise.resolve(rows).then.bind(Promise.resolve(rows)); return q;
+        }, where: () => q, orderBy: () => q, limit: () => q }; return q; } } as unknown as Db;
+        return verifyStoppedNativeSessionForReplacement(db, run);
+      };
+      const before = structuredClone(core.store.state);
+      expect(await proves(before)).toBeNull();
+      // Whole-journal positive control proves the surrounding real-file fixture is otherwise eligible.
+      const whole = structuredClone(before);
+      whole.commands[2]!.type = "session.snapshot";
+      whole.commands[2]!.result!.commandType = "session.snapshot";
+      whole.committedEvents.splice(2);
+      expect(await proves(whole)).not.toBeNull();
+      const appended = core.queueCommand("session.snapshot");
+      appended.status = "completed";
+      appended.result = { commandId: appended.commandId, commandType: appended.type, controllerSeq: appended.controllerSeq,
+        status: "completed", result: {} };
+      core.store.state.commandDeliveryCounts[appended.commandId] = 1;
+      expect(core.store.state.compactedCommandCount).toBe(1);
+      expect(await proves(core.store.state)).toBeNull();
+    } finally {
+      await core.stop();
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR; else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  // J74-3: real controller compaction must not manufacture uniqueness for the unchanged cleanup proof.
+  it("keeps the denied finish in a 500-command journal and cleanup still refuses after compaction", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cleanup-compaction-cardinality-"));
+    const identity = { runId: execution.binding.runId, runnerInstanceId: "runner-cardinality", environmentLeaseId: "lease-cardinality",
+      normalizedSessionId: execution.session.normalizedSessionId!, turnId: "turn-cardinality", itemId: "item-cardinality" };
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+      expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+    try {
+      const acceptedInput = nativeGovernedWaitResult({ interaction: { id: "answer", title: "Accepted reply", summary: null },
+        completionContract: execution.completionContract.contract });
+      const earlierInput = nativeGovernedWaitResult({ interaction: { id: "earlier", title: "Earlier denied reply", summary: null },
+        completionContract: execution.completionContract.contract });
+      const validated = validatePrpStructuredRunResult(acceptedInput);
+      expect(validated.ok).toBe(true);
+      const accepted = { schemaStatus: "accepted", resultJson: { result: validated.result, terminal: {
+        schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "yielded" } },
+        turnId: "provider-turn", canonicalSha256: "", serverFingerprint: "" };
+      accepted.canonicalSha256 = `sha256:${nativeSha256({ ...accepted.resultJson, turnId: accepted.turnId })}`;
+      accepted.serverFingerprint = `sha256:${nativeSha256({ runId: identity.runId, completionContractSha256: "sha", canonicalSha256: accepted.canonicalSha256 })}`;
+      const run = { id: identity.runId, companyId: execution.binding.companyId, agentId: execution.binding.agentId,
+        nativeIssueId: execution.binding.issueId, nativeSessionId: identity.normalizedSessionId, runnerInstanceId: identity.runnerInstanceId,
+        completionContractId: "contract", completionContractSha256: "sha" };
+      const raw = (sourceSeq: number, eventType: string, payload: Record<string, unknown>) => ({ schema: "paperclip.prp.event.v1",
+        schemaVersion: 1, sourceKind: "runner", sourceSeq, priority: 0, emittedAt: "2026-11-29T00:00:00.000Z",
+        ...identity, sourceEventId: `cardinality-${sourceSeq}`, sourceInstanceId: identity.runnerInstanceId, eventType, payload });
+      const providerIdentity = raw(1, "session.resumed", { providerSessionId: "provider-fixture", processId: 99_999_998 });
+      const normalizedIdentity = { ...providerIdentity, priority: 1, sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:1`,
+        payload: { driverSessionId: "provider-fixture", providerSessionId: "provider-fixture", context: {} } };
+      const identityRow = { eventType: "session.resumed", sourceInstanceId: identity.runnerInstanceId, sourceEventId: normalizedIdentity.sourceEventId,
+        sourceSeq: 1, payload: { prpEvent: normalizedIdentity }, sourcePayloadSha256: nativeSha256(normalizedIdentity) };
+      type Command = typeof core.store.state.commands[number];
+      const command = (controllerSeq: number, type = "session.snapshot", payload: Record<string, unknown> = {}, result = {}): Command => ({
+        schema: "paperclip.prp.command.v1", commandId: `cardinality-command-${controllerSeq}`, controllerSeq, type: type as Command["type"],
+        issuedAt: "2026-11-29T00:00:00.000Z", payload, status: "completed", result: { commandId: `cardinality-command-${controllerSeq}`,
+          commandType: type as Command["type"], controllerSeq, status: "completed", result } });
+      core.store.state.commands = Array.from({ length: 500 }, (_, i) => command(i + 1));
+      core.store.state.commands[0] = command(1, "run.prepare", { completionContract: { revision: execution.completionContract.contract.revision,
+        criterionIds: execution.completionContract.contract.criteria.map(c => c.id) } });
+      core.store.state.commands[1] = command(2, "turn.start", {}, { providerTurnId: accepted.turnId });
+      const events = [providerIdentity, raw(2, "turn.accepted", { providerSessionId: "provider-fixture", providerTurnId: accepted.turnId })];
+      const correlation = { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId };
+      for (const [callId, operationId, input, sourceSeq, controllerSeq, denied] of [
+        ["denied-finish", "paperclip_finish", earlierInput, 3, 3, true],
+        ["ordinary-read", "get_task_context", {}, 5, 4, false],
+        ["accepted-finish", "paperclip_finish", acceptedInput, 7, 500, false],
+      ] as const) {
+        const semantic = { ...createPrpSemanticToolInputEnvelope({ callId, operationId, correlation, content: input }), input };
+        const inputEvent = raw(sourceSeq, "semantic_tool.input", { semantic_tool: semantic });
+        const resultEvent = raw(sourceSeq + 1, "semantic_tool.result", { semantic_tool: createPrpSemanticToolResultEnvelope({ callId,
+          operationId, correlation, content: input, outcome: denied ? "denied" : "succeeded", code: denied ? "fixture_denied" : "semantic_tool_succeeded",
+          operationReceiptId: `operation_${callId}`, retryable: false, authorizationBoundary: "active_task" }) });
+        events.push(inputEvent, resultEvent);
+        const cmd = command(controllerSeq, "semantic_tool.result", { callId, operationId, correlation, sourceEventId: inputEvent.sourceEventId,
+          sourceEventType: inputEvent.eventType, inputDigest: nativeSha256(input), isError: denied }, { callId });
+        cmd.commandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${callId}`).digest("hex").slice(0, 32)}`;
+        cmd.result!.commandId = cmd.commandId;
+        core.store.state.commands[controllerSeq - 1] = cmd;
+      }
+      events.push(raw(9, "tool.execution.completed", { schema: "paperclip.tool.execution.v1", executionId: "ordinary-read", transport: "dynamic",
+        operation: "read", name: "get_task_context", status: "completed", output: null, outputBytes: 0, outputTruncated: false, outputDigest: null }));
+      for (const event of [...events, normalizedIdentity]) expect(validatePrpEvent(event).ok).toBe(true);
+      core.store.state.connectionCount = 1;
+      core.store.state.ackedSourceSeq = 9;
+      core.store.state.committedEvents = events.map(event => ({ sourceSeq: event.sourceSeq, sourceEventId: event.sourceEventId,
+        eventType: event.eventType, priority: 0, envelope: { ...identity, payload: event }, deliveryCount: 1, logicalEffectCount: 1 }));
+      for (const cmd of core.store.state.commands) core.store.state.commandDeliveryCounts[cmd.commandId] = 1;
+      const proves = (control: Record<string, unknown>) => retainedNativeCleanupJournalMatches({ run, execution, accepted, control,
+        providerSessionId: "provider-fixture", persistedEvents: [identityRow] });
+      expect(core.store.state.commands).toHaveLength(500);
+      expect(proves(core.store.state as unknown as Record<string, unknown>)).toBe(false);
+      const deniedPair = structuredClone(core.store.state.committedEvents.slice(2, 4));
+      core.queueCommand("session.snapshot");
+      expect(core.store.state.compactedCommandCount).toBeGreaterThan(0);
+      // Check the actual proof first: base+v2 turns this from false to true.
+      expect(proves(core.store.state as unknown as Record<string, unknown>)).toBe(false);
+      expect(core.store.state.committedEvents.filter(event => deniedPair.some(saved => saved.sourceEventId === event.sourceEventId))).toEqual(deniedPair);
+      const saved = JSON.parse(readFileSync(core.store.path, "utf8"));
+      expect(proves(saved)).toBe(false);
+      const reloaded = new DurablePrpControlPlane({ stateDirectory: root, identity,
+        expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+      try { expect(proves(reloaded.store.state as unknown as Record<string, unknown>)).toBe(false); }
+      finally { await reloaded.stop(); }
+      // Positive control: the same accepted result with just its single valid finish does prove cleanup.
+      const single = structuredClone(saved);
+      single.committedEvents = single.committedEvents.filter((event: any) => !deniedPair.some(saved => saved.sourceEventId === event.sourceEventId));
+      expect(proves(single)).toBe(true);
+    } finally { await core.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
   it("retains operation ownership through original callbacks after a cleanup failure", async () => {
     const failure = new Error("cleanup database failure");
     const db = { transaction: vi.fn().mockRejectedValue(failure) } as unknown as Db;

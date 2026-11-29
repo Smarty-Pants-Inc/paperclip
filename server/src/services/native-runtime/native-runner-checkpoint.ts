@@ -211,6 +211,16 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
   )
   select (select count(*)::int from owner) as owned, (select count(*)::int from written) as written`;
 
+function checkpointHasCompactedCommandHistory(checkpoint: DurablePrpCheckpoint): boolean {
+  try {
+    const header = JSON.parse(checkpoint.records.get("header") ?? "{}");
+    const count: unknown = header?.state?.compactedCommandCount;
+    return count !== undefined && count !== 0;
+  } catch {
+    return true;
+  }
+}
+
 export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner) {
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
@@ -232,7 +242,11 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         await lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]);
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
-      await assertNativeRunnerCheckpointOwner(tx, owner, checkpoint.workCommandIds.some(id => !previousWork.has(id)));
+      // A reduced work-id set cannot prove no new work to an expired owner:
+      // a complete tool exchange may have disappeared since its last save.
+      // Compacted journals therefore require the active-owner branch instead.
+      await assertNativeRunnerCheckpointOwner(tx, owner, checkpointHasCompactedCommandHistory(checkpoint)
+        || checkpoint.workCommandIds.some(id => !previousWork.has(id)));
       if (checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header")) {
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),

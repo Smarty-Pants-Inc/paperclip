@@ -11,6 +11,12 @@ export const RUNNERD_CONTROL_PLANE_STATE_SCHEMAS: ReadonlySet<string> = new Set(
 
 const RUNNERD_BOOTSTRAP_COMMAND_TYPES = new Set(["run.prepare", "session.open"]);
 
+/** Missing fields are the old, whole-journal format; a compaction mark is never a bootstrap proof. */
+function hasWholeControllerJournal(state: Record<string, unknown>): boolean {
+  return (state.compactedCommandCount === undefined || state.compactedCommandCount === 0)
+    && (state.highestCompactedControllerSeq === undefined || state.highestCompactedControllerSeq === 0);
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -32,7 +38,7 @@ export function attemptLaunchesFreshBootstrap(restartRecovery: { kind: string } 
 export function runnerdStateIsUnconnectedBootstrap(state: Record<string, unknown>): boolean {
   const commands = Array.isArray(state.commands) ? state.commands.map(record) : [];
   const committedEvents = Array.isArray(state.committedEvents) ? state.committedEvents : [];
-  return RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema)) &&
+  return hasWholeControllerJournal(state) && RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema)) &&
     state.connectionCount === 0 && committedEvents.length === 0 &&
     commands.every(command => command.status === "pending" &&
       RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)));
@@ -59,6 +65,7 @@ const SESSION_OPEN_EVENT_TYPES = new Set([
  * complete authority (a remote runner after its controller's lease expired).
  */
 export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): boolean {
+  if (!hasWholeControllerJournal(state)) return false;
   if (runnerdStateIsIncompleteBootstrap(state)) return true;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
@@ -94,6 +101,7 @@ export function runnerdStateIsIncompleteBootstrap(
   state: Record<string, unknown>,
   runnerJournal?: Record<string, unknown> | null,
 ): boolean {
+  if (!hasWholeControllerJournal(state)) return false;
   if (runnerdStateIsUnconnectedBootstrap(state)) return true;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
@@ -191,6 +199,7 @@ export function runnerdStateIsOpenedSessionBeforeTurn(
   runnerJournal: Record<string, unknown> | null | undefined,
   options: OpenedSessionProofOptions,
 ): boolean {
+  if (!hasWholeControllerJournal(state)) return false;
   if (!options.localProcesses || !runnerJournal) return false;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (state.warmTransition != null || state.completedWarmTransition != null ||

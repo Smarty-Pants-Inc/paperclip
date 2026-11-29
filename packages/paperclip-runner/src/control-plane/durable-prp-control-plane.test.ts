@@ -5,6 +5,7 @@ import {
   createHmac,
 } from "node:crypto";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdtempSync,
@@ -24,8 +25,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
-import { createCapabilityRunnerdCodexTransport, createCapabilityRunnerdProviderEnvironment, waitForRunnerCommand } from "../live/runnerd-codex-transport.js";
+import { createCapabilityRunnerdCodexTransport, createCapabilityRunnerdProviderEnvironment, waitForRunnerCommand, runnerdRecoveryInternals } from "../live/runnerd-codex-transport.js";
 import { providerTurnStartBefore } from "../live/provider-turn-tool-order.js";
+import { pendingEarlierToolCalls, unseenReturnedToolCalls, settleEarlierToolCalls } from "../live/terminal-call-freshness.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
 import { validatePrpEvent } from "../protocol/replay-contract.js";
 import { digestPaperclipSemanticContent } from "../semantic-tools/receipts.js";
@@ -3830,6 +3832,903 @@ it("refuses a processing-drain absence claim while local or remote ingress remai
   }
 });
 
+type JournalCommand = DurablePrpControlPlaneStore["state"]["commands"][number];
+
+function journalInput(sourceSeq: number, inputIndex = sourceSeq): Record<string, unknown> {
+  const envelope = semanticInputEvent(sourceSeq, { index: inputIndex });
+  (envelope.payload as any).payload.semantic_tool.callId = `call-${inputIndex}`;
+  return envelope;
+}
+
+function journalResult(sourceSeq: number, callId: string): Record<string, unknown> {
+  const envelope = semanticInputEvent(sourceSeq);
+  const event = envelope.payload as any;
+  event.eventType = "semantic_tool.result";
+  const semantic = event.payload.semantic_tool;
+  delete semantic.input;
+  Object.assign(semantic, { callId, phase: "result", outcome: "succeeded", code: "semantic_tool_succeeded",
+    retryable: false, authorizationBoundary: "active_task", operationReceiptId: `operation_${callId}` });
+  return envelope;
+}
+
+function journalProviderCompletion(sourceSeq: number, callId: string, eventType = "tool.execution.completed") {
+  return turnEvent(sourceSeq, eventType, { schema: "paperclip.tool.execution.v1", executionId: callId,
+    transport: "dynamic", operation: "read", name: "paperclip_read_task", status: eventType === "tool.execution.started" ? "running" : "completed",
+    output: null, outputBytes: 0, outputTruncated: false, outputDigest: null });
+}
+
+/** A saved, acknowledged journal; edge-case tests change only the evidence under test. */
+function fullDeliveredJournal(core: DurablePrpControlPlane, retainedTypes = ["run.prepare"]): JournalCommand[] {
+  const state = core.store.state;
+  let sourceSeq = 0;
+  state.commands = Array.from({ length: 500 }, (_, index): JournalCommand => {
+    const controllerSeq = index + 1;
+    const type = retainedTypes[index] ?? "semantic_tool.result";
+    let payload: Record<string, unknown> = {};
+    let commandId = `retained-${controllerSeq}`;
+    if (type === "semantic_tool.result") {
+      const envelope = journalInput(++sourceSeq);
+      const event = envelope.payload as any;
+      const { callId, operationId, input, correlation } = event.payload.semantic_tool;
+      commandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${callId}`).digest("hex").slice(0, 32)}`;
+      payload = { callId, operationId, correlation, sourceEventId: event.sourceEventId,
+        sourceEventType: event.eventType, inputDigest: rawSemanticInputDigest(input).slice(7), result: { index: sourceSeq }, isError: false };
+      state.committedEvents.push({ sourceSeq, sourceEventId: event.sourceEventId, eventType: event.eventType,
+        priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 });
+      const resultEnvelope = journalResult(++sourceSeq, callId);
+      const resultEvent = resultEnvelope.payload as any;
+      state.committedEvents.push({ sourceSeq, sourceEventId: resultEvent.sourceEventId, eventType: resultEvent.eventType,
+        priority: 0, envelope: resultEnvelope, deliveryCount: 1, logicalEffectCount: 1 });
+    }
+    state.commandDeliveryCounts[commandId] = 1;
+    return { schema: "paperclip.prp.command.v1", commandId, controllerSeq, type,
+      issuedAt: "2026-11-28T00:00:00.000Z", payload, status: "completed",
+      result: { commandId, commandType: type, controllerSeq, status: "completed", result: {} } };
+  });
+  // These are provider-observed results, not merely controller-delivered ones.
+  // Keep the original input/result prefix so edge-case fixtures can still edit it.
+  for (const command of state.commands) if (command.type === "semantic_tool.result") {
+    const envelope = journalProviderCompletion(++sourceSeq, command.payload.callId as string);
+    const raw = envelope.payload as any;
+    state.committedEvents.push({ sourceSeq, sourceEventId: raw.sourceEventId, eventType: raw.eventType,
+      priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 });
+  }
+  state.ackedSourceSeq = sourceSeq;
+  (core.store as WritableCoreStore).save();
+  return state.commands;
+}
+
+async function longToolJournal(count: number): Promise<void> {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-long-command-journal-"));
+  const trace: any[] = [];
+  const dispatched: number[] = [];
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+    connectionLeaseTtlMs: 10 * 60_000,
+    onCommittedEvent: async event => { trace.push(structuredClone(event)); },
+    onSemanticToolInput: async call => {
+      const index = (call.input as { index: number }).index;
+      dispatched.push(index);
+      appendFileSync(resolve(root, "effects.ndjson"), `${JSON.stringify({ index })}\n`, { mode: 0o600 });
+      return { result: { delivered: index } };
+    } });
+  // Native controllers persist checkpoint deltas externally. Apply every delta,
+  // including removals, then cold-restore its exact records to the durable file.
+  const records = new Map<string, string>();
+  core.setCheckpointPersistence(async checkpoint => {
+    if (checkpoint.reset) records.clear();
+    for (const key of checkpoint.removedRecords) {
+      const previous = records.get(key);
+      if (key.startsWith("command:") && previous) {
+        const command = JSON.parse(previous);
+        if (command.type === "semantic_tool.result") {
+          for (const eventType of ["semantic_tool.input", "semantic_tool.result"]) {
+            expect(trace.some(event => event.eventType === eventType
+              && event.payload.semantic_tool.callId === command.payload.callId), `trace before removing ${key}: ${eventType}`).toBe(true);
+          }
+        }
+      }
+      records.delete(key);
+    }
+    for (const [key, value] of checkpoint.changedRecords) records.set(key, value);
+  });
+  let client: AuthenticatedClient | null = null;
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket(60_000)))!;
+    client.socket.setNoDelay(true);
+    const first = core.queueCommand("run.prepare", {}, "first-prepare", true);
+    expect((await receiveCommand(client)).payload).toMatchObject({ commandId: first.commandId });
+    sendSecure(client, commandResultFrame(client, first));
+    const ids = new Set([first.commandId]);
+    let lastControllerSeq = first.controllerSeq;
+    for (let index = 1; index <= count; index++) {
+      sendSecure(client, journalInput(3 * index - 2, index));
+      let frames: Array<Record<string, unknown> | null>;
+      try {
+        const firstFrame = await receiveSecure(client, 30_000);
+        expect(firstFrame, `connection at tool ${index}`).not.toBeNull();
+        frames = [firstFrame, await receiveSecure(client, 30_000)];
+      } catch (error) { throw new Error(`tool ${index}: ${JSON.stringify(core.semanticToolSettlementDiagnostics())}`, { cause: error }); }
+      expect(frames).toContainEqual(expect.objectContaining({ kind: "ack", payload: { ackedSourceSeq: 3 * index - 2 } }));
+      const command = frames.find(frame => frame?.kind === "command")?.payload as JournalCommand;
+      expect(command, `tool result ${index}`).toMatchObject({ type: "semantic_tool.result",
+        payload: { callId: `call-${index}`, result: { delivered: index } } });
+      expect(ids.has(command.commandId)).toBe(false);
+      expect(command.controllerSeq).toBe(lastControllerSeq + 1);
+      ids.add(command.commandId);
+      lastControllerSeq = command.controllerSeq;
+      sendSecure(client, commandResultFrame(client, command));
+      sendSecure(client, journalResult(3 * index - 1, `call-${index}`));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 3 * index - 1 } });
+      sendSecure(client, journalProviderCompletion(3 * index, `call-${index}`));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 3 * index } });
+      expect(core.store.state.commands.length).toBeLessThanOrEqual(500);
+    }
+    // A following event is an ingress barrier: the last result receipt is durable too.
+    sendSecure(client, credentialEvent(3 * count + 1));
+    expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 3 * count + 1 } });
+    expect(dispatched).toEqual(Array.from({ length: count }, (_, index) => index + 1));
+    expect(ids.size).toBe(count + 1);
+    expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ persistenceFailed: false, failures: [] });
+    expect(core.semanticToolResultsSettled()).toBe(true);
+    const effects = readFileSync(resolve(root, "effects.ndjson"), "utf8");
+    expect(effects.trim().split("\n").map(line => JSON.parse(line).index)).toEqual(dispatched);
+    expect(core.queueCommand("run.prepare", {}, "first-prepare")).toEqual(first);
+    // Compaction is control-state retention, not trace retention. The canonical
+    // events already committed through the independent callback remain exact.
+    expect(trace.slice(0, 3 * count)).toEqual(Array.from({ length: count }, (_, index) => [
+      journalInput(3 * index + 1, index + 1).payload, journalResult(3 * index + 2, `call-${index + 1}`).payload,
+      journalProviderCompletion(3 * index + 3, `call-${index + 1}`).payload,
+    ]).flat());
+    expect(core.store.state.committedEvents.filter(event => event.eventType.startsWith("semantic_tool.")).length).toBeLessThan(count);
+    expect(core.store.state.committedEvents.length).toBeLessThanOrEqual(4096);
+    expect(Object.keys(core.store.state.commandDeliveryCounts).length).toBeLessThanOrEqual(500);
+    await core.flushCheckpoint();
+    const checkpoint = decodeDurablePrpCheckpoint(records);
+    checkpoint.restoreSessionDirectory(resolve(root, "restored"));
+    // A removed input replay on a new connection must not reach the real file
+    // effect. The protocol refuses its stale source sequence before dispatch.
+    client.socket.destroy();
+    client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+      undefined, false, 1, core.store.state.ackedSourceSeq))!;
+    sendSecure(client, journalInput(1, 1));
+    expect(await receiveSecure(client)).toBeNull();
+    expect(readFileSync(resolve(root, "effects.ndjson"), "utf8")).toBe(effects);
+    client.socket.destroy();
+    const recoverSemanticToolInput = vi.fn(async () => ({ result: {} }));
+    restored = new DurablePrpControlPlane({ stateDirectory: resolve(root, "restored", "control-plane"),
+      identity, expectedRunnerVersion, expectedRunnerDigest, recoverSemanticToolInput,
+      onSemanticToolInput: async () => { appendFileSync(resolve(root, "effects.ndjson"), "REPLAYED\n"); return { result: {} }; } });
+    expect(restored.semanticToolResultsSettled()).toBe(true);
+    await restored.recoverPendingSemanticInputs();
+    expect(recoverSemanticToolInput).not.toHaveBeenCalled();
+    await restored.start();
+    client = (await authenticate(restored, restored.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+      undefined, false, 1, restored.store.state.ackedSourceSeq))!;
+    sendSecure(client, journalInput(1, 1));
+    expect(await receiveSecure(client)).toBeNull();
+    expect(readFileSync(resolve(root, "effects.ndjson"), "utf8")).toBe(effects);
+    expect(restored.queueCommand("turn.steer")).toMatchObject({ controllerSeq: count + 2,
+      commandId: `command_prp_${(count + 2).toString().padStart(8, "0")}` });
+  } finally {
+    client?.socket.destroy();
+    await restored?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// catch: https://github.com/paperclipai/paperclip/issues/21908
+// Keep reason: command-journal retention must never lose or redispatch tool results.
+describe("controller command journal compaction", () => {
+  it("preserves the current-turn returned-call freshness verdict through compaction without inventing completion", async () => {
+    for (const kind of ["provider completed", "closed turn", "uncompleted", "named refusal", "driver result", "foreign completion", "mismatched completion", "reopened call", "replayed input"] as const) {
+      const root = mkdtempSync(resolve(tmpdir(), "runner-journal-freshness-"));
+      const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+      try {
+        const command = fullDeliveredJournal(core)[1]!;
+        command.payload.operationId = "paperclip_read_task";
+        const pair = core.store.state.committedEvents.slice(0, 2);
+        const observedPair = core.store.state.committedEvents.slice(2, 4);
+        const observedCommand = core.store.state.commands[2]!;
+        for (let i = 0; i < pair.length; i++) {
+          const event = pair[i]!, raw = event.envelope.payload as any;
+          event.sourceSeq = i + 2; raw.sourceSeq = i + 2;
+          raw.payload.semantic_tool.operationId = "paperclip_read_task";
+        }
+        const events = [journalProviderCompletion(1, command.payload.callId as string, "tool.execution.started"),
+          ...pair.map(event => event.envelope)];
+        const add = (event: Record<string, unknown>) => { events.push(event); };
+        if (kind === "provider completed" || kind === "foreign completion" || kind === "mismatched completion") {
+          const completion = journalProviderCompletion(4, command.payload.callId as string,
+            kind === "mismatched completion" ? "tool.execution.started" : "tool.execution.completed");
+          if (kind === "foreign completion") (completion.payload as any).turnId = "another-turn";
+          add(completion);
+        } else if (kind === "closed turn") {
+          add(turnEvent(4, "turn.completed", { provider: "acpx", providerTurnId: "old-provider-turn", status: "completed" }));
+          add(turnEvent(5, "turn.started", providerStart("next-provider-turn")));
+        } else if (kind === "reopened call") {
+          add(journalProviderCompletion(4, command.payload.callId as string));
+          add(turnEvent(5, "turn.started", providerStart("reopened-provider-turn")));
+          add(journalProviderCompletion(6, command.payload.callId as string, "tool.execution.started"));
+        } else if (kind === "replayed input") {
+          add(turnEvent(4, "turn.completed", { provider: "acpx", providerTurnId: "old-provider-turn", status: "completed" }));
+          const replay = structuredClone(pair[0]!.envelope), raw = replay.payload as any;
+          raw.sourceSeq = 5; raw.sourceEventId = "replayed-semantic-input";
+          add(replay);
+        } else if (kind === "named refusal") {
+          add(journalProviderCompletion(4, "refused-finish"));
+        } else if (kind === "driver result") {
+          add(turnEvent(4, "item.completed", { item: { type: "tool_result", tool_use_id: command.payload.callId } }));
+        }
+        for (const event of observedPair) {
+          const raw = event.envelope.payload as any;
+          raw.sourceSeq = events.length + 1;
+          add(event.envelope);
+        }
+        add(journalProviderCompletion(events.length + 1, observedCommand.payload.callId as string));
+        core.store.state.committedEvents = events.map((envelope, index) => {
+          const raw = envelope.payload as any;
+          expect(validatePrpEvent(raw).ok, kind).toBe(true);
+          return { sourceSeq: index + 1, sourceEventId: raw.sourceEventId, eventType: raw.eventType,
+            priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 };
+        });
+        if (kind === "mismatched completion") core.store.state.committedEvents[3]!.eventType = "tool.execution.completed";
+        core.store.state.ackedSourceSeq = events.length;
+        decodeDurablePrpCheckpoint(durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest).records);
+        const scope = { turnId: identity.turnId, ...(kind === "named refusal" ? {
+          refusals: new Map([["refused-finish", [command.payload.callId as string]]]) } : {}) };
+        const verdict = () => ({ pending: pendingEarlierToolCalls(core.store.state.committedEvents, core.store.state.commands, scope),
+          unseen: unseenReturnedToolCalls(core.store.state.committedEvents, core.store.state.commands, scope) });
+        const before = verdict();
+        expect(before.pending, kind).toEqual([]);
+        // A later input after a closed turn may make every remaining slot
+        // protected. Refusal is preferable to erasing that current frontier.
+        if (kind === "replayed input") expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+        else expect(() => core.queueCommand("session.snapshot"), kind).not.toThrow();
+        expect(verdict(), kind).toEqual(before);
+        decodeDurablePrpCheckpoint(durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest).records);
+        // Real production default: a preserved returned call does not enter the 30-second pending wait.
+        const settled = await settleEarlierToolCalls(() => ({ events: core.store.state.committedEvents,
+          commands: core.store.state.commands }), scope);
+        expect(settled, kind).toMatchObject({ pending: [], unseen: before.unseen });
+        expect(core.getCommand(command.commandId) === undefined, kind).toBe(kind === "provider completed" || kind === "closed turn");
+        if (kind === "uncompleted") {
+          let sourceSeq = core.store.state.ackedSourceSeq;
+          while (core.store.state.committedEvents.length < 4096) {
+            const envelope = credentialEvent(++sourceSeq), raw = envelope.payload as any;
+            core.store.state.committedEvents.push({ sourceSeq, sourceEventId: raw.sourceEventId, eventType: raw.eventType,
+              priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 });
+          }
+          core.store.state.ackedSourceSeq = sourceSeq;
+          (core.store as WritableCoreStore).save();
+          await core.start();
+          const client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+            undefined, false, 1, sourceSeq))!;
+          try {
+            sendSecure(client, credentialEvent(++sourceSeq));
+            expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+            expect(verdict()).toEqual(before);
+          } finally { client.socket.destroy(); }
+        }
+      } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    }
+  }, 20_000);
+
+  it.each(["cut-off attachment", "carried suspend"] as const)("does not manufacture a no-work proof by deleting older results: %s", async proof => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-no-work-proof-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      const commands = fullDeliveredJournal(core, [...Array.from({ length: 399 }, () => "session.snapshot"),
+        proof === "cut-off attachment" ? "run.attach" : "runner.suspend"]);
+      const boundary = commands[399]!;
+      if (proof === "cut-off attachment") {
+        boundary.status = "indeterminate";
+        boundary.result!.status = "indeterminate";
+      }
+      // The latest non-withdrawable sequence anchor may itself be pending.
+      const tail = commands[499]!;
+      const tailCallId = tail.payload.callId;
+      tail.type = "session.snapshot"; tail.status = "pending"; tail.result = null; tail.payload = {};
+      core.store.state.committedEvents = core.store.state.committedEvents.filter(event =>
+        (event.envelope.payload as any).payload?.semantic_tool?.callId !== tailCallId);
+      const runnerState = { schema: "paperclip.runner.durable.state.v1", ...identity, lifecycle: "suspended",
+        lastControllerCommandSeq: 400, processedCommands: { [boundary.commandId]: {
+          commandId: boundary.commandId, commandType: boundary.type, controllerSeq: 400, status: "completed" } } };
+      const proves = () => {
+        if (proof === "cut-off attachment") return runnerdRecoveryInternals.cutOffRunAttachmentPayload(core.store.state) !== null;
+        const input = { runnerState, identity, commands: core.store.state.commands, carriedControllerCommandSeq: 400,
+          compactedCommandCount: core.store.state.compactedCommandCount };
+        return runnerdRecoveryInternals.carriedSuspendSettlementProven(input);
+      };
+      expect(proves()).toBe(false);
+      core.queueCommand("session.snapshot");
+      expect(core.store.state.compactedCommandCount).toBe(99);
+      expect(proves()).toBe(false);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  // J74-3: terminal evidence is whole-history evidence, including denied calls.
+  it.each(["paperclip_finish", "paperclip_block"].flatMap(operationId =>
+    ["succeeded", "denied"].flatMap(outcome => [false, true].map(mcp => ({ operationId, outcome, mcp })))))(
+    "preserves terminal evidence through compaction and restore: $operationId $outcome mcp=$mcp", async ({ operationId, outcome, mcp }) => {
+      const root = mkdtempSync(resolve(tmpdir(), "runner-journal-terminal-evidence-"));
+      const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+      const core = new DurablePrpControlPlane(options);
+      let restored: DurablePrpControlPlane | undefined;
+      try {
+        const command = fullDeliveredJournal(core)[1]!;
+        command.payload.operationId = operationId;
+        command.payload.isError = outcome === "denied";
+        const pair = core.store.state.committedEvents.slice(0, 2);
+        for (const event of pair) {
+          const raw = event.envelope.payload as any;
+          raw.payload.semantic_tool.operationId = operationId;
+          if (mcp) {
+            event.eventType = event.eventType === "semantic_tool.input" ? "mcp_app.tool_input" : "mcp_app.tool_result";
+            raw.eventType = event.eventType;
+          }
+          if (raw.payload.semantic_tool.phase === "result") raw.payload.semantic_tool.outcome = outcome;
+          expect(validatePrpEvent(raw).ok).toBe(true);
+        }
+        command.payload.sourceEventType = pair[0]!.eventType;
+        const beforeCommand = structuredClone(command), beforePair = structuredClone(pair);
+        core.queueCommand("session.snapshot");
+        expect(core.store.state.compactedCommandCount).toBeGreaterThan(0);
+        expect(core.getCommand(command.commandId)).toEqual(beforeCommand);
+        expect(core.store.state.committedEvents.filter(event => beforePair.some(saved => saved.sourceEventId === event.sourceEventId))).toEqual(beforePair);
+        const checkpoint = durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest);
+        decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(resolve(root, "restored"));
+        restored = new DurablePrpControlPlane({ ...options, stateDirectory: resolve(root, "restored", "control-plane") });
+        expect(restored.getCommand(command.commandId)).toEqual(beforeCommand);
+        expect(restored.store.state.committedEvents.filter(event => beforePair.some(saved => saved.sourceEventId === event.sourceEventId))).toEqual(beforePair);
+      } finally { await restored?.stop(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    });
+
+  it.each(["paperclip_finish", "paperclip_block"])("preserves earlier denied %s input when the event window slides", async operationId => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-terminal-window-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    let client: AuthenticatedClient | null = null;
+    try {
+      const command = fullDeliveredJournal(core)[1]!;
+      command.payload.operationId = operationId;
+      command.payload.isError = true;
+      const pair = core.store.state.committedEvents.slice(0, 2);
+      for (const event of pair) {
+        const raw = event.envelope.payload as any;
+        raw.payload.semantic_tool.operationId = operationId;
+        if (raw.payload.semantic_tool.phase === "result") raw.payload.semantic_tool.outcome = "denied";
+      }
+      const before = structuredClone(pair);
+      let sourceSeq = core.store.state.ackedSourceSeq;
+      while (core.store.state.committedEvents.length < 4_096) {
+        const envelope = credentialEvent(++sourceSeq), event = envelope.payload as any;
+        core.store.state.committedEvents.push({ sourceSeq, sourceEventId: event.sourceEventId, eventType: event.eventType,
+          priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 });
+      }
+      core.store.state.ackedSourceSeq = sourceSeq;
+      (core.store as WritableCoreStore).save();
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+        undefined, false, 1, sourceSeq))!;
+      sendSecure(client, credentialEvent(++sourceSeq));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+      expect(core.store.state.committedEvents.filter(event => before.some(saved => saved.sourceEventId === event.sourceEventId))).toEqual(before);
+    } finally { client?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("A run of 1,200 tool calls through one controller stays within 500 commands. Every call dispatches once.", async () => {
+    await longToolJournal(1_200);
+  }, 120_000);
+
+  it("delivers 2,000 tool results exactly once without command_journal_full", async () => {
+    await longToolJournal(2_000);
+  }, 180_000);
+
+  it("An idempotent re-queue of the first command still finds it.", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-idempotency-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      const [first] = fullDeliveredJournal(core);
+      core.queueCommand("session.snapshot");
+      expect(core.queueCommand(first!.type, first!.payload, first!.commandId)).toBe(first);
+      expect(core.store.state.commands.length).toBeLessThanOrEqual(129);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("A replayed compacted result counts as a duplicate, and the connection stays open.", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-result-replay-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    let client: AuthenticatedClient | null = null;
+    try {
+      const firstTool = fullDeliveredJournal(core)[1]!;
+      core.queueCommand("session.snapshot");
+      expect(core.getCommand(firstTool.commandId)).toBeUndefined();
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+        undefined, false, 1, core.store.state.ackedSourceSeq))!;
+      sendSecure(client, commandResultFrame(client, firstTool));
+      const sourceSeq = core.store.state.ackedSourceSeq + 1;
+      sendSecure(client, credentialEvent(sourceSeq));
+      let frame = await receiveSecure(client);
+      if (frame?.kind === "command") {
+        expect(frame.payload).toMatchObject({ type: "session.snapshot" });
+        sendSecure(client, commandResultFrame(client, frame.payload as JournalCommand));
+        frame = await receiveSecure(client);
+      }
+      expect(frame).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+      expect(core.store.state.duplicateCommandResults).toBe(1);
+      expect(core.activeRunnerConnectionCount()).toBe(1);
+    } finally { client?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("The state reloads.", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-reload-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const core = new DurablePrpControlPlane(options);
+    let reloaded: DurablePrpControlPlane | undefined, restored: DurablePrpControlPlane | undefined;
+    try {
+      fullDeliveredJournal(core);
+      expect(core.queueCommand("turn.steer")).toMatchObject({ controllerSeq: 501, commandId: "command_prp_00000501" });
+      const saved = JSON.parse(readFileSync(core.store.path, "utf8"));
+      expect(saved.compactedCommandCount).toBe(372);
+      expect(saved.highestCompactedControllerSeq).toBe(373);
+      expect(saved.commands[0].controllerSeq).toBe(1);
+      expect(saved.commands[1].controllerSeq).toBe(374);
+      await core.stop();
+      reloaded = new DurablePrpControlPlane(options);
+      expect(reloaded.store.state.commands).toEqual(saved.commands);
+      expect(reloaded.queueCommand("turn.steer")).toMatchObject({ controllerSeq: 502, commandId: "command_prp_00000502" });
+      const checkpoint = durableRecoveryInternals.captureCheckpoint(reloaded.store.state, expectedRunnerVersion, expectedRunnerDigest);
+      expect(checkpoint.records.has("command:1")).toBe(true);
+      expect(checkpoint.records.has("command:374")).toBe(true);
+      expect(checkpoint.records.has("command:2")).toBe(false);
+      decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(resolve(root, "restored"));
+      restored = new DurablePrpControlPlane({ ...options, stateDirectory: resolve(root, "restored", "control-plane") });
+      expect(JSON.parse(readFileSync(restored.store.path, "utf8"))).toMatchObject({ compactedCommandCount: 372, highestCompactedControllerSeq: 373 });
+      expect(restored.queueCommand("turn.steer")).toMatchObject({ controllerSeq: 503, commandId: "command_prp_00000503" });
+      const sequences = restored.store.state.commands.map(command => command.controllerSeq);
+      expect(sequences.every((sequence, index) => index === 0 || sequence > sequences[index - 1]!)).toBe(true);
+      expect(new Set(restored.store.state.commands.map(command => command.commandId)).size).toBe(sequences.length);
+    } finally { await restored?.stop(); await reloaded?.stop(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps delivered results until the caller committed their matching result trace", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-trace-fence-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      fullDeliveredJournal(core);
+      core.store.state.committedEvents = core.store.state.committedEvents.filter(event => event.eventType !== "semantic_tool.result");
+      (core.store as WritableCoreStore).save();
+      const before = readFileSync(core.store.path, "utf8");
+      expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+      expect(readFileSync(core.store.path, "utf8")).toBe(before);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not compact away post-terminal live-work evidence used by warm recovery", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-post-terminal-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    let client: AuthenticatedClient | null = null;
+    try {
+      fullDeliveredJournal(core);
+      const terminal = core.store.state.committedEvents[1]!;
+      terminal.eventType = "run.terminal";
+      const event = terminal.envelope.payload as any;
+      event.eventType = terminal.eventType;
+      event.payload = { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" };
+      expect(validatePrpEvent(event).ok).toBe(true);
+      (core.store as WritableCoreStore).save();
+      const before = readFileSync(core.store.path, "utf8");
+      expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+      expect(readFileSync(core.store.path, "utf8")).toBe(before);
+      // Recovery gives run.terminal precedence over a later turn.completed.
+      // A later turn marker must not erase evidence after the run terminal.
+      const later = structuredClone(terminal);
+      Object.assign(later, { sourceSeq: core.store.state.ackedSourceSeq + 1, sourceEventId: "later-turn-completed", eventType: "turn.completed" });
+      Object.assign(later.envelope.payload as any, { sourceSeq: later.sourceSeq,
+        sourceEventId: later.sourceEventId, eventType: later.eventType, payload: {} });
+      expect(validatePrpEvent(later.envelope.payload).ok).toBe(true);
+      core.store.state.committedEvents.push(later);
+      core.store.state.ackedSourceSeq = later.sourceSeq;
+      (core.store as WritableCoreStore).save();
+      const withLaterTurn = readFileSync(core.store.path, "utf8");
+      expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+      expect(readFileSync(core.store.path, "utf8")).toBe(withLaterTurn);
+      // Sliding the recovery window must not first discard the same terminal
+      // or its post-terminal input, making the compactor's fence disappear.
+      core.store.state.committedEvents.shift(); // the one input before terminal
+      const postTerminalInput = core.store.state.committedEvents[1]!;
+      let sourceSeq = core.store.state.ackedSourceSeq;
+      while (core.store.state.committedEvents.length < 4_096) {
+        const envelope = credentialEvent(++sourceSeq), event = envelope.payload as any;
+        core.store.state.committedEvents.push({ sourceSeq, sourceEventId: event.sourceEventId, eventType: event.eventType,
+          priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 });
+      }
+      core.store.state.ackedSourceSeq = sourceSeq;
+      (core.store as WritableCoreStore).save();
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+        undefined, false, 1, sourceSeq))!;
+      sendSecure(client, credentialEvent(++sourceSeq));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+      expect(core.store.state.committedEvents.some(event => event.sourceEventId === terminal.sourceEventId)).toBe(true);
+      expect(core.store.state.committedEvents.some(event => event.sourceEventId === postTerminalInput.sourceEventId)).toBe(true);
+      expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+    } finally { client?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("retains a committed result witness when the recovery event window slides", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-result-window-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    let client: AuthenticatedClient | null = null;
+    try {
+      fullDeliveredJournal(core);
+      core.store.state.committedEvents = core.store.state.committedEvents.filter(event =>
+        event.eventType === "semantic_tool.result" || event.eventType === "tool.execution.completed");
+      const witness = core.store.state.committedEvents[0]!;
+      let sourceSeq = core.store.state.ackedSourceSeq;
+      while (core.store.state.committedEvents.length < 4_096) {
+        const envelope = credentialEvent(++sourceSeq), event = envelope.payload as any;
+        core.store.state.committedEvents.push({ sourceSeq, sourceEventId: event.sourceEventId, eventType: event.eventType,
+          priority: 0, envelope, deliveryCount: 1, logicalEffectCount: 1 });
+      }
+      core.store.state.ackedSourceSeq = sourceSeq;
+      (core.store as WritableCoreStore).save();
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+        undefined, false, 1, sourceSeq))!;
+      sendSecure(client, credentialEvent(++sourceSeq));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+      expect(core.store.state.committedEvents.some(event => event.sourceEventId === witness.sourceEventId)).toBe(true);
+      core.queueCommand("session.snapshot");
+      expect(core.store.state.compactedCommandCount).toBe(372);
+    } finally { client?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("500 undelivered commands still refuse the 501st.", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-undelivered-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      fullDeliveredJournal(core, []);
+      for (const command of core.store.state.commands) { command.status = "pending"; command.result = null; }
+      core.store.state.commandDeliveryCounts = {};
+      (core.store as WritableCoreStore).save();
+      const before = readFileSync(core.store.path, "utf8");
+      expect(() => core.queueCommand("semantic_tool.result")).toThrow("command_journal_full");
+      expect(core.store.state.commands).toHaveLength(500);
+      expect(readFileSync(core.store.path, "utf8")).toBe(before);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("compacts only acknowledged delivered tool results, never pending or other commands", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-protected-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      const retained = ["run.prepare", "run.attach", "session.open", "turn.start", "turn.steer", "turn.stop",
+        "session.goal.set", "session.close", "runner.suspend", "runner.shutdown"];
+      const commands = fullDeliveredJournal(core, retained);
+      const protectedTools = commands.slice(retained.length, retained.length + 7);
+      protectedTools[0]!.status = "pending"; protectedTools[0]!.result = null;
+      for (const [index, status] of ["failed", "rejected", "indeterminate"].entries()) protectedTools[index + 1]!.status = status as JournalCommand["status"];
+      delete core.store.state.commandDeliveryCounts[protectedTools[4]!.commandId];
+      protectedTools[5]!.result!.controllerSeq = -1;
+      protectedTools[6]!.payload.inputDigest = "invalid-input-binding";
+      const protectedIds = new Set([...commands.slice(0, retained.length), ...protectedTools].map(command => command.commandId));
+      const before = structuredClone(commands.filter(command => protectedIds.has(command.commandId)));
+      const removed = commands[retained.length + 7]!;
+      core.queueCommand("session.snapshot");
+      expect(core.store.state.commands.filter(command => protectedIds.has(command.commandId))).toEqual(before);
+      expect(core.getCommand(removed.commandId)).toBeUndefined();
+      expect(core.store.state.committedEvents.some(event => event.sourceEventId === removed.payload.sourceEventId)).toBe(false);
+      expect(core.store.state.commandDeliveryCounts[removed.commandId]).toBeUndefined();
+      expect(core.store.state.commands).toHaveLength(129);
+      expect(core.store.state.commands.at(-2)?.controllerSeq).toBe(500);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["pending receipt", "unacknowledged input", "unacknowledged result trace"] as const)(
+    "keeps an unacknowledged result across stored restart: %s", async fault => {
+      const root = mkdtempSync(resolve(tmpdir(), "runner-journal-unacked-"));
+      const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+      const core = new DurablePrpControlPlane(options);
+      let restored: DurablePrpControlPlane | undefined;
+      try {
+        const protectedResult = fullDeliveredJournal(core)[1]!;
+        if (fault === "pending receipt") { protectedResult.status = "pending"; protectedResult.result = null; }
+        else core.store.state.ackedSourceSeq = fault === "unacknowledged input" ? 0 : 1;
+        const before = structuredClone(protectedResult);
+        if (fault === "pending receipt") core.queueCommand("session.snapshot");
+        else expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+        expect(core.getCommand(protectedResult.commandId)).toEqual(before);
+        await core.flushCheckpoint();
+        const checkpoint = durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest);
+        decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(resolve(root, "restored"));
+        restored = new DurablePrpControlPlane({ ...options, stateDirectory: resolve(root, "restored", "control-plane") });
+        expect(restored.getCommand(protectedResult.commandId)).toEqual(before);
+      } finally { await restored?.stop(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    });
+
+  it("refuses a replay needing a compacted command body with an explicit typed error", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-body-replay-"));
+    const recoverSemanticToolInput = vi.fn(async () => ({ result: {} }));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest, recoverSemanticToolInput });
+    try {
+      const removed = fullDeliveredJournal(core)[1]!;
+      core.queueCommand("session.snapshot");
+      expect(() => core.queueCommand(removed.type, removed.payload, removed.commandId)).toThrowError(
+        expect.objectContaining({ name: "CommandHistoryCompactedError", code: "command_history_compacted" }));
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      await core.recoverPendingSemanticInputs();
+      expect(recoverSemanticToolInput).not.toHaveBeenCalled();
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not compact while a warm attachment is staged", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-staged-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      fullDeliveredJournal(core);
+      core.stageRunAttachment({ ...identity, runId: "next-run" }, { provider: { provider: "codex" } });
+      const before = readFileSync(core.store.path, "utf8");
+      expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+      expect(readFileSync(core.store.path, "utf8")).toBe(before);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the exact cached attachment when a warm transition occupies command 500", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-full-transition-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    let client: AuthenticatedClient | null = null;
+    try {
+      const commands = fullDeliveredJournal(core);
+      delete core.store.state.commandDeliveryCounts[commands.pop()!.commandId];
+      (core.store as WritableCoreStore).save();
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+        undefined, false, 1, core.store.state.ackedSourceSeq))!;
+      const payload = { provider: { provider: "pi" }, paperclipNextAuthority: { identity: { ...identity, runId: "next-run" },
+        connection: { mode: "connect", connectUrl: core.connectUrl } } };
+      const attach = core.queueCommand("run.attach", payload, "full-transition-attach", true);
+      expect(attach.controllerSeq).toBe(500);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: attach.commandId } });
+      sendSecure(client, commandResultFrame(client, attach));
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command_result_ack" });
+      expect(core.store.state.warmTransition?.phase).toBe("prepared");
+      const before = readFileSync(core.store.path, "utf8");
+      expect(() => core.queueCommand("session.snapshot")).toThrow("exact cached attachment replay");
+      expect(core.queueCommand("run.attach", payload, attach.commandId)).toMatchObject({ commandId: attach.commandId,
+        controllerSeq: 500, status: "completed" });
+      expect(core.store.state.commands).toHaveLength(500);
+      expect(readFileSync(core.store.path, "utf8")).toBe(before);
+    } finally { client?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the compacted sequence offset when withdrawing undelivered terminal commands", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-withdraw-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      fullDeliveredJournal(core);
+      core.queueCommand("runner.suspend");
+      const kept = core.queueCommand("turn.steer");
+      expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+      expect(kept.controllerSeq).toBe(501);
+      expect(core.queueCommand("turn.stop").controllerSeq).toBe(502);
+      const checkpoint = durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest);
+      expect(() => decodeDurablePrpCheckpoint(checkpoint.records)).not.toThrow();
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("preserves the sequence high-water when protected history outlasts a withdrawn terminal suffix", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-withdraw-protected-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    let core = new DurablePrpControlPlane(options);
+    try {
+      fullDeliveredJournal(core, Array.from({ length: 128 }, () => "run.prepare"));
+      expect(core.queueCommand("runner.suspend").controllerSeq).toBe(501);
+      expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+      const checkpoint = durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest);
+      expect(() => decodeDurablePrpCheckpoint(checkpoint.records)).not.toThrow();
+      expect(core.store.state.commands.at(-1)?.controllerSeq).toBe(500);
+      expect(core.store.state.commands.length + (core.store.state.compactedCommandCount ?? 0)).toBe(500);
+      await core.stop();
+      core = new DurablePrpControlPlane(options);
+      expect(core.queueCommand("runner.suspend").controllerSeq).toBe(501);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("retains a tool command rather than removing an unrelated event as its input", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-non-input-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      const protectedTool = fullDeliveredJournal(core)[1]!;
+      const event = core.store.state.committedEvents[0]!;
+      event.eventType = "harness.diagnostic";
+      const before = structuredClone(event);
+      core.queueCommand("session.snapshot");
+      expect(core.getCommand(protectedTool.commandId)).toEqual(protectedTool);
+      expect(core.store.state.committedEvents.find(candidate => candidate.sourceEventId === event.sourceEventId)).toEqual(before);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["retained sequence", "future sequence", "non-tool result", "unacknowledged result"])(
+    "does not classify an unknown result as a compacted duplicate: %s", async fault => {
+      const root = mkdtempSync(resolve(tmpdir(), "runner-journal-unknown-result-"));
+      const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+      let client: AuthenticatedClient | null = null;
+      try {
+        const removed = fullDeliveredJournal(core)[1]!;
+        core.queueCommand("session.snapshot");
+        await core.start();
+        client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+          undefined, false, 1, core.store.state.ackedSourceSeq))!;
+        const frame = commandResultFrame(client, removed);
+        const result = frame.payload as Record<string, unknown>;
+        if (fault === "retained sequence") result.controllerSeq = 1;
+        if (fault === "future sequence") result.controllerSeq = 502;
+        if (fault === "non-tool result") result.commandType = "run.attach";
+        if (fault === "unacknowledged result") result.status = "failed";
+        sendSecure(client, frame);
+        expect(await receiveSecure(client)).toBeNull();
+        expect(core.store.state.duplicateCommandResults).toBe(0);
+      } finally { client?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    },
+  );
+
+  it.each(["negative count", "fractional count", "null count", "unsafe count", "wrong high-water",
+    "missing count", "wrong compacted mark", "null compacted mark", "duplicate sequence", "descending sequence", "unsafe sequence", "wrong command key", "duplicate command id"])(
+    "rejects invalid compacted checkpoint metadata: %s", async fault => {
+      const root = mkdtempSync(resolve(tmpdir(), "runner-journal-invalid-checkpoint-"));
+      const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+      try {
+        fullDeliveredJournal(core);
+        core.queueCommand("session.snapshot");
+        const checkpoint = durableRecoveryInternals.captureCheckpoint(core.store.state, expectedRunnerVersion, expectedRunnerDigest);
+        const records = new Map(checkpoint.records);
+        const header = JSON.parse(records.get("header")!);
+        const command = JSON.parse(records.get("command:374")!);
+        if (fault === "negative count") header.state.compactedCommandCount = -1;
+        if (fault === "fractional count") header.state.compactedCommandCount = 372.5;
+        if (fault === "null count") header.state.compactedCommandCount = null;
+        if (fault === "unsafe count") header.state.compactedCommandCount = Number.MAX_SAFE_INTEGER;
+        if (fault === "wrong high-water") header.state.compactedCommandCount += 1;
+        if (fault === "missing count") delete header.state.compactedCommandCount;
+        if (fault === "wrong compacted mark") header.state.highestCompactedControllerSeq += 1;
+        if (fault === "null compacted mark") header.state.highestCompactedControllerSeq = null;
+        if (fault === "duplicate sequence") command.controllerSeq = 1;
+        if (fault === "descending sequence") command.controllerSeq = 376;
+        if (fault === "unsafe sequence") command.controllerSeq = Number.MAX_SAFE_INTEGER + 1;
+        if (fault === "duplicate command id") command.commandId = core.store.state.commands[0]!.commandId;
+        records.set("header", JSON.stringify(header));
+        records.set("command:374", JSON.stringify(command));
+        if (fault === "wrong command key") { records.delete("command:374"); records.set("command:373", JSON.stringify(command)); }
+        expect(() => decodeDurablePrpCheckpoint(records)).toThrow("native_runner_checkpoint_invalid");
+      } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    },
+  );
+
+  it("never wraps an exhausted controller sequence after reload", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-exhausted-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const core = new DurablePrpControlPlane(options);
+    let reloaded: DurablePrpControlPlane | undefined;
+    try {
+      const command = core.queueCommand("run.prepare");
+      command.controllerSeq = Number.MAX_SAFE_INTEGER;
+      core.store.state.compactedCommandCount = Number.MAX_SAFE_INTEGER - 1;
+      core.store.state.highestCompactedControllerSeq = Number.MAX_SAFE_INTEGER - 1;
+      (core.store as WritableCoreStore).save();
+      reloaded = new DurablePrpControlPlane(options);
+      const before = readFileSync(reloaded.store.path, "utf8");
+      expect(() => reloaded!.queueCommand("session.open")).toThrow("controller_sequence_exhausted");
+      expect(readFileSync(reloaded.store.path, "utf8")).toBe(before);
+    } finally { await reloaded?.stop(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("fails closed when a semantic replay has no retained input binding", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-unbound-replay-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      const removed = fullDeliveredJournal(core)[1]!;
+      core.queueCommand("session.snapshot");
+      const { sourceEventId: _sourceEventId, ...unbound } = removed.payload;
+      expect(() => core.queueCommand(removed.type, unbound, removed.commandId)).toThrowError(
+        expect.objectContaining({ name: "CommandHistoryCompactedError", code: "command_history_compacted" }));
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("continues a full legacy journal on the direct Pi attachment road", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-legacy-full-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    let core = new DurablePrpControlPlane(options);
+    let client: AuthenticatedClient | null = null, next: AuthenticatedClient | null = null;
+    let stage = "load";
+    try {
+      // The acceptance invocation supplies bytes genuinely saved by 867e28ad.
+      // Ordinary suite runs retain the same previous-release shape locally.
+      if (process.env.PAPERCLIP_JOURNAL_UPGRADE_FIXTURE) {
+        writeFileSync(core.store.path, readFileSync(process.env.PAPERCLIP_JOURNAL_UPGRADE_FIXTURE), { mode: 0o600 });
+      } else {
+        fullDeliveredJournal(core);
+        const saved = JSON.parse(readFileSync(core.store.path, "utf8"));
+        delete saved.compactedCommandCount; delete saved.highestCompactedControllerSeq;
+        writeFileSync(core.store.path, JSON.stringify(saved), { mode: 0o600 });
+      }
+      await core.stop();
+      core = new DurablePrpControlPlane(options);
+      expect(core.store.state.commands).toHaveLength(500);
+      expect(core.store.state.compactedCommandCount).toBeUndefined();
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket(60_000), identity, expectedRunnerDigest,
+        undefined, false, 1, core.store.state.ackedSourceSeq))!;
+      stage = "attach";
+      const nextIdentity = { ...identity, runId: "legacy-continuation-run", turnId: "legacy-continuation-turn", itemId: "legacy-continuation-item" };
+      const attach = core.queueCommand("run.attach", { provider: { provider: "pi" }, paperclipNextAuthority: { identity: nextIdentity,
+        connection: { mode: "connect", connectUrl: core.connectUrl } } }, "legacy-continuation-attach", true);
+      expect(attach.controllerSeq).toBe(501);
+      expect(core.store.state).toMatchObject({ compactedCommandCount: 372, highestCompactedControllerSeq: 373 });
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: attach.commandId } });
+      sendSecure(client, commandResultFrame(client, attach));
+      stage = "attach receipt";
+      const receipt = (await receiveSecure(client))!.payload as { warmTransition: { transitionId: string } };
+      stage = "activate";
+      next = (await authenticate(core, client.leaseToken!, nextIdentity, expectedRunnerDigest, receipt.warmTransition.transitionId,
+        false, 1, core.store.state.ackedSourceSeq))!;
+      expect(next).not.toBeNull();
+      expect(core.store.state.identity).toEqual(nextIdentity);
+      sendSecure(next, { protocol: "paperclip.runner", version: 1, kind: "warm_transition_activated",
+        payload: { transitionId: receipt.warmTransition.transitionId } });
+      expect(await receiveSecure(next)).toMatchObject({ kind: "warm_transition_activated_ack" });
+      stage = "turn start";
+      const turn = core.queueCommand("turn.start", {}, "legacy-continuation-turn-start", true);
+      expect(turn.controllerSeq).toBe(1);
+      expect(await receiveSecure(next)).toMatchObject({ kind: "command", payload: { commandId: turn.commandId } });
+      sendSecure(next, commandResultFrame(next, turn));
+      await vi.waitFor(() => expect(core.getCommand(turn.commandId)?.status).toBe("completed"));
+    } catch (error) { throw new Error(`legacy continuation at ${stage}: ${JSON.stringify(core.semanticToolSettlementDiagnostics())}`, { cause: error });
+    } finally { client?.socket.destroy(); next?.socket.destroy(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("refuses an old full protected journal without discarding its commands", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-legacy-protected-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    let core = new DurablePrpControlPlane(options);
+    try {
+      if (process.env.PAPERCLIP_JOURNAL_INELIGIBLE_FIXTURE) {
+        writeFileSync(core.store.path, readFileSync(process.env.PAPERCLIP_JOURNAL_INELIGIBLE_FIXTURE), { mode: 0o600 });
+      } else {
+        for (let index = 0; index < 500; index++) core.queueCommand("run.prepare", { index });
+        const saved = JSON.parse(readFileSync(core.store.path, "utf8"));
+        delete saved.compactedCommandCount; delete saved.highestCompactedControllerSeq;
+        writeFileSync(core.store.path, JSON.stringify(saved), { mode: 0o600 });
+      }
+      await core.stop();
+      core = new DurablePrpControlPlane(options);
+      const before = readFileSync(core.store.path, "utf8");
+      expect(core.store.state.commands.every(command => command.type === "run.prepare" && command.status === "pending")).toBe(true);
+      expect(() => core.queueCommand("run.attach", { provider: { provider: "pi" } })).toThrow("command_journal_full");
+      expect(core.store.state.commands).toHaveLength(500);
+      expect(readFileSync(core.store.path, "utf8")).toBe(before);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("loads pre-compaction stored state with a missing count as zero", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-journal-legacy-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const core = new DurablePrpControlPlane(options);
+    let reloaded: DurablePrpControlPlane | undefined;
+    try {
+      core.queueCommand("run.prepare");
+      const saved = JSON.parse(readFileSync(core.store.path, "utf8"));
+      delete saved.compactedCommandCount;
+      writeFileSync(core.store.path, JSON.stringify(saved), { mode: 0o600 });
+      reloaded = new DurablePrpControlPlane(options);
+      expect(reloaded.queueCommand("session.open")).toMatchObject({ controllerSeq: 2, commandId: "command_prp_00000002" });
+    } finally { await reloaded?.stop(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 describe("DurablePrpControlPlane", () => {
   it.each(["pending_first", "all_pending", "completed_first"] as const)(
     "retains unanswered semantic input across the bounded event window (%s)",
@@ -3941,6 +4840,11 @@ describe("DurablePrpControlPlane", () => {
           expect(core.semanticToolResultsSettled()).toBe(false);
         }
         core.store.state.commands[0] = completed;
+        // Completion here means provider-observed, not just a returned command.
+        // The separate J74-4 cell protects returned-but-unseen current work.
+        const envelope = journalProviderCompletion(2, "call-1"), raw = envelope.payload as any;
+        core.store.state.committedEvents[1] = { ...core.store.state.committedEvents[1]!,
+          sourceEventId: raw.sourceEventId, eventType: raw.eventType, envelope };
       }
       writeFileSync(core.store.path, JSON.stringify(core.store.state), {
         mode: 0o600,

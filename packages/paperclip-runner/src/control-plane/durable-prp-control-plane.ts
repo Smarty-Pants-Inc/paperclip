@@ -66,11 +66,22 @@ const maxFrameBytes = 1024 * 1024;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const maxCommands = 500;
+// Match runnerd's bounded recent-command journal, while retaining every control command.
+const maxRecentCommands = 128;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
   constructor(readonly code: "command_payload_too_large" | "command_journal_full") {
     super(`Durable PRP command journal bound exceeded: ${code}.`);
+  }
+}
+/** The bounded journal can prove prior delivery, but cannot supply its removed body. */
+export class CommandHistoryCompactedError extends Error {
+  readonly code = "command_history_compacted";
+
+  constructor() {
+    super("command_history_compacted: the tool command is older than the bounded replay journal and was not re-queued.");
+    this.name = "CommandHistoryCompactedError";
   }
 }
 // A provider can emit several 100-event runner batches before the transport's
@@ -214,6 +225,10 @@ interface StoredCoreState {
   tickets: Record<string, BootstrapTicketRecord>;
   leases: Record<string, ConnectionLeaseRecord>;
   commands: DurableRecoveryCoreCommand[];
+  /** Removed delivered tool commands; absent in pre-compaction checkpoints. */
+  compactedCommandCount?: number;
+  /** Highest removed sequence, retained in the checkpoint header for hand-over proofs. */
+  highestCompactedControllerSeq?: number;
   committedEvents: DurableRecoveryCommittedEvent[];
   ackedSourceSeq: number;
   connectionCount: number;
@@ -397,14 +412,29 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && ["item.delta", "usage.reported"].includes(event.eventType);
 }
 
+function recoveryTerminal(state: StoredCoreState): DurableRecoveryCommittedEvent | undefined {
+  // Preserve the earlier run-terminal refusal boundary even when the server's
+  // completed-Pi option selects a later turn.completed. This is conservative.
+  return state.committedEvents.findLast(event => event.eventType === "run.terminal")
+    ?? state.committedEvents.findLast(event => event.eventType === "turn.completed");
+}
+
 function evictionCandidate(state: StoredCoreState): number {
   // Keep the latest identity/turn/result anchors through arbitrarily long text
   // streams. Unsettled semantic inputs retain their existing stronger fence.
+  const terminalSeq = recoveryTerminal(state)?.sourceSeq ?? 0;
   const anchors = new Set(["harness.ready", "session.started", "session.resumed", "turn.started",
-    "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted", "run.result.proposed", "usage.reported"]);
+    "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted", "run.terminal", "run.result.proposed", "usage.reported"]);
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
   for (const event of state.committedEvents) if (anchors.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event
+    && !terminalSemanticEvidence(event)
+    && !semanticEvidenceAwaitingProviderObservation(event, state)
+    && !providerCompletionHasRetainedStart(event, state)
+    && !unsettledSemanticInput(event, state)
+    && !(terminalSeq > 0 && event.sourceSeq > terminalSeq
+      && ["semantic_tool.input", "mcp_app.tool_input"].includes(event.eventType))
+    && !state.commands.some(command => matchesToolResultTrace(event, command)));
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -649,6 +679,7 @@ function isUnclaimedBootstrapState(state: StoredCoreState, expected: DurableReco
       || history?.schema !== "paperclip.runner.bootstrap-history.v1"
       || canonicalJson(history.originIdentity) !== canonicalJson(expected)
       || history.credentialsIssued !== 0 || history.adopted !== false
+      || (state.compactedCommandCount ?? 0) !== 0
       || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
       || state.connectionCount !== 0 || state.ackedSourceSeq !== 0 || state.committedEvents.length !== 0
       || state.freshBootstraps !== 0 || Object.keys(state.tickets).length !== 0
@@ -682,6 +713,7 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || history?.schema !== "paperclip.runner.bootstrap-history.v1"
       || canonicalJson(history.originIdentity) !== canonicalJson(state.identity)
       || history.adopted !== false
+      || (state.compactedCommandCount ?? 0) !== 0
       || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
       || state.connectionCount !== 0 || state.ackedSourceSeq !== 0 || state.committedEvents.length !== 0
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
@@ -1084,6 +1116,153 @@ function unsettledSemanticInput(
   }
 }
 
+function matchesToolResultTrace(event: DurableRecoveryCommittedEvent, command: DurableRecoveryCoreCommand): boolean {
+  if (command.type !== "semantic_tool.result" || !["semantic_tool.result", "mcp_app.tool_result"].includes(event.eventType)) return false;
+  const body = recordSemanticTool(event);
+  return body.phase === "result" && body.callId === command.payload.callId
+    && body.operationId === command.payload.operationId
+    && canonicalJson(body.correlation) === canonicalJson(command.payload.correlation);
+}
+
+function recordSemanticTool(event: DurableRecoveryCommittedEvent): Record<string, unknown> {
+  const payload = event.envelope.payload;
+  const body = isRecord(payload) && isRecord(payload.payload) ? payload.payload : {};
+  return isRecord(body.semantic_tool) ? body.semantic_tool : {};
+}
+
+function terminalSemanticOperation(operationId: unknown): boolean {
+  return operationId === "paperclip_finish" || operationId === "paperclip_block";
+}
+
+function terminalSemanticEvidence(event: DurableRecoveryCommittedEvent): boolean {
+  return ["semantic_tool.input", "semantic_tool.result", "mcp_app.tool_input", "mcp_app.tool_result"].includes(event.eventType)
+    && terminalSemanticOperation(recordSemanticTool(event).operationId);
+}
+
+function sameProviderObservationScope(event: DurableRecoveryCommittedEvent, correlation: unknown): boolean {
+  if (!isRecord(correlation) || !isRecord(event.envelope.payload) || event.envelope.payload.eventType !== event.eventType) return false;
+  const raw = event.envelope.payload;
+  return ["runId", "normalizedSessionId", "turnId", "itemId"].every(key =>
+    typeof correlation[key] === "string" && raw[key] === correlation[key]);
+}
+
+function providerObservationProven(state: Pick<StoredCoreState, "committedEvents" | "ackedSourceSeq">,
+  callId: unknown, correlation: unknown, inputSourceSeq: number): boolean {
+  if (typeof callId !== "string") return false;
+  // A receipt before a replayed input or a restarted call is not observation
+  // of that current frontier, even when its stable call id is unchanged.
+  let frontier = inputSourceSeq;
+  for (const event of state.committedEvents) {
+    if (event.sourceSeq <= inputSourceSeq || !isRecord(event.envelope.payload)) continue;
+    const raw = event.envelope.payload, payload = isRecord(raw.payload) ? raw.payload : {};
+    const dynamicStart = raw.eventType === "tool.execution.started" && payload.transport === "dynamic" && payload.executionId === callId;
+    const replayedInput = ["semantic_tool.input", "mcp_app.tool_input"].includes(String(raw.eventType))
+      && isRecord(payload.semantic_tool) && payload.semantic_tool.callId === callId;
+    if (!dynamicStart && !replayedInput) continue;
+    if (!sameProviderObservationScope(event, correlation)) return false;
+    frontier = Math.max(frontier, event.sourceSeq);
+  }
+  return state.committedEvents.some(event => {
+    if (event.sourceSeq <= frontier || event.sourceSeq > state.ackedSourceSeq
+      || !sameProviderObservationScope(event, correlation)) return false;
+    if (["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"].includes(event.eventType)) return true;
+    const raw = event.envelope.payload;
+    const payload = isRecord(raw) && isRecord(raw.payload) ? raw.payload : {};
+    return event.eventType === "tool.execution.completed" && payload.transport === "dynamic" && payload.executionId === callId;
+  });
+}
+
+function semanticEvidenceAwaitingProviderObservation(event: DurableRecoveryCommittedEvent,
+  state: Pick<StoredCoreState, "committedEvents" | "ackedSourceSeq">): boolean {
+  if (event.eventType === "tool.execution.started") {
+    const raw = event.envelope.payload, payload = isRecord(raw) && isRecord(raw.payload) ? raw.payload : {};
+    return payload.transport === "dynamic" && !providerObservationProven(state, payload.executionId, raw, event.sourceSeq);
+  }
+  if (!["semantic_tool.input", "semantic_tool.result", "mcp_app.tool_input", "mcp_app.tool_result"].includes(event.eventType)) return false;
+  const semantic = recordSemanticTool(event);
+  const input = state.committedEvents.find(candidate => ["semantic_tool.input", "mcp_app.tool_input"].includes(candidate.eventType)
+    && recordSemanticTool(candidate).callId === semantic.callId
+    && canonicalJson(recordSemanticTool(candidate).correlation) === canonicalJson(semantic.correlation));
+  return !providerObservationProven(state, semantic.callId, semantic.correlation, input?.sourceSeq ?? event.sourceSeq);
+}
+
+function providerCompletionHasRetainedStart(event: DurableRecoveryCommittedEvent,
+  state: Pick<StoredCoreState, "committedEvents">): boolean {
+  if (event.eventType !== "tool.execution.completed") return false;
+  const raw = event.envelope.payload, payload = isRecord(raw) && isRecord(raw.payload) ? raw.payload : {};
+  if (payload.transport !== "dynamic") return false;
+  return state.committedEvents.some(candidate => {
+    if (candidate.eventType !== "tool.execution.started" || !sameProviderObservationScope(candidate, raw)) return false;
+    const start = candidate.envelope.payload;
+    return isRecord(start) && isRecord(start.payload) && start.payload.transport === "dynamic"
+      && start.payload.executionId === payload.executionId;
+  });
+}
+
+function highestCompactedSequence(commands: readonly DurableRecoveryCoreCommand[]): number {
+  let previous = 0, highest = 0;
+  for (const command of commands) {
+    if (command.controllerSeq > previous + 1) highest = command.controllerSeq - 1;
+    previous = command.controllerSeq;
+  }
+  return highest;
+}
+
+function compactCommandHistory(state: StoredCoreState, isWithdrawable: (command: DurableRecoveryCoreCommand) => boolean): void {
+  // A staged handoff validates its receipt against this exact journal.
+  if (state.commands.length < maxCommands || state.warmTransition || state.stagedRunAttachment) return;
+  // A later withdrawal may remove the terminal suffix. Retain the latest
+  // non-withdrawable command so its persisted sequence still anchors the
+  // allocation high-water even when protected history fills the recent window.
+  const sequenceAnchor = state.commands.findLast(command => !isWithdrawable(command));
+  const removedEvents = new Set<string>();
+  // Warm recovery deliberately refuses new input after a terminal, even if a
+  // stray callback later settled it. Do not compact away that refusal witness.
+  const terminalSeq = recoveryTerminal(state)?.sourceSeq ?? 0;
+  let removed = 0;
+  const commands = state.commands.filter(command => {
+    if (state.commands.length - removed <= maxRecentCommands || command === sequenceAnchor
+      // Cleanup counts all finish submissions, not just the accepted one.
+      // Keep terminal exchanges (including denials) as whole-history evidence.
+      || command.type !== "semantic_tool.result" || terminalSemanticOperation(command.payload.operationId) || command.status !== "completed"
+      || !(state.commandDeliveryCounts[command.commandId] > 0)
+      || command.result?.status !== "completed" || command.result.commandId !== command.commandId
+      || command.result.commandType !== command.type || command.result.controllerSeq !== command.controllerSeq) return true;
+    // A delivered command receipt is not the caller's trace commit. Keep the
+    // body until its matching result event passed onCommittedEvent and the
+    // cumulative durable cursor. Result witnesses cannot be window-evicted.
+    const resultTrace = state.committedEvents.find(event => matchesToolResultTrace(event, command)
+      && event.sourceSeq <= state.ackedSourceSeq);
+    if (!resultTrace) return true;
+    const input = state.committedEvents.find(event => event.sourceEventId === command.payload.sourceEventId);
+    if (input && (!["semantic_tool.input", "mcp_app.tool_input"].includes(input.eventType)
+      || input.sourceSeq > state.ackedSourceSeq || unsettledSemanticInput(input, state)
+      || (terminalSeq > 0 && input.sourceSeq > terminalSeq))) return true;
+    // Returned is not provider-observed. Freshness distinguishes unseen results
+    // from pending calls, including the relief after a named terminal refusal.
+    if (!providerObservationProven(state, command.payload.callId, command.payload.correlation,
+      input?.sourceSeq ?? resultTrace.sourceSeq)) return true;
+    if (typeof command.payload.sourceEventId === "string") removedEvents.add(command.payload.sourceEventId);
+    removedEvents.add(resultTrace.sourceEventId);
+    delete state.commandDeliveryCounts[command.commandId];
+    removed += 1;
+    return false;
+  });
+  if (removed === 0) return;
+  state.commands = commands;
+  state.compactedCommandCount = (state.compactedCommandCount ?? 0) + removed;
+  state.highestCompactedControllerSeq = highestCompactedSequence(commands);
+  // The canonical input was already committed to the caller's trace. Keeping
+  // it here without its result would falsely reopen it during recovery.
+  state.committedEvents = state.committedEvents.filter(event => !removedEvents.has(event.sourceEventId));
+}
+
+function isCompactedCommandSequence(state: StoredCoreState, sequence: unknown): boolean {
+  return (state.compactedCommandCount ?? 0) > 0 && Number.isSafeInteger(sequence) && (sequence as number) > 0
+    && (sequence as number) <= state.commands.length + (state.compactedCommandCount ?? 0)
+    && !state.commands.some(command => command.controllerSeq === sequence);
+}
+
 function stagedCommandMatches(staged: Pick<StagedRunAttachment, "targetIdentity" | "templateDigest" | "commandId">, command: DurableRecoveryCoreCommand): boolean {
   if (command.type !== "run.attach" || command.commandId !== staged.commandId) return false;
   const { paperclipNextAuthority, ...template } = command.payload;
@@ -1181,6 +1360,7 @@ function isStoredCoreState(
   if (!isRecord(value)) return false;
   const commands = value.commands;
   const events = value.committedEvents;
+  const compactedCommandCount = value.compactedCommandCount === undefined ? 0 : value.compactedCommandCount;
   if (
     (value.schema !== coreStateSchema && value.schema !== legacyCoreStateSchema &&
       value.schema !== transitionCoreStateSchema && value.schema !== stagedCoreStateSchema) ||
@@ -1190,6 +1370,8 @@ function isStoredCoreState(
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
     commands.length > maxCommands ||
+    !Number.isSafeInteger(compactedCommandCount) || (compactedCommandCount as number) < 0 ||
+    !Number.isSafeInteger(commands.length + (compactedCommandCount as number)) ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -1274,7 +1456,8 @@ function isStoredCoreState(
         typeof command.commandId === "string" &&
         stableIdPattern.test(command.commandId) &&
         command.commandId.length <= 160 &&
-        command.controllerSeq === index + 1 &&
+        Number.isSafeInteger(command.controllerSeq) && (command.controllerSeq as number) > 0 &&
+        (index === 0 || (command.controllerSeq as number) > commands[index - 1].controllerSeq) &&
         typeof command.type === "string" &&
         commandTypes.has(command.type) &&
         typeof command.issuedAt === "string" &&
@@ -1287,7 +1470,11 @@ function isStoredCoreState(
           "indeterminate",
         ].includes(String(command.status)) &&
         (command.result === null || isRecord(command.result)),
-    )
+    ) || new Set(commands.map(command => command.commandId)).size !== commands.length
+      || (commands.length > 0 && commands.at(-1).controllerSeq !== commands.length + (compactedCommandCount as number))
+      || (value.highestCompactedControllerSeq !== undefined
+        && (!Number.isSafeInteger(value.highestCompactedControllerSeq)
+          || value.highestCompactedControllerSeq !== highestCompactedSequence(commands as unknown as DurableRecoveryCoreCommand[])))
   ) {
     return false;
   }
@@ -1647,6 +1834,8 @@ function initialCoreState(identity: DurableRecoveryIdentity): StoredCoreState {
     tickets: {},
     leases: {},
     commands: [],
+    compactedCommandCount: 0,
+    highestCompactedControllerSeq: 0,
     committedEvents: [],
     ackedSourceSeq: 0,
     connectionCount: 0,
@@ -2808,7 +2997,11 @@ export class DurablePrpControlPlane {
     if (kept.length === suffix.length) return [];
     const withdrawn = suffix.filter((command) => this.#isTerminalLifecycleCommand(command));
     for (const command of withdrawn) delete this.#store.state.commandDeliveryCounts[command.commandId];
-    kept.forEach((command, index) => { command.controllerSeq = firstPending + index + 1; });
+    let withdrawnBefore = 0;
+    for (const command of suffix) {
+      if (this.#isTerminalLifecycleCommand(command)) withdrawnBefore += 1;
+      else command.controllerSeq -= withdrawnBefore;
+    }
     commands.splice(firstPending, suffix.length, ...kept);
     this.#store.save();
     return withdrawn.map((command) => command.type);
@@ -3118,7 +3311,13 @@ export class DurablePrpControlPlane {
         return existing;
       }
     }
-    const controllerSeq = this.#store.state.commands.length + 1;
+    if (type === "semantic_tool.result" && (this.#store.state.compactedCommandCount ?? 0) > 0
+      && (typeof payload.sourceEventId !== "string"
+        || !this.#store.state.committedEvents.some(event => event.sourceEventId === payload.sourceEventId))) {
+      throw new CommandHistoryCompactedError();
+    }
+    const controllerSeq = this.#store.state.commands.length + (this.#store.state.compactedCommandCount ?? 0) + 1;
+    if (!Number.isSafeInteger(controllerSeq)) throw new Error("controller_sequence_exhausted");
     const sequenceId = `command_prp_${controllerSeq.toString().padStart(8, "0")}`;
     let generatedId = sequenceId;
     for (let reuse = 1; this.#store.state.commands.some((candidate) => candidate.commandId === generatedId); reuse += 1) {
@@ -3140,10 +3339,11 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (this.#store.state.commands.length >= maxCommands)
-      throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
+    compactCommandHistory(this.#store.state, command => this.#isTerminalLifecycleCommand(command));
+    if (this.#store.state.commands.length >= maxCommands)
+      throw new CommandJournalLimitError("command_journal_full");
     this.#store.state.commands.push(command);
     if (staged && !retireStaged && type === "run.attach") {
       const { runAttachTemplate: _template, ...descriptor } = staged;
@@ -4334,6 +4534,15 @@ export class DurablePrpControlPlane {
       (candidate) => candidate.commandId === commandId,
     );
     if (command === undefined) {
+      if (result.commandType === "semantic_tool.result" && result.status === "completed"
+        && stableIdPattern.test(commandId) && isCompactedCommandSequence(this.#store.state, result.controllerSeq)) {
+        // Delivery was already acknowledged before compaction. This receipt
+        // needs no removed body and must not disconnect a healthy runner.
+        this.#store.state.duplicateCommandResults += 1;
+        this.#store.save();
+        this.#sendNextCommand(connection);
+        return;
+      }
       connection.close();
       return;
     }

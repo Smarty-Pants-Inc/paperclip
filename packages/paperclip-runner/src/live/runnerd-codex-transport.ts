@@ -774,12 +774,16 @@ const PROVIDER_WORK_EVENT_TYPES = new Set(["turn.accepted", "turn.started", "ite
  * exact replay paths and are never re-issued here.
  */
 function cutOffRunAttachmentPayload(state: {
+  compactedCommandCount?: unknown;
   commands: readonly { type: string; status: string; controllerSeq: number; payload: Record<string, unknown>; result?: unknown }[];
   committedEvents: readonly { eventType: string }[];
   warmTransition?: unknown;
   stagedRunAttachment?: unknown;
 }): Record<string, unknown> | null {
-  if (state.warmTransition != null || state.stagedRunAttachment != null) return null;
+  // Absence of provider work is a whole-history proof. Removed tool exchanges
+  // cannot authorize reissuing an attachment, even when every survivor is safe.
+  if ((state.compactedCommandCount !== undefined && state.compactedCommandCount !== 0)
+    || state.warmTransition != null || state.stagedRunAttachment != null) return null;
   const attach = state.commands.findLast(command => command.type === "run.attach");
   if (!attach || attach.payload.paperclipNextAuthority !== undefined) return null;
   const outcomeUnknown = attach.status === "indeterminate" || (attach.status === "failed"
@@ -4379,7 +4383,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #rejectFailureSignal!: (error: Error) => void;
   #runnerRecoveryInProgress = false;
   /** Controller commands journaled before this attempt queued any. */
-  #carriedCommandCount: number | null = null;
+  #carriedControllerCommandSeq: number | null = null;
   /** Each runner exit's carried-suspend classification, read once after exit. */
   readonly #carriedSuspendExits = new WeakMap<RunnerProcessHandle, Promise<boolean>>();
   #carriedSuspendRestartUsed = false;
@@ -6804,7 +6808,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    this.#carriedCommandCount = core.store.state.commands.length;
+    this.#carriedControllerCommandSeq = controllerJournalHighWater(core.store.state.commands);
     // Externally launched runners own their state directory (for example in a
     // Daytona sandbox). Do not create an empty controller-side placeholder:
     // prior-run authority checks must be able to distinguish absent remote
@@ -7397,7 +7401,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before reattaching the live runner`);
       }
     }
-    this.#carriedCommandCount = core.store.state.commands.length;
+    this.#carriedControllerCommandSeq = controllerJournalHighWater(core.store.state.commands);
     // Reusing resources still requires current environment authorization. The
     // optional hook avoids re-preparation after controller storage is lost.
     // Existing consumers retain the preparation callback's authorization path.
@@ -9587,7 +9591,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    */
   async #settledOnlyCarriedSuspend(handle: RunnerProcessHandle, code: number | null): Promise<boolean> {
     const core = this.#core;
-    const carried = this.#carriedCommandCount;
+    const carried = this.#carriedControllerCommandSeq;
     if (code !== 0 || handle.isExitConfirmed?.() === false || !handle.restart || core === null || carried === null
       || this.#carriedSuspendRestartUsed || this.#startupComplete || this.#closed || this.#failure !== null
       || this.options.adoptExistingRunner || this.options.runnerProcessLauncher || this.options.readRunnerState
@@ -9602,7 +9606,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       runnerState: state,
       identity: core.store.state.identity,
       commands: core.store.state.commands,
-      carriedCommandCount: carried,
+      compactedCommandCount: core.store.state.compactedCommandCount,
+      carriedControllerCommandSeq: carried,
     });
   }
 
@@ -10177,6 +10182,12 @@ function unstableRunnerRestoreCount(previous: number, restoredAt: number | null,
   return restoredAt !== null && now - restoredAt < RUNNER_RESTORE_STABLE_MS ? previous + 1 : 0;
 }
 
+function controllerJournalHighWater(commands: readonly { controllerSeq: number }[]): number {
+  // The validated journal is sequence-ordered and compaction retains its tail.
+  // Its persisted sequence, not the number of retained records, bounds old work.
+  return commands.at(-1)?.controllerSeq ?? 0;
+}
+
 /** The durable proof that a runner's clean exit only settled a suspend that an
  * earlier attempt journaled: its last command is exactly that suspend, which
  * the controller has settled; it rests suspended with no fence; and nothing
@@ -10185,9 +10196,13 @@ function carriedSuspendSettlementProven(input: {
   runnerState: Record<string, unknown>;
   identity: DurableRecoveryIdentity;
   commands: readonly { commandId: string; controllerSeq: number; type: string; status: string }[];
-  carriedCommandCount: number;
+  carriedControllerCommandSeq: number;
+  compactedCommandCount?: unknown;
 }): boolean {
-  const { runnerState: state, commands, carriedCommandCount: carried } = input;
+  // A deleted completed result could hide work after this attempt's boundary.
+  // A count proves history existed, not whether it preceded that boundary.
+  if (input.compactedCommandCount !== undefined && input.compactedCommandCount !== 0) return false;
+  const { runnerState: state, commands, carriedControllerCommandSeq: carried } = input;
   const seq = state.lastControllerCommandSeq;
   if (state.schema !== "paperclip.runner.durable.state.v1"
     || !recoveryIdentityMatches(state, input.identity)
@@ -10204,6 +10219,7 @@ function carriedSuspendSettlementProven(input: {
 
 export const runnerdRecoveryInternals = Object.freeze({
   carriedSuspendSettlementProven,
+  controllerJournalHighWater,
   unstableRunnerRestoreCount,
   projectCopilotRunGrant,
   completedMaintenanceTerminalReceipt,
