@@ -4,6 +4,7 @@ import type { TranscriptEntry } from "../../adapters";
 import { cn } from "@/lib/utils";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { useTaskChatStatusLine } from "./TaskChatStatusLine";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { formatDurationWords } from "@/lib/issue-chat-messages";
 import { isCommandTool } from "@/lib/transcriptPresentation";
 import { isTerminalRunStatus } from "@/components/task-chat/transcript-adapter";
@@ -67,6 +68,7 @@ export function TaskChatLiveRunPill({
 }) {
   const active = !isTerminalRunStatus(status);
   const clockRunId = useTaskChatStatusLine();
+  const currentRunId = useTaskChatSessionRun();
   const clockInDock = active && !!runId && clockRunId === runId;
   const shimmer = useTaskChatShimmer("working");
   const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
@@ -86,6 +88,8 @@ export function TaskChatLiveRunPill({
   const failed = ["failed", "timed_out", "cancelled", "interrupted"].includes(status);
   const verb = active ? holdLabel ?? (waitingToStart ? WAITING_TO_START_LABEL : "Working") : failed ? "Stopped" : "Worked";
   const suffix = elapsed && !clockInDock ? `for ${elapsed}` : null;
+
+  if (active && currentRunId && currentRunId === runId) return null;
 
   if (agentQueue) {
     return (
