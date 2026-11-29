@@ -187,7 +187,8 @@ const canonicalUuid = (id: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const freshProviderSetupEvents = new Set(["harness.ready", "harness.starting", "harness.diagnostic", "session.starting",
   "session.started", "session.capabilities.updated", "session.goal.snapshot"]);
-const namesOldProvider = (value: unknown, providers: Set<string>): boolean => typeof value === "string" ? providers.has(value)
+const namesOldProvider = (value: unknown, providers: Set<string>): boolean => typeof value === "string"
+  ? providers.has(value) || [...providers].some(provider => provider.length >= 8 && value.includes(provider))
   : Array.isArray(value) ? value.some(item => namesOldProvider(item, providers))
   : Boolean(value && typeof value === "object" && Object.values(value).some(item => namesOldProvider(item, providers)));
 

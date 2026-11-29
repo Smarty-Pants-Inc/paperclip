@@ -483,6 +483,45 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
       expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
     });
+  // fix5b: embedded old-file evidence vetoes either carrier; short entries
+  // remain exact-only and cannot veto unrelated setup text.
+  it.each([false, true])("fix5b contained_path_P refuses a diagnostic containing P's path, chat=%s", async chat => {
+    const r = await fix5ReplacementRow(chat);
+    const path = await fixture(session("A8_UNRESOLVED_SOURCE_MARKER", 1, r.providerId));
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 1, eventType: "harness.diagnostic",
+      payload: { prpEvent: { eventType: "harness.diagnostic", runId: r.runId, normalizedSessionId: r.sessionId,
+        payload: { message: `Diagnostic mentioned ${path} while opening the replacement` } } } });
+    const packet = await r.api.buildPreviousProviderSessionHandoff({ db, handoff: r.handoff, maxBytes: 48_000,
+      reader: async () => ({ bytes: await r.api.readPreviousPiSessionFile(path), source: "same_sandbox",
+        provenance: { scopeDigest: hash(path), filePaths: [path] } }) });
+    expect(packet).toContain("previous_session_provenance_unavailable");
+    expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+    expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+  });
+  it.each([false, true])("fix5b contained_id_in_command_P refuses an argument containing P's id, chat=%s", async chat => {
+    const r = await fix5ReplacementRow(chat), controller = r.controller;
+    const records = new Map(controller.checkpoint.records), preparing = JSON.parse(records.get("command:1")!);
+    preparing.payload.provider.args = [`--session=${r.providerId}`];
+    records.set("command:1", JSON.stringify(preparing));
+    await controller.write({ ...controller.checkpoint, records,
+      changedRecords: new Map([["command:1", records.get("command:1")!]]), reset: false });
+    const packet = await r.deliver();
+    expect(packet).toContain("previous_session_provenance_unavailable");
+    expect(packet).not.toContain("A8_UNRESOLVED_SOURCE_MARKER");
+    expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toHaveLength(0);
+  });
+  it.each([false, true])("fix5b contained_short_entry accepts an unrelated value containing a short entry, chat=%s", async chat => {
+    const r = await fix5ReplacementRow(chat), shortEntry = "tmp";
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 1, eventType: "harness.diagnostic",
+      payload: { prpEvent: { eventType: "harness.diagnostic", runId: r.runId, normalizedSessionId: r.sessionId,
+        payload: { message: `Unrelated ${shortEntry}dir diagnostic` } } } });
+    const packet = await r.api.buildPreviousProviderSessionHandoff({ db, handoff: r.handoff, maxBytes: 48_000,
+      reader: async () => ({ bytes: session("A8_UNRESOLVED_SOURCE_MARKER", 1, r.providerId), source: "same_sandbox",
+        provenance: { scopeDigest: hash(r.providerId), filePaths: [shortEntry] } }) });
+    expect(packet).toContain(chat ? '"kind":"inline"' : '"kind":"task_attachment"');
+    expect(packet).not.toContain("previous_session_provenance_unavailable");
+    expect(await carriedBody(r, packet)).toContain("A8_UNRESOLVED_SOURCE_MARKER");
+  });
   it.each([false, true])("fix5 F4-1 accepts only NEW provider setup events, chat=%s", async chat => {
     const r = await fix5ReplacementRow(chat);
     await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: r.runId, seq: 1, eventType: "session.started",
