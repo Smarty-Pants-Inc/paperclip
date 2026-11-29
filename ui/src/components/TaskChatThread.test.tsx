@@ -1864,6 +1864,135 @@ describe("answer footer end-state ownership", () => {
 });
 
 describe("sent message before run creation", () => {
+  it("shows Starting from the Retry press until its run exists, without a runless header", async () => {
+    sidebarState.isMobile = true;
+    const pressedAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(pressedAt);
+    const props: ComponentProps<typeof TaskChatThread> = { issueId: "issue", companyId: "company",
+      comments: [{ id: "request", companyId: "company", issueId: "issue", authorType: "user", authorAgentId: null,
+        authorUserId: "person", body: "Review the release notes.", presentation: null, metadata: null,
+        createdAt: new Date(pressedAt - 60_000), updatedAt: new Date(pressedAt - 60_000) }],
+      onAdd: async () => {}, issueStatus: "blocked", conversationMode: true, currentUserId: "person",
+      issueAssigneeAgentId: "agent", agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
+      interruption: { intentId: "retry", responsibility: "system", state: "failed", canRetry: true, unansweredCommentId: "request",
+        nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null } };
+    const retry = vi.fn(() => render(<TaskChatThread {...props} retryPreparing onTryAgainNoLiveExecutionPath={retry} />));
+    render(<TaskChatThread {...props} onTryAgainNoLiveExecutionPath={retry} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
+    expect(retry).toHaveBeenCalledOnce();
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent).toBe("Starting0s");
+    expect(line?.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("Worker");
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    vi.spyOn(Date, "now").mockReturnValue(pressedAt + 4_000);
+    render(<TaskChatThread {...props} retryPreparing onTryAgainNoLiveExecutionPath={retry} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+    expect(line?.textContent).toBe("Starting4s");
+    render(<TaskChatThread {...props} issueStatus="in_progress" interruption={{ ...props.interruption!, state: "retry_scheduled" }} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+    expect(line?.textContent).toBe("Starting4s");
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    const run = { ...nativeRunningRun(), agentId: "agent" };
+    render(<TaskChatThread {...props} issueStatus="in_progress" activeRun={run} retryPreparing onCancelRun={async () => {}} />);
+    await settleThreadLayout();
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    const runLine = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(runLine?.getAttribute("data-clock-key")).toContain(run.id);
+    const runText = runLine?.textContent;
+    render(<TaskChatThread {...props} issueStatus="in_progress" activeRun={run} onCancelRun={async () => {}} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(runLine);
+    expect(runLine?.textContent).toBe(runText);
+  });
+
+  it("replaces Retry startup with the failed attempt's red footer and Retry, leaving no Starting", async () => {
+    sidebarState.isMobile = true;
+    const pressedAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(pressedAt);
+    const question = { id: "request", companyId: "company", issueId: "issue", authorType: "user" as const,
+      authorAgentId: null, authorUserId: "person", body: "Review the release notes.", presentation: null, metadata: null,
+      createdAt: new Date(pressedAt - 60_000), updatedAt: new Date(pressedAt - 60_000) };
+    const props: ComponentProps<typeof TaskChatThread> = { issueId: "issue", companyId: "company", comments: [question],
+      onAdd: async () => {}, issueStatus: "blocked", conversationMode: true, currentUserId: "person",
+      issueAssigneeAgentId: "agent", agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
+      interruption: { intentId: "retry", responsibility: "system", state: "failed", canRetry: true, unansweredCommentId: question.id,
+        nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null } };
+    const retry = vi.fn(() => render(<TaskChatThread {...props} retryPreparing onTryAgainNoLiveExecutionPath={retry} />));
+    render(<TaskChatThread {...props} onTryAgainNoLiveExecutionPath={retry} />);
+    await settleThreadLayout();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Starting0s");
+    expect(container.querySelector('[data-testid="task-chat-status-avatar"] [role="img"]')?.getAttribute("aria-label")).toBe("Worker");
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    const run = { ...nativeRunningRun(), id: "retry-attempt", agentId: "agent", agentName: "Worker",
+      createdAt: new Date(pressedAt + 1_000).toISOString(), startedAt: new Date(pressedAt + 1_000).toISOString() };
+    const tool = { kind: "tool_call", ts: new Date(pressedAt + 2_000).toISOString(), name: "Bash", toolUseId: "command", input: { command: "git status" } };
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    nativeTranscriptState.transcriptByRun.set(run.id, [tool]);
+    const comments = [{ ...question, consumedByRunId: run.id }];
+    render(<TaskChatThread {...props} comments={comments} issueStatus="in_progress" activeRun={run} onCancelRun={async () => {}} />);
+    await settleThreadLayout();
+    nativeTranscriptState.transcriptByRun.set(run.id, [tool,
+      { kind: "run_terminal", ts: new Date(pressedAt + 6_000).toISOString(), runState: "failed", turnState: "failed", disposition: "blocked" }]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set([run.id]);
+    vi.spyOn(Date, "now").mockReturnValue(pressedAt + 6_000);
+    render(<TaskChatThread {...props} comments={comments} activeRun={null}
+      linkedRuns={[{ ...run, runId: run.id, status: "failed", runtimeMode: "native", finishedAt: new Date(pressedAt + 6_000).toISOString() }]}
+      interruption={{ ...props.interruption!, observedRunId: run.id, sourceRunIds: [run.id] }}
+      onRetryFailedRun={retry} onTryAgainNoLiveExecutionPath={retry} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.textContent).not.toContain("Starting");
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    expect(footer?.textContent).toContain("Couldn’t finish this attempt. Your message is saved.");
+    expect(footer?.querySelector('.text-destructive')).not.toBeNull();
+    expect(footer?.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')?.disabled).toBe(false);
+  });
+
+  it.each(["working", "retry_scheduled"] as const)("shows Starting for a runless %s interruption without a header", async state => {
+    const startedAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(startedAt);
+    const props: ComponentProps<typeof TaskChatThread> = { comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+      issueAssigneeAgentId: "agent", agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
+      interruption: { intentId: "retry", responsibility: "system", state, canRetry: false,
+        nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null } };
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent).toBe("Starting0s");
+    expect(line?.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("Worker");
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    vi.spyOn(Date, "now").mockReturnValue(startedAt + 7_000);
+    render(<TaskChatThread {...props} />);
+    expect(line?.textContent).toBe("Starting7s");
+    render(<TaskChatThread {...props} interruption={{ ...props.interruption!, state: "resolved" }} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+  });
+
+  it.each(["working", "retry_scheduled"] as const)("keeps a newer send clock when an old %s interruption arrives", async state => {
+    const sentAt = Date.parse("2026-11-28T10:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(sentAt);
+    const old = { id: "old-send", companyId: "company", issueId: "issue", authorType: "user" as const,
+      authorAgentId: null, authorUserId: "board", body: "Previous request.", consumedByRunId: "old-run", presentation: null, metadata: null,
+      createdAt: new Date(sentAt - 60_000), updatedAt: new Date(sentAt - 60_000) };
+    const props: ComponentProps<typeof TaskChatThread> = { comments: [old], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
+      issueAssigneeAgentId: "agent", agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
+      linkedRuns: [{ runId: "old-run", agentId: "agent", status: "succeeded", createdAt: old.createdAt, startedAt: old.createdAt }],
+      interruption: { intentId: "old-recovery", responsibility: "system", state: "resolved", canRetry: false,
+        nextRetryAt: null, userAction: null, sourceRunIds: ["old-run"], observedRunId: "old-run" } };
+    render(<TaskChatThread {...props} />);
+    await act(async () => editorCallbacks.change("Next request."));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+    const line = container.querySelector('[data-testid="task-chat-status-line"]');
+    expect(line?.textContent).toBe("Starting0s");
+    vi.spyOn(Date, "now").mockReturnValue(sentAt + 4_000);
+    render(<TaskChatThread {...props} interruption={{ ...props.interruption!, state }} />);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+    expect(line?.textContent).toBe("Starting4s");
+    expect(line?.getAttribute("data-clock-key")).toBe(`send:${sentAt}`);
+  });
+
   it("starts the next send before its optimistic comment replaces the previous request", async () => {
     const sentAt = Date.parse("2026-11-28T10:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(sentAt);
