@@ -71,15 +71,19 @@ export function publishCopyBackRefresh(companyId: string, issueId: string | null
 
 /** Capture is a workspace handoff, NOT a successful workspace_finalize receipt.
  * These checks bind the durable capture to its original run and allocation. */
-export function capturedCopyBackCondition() {
+function capturedCopyBackBindingCondition() {
   const profile = heartbeatRuns.runnerProfileJson;
-  return sql`coalesce(${profile}#>>'{nativeWorkspaceCopyBack,schema}' = 'paperclip.native-workspace-copy-back.v1'
+  return sql`${profile}#>>'{nativeWorkspaceCopyBack,schema}' = 'paperclip.native-workspace-copy-back.v1'
     and ${profile}#>>'{nativeWorkspaceCopyBack,runId}' = ${heartbeatRuns.id}::text
-    and ${profile}#>>'{nativeWorkspaceCopyBack,state}' in ('pending', 'saved', 'incomplete')
     and ${profile}#>>'{nativeWorkspaceSync,copyBackCaptured}' = 'true'
     and ${profile}#>>'{nativeWorkspaceCopyBack,workspaceId}' = ${profile}#>>'{nativeWorkspaceSync,workspaceId}'
     and ${profile}#>>'{nativeWorkspaceCopyBack,leaseId}' = ${profile}#>>'{nativeWorkspaceSync,leaseId}'
-    and ${profile}#>>'{nativeWorkspaceCopyBack,providerLeaseId}' = ${profile}#>>'{nativeWorkspaceSync,providerLeaseId}', false)`;
+    and ${profile}#>>'{nativeWorkspaceCopyBack,providerLeaseId}' = ${profile}#>>'{nativeWorkspaceSync,providerLeaseId}'`;
+}
+
+export function capturedCopyBackCondition() {
+  return sql`coalesce(${capturedCopyBackBindingCondition()}
+    and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}' in ('pending', 'saved', 'incomplete'), false)`;
 }
 
 export async function runHasCapturedCopyBack(db: Db, companyId: string, runId: string) {
@@ -224,6 +228,25 @@ export async function capturedCopyBackLeaseMayContinue(db: Db, input: { companyI
         and coalesce(successor.native_issue_id::text, successor.issue_id::text, successor.context_snapshot->>'issueId') = ${input.issueId})`,
     )).limit(1);
   return Boolean(row);
+}
+
+/** Only EVERY matching capture being SAVED releases the gone guard, even when
+ * its run failed before committing. Uncaptured runs contribute no row. Do not
+ * filter copy states: a missing state must contribute false, not be ignored. */
+export async function capturedCopyBackLeaseContinuationState(db: Db, input: Parameters<typeof capturedCopyBackLeaseMayContinue>[1]) {
+  if (!input.workspaceId || !input.issueId) return null;
+  const [row] = await db.select({ allSaved: sql<boolean | null>`bool_and(coalesce(
+    ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,state}' = 'saved', false))` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), capturedCopyBackBindingCondition(),
+      sql`${heartbeatRuns.id} <> ${input.runId}`,
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`,
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,workspaceId}' = ${input.workspaceId}`,
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceCopyBack,leaseId}' = ${input.leaseId}`,
+      sql`exists (select 1 from heartbeat_runs successor where successor.id = ${input.runId}
+        and successor.company_id = ${input.companyId} and successor.agent_id = ${heartbeatRuns.agentId}
+        and coalesce(successor.native_issue_id::text, successor.issue_id::text, successor.context_snapshot->>'issueId') = ${input.issueId})`,
+    ));
+  return row?.allSaved === true ? "saved" : row?.allSaved === false ? "not_saved" : null;
 }
 
 /** Only the oldest checkpoint may COPY. Message admission has no such gate. */

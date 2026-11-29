@@ -24,6 +24,8 @@ export class ReusableSandboxResumeError extends Error {
     provider: string;
     providerLeaseId: string;
     cause?: unknown;
+    /** Closed host-side refusal codes; never arbitrary provider text. */
+    preservationFailure?: "runner_harness_backup_unavailable" | "native_workspace_copy_back_source_must_be_retained";
   }) {
     // Record why the provider refused with closed labels only. The provider
     // message stays on `cause` and off the run record.
@@ -35,7 +37,9 @@ export class ReusableSandboxResumeError extends Error {
       failure.status ??= envelope.httpStatus ?? null;
       failure.code ??= envelope.errorCode ?? null;
     }
-    const detail = failure
+    const detail = input.preservationFailure
+      ? ` (cause=${input.preservationFailure})`
+      : failure
       ? ` (cause=${failure.label}${failure.status !== null ? ` status=${failure.status}` : ""}${failure.code ? ` code=${failure.code}` : ""})`
       : "";
     super(
