@@ -9,6 +9,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { getStorageService, type StorageService } from "../../storage/index.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
+import { logger } from "../../middleware/logger.js";
 import { commandTextBytes } from "./native-turn-budget.js";
 import { runnerApiToolsEnabled } from "./runner-api-rollout.js";
 import { nativeRunHasNoProviderWork } from "./native-session-resume.js";
@@ -612,7 +613,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
           else {
             const stored = existing ? null : await storage.putFile({ companyId: source.companyId, namespace: `issues/${source.issueId}`,
               originalFilename: filename, contentType: "text/plain", body: Buffer.from(text) });
-            let registeredKey: string | undefined, policyDenied = false;
+            let registeredKey: string | undefined, policyDenied = false, returnedNothing = false;
             try {
               const attachment = await db.transaction(async tx => {
                 await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, source.companyId), eq(issues.id, source.issueId))).for("update");
@@ -628,6 +629,7 @@ export async function buildPreviousProviderSessionHandoff(input: {
                 });
               });
               registeredKey = attachment?.objectKey;
+              returnedNothing = attachment === null;
               if (!attachment) {
                 if (!policyDenied) return null;
                 refusal = "previous_session_owner_forbids_copies";
@@ -637,9 +639,14 @@ export async function buildPreviousProviderSessionHandoff(input: {
                   read: { operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId: attachment.assetId }, responseText: { offsetBytes: 0, limitBytes: 24576 } } };
               }
             } finally {
-              // Delete only THIS attempt's unregistered object, including when a
-              // concurrent retry won. Never delete another run's shared carrier.
-              if (stored && registeredKey !== stored.objectKey) await storage.deleteObject(source.companyId, stored.objectKey);
+              // Only an explicit empty return permits deletion. A rejected
+              // promise is not a rollback receipt; even a re-read can miss a
+              // possible commit. Keep uncertain objects for the collector.
+              if (stored && registeredKey !== stored.objectKey) {
+                if (returnedNothing) await storage.deleteObject(source.companyId, stored.objectKey);
+                else logger.warn({ objectKey: stored.objectKey, issueId: source.issueId, runId: handoff.runId },
+                  "Previous-conversation upload retained for collection: registration did not return an explicit empty result");
+              }
             }
           }
         }

@@ -85,7 +85,10 @@ export async function pinPreviousProviderSessionSave(input: { db: Db; source: Pr
     const stable = durable ? null : await inspect(root);
     // Local candidates are re-verified as an exact generation, not substituted.
     // Durable reads use a private immutable tree already authenticated by id.
-    if (!durable && (!stable || stable.root !== backup.root || JSON.stringify(stable.manifest) !== JSON.stringify(backup.manifest))) return null;
+    if (!durable && (!stable || stable.root !== backup.root || JSON.stringify(stable.manifest) !== JSON.stringify(backup.manifest))) {
+      await unlink(previousSessionPinPath(source, runId, sha256));
+      return null;
+    }
     return { sha256, byteSize: bytes.length, savedAt: backup.manifest.completedAt, turns: rendered.turns, providerSessionId: source.providerSessionId,
       scopeDigest, manifestSha256, manifest: backup.manifest as unknown as Record<string, unknown>,
       location: durable ? { kind: "durable", backupId: durable.backupId } : { kind: "link" } };

@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { logger } from "../../middleware/logger.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeHarnessBackupManifest, nativeSessionScopeKey, readPreviousProviderSessionSource, scopedRunnerdStateRoot } from "./native-session-executor.js";
@@ -236,6 +237,75 @@ describe("pinned save required cells", () => {
     expect(packet).toContain("previous_session_owner_forbids_copies");
     expect(packet).not.toContain("task_attachment");
     expect(packet).not.toContain("PINNED_OLD_UNRESOLVED");
+  });
+  // R4: real SQL/storage boundaries; only the transaction's answer is injected.
+  it.each(["commit-ack-loss", "rollback"] as const)("r4 attachment %s keeps uploaded bytes and logs once", async fault => {
+    const r = await row({ chat: false }), put = r.storage.putFile.bind(r.storage);
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    let uploaded: { objectKey: string; bytes: Buffer } | undefined, injected = false;
+    vi.spyOn(r.storage, "putFile").mockImplementation(async input => {
+      const stored = await put(input);
+      uploaded = { objectKey: stored.objectKey, bytes: Buffer.from(input.body as Buffer) };
+      return stored;
+    });
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation(async (callback, options) => {
+      const result = await transaction(async tx => {
+        const value = await callback(tx);
+        if (!injected && fault === "rollback" && uploaded && value && typeof value === "object" &&
+            "objectKey" in value && value.objectKey === uploaded.objectKey) {
+          injected = true;
+          throw new Error("injected real registration rollback");
+        }
+        return value;
+      }, options);
+      // The real transaction (including its attachment/asset rows) committed.
+      // Reject only its acknowledgement, never the SQL work or storage upload.
+      if (!injected && fault === "commit-ack-loss" && uploaded && result && typeof result === "object" &&
+          "objectKey" in result && result.objectKey === uploaded.objectKey) {
+        injected = true;
+        throw new Error("injected lost commit acknowledgement");
+      }
+      return result;
+    });
+    expect(await r.packet()).toContain("previous_session_source_or_carrier_unavailable");
+    expect(injected).toBe(true); expect(uploaded).toBeDefined();
+    const attachments = await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId));
+    if (fault === "rollback") {
+      expect(attachments).toHaveLength(0);
+      expect(await db.select().from(assets).where(eq(assets.objectKey, uploaded!.objectKey))).toHaveLength(0);
+    } else {
+      expect(attachments).toHaveLength(1);
+      const retry = await r.packet();
+      expect(retry).toContain("task_attachment"); expect(retry).toContain(attachments[0]!.assetId);
+      expect(await db.select().from(issueAttachments).where(eq(issueAttachments.issueId, r.issueId))).toEqual(attachments);
+      const [asset] = await db.select().from(assets).where(eq(assets.id, attachments[0]!.assetId));
+      expect(asset!.objectKey).toBe(uploaded!.objectKey); expect(asset!.sha256).toBe(hash(uploaded!.bytes));
+    }
+    expect((await r.storage.headObject(r.companyId, uploaded!.objectKey)).exists).toBe(true);
+    const object = await r.storage.getObject(r.companyId, uploaded!.objectKey), chunks: Buffer[] = [];
+    for await (const chunk of object.stream) chunks.push(Buffer.from(chunk));
+    const bytes = Buffer.concat(chunks);
+    expect(bytes).toEqual(uploaded!.bytes); expect(bytes.toString()).toContain("PINNED_OLD_UNRESOLVED");
+    expect(warnings.mock.calls).toEqual([[{ objectKey: uploaded!.objectKey, issueId: r.issueId, runId: r.runId },
+      "Previous-conversation upload retained for collection: registration did not return an explicit empty result"]]);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("PINNED_OLD_UNRESOLVED");
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("injected");
+  });
+  it("r4 changed save after link leaves no orphan and records unavailable", async () => {
+    const r = await row({ deferCapture: true }), link = fs.link;
+    let destination: string | undefined;
+    vi.spyOn(fs, "link").mockImplementation(async (source, target) => {
+      await link(source, target); destination = String(target);
+      await r.save("NEW_SAVE_AFTER_LINK");
+    });
+    const source = (await r.capture())!;
+    expect(destination).toBeDefined();
+    await expect(stat(destination!)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await r.stored()).runnerProfileJson?.previousProviderSessionPin).toMatchObject({ status: "unavailable", refusalCode: "previous_session_verified_save_unavailable" });
+    expect(await r.read(source)).toBeNull();
+    expect(await r.packet(source)).toContain("No previous transcript was supplied");
+    expect(await r.packet(source)).not.toContain("NEW_SAVE_AFTER_LINK");
   });
   it("r3 inline carrier late no-copies during secret scan delivers no bytes, said", async () => {
     const r = await row();
