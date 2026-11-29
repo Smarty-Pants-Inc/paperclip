@@ -131,7 +131,6 @@ import {
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
-import { TaskChatBubble } from "@/components/task-chat/TaskChatBubble";
 import type {
   FeedbackVoteValue,
   IssueDocument,
@@ -2391,6 +2390,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (runId) sourceRunByItemId.set(item.id, runId);
     }
     const entriesWithFailures = [...orderedEntries];
+    const terminalNoticeOwners = new Map<string, string>();
     for (const question of pendingQuestions.questions) {
       const id = `pending-question:${question.subject.id}`;
       entriesWithFailures.push({ id, ms: toMs(question.createdAt), order: 4, item: { id, kind: "pending_question", question } });
@@ -3004,6 +3004,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
         segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
+      // A terminal event ends work, not an unanswered reservation. Keep one
+      // receipt with the last authored content instead of an empty later group.
+      if (sourceIsPaperclipRunner && lastUnreadSegmentIndex > 0) {
+        const terminal = segments.flatMap(segment => segment.entries).findLast(entry => entry.kind === "run_terminal");
+        if (terminal) for (const [index, segment] of segments.entries()) segments[index] = {
+          ...segment, entries: [...segment.entries.filter(entry => entry.kind !== "run_terminal"),
+            ...(index === activeSegmentIndex ? [terminal] : [])],
+        };
+      }
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
       });
@@ -3229,6 +3238,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const responseItems = finalResponse ? parsed.map(item => item.kind === "message" &&
           item.id !== finalResponse.id && item.channel !== "final"
           ? { ...item, channel: "progress" as const, interstitial: true } : item) : parsed;
+        if (sourceIsPaperclipRunner && lastUnreadSegmentIndex > 0 && segmentIndex === activeSegmentIndex)
+          terminalNoticeOwners.set(`${source.id}:failure`, turnId);
         if (stableRunnerSegment) runnerSegmentsById.set(turnId, {
           runId: source.id,
           afterAnswerItems: transcriptToTaskChatItems(afterAnswerEntries.get(segmentIndex) ?? [], {
@@ -3346,6 +3357,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       turnsByAnchor,
       unanchored,
     );
+
+    // Move only the receipt's conversational position. Keep its existing
+    // renderer, retry selection, pending state and actions in the thread view.
+    for (const [noticeId, ownerId] of terminalNoticeOwners) {
+      const noticeIndex = out.findIndex(item => item.id === noticeId);
+      if (noticeIndex < 0 || !out.some(item => item.id === ownerId)) continue;
+      const [notice] = out.splice(noticeIndex, 1);
+      out.splice(out.findIndex(item => item.id === ownerId) + 1, 0, notice!);
+    }
 
     // Request anchors can put B before unanchored A, or before A's later failure receipt.
     // Retry lineage, not completion time, orders the whole attempt before its successor.
@@ -3935,17 +3955,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityUnavailable: tailActivityUnavailable,
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
     } : segment;
+    // Answer slots do not create execution headers. Without a session read,
+    // keep the original run-level header, clock and terminal wording.
+    const unread = (steeringSlotsByRun.get(segment.runId ?? "") ?? []).some(slot => !Number.isFinite(slot.readMs));
+    const first = [...runnerSegmentsById].find(([, value]) => value.runId === segment.runId)?.[0] === item.id;
+    const headerEnd = (transcriptByRun.get(segment.runId ?? "") ?? []).findLast(entry => entry.kind === "assistant" && entry.channel === "final");
+    const headerRun = linkedRunMetaById.get(segment.runId ?? "");
+    const headerFailed = headerRun && isTerminalRunStatus(headerRun.status) && headerRun.status !== "succeeded";
     return <div data-testid={current ? "task-chat-live-transcript" : undefined} data-runner-segment={item.id}>
       <TaskChatShimmerScope items={presentation.items}>
-      <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        personStopped={item.summary.personStopped === true} />
+      {unread && !first ? null : <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+        startedAtMs={unread && first ? openingInputsByRun.get(segment.runId ?? "")?.atMs ?? presentation.startedAtMs : presentation.startedAtMs}
+        finishedAtMs={unread && first && headerEnd ? toMs(headerEnd.ts) : presentation.finishedAtMs}
+        status={unread && first && headerFailed ? headerRun.status : presentation.status}
+        continuedAfterSteering={unread ? false : presentation.continuedAfterSteering}
+        personStopped={unread && first && headerFailed ? isUserStop(segment.runId ?? "") : item.summary.personStopped === true} />}
       {presentation.items.length > 0 || !presentation.preparationLabel ?
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+          afterAnswerItems={segment.afterAnswerItems} terminalAtEnd={unread} showCurrentActivityTail={!unread || first}
           onRuntimeRequestDecision={handleRuntimeRequestDecision} /> : null}
       </TaskChatShimmerScope>
-      {segment.afterAnswerItems?.map(prose => <TaskChatBubble key={prose.id}
-        item={{ ...prose, authorName: item.agentName, agentIcon: item.agentIcon, agent: item.agent }}
-        animateEntry={false} hideAgentIdentity footer={null} />)}
     </div>;
   };
   const pendingComposerInputs = useMemo<PendingComposerInput[]>(() => {
@@ -4996,7 +5025,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun ? () => {
+                          onStop={liveRun && !tailEnded && (!tailHasFinalResponse || unplacedFinalStreaming) && onCancelRun ? () => {
                             const id = liveRun.id;
                             setStoppedRunIds(ids => new Set(ids).add(id));
                             setStoppingRunId(id);

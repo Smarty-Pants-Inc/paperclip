@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import type { ComponentProps, ReactElement } from "react";
+import type { TranscriptEntry } from "@/adapters/types";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -2050,10 +2051,10 @@ describe("native read source stability", () => {
   it.each(["assistant", "thinking"] as const)("recovers native read placement from a streamed %s prefix", async kind => {
     const data = fixture();
     const completed = { kind, ts: at(7.1), text: "Streaming prefix, now completed.", itemId: "streamed", eventSeq: 6,
-      ...(kind === "assistant" ? { channel: "progress" as const } : {}) };
+      ...(kind === "assistant" ? { channel: "progress" as const } : {}) } as Extract<TranscriptEntry, { kind: "assistant" | "thinking" }>;
     data.entries.splice(-1, 0, completed);
     load(data);
-    transcriptState.transcriptByRun.set(data.id, log(data, 1).map(row => row.itemId === "streamed"
+    transcriptState.transcriptByRun.set(data.id, log(data, 1).map(row => "itemId" in row && row.itemId === "streamed"
       ? { ...row, text: "Streaming prefix" } : row));
     nativeTranscriptState.errorsByRun.set(data.id, { message: "Native read unavailable" });
     render(<TaskChatThread {...data.props} />);
@@ -7712,7 +7713,8 @@ describe("native opening placement and segment order", () => {
           data.entries = data.entries.slice(0, 1);
           if (mark === "read") data.entries.unshift({ kind: "system", text: "", ts: at(1), eventSeq: 1,
             steeringEvent: { kind: "input", turnId: "turn" } } as never);
-          const firstFooter = mark === "read" ? "Worked for 9s" : "Worked for 10s";
+          const firstHeader = () => mark === "read" ? "Worked for 9s" : `Worked for ${
+            data.entries.findLast(entry => entry.kind === "assistant" && "channel" in entry && entry.channel === "final")?.ts === at(12) ? 12 : 10}s`;
           const props = () => ({ ...data.props, compactHistory });
           nativeTranscriptState.hydratedRunIds = new Set([runId]);
           const paintStream = async () => {
@@ -7739,7 +7741,7 @@ describe("native opening placement and segment order", () => {
             assertBefore(a1!.body, m2!.body);
             expect(container.textContent!.split(a1!.body)).toHaveLength(2);
             if (container.textContent?.includes("Later answer so far")) assertBefore(m2!.body, "Later answer so far");
-            expect(firstTurn()?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(firstFooter);
+            expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe(firstHeader());
           };
           check();
           render(<div />);
@@ -7758,7 +7760,7 @@ describe("native opening placement and segment order", () => {
           assertBefore(m2!.body, a2!.body);
           expect(container.textContent!.split(a1!.body)).toHaveLength(2);
           expect(container.textContent!.split(a2!.body)).toHaveLength(2);
-          expect(firstTurn()?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(firstFooter);
+          expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe(firstHeader());
         });
       }
     }
@@ -7788,9 +7790,9 @@ describe("native opening placement and segment order", () => {
           assertBefore(answer.body, prose);
           if (laterSend) assertBefore(prose, next.body);
           for (const text of [answer.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
-          const footer = container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent;
-          expect(footer).toContain("10s");
-          if (status === "running" || status === "succeeded" || savedCount > 1) expect(footer).toBe("Worked for 10s");
+          const header = container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
+          const label = status === "cancelled" ? "Stopped after" : status === "failed" || status === "timed_out" ? "Couldn't finish after" : "Worked for";
+          expect(header).toBe(`${label} ${savedCount === 1 ? 10 : 12}s`);
         }
       });
     }
@@ -7920,11 +7922,61 @@ describe("native opening placement and segment order", () => {
           // Post-answer prose shares the saved answer's segment and footer,
           // but follows its answer rather than entering its pre-answer work.
           const turn = [...container.querySelectorAll('[data-runner-segment]')].find(node => node.textContent?.includes(prose));
-          expect(turn?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked");
+          expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Worked");
           if (alreadySaved) assertBefore("PAGEONE", prose);
         }
       });
     }
+    it("keeps the original admission clock when execution starts later", async () => {
+      const data = fixture(false);
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} activeRun={{ ...data.props.activeRun, startedAt: at(2) }}
+        linkedRuns={[{ ...data.props.linkedRuns[0]!, startedAt: at(2) }]} />);
+      await settleThreadLayout();
+      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
+        .toEqual(["Worked for 14s"]);
+    });
+    // Keep reason: one run-end receipt follows its prose, never an empty later question slot.
+    it.each(["failed", "timed_out"])("keeps one %s notice after the last authored turn", async status => {
+      const data = fixture(false);
+      const [m1, a1, m2, , m3] = data.props.comments;
+      const partial = "Part-written answer before the third send.";
+      data.props.comments = [m1!, a1!, m2!, m3!];
+      data.entries = [data.entries[0]!, { kind: "assistant", channel: "final", text: partial,
+        itemId: "partial-second", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} activeRun={null}
+        linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15) }]} />);
+      await settleThreadLayout();
+      const label = status === "failed" ? "Run failed" : "Run timed out";
+      expect(container.textContent!.split(label)).toHaveLength(2);
+      assertBefore(partial, label);
+      assertBefore(label, m3!.body);
+      const owner = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
+        .find(node => node.textContent?.includes(partial));
+      expect(owner).not.toBeUndefined();
+      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    });
+    it("keeps post-answer commentary inside the answer turn before its failure notice", async () => {
+      const data = fixture(false);
+      data.props.comments = data.props.comments.slice(0, 4);
+      const prose = "More commentary after the second saved answer.";
+      data.entries = [...data.entries.slice(0, 2), { kind: "assistant", channel: "progress", text: prose,
+        itemId: "post-answer", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
+      render(<TaskChatThread {...data.props} activeRun={null}
+        linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "failed", finishedAt: at(15) }]} />);
+      await settleThreadLayout();
+      const owner = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
+        .find(node => node.textContent?.includes(prose));
+      expect(owner?.textContent).toContain("PAGEONE");
+      assertBefore("PAGEONE", prose);
+      assertBefore(prose, "Run failed");
+      expect(container.textContent!.split("Run failed")).toHaveLength(2);
+    });
     it.each([false, true])("keeps the writing line for a third answer (compact=%s)", async compactHistory => {
       const data = fixture(false);
       data.props.comments = data.props.comments.slice(0, 5);
@@ -7938,6 +7990,8 @@ describe("native opening placement and segment order", () => {
       const clock = line?.querySelector('[aria-label="Elapsed run time"]');
       expect(clock).not.toBeNull();
       expect(clock?.textContent).toMatch(/\d/);
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     });
     for (const compactHistory of [false, true]) for (const ended of [false, true]) {
       it(`omits empty work before a joint answer (compact=${compactHistory}, ended=${ended})`, async () => {
@@ -7985,9 +8039,9 @@ describe("native opening placement and segment order", () => {
           assertBefore(m2!.body, partial);
           for (const text of [a1!.body, partial]) expect(container.textContent!.split(text)).toHaveLength(2);
           const turns = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')];
-          expect(turns.find(node => node.textContent?.includes(a1!.body))?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 10s");
-          expect(turns.find(node => node.textContent?.includes(partial))?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent)
-            .toContain(status === "cancelled" ? "Stopped" : status === "failed" ? "Run failed" : "Run timed out");
+          const headers = [...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')];
+          expect(headers).toHaveLength(1);
+          expect(headers[0]?.textContent).toBe(`${status === "cancelled" ? "Stopped" : "Couldn't finish"} after ${channel === "final" ? 12 : 10}s`);
         };
         for (let reload = 0; reload < 2; reload++) {
           if (reload) render(<div />);
@@ -8038,7 +8092,7 @@ describe("native opening placement and segment order", () => {
       render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
       await settleThreadLayout();
       const first = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].find(node => node.textContent?.includes("OK"));
-      expect(first?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 10s");
+      expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Worked for 10s");
     });
     it("orders equal placement clocks by question then authored time, not comment ID", async () => {
       const data = fixture(false);

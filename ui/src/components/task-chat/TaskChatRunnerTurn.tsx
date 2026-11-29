@@ -197,6 +197,9 @@ export function TaskChatRunnerTurn({
   waitSummary = null,
   continuedAfterSteering = false,
   showHeader = true,
+  afterAnswerItems = [],
+  terminalAtEnd = false,
+  showCurrentActivityTail = true,
   onRuntimeRequestDecision,
 }: {
   /** Stable identity used to clear replay-latched final text for the next turn. */
@@ -228,6 +231,11 @@ export function TaskChatRunnerTurn({
   continuedAfterSteering?: boolean;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
+  /** Retained commentary authored after this segment's saved response. */
+  afterAnswerItems?: readonly TaskChatMessageItem[];
+  /** Unread answer slots share one terminal receipt, after their authored prose. */
+  terminalAtEnd?: boolean;
+  showCurrentActivityTail?: boolean;
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
     decision: TaskChatRuntimeRequestDecision,
@@ -298,6 +306,9 @@ export function TaskChatRunnerTurn({
     Boolean(final),
   ));
 
+  const terminalRows = terminalAtEnd ? timelineRows.filter(row => row.kind === "protocol" && row.surface === "run_terminal") : [];
+  const bodyRows = terminalAtEnd ? timelineRows.filter(row => row.kind !== "protocol" || row.surface !== "run_terminal") : timelineRows;
+
   return (
     <RunnerReasoningDisplay><TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
       className="flex min-w-0 flex-col"
@@ -317,12 +328,12 @@ export function TaskChatRunnerTurn({
           Live runner activity is temporarily unavailable. Retrying…
         </div>
       ) : null}
-      {timelineRows.length > 0 ? (
+      {bodyRows.length > 0 ? (
         <div
           className="flex min-w-0 flex-col gap-2 py-1"
           data-testid="task-chat-turn-timeline"
         >
-          {timelineRows.map((row) => (
+          {bodyRows.map((row) => (
             <div
               className="min-w-0"
               key={`${runId ?? "run"}:${row.id}`}
@@ -369,7 +380,12 @@ export function TaskChatRunnerTurn({
           />
         </div>
       ) : null}
-      {(!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution })
+      {afterAnswerItems.map(prose => <TaskChatBubble key={prose.id}
+        item={{ ...prose, authorName: agentName ?? undefined, agentIcon, agent }}
+        animateEntry={false} hideAgentIdentity />)}
+      {terminalRows.map(row => row.kind === "protocol" ? <TaskChatProtocolCard key={row.id}
+        item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null)}
+      {showCurrentActivityTail && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution })
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>
   );
