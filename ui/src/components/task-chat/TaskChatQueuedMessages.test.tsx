@@ -119,6 +119,14 @@ describe("TaskChatQueuedMessages", () => {
     expect(container.querySelectorAll('[data-testid^="task-chat-queued-message-"]')).toHaveLength(alreadyInThread ? 0 : 1);
   });
 
+  it("keeps the interrupt handoff words when deferred queue rows are visible", () => {
+    const message = "Sending your messages.";
+    render({ queue: { ...queue, targetRunId: null,
+      executionWait: { reason: "interrupt_handoff", message } } });
+    expect(container.querySelectorAll('[data-testid^="task-chat-queued-message-"]')).toHaveLength(2);
+    expect([...container.querySelectorAll('p[role="status"]')].map(node => node.textContent)).toEqual([message]);
+  });
+
   it("hides the hold explanation when the authoritative queue empties, even if its wait remains", () => {
     const heldQueue: IssueQueuedCommentQueue = { ...queue, targetRunId: null,
       executionWait: { reason: "previous_execution_unverified", message: "Your message is saved." },
