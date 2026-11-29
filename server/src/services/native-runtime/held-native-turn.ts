@@ -10,6 +10,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { databaseWorkScopeKey, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
+import { continuousReplyInputIds, continuousSteeringAcknowledgements } from "./continuous-reply-input.js";
 
 export const HELD_NATIVE_CONFIGURATION_TOPIC = "native-held-configuration";
 
@@ -200,10 +201,7 @@ export async function recordHeldNativeTurnClose(db: Db, scope: { companyId: stri
 /** Only committed native-continuous-reply attribution counts as an answer.
  * Provider text, final arrival, a cancelled consumed wake, or an ACK do not. */
 export function continuousReplyQuestionIds(result: Record<string, unknown>): Set<string> {
-  return new Set(Object.values(parseObject(result.continuousReplies)).flatMap(value => {
-    const ids = parseObject(value).questionCommentIds;
-    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
-  }));
+  return new Set(Object.values(parseObject(result.continuousReplies)).flatMap(continuousReplyInputIds));
 }
 
 export async function readHeldNativeTurnWork(db: Db, scope: { companyId: string; agentId: string; issueId: string; runId: string },
@@ -247,7 +245,7 @@ export async function readHeldNativeTurnWork(db: Db, scope: { companyId: string;
     }
   }
   const answered = continuousReplyQuestionIds(result);
-  const unanswered = Object.entries(parseObject(result.queuedSteeringAcknowledgements))
+  const unanswered = Object.entries(continuousSteeringAcknowledgements(result))
     .some(([id, receipt]) => parseObject(receipt).status === "acknowledged" && !answered.has(id));
   return { endRequested: result.heldNativeConfigurationEnd === true, answered, unanswered,
     publishedItems: Object.keys(parseObject(result.continuousReplies)), settingsFingerprint };

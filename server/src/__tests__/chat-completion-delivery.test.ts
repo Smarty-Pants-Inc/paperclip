@@ -85,13 +85,15 @@ import type { NativeRestartRecoveryClaim } from "../services/native-runtime/nati
     });
     const report = `Finished: [${f.task.identifier}](/issues/${f.task.identifier}).`;
     const event = { eventType: "item.completed" as const, runId: f.runId, normalizedSessionId: sessionId,
-      sourceEventId: "completion-final", itemId: "held:completion", payload: { kind: "agentMessage", channel: "final", text: report } };
+      sourceEventId: "completion-final", itemId: "held:completion", turnId: "held-turn",
+      payload: { kind: "agentMessage", channel: "final", text: report } };
     const publication = { db, cursor: 171, execution: { binding: { companyId: f.companyId, issueId: f.sourceId, runId: f.runId, agentId: f.agentId }, provider: { kind: "pi_rpc" as const } }, event };
     const unrelated = { ...event, sourceEventId: "person-final", itemId: "held:person", payload: { ...event.payload, text: "Your unrelated question is answered.", ...(mode === "legacy" ? {} : { answers: [] }) } };
     await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 170, eventType: event.eventType, payload: { prpEvent: unrelated } });
     await publishContinuousNativeReply({ ...publication, event: unrelated, cursor: 170 });
     await f.service.deliver(delivery.id);
     await publishContinuousNativeReply({ ...publication, event: { ...unrelated, itemId: "held:another-person" } });
+    if (mode === "continuous") expect(await f.rows()).toMatchObject([{ status: "queued", responseCommentId: null }]);
     if (mode === "paperclip") await issueService(db).addComment(f.sourceId, report, { agentId: f.agentId, runId: f.runId });
     else if (mode !== "legacy") {
       const answer = { ...publication, cursor: 172, event: { ...event, payload: { ...event.payload, answers: [delivery.id, "not-a-delivery"] } } };
@@ -123,6 +125,13 @@ import type { NativeRestartRecoveryClaim } from "../services/native-runtime/nati
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     if (mode === "continuous") {
       expect(wake).toMatchObject({ status: "coalesced", runId: f.runId });
+      const [held] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      // catch: BUGS-28 — a real outbox delivery id is not a comment of this chat.
+      expect((held.result!.continuousReplies as Record<string, unknown>)["held:completion"]).toMatchObject({
+        questionCommentIds: [], completionDeliveryIds: [delivery.id], unresolvedInputIds: ["not-a-delivery"],
+      });
+      expect(held.result?.queuedCompletionAcknowledgements).toMatchObject({ [delivery.id]: { status: "acknowledged" } });
+      expect(held.result?.queuedSteeringAcknowledgements ?? {}).not.toHaveProperty(delivery.id);
       expect(await f.rows()).toMatchObject([{ status: "delivered", targetRunId: f.runId, responseCommentId: reports[0].id, attempts: 0 }]);
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toMatchObject([{ id: f.runId, nativeSessionId: sessionId }]);
     }

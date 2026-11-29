@@ -11,6 +11,7 @@ import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-caus
 import { resolveSessionContinuity } from "./continued-session.js";
 import { recoverContinuousNativeReplies } from "./native-continuous-reply.js";
 import { issueService } from "../issues.js";
+import { continuousReplyInputIds, continuousSteeringAcknowledgements } from "./continuous-reply-input.js";
 
 /** Hand unanswered delivery receipts back to the ordinary deferred queue before release. */
 export async function requeueContinuousUnanswered(db: Db, scope: { id: string; companyId: string }) {
@@ -50,10 +51,7 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
     if (result.continuousUnansweredWakeId || parseObject(result.personStop).requestedAt !== undefined) return;
     const outputWithoutResult = !preDispatch && row.run.errorCode === "native_provider_output_without_result";
-    const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(value => {
-      const ids = parseObject(value).questionCommentIds;
-      return Array.isArray(ids) ? ids : [];
-    }));
+    const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(continuousReplyInputIds));
     // A comment a person's Stop handed back to the input box is the person's to send again, never the next run's.
     const returned = parseObject(result.personStop).returned;
     if (Array.isArray(returned)) for (const id of returned) answered.add(id);
@@ -61,7 +59,7 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
     const inheritedIds = inherited.runId === row.run.id && inherited.sessionId === row.run.nativeSessionId && Array.isArray(inherited.commentIds)
       ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [];
     let ids = [...new Set([
-      ...Object.entries(parseObject(result.queuedSteeringAcknowledgements))
+      ...Object.entries(continuousSteeringAcknowledgements(result, "messages"))
         .filter(([, receipt]) => parseObject(receipt).status === "acknowledged")
         .sort((a, b) => String(parseObject(a[1]).acknowledgedAt).localeCompare(String(parseObject(b[1]).acknowledgedAt)))
         .map(([id]) => id),
@@ -88,7 +86,7 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
         ...(typeof owner.context?.wakeCommentId === "string" ? [owner.context.wakeCommentId] : []),
         ...(Array.isArray(parseObject(parseObject(owner.context).firstTurnQueuedInput).commentIds)
           ? parseObject(parseObject(owner.context).firstTurnQueuedInput).commentIds as string[] : []),
-        ...Object.keys(parseObject(parseObject(owner.result).queuedSteeringAcknowledgements)),
+        ...Object.keys(continuousSteeringAcknowledgements(owner.result, "messages")),
       ]));
       const pending = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),

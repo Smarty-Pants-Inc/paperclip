@@ -12,6 +12,7 @@ import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { resolveSessionContinuity } from "./native-runtime/continued-session.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
+import { continuousInputAcknowledgementPatch } from "./native-runtime/continuous-reply-input.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -404,13 +405,21 @@ export async function deliverIntoLiveTurn(db: Db, claimed: typeof deliveries.$in
       const { deliverSteeredMessage } = await import("./queued-comment-steering.js");
       const steering = await getNativeSessionSteeringState(row.run.id);
       if (steering.disposition !== "available" || !steering.activeTurnId) return false;
-      await deliverSteeredMessage(db, { executor: tx, companyId: claimed.companyId, runId: row.run.id,
+      const acknowledgement = await deliverSteeredMessage(db, { executor: tx, companyId: claimed.companyId, runId: row.run.id,
         messageId: claimed.id, message: chatCompletionInstruction({ chatCompletionUpdates: [await taskResult(tx, fresh.task)] }), identity: null });
       // ACK ingestion needs the run row. Lock it only AFTER provider I/O, like the board door.
       const [receiving] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, row.run.id),
         eq(heartbeatRuns.companyId, claimed.companyId))).for("update");
       if (!receiving || receiving.status !== "running" || agentRunWritesRevoked(receiving) || receiving.resultJson?.personStop ||
           receiving.nativeSessionId !== row.run.nativeSessionId) throw new Error("Completion steering target changed after ACK");
+      const result = parseObject(receiving.resultJson);
+      const acknowledgementPatch = await continuousInputAcknowledgementPatch(tx, {
+        companyId: claimed.companyId, issueId: source.id, runId: receiving.id, agentId: receiving.agentId,
+      }, result, claimed.id, { status: "acknowledged", queueId: wake.id, turnId: acknowledgement.turnId,
+        afterEventSeq: "afterEventSeq" in acknowledgement ? acknowledgement.afterEventSeq : receiving.nextEventSeq - 1,
+        acknowledgedAt: new Date().toISOString() });
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, ...acknowledgementPatch } })
+        .where(and(eq(heartbeatRuns.id, receiving.id), eq(heartbeatRuns.companyId, claimed.companyId)));
       const moved = await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: receiving.id,
         finishedAt: new Date(), updatedAt: new Date(), error: null }).where(and(eq(agentWakeupRequests.id, wake.id),
           eq(agentWakeupRequests.status, "deferred_issue_execution"))).returning({ id: agentWakeupRequests.id });

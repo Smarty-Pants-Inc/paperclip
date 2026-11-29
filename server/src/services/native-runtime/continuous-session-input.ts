@@ -6,6 +6,7 @@ import { hasRetainedSandboxBindingRefusal, resolveSessionContinuity } from "./co
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { queuedInteractionId, unansweredResolvedInteractionIds } from "../queued-interaction-response.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { continuousReplyInputIds, continuousSteeringAcknowledgements } from "./continuous-reply-input.js";
 
 type Scope = { companyId: string; issueId: string; runId: string; agentId?: string };
 type Evidence = { sessionId: string; commentIds: string[] };
@@ -28,14 +29,13 @@ export async function readContinuousSessionInput(db: Pick<Db, "select">, scope: 
   for (const source of prior) {
     const result = parseObject(source.result);
     for (const reply of Object.values(parseObject(result.continuousReplies))) {
-      const ids = parseObject(reply).questionCommentIds;
-      if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") settled.add(id);
+      for (const id of continuousReplyInputIds(reply)) settled.add(id);
     }
     const returned = parseObject(result.personStop).returned;
     if (Array.isArray(returned)) for (const id of returned) if (typeof id === "string") settled.add(id);
   }
   const candidates = [...new Set(prior.filter(source => source.id !== scope.runId).flatMap(source =>
-    Object.entries(parseObject(parseObject(source.result).queuedSteeringAcknowledgements))
+    Object.entries(continuousSteeringAcknowledgements(source.result, "messages"))
       .filter(([id, receipt]) => !settled.has(id) && parseObject(receipt).status === "acknowledged").map(([id]) => id)))];
   if (!candidates.length) return null;
   const { readNativeSessionUserInputIds } = await import("./native-session-executor.js");
@@ -121,8 +121,7 @@ export async function answeredContinuousHeldRun(db: Db, scope: Scope): Promise<b
   for (const source of runs) {
     const saved = parseObject(source.result);
     for (const reply of Object.values(parseObject(saved.continuousReplies))) {
-      const ids = parseObject(reply).questionCommentIds;
-      if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") answered.add(id);
+      for (const id of continuousReplyInputIds(reply)) answered.add(id);
     }
     const returned = parseObject(saved.personStop).returned;
     if (Array.isArray(returned)) for (const id of returned) if (typeof id === "string") answered.add(id);
@@ -139,7 +138,7 @@ export async function answeredContinuousHeldRun(db: Db, scope: Scope): Promise<b
     ...queuedCommentIdsFromRunContext(context),
     ...(typeof context?.wakeCommentId === "string" ? [context.wakeCommentId] : []),
     ...(Array.isArray(context?.wakeCommentIds) ? context.wakeCommentIds : []),
-    ...Object.keys(parseObject(result.queuedSteeringAcknowledgements)),
+    ...Object.keys(continuousSteeringAcknowledgements(result, "messages")),
     ...(Array.isArray(parseObject(context?.firstTurnQueuedInput).commentIds) ? parseObject(context?.firstTurnQueuedInput).commentIds as string[] : []),
     ...(Array.isArray(parseObject(context?.firstTurnQueuedInput).interactionIds) ? parseObject(context?.firstTurnQueuedInput).interactionIds as string[] : []),
     ...(Array.isArray(parseObject(result.continuedSessionInput).commentIds) ? parseObject(result.continuedSessionInput).commentIds as string[] : []),

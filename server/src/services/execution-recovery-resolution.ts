@@ -56,6 +56,7 @@ import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { continuousReplyInputIds, continuousSteeringAcknowledgements } from "./native-runtime/continuous-reply-input.js";
 import { answeredContinuousHeldRun, retainedChatSessionRecoveryBlocked } from "./native-runtime/continuous-session-input.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
@@ -594,10 +595,7 @@ export async function deliverReconciledExecutions(
             = ${String(task.conversationSessionGeneration)}` : undefined,
         ));
         const result = parseObject(retried?.resultJson);
-        const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(reply => {
-          const ids = parseObject(reply).questionCommentIds;
-          return Array.isArray(ids) ? ids : [];
-        }));
+        const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(continuousReplyInputIds));
         const returned = parseObject(result.personStop).returned;
         const settled = new Set([...answered, ...(Array.isArray(returned) ? returned : [])]);
         const wakeId = retried?.contextSnapshot?.wakeCommentId;
@@ -608,7 +606,7 @@ export async function deliverReconciledExecutions(
           ...queuedCommentIdsFromRunContext(retried?.contextSnapshot),
           ...(typeof wakeId === "string" ? [wakeId] : []),
           ...(retried ? readFirstTurnQueuedInputReceipt(retried)?.commentIds ?? [] : []),
-          ...Object.entries(parseObject(result.queuedSteeringAcknowledgements))
+          ...Object.entries(continuousSteeringAcknowledgements(result, "messages"))
             .filter(([, receipt]) => parseObject(receipt).status === "acknowledged").map(([id]) => id),
           ...inheritedIds,
         ])].filter(id => !settled.has(id));

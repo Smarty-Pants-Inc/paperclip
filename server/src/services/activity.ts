@@ -3,6 +3,7 @@ import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
+import { projectContinuousInputBookkeeping } from "./native-runtime/continuous-reply-input.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -217,6 +218,10 @@ export function activityService(db: Db) {
         'personStop', ${heartbeatRuns.resultJson} -> 'personStop',
         'continuousReplies', ${heartbeatRuns.resultJson} -> 'continuousReplies',
         'queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson} -> 'queuedSteeringAcknowledgements',
+        'queuedInteractionAcknowledgements', ${heartbeatRuns.resultJson} -> 'queuedInteractionAcknowledgements',
+        'queuedInteractionDeliveryAcknowledgements', ${heartbeatRuns.resultJson} -> 'queuedInteractionDeliveryAcknowledgements',
+        'queuedCompletionAcknowledgements', ${heartbeatRuns.resultJson} -> 'queuedCompletionAcknowledgements',
+        'queuedUnresolvedAcknowledgements', ${heartbeatRuns.resultJson} -> 'queuedUnresolvedAcknowledgements',
         'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
         'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
         'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',
@@ -691,7 +696,9 @@ export function activityService(db: Db) {
         }
       }
 
+      const inputBookkeeping = await projectContinuousInputBookkeeping(db, { companyId, issueId }, runs);
       return runs.map((run) => {
+        const { acknowledgements, ...firstTurnInputs } = inputBookkeeping.get(run.runId)!;
         const leaseRow = leaseByRunId.get(run.runId);
         const leaseMetadata = leaseRow?.lease.metadata ?? null;
         const workspacePath =
@@ -703,8 +710,10 @@ export function activityService(db: Db) {
         return {
           ...run,
           failureCause: normalizeRunFailureCause(run.failureCause),
+          ...firstTurnInputs,
           resultJson: run.resultJson ? {
             ...run.resultJson,
+            ...acknowledgements,
             ...(Object.hasOwn(run.resultJson, "workspaceRestorePath") ? {
               workspaceRestorePath: safeWorkspaceRestorePath(run.resultJson.workspaceRestorePath),
             } : {}),

@@ -16,6 +16,7 @@ import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { readContinuousSessionInput, settleContinuousSessionInput } from "./continuous-session-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
 import { queuedInteractionId } from "../queued-interaction-response.js";
+import { classifyContinuousReplyInput, continuousReplyInputIds, continuousSteeringAcknowledgements, selectContinuousReplyInputs } from "./continuous-reply-input.js";
 
 /** Replay the ingestion/publication crash gap before terminal presentation or queue release. */
 export async function recoverContinuousNativeReplies(db: Db, scope: { id: string; companyId: string }) {
@@ -92,11 +93,10 @@ export async function publishContinuousNativeReply(input: {
     const result = parseObject(row.run.resultJson);
     const replies = parseObject(result.continuousReplies);
     if (replies[input.event.itemId!]) return true;
-    const answered = new Set(Object.values(replies).flatMap(value => {
-      const ids = parseObject(value).questionCommentIds;
-      return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
-    }));
-    const pending = Object.entries(parseObject(result.queuedSteeringAcknowledgements))
+    const answered = new Set(Object.values(replies).flatMap(continuousReplyInputIds));
+    // Completion ACKs remain diagnostic/held-work bookkeeping. Unlike person
+    // input, their outbox requires an explicit answer (or frozen first input).
+    const pending = Object.entries(continuousSteeringAcknowledgements(result, "messages"))
       .filter(([id, receipt]) => !answered.has(id) && parseObject(receipt).status === "acknowledged" &&
         (typeof parseObject(receipt).afterEventSeq !== "number" || Number(parseObject(receipt).afterEventSeq) < input.cursor))
       .sort((a, b) => String(parseObject(a[1]).acknowledgedAt).localeCompare(String(parseObject(b[1]).acknowledgedAt)));
@@ -127,7 +127,7 @@ export async function publishContinuousNativeReply(input: {
       ? continued.commentIds.filter((id): id is string => typeof id === "string" && !answered.has(id)) : [];
     const handback = row.run.contextSnapshot?.preDispatchInputHandback === true;
     const nonemptyExplicitAnswers = explicitAnswers && answers.length > 0;
-    let questionCommentIds = [...new Set(nonemptyExplicitAnswers
+    let attributedInputIds = [...new Set(nonemptyExplicitAnswers
       ? [
         ...answers.filter((id): id is string => typeof id === "string" && !answered.has(id)),
         ...(answers.some(id => submittedInputIds.includes(id)) ? sealedIds.filter(id => !answered.has(id)) : []),
@@ -137,15 +137,23 @@ export async function publishContinuousNativeReply(input: {
         ...(input.event.turnId ? firstInputIds : []),
         ...sameTurnAcknowledgements,
       ])];
-    if (handback && questionCommentIds.length) {
-      const chronological = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, questionCommentIds),
+    const frozenCompletionIds = Object.keys(replies).length === 0 && Array.isArray(row.run.contextSnapshot?.chatCompletionDeliveryIds)
+      ? row.run.contextSnapshot.chatCompletionDeliveryIds.filter((id): id is string => typeof id === "string") : [];
+    const completionAnswerIds = explicitAnswers ? answers.filter((id): id is string => typeof id === "string") : [];
+    const identities = await classifyContinuousReplyInput(tx, { companyId, issueId, runId, agentId },
+      [...attributedInputIds, ...frozenCompletionIds, ...completionAnswerIds]);
+    const classified = selectContinuousReplyInputs(identities, [...attributedInputIds, ...frozenCompletionIds]);
+    if (handback && classified.questionCommentIds.length) {
+      classified.questionCommentIds = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, classified.questionCommentIds),
       )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(comment => comment.id);
-      // Interaction delivery IDs are not comments; keep their attribution too.
-      const commentIds = new Set(chronological);
-      questionCommentIds = [...chronological, ...questionCommentIds.filter(id => !commentIds.has(id))];
+      const commentIds = new Set(classified.questionCommentIds);
+      attributedInputIds = [...classified.questionCommentIds, ...attributedInputIds.filter(id => !commentIds.has(id))];
     }
-    const clientRequestId = `${nativeFinalReplyKey(runId, input.event.itemId!)}:${questionCommentIds.join(",") || "opening"}`;
+    // Preserve the pre-guard idempotency identity (including non-comment IDs)
+    // across a deployment in the event/publication crash gap.
+    const clientRequestId = `${nativeFinalReplyKey(runId, input.event.itemId!)}:${attributedInputIds.join(",") || "opening"}`;
+    const { questionCommentIds, ...otherInputs } = classified;
     const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
       eq(issueComments.authorAgentId, agentId), eq(issueComments.clientRequestId, clientRequestId)));
@@ -159,14 +167,15 @@ export async function publishContinuousNativeReply(input: {
     });
     if (!resolved.text || resolved.decision.commentAction !== "create") return;
     const normalizedText = resolved.text.trim().replace(/\s+/g, " ");
-    const receipt = { questionCommentIds, sourceEventId: input.event.sourceEventId,
+    const receipt = { questionCommentIds, ...Object.fromEntries(Object.entries(otherInputs).filter(([, ids]) => ids.length)),
+      sourceEventId: input.event.sourceEventId,
       turnId: input.event.turnId ?? null, cursor: input.cursor, normalizedText };
     // Different items can repeat one final. Only a newly answered input earns
     // another identical comment; keep every item in the ledger for replay.
     const previous = input.event.turnId ? Object.values(replies).map(parseObject)
       .filter(reply => reply.turnId === input.event.turnId && reply.publishedByReference !== true && typeof reply.cursor === "number")
       .sort((a, b) => Number(b.cursor) - Number(a.cursor))[0] : undefined;
-    if (!questionCommentIds.length && previous?.normalizedText === normalizedText && typeof previous.commentId === "string") {
+    if (!attributedInputIds.length && previous?.normalizedText === normalizedText && typeof previous.commentId === "string") {
       await tx.update(heartbeatRuns).set({ resultJson: { ...result, continuousReplies: { ...replies,
         [input.event.itemId!]: { ...receipt, commentId: previous.commentId, publishedByReference: true },
       } } }).where(eq(heartbeatRuns.id, runId));
@@ -176,13 +185,13 @@ export async function publishContinuousNativeReply(input: {
     const comment = await issueService(input.db).addComment(issueId, resolved.text, { agentId, runId }, {
       authorizationReason, clientRequestId,
     }, tx);
-    // Only the first final owns this run's frozen completion input. Later
-    // steered completions require the final's explicit delivery-id attribution.
-    if (Object.keys(replies).length === 0 && Array.isArray(row.run.contextSnapshot?.chatCompletionDeliveryIds) && row.run.contextSnapshot.chatCompletionDeliveryIds.length)
-      await acknowledgeChatCompletionReply(tx, runId, comment.id,
-        row.run.contextSnapshot.chatCompletionDeliveryIds.filter((id): id is string => typeof id === "string"));
-    if (explicitAnswers && answers.length)
-      await acknowledgeChatCompletionReply(tx, runId, comment.id, answers.filter((id): id is string => typeof id === "string"));
+    // Keep the pre-guard completion ownership rule, independently of comment
+    // attribution/deduplication: only the first final's frozen input or explicit
+    // delivery-id answers can settle the outbox, never an unrelated ACK/final.
+    const reported = new Set([...frozenCompletionIds, ...completionAnswerIds]);
+    const reportedCompletionIds = identities.completionDeliveryIds.filter(id => reported.has(id));
+    if (reportedCompletionIds.length)
+      await acknowledgeChatCompletionReply(tx, runId, comment.id, reportedCompletionIds);
     await tx.update(heartbeatRuns).set({ resultJson: { ...result, continuousReplies: { ...replies,
       [input.event.itemId!]: { ...receipt, commentId: comment.id },
     } } }).where(eq(heartbeatRuns.id, runId));
@@ -194,7 +203,7 @@ export async function publishContinuousNativeReply(input: {
         inArray(agentWakeupRequests.id, sealed.wakeupRequestIds), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
       )).for("update");
-      const consumed = new Set(questionCommentIds), now = new Date();
+      const consumed = new Set([...questionCommentIds, ...classified.interactionIds]), now = new Date();
       for (const wake of wakes) {
         const interactionId = queuedInteractionId(wake.payload);
         const ids = queuedCommentIdsFromWakePayload(wake.payload);
