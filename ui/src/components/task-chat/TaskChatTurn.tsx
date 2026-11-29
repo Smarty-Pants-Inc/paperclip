@@ -161,7 +161,7 @@ function TaskChatTurnContent({
             </div>
           </div>
         ) : null}
-        {item.settled && !hideFooter ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped}
+        {item.settled && !hideFooter ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} waiting={Boolean(item.waitingLabel)}
           state={answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
           timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}

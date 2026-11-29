@@ -41,9 +41,10 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
 }
 
 /** One answer owns one end-state line, including answers with no prose. */
-export function TaskChatAnswerFooter({ runId, failed = false, state, at, timestamp, copyText = "", actions, notice, retry }: {
+export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, state, at, timestamp, copyText = "", actions, notice, retry }: {
   runId?: string | null;
   failed?: boolean;
+  waiting?: boolean;
   state: string;
   at?: number | string | null;
   timestamp?: ReactNode;
@@ -64,6 +65,8 @@ export function TaskChatAnswerFooter({ runId, failed = false, state, at, timesta
   const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
   const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
+  const wrap = failed || waiting;
+  const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
   return <div className="w-full min-w-0" data-testid="task-chat-answer-footer">
     {override === undefined && open && expandable ? <div id={detailsId} className="mb-1 rounded-lg border border-border bg-muted/25 px-3 py-2 text-sm" data-testid="task-chat-answer-details">
       {detail ? <MarkdownBody softBreaks linkIssueReferences>{detail}</MarkdownBody> : null}
@@ -71,11 +74,11 @@ export function TaskChatAnswerFooter({ runId, failed = false, state, at, timesta
       {marker?.runHref ? <Link to={marker.runHref}>View run</Link> : null}
       {marker?.planHref ? <Link to={marker.planHref}>View saved plan</Link> : null}
     </div> : null}
-    <div className="flex w-full min-w-0 flex-nowrap items-center justify-between gap-2 whitespace-nowrap px-1 text-xs text-muted-foreground" data-testid="task-chat-answer-footer-line">
-      <div className={`flex min-w-0 flex-1 items-center gap-2${marker?.tone === "error" || humanized?.tone === "danger" ? " text-destructive" : ""}`}>
-        {override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className="flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={label}>
-          <span className="min-w-0 truncate" data-testid="task-chat-answer-end-state">{label}</span><ChevronDown className="size-3 shrink-0" aria-hidden />
-        </button> : <span className="min-w-0 truncate" title={label} data-testid="task-chat-answer-end-state">{label}</span>}
+    <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-start" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
+      <div className={`flex min-w-0 flex-1 items-center gap-2${wrap ? " flex-wrap whitespace-normal" : ""}${marker?.tone === "error" || humanized?.tone === "danger" ? " text-destructive" : ""}`}>
+        {override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
+          <span className={labelClass} data-testid="task-chat-answer-end-state">{label}</span><ChevronDown className="size-3 shrink-0" aria-hidden />
+        </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{label}</span>}
         {override === undefined && retry ? <span className="shrink-0">{retry}</span> : null}
       </div>
       <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap" data-testid="task-chat-answer-footer-actions">
