@@ -489,6 +489,30 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     }
   });
 
+  it("keeps handoff membership scoped to readable tasks, owner, company, agent and generation", async () => {
+    const f = await seed(), other = await seed();
+    const { task: old } = await f.handoff();
+    const options = { actor: { type: "board" as const, userId: f.userId, source: "session" as const, ignoreInstanceAdmin: true }, userId: f.userId };
+    const service = conversationDecisionReceiptsService(db);
+    await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, f.conversationId));
+    const { task: current } = await f.handoff();
+    const { task: unreadable } = await f.handoff();
+    const { task: wrongAgent } = await f.handoff();
+    await f.direct(); // Not a chat-created task.
+    await db.update(issues).set({ visibility: "private", privacyParentIssueId: null, privacyRootIssueId: unreadable.id,
+      responsibleUserId: "another-person", createdByUserId: "another-person" }).where(eq(issues.id, unreadable.id));
+    const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Other", adapterType: "process" }).returning();
+    await db.update(chatTaskHandoffs).set({ agentId: agent.id }).where(eq(chatTaskHandoffs.taskId, wrongAgent.id));
+    const page = await service.listCreatedTasks(f.companyId, f.conversationId, options);
+    expect(page.items.map(item => item.issueId)).toEqual([current.id]);
+    expect(page.items.map(item => item.issueId)).not.toContain(old.id);
+    await expect(service.listCreatedTasks(f.companyId, f.conversationId, { ...options,
+      actor: { type: "board", userId: "another-person", source: "local_implicit" }, userId: "another-person",
+    })).rejects.toMatchObject({ status: 404, message: "Conversation not found" });
+    await expect(service.listCreatedTasks(other.companyId, f.conversationId, options))
+      .rejects.toMatchObject({ status: 404, message: "Conversation not found" });
+  });
+
   async function attach(f: Awaited<ReturnType<typeof seed>>, taskId: string) {
     const assetId = randomUUID(), attachmentId = randomUUID(), sha256 = "a".repeat(64);
     await db.insert(assets).values({ id: assetId, companyId: f.companyId, provider: "local_disk", objectKey: assetId,
