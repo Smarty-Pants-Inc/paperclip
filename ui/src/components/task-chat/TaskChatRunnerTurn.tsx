@@ -126,7 +126,7 @@ function RunnerTurnStatus({
 function RunnerCurrentActivityTail({ status, waitingLabel }: { status: string; waitingLabel?: string | null }) {
   const shimmer = useTaskChatShimmer("working");
   const dockRunId = useTaskChatSessionRun();
-  if (dockRunId || isTerminalRunStatus(status)) return null;
+  if (dockRunId !== undefined || isTerminalRunStatus(status)) return null;
   return <div className="mt-2 flex min-h-8 min-w-0 items-center gap-2 px-1 py-1 text-xs text-muted-foreground" data-testid="task-chat-current-activity" data-turn-position="tail">
     <span className={cn(!waitingLabel && shimmer && "shimmer-text shimmer-text-muted")} aria-live="polite" data-testid="task-chat-current-activity-label">{waitingLabel ?? "Working"}</span>
   </div>;
@@ -171,11 +171,11 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderProps & { statusContent?: ReactNode }) {
   const waitingToStart = useRunnerWaitingToStart(props);
   const dockRunId = useTaskChatSessionRun();
-  const dockOwnsStatus = Boolean(dockRunId && !terminalStatusFailed(props.status) && (!props.runId || dockRunId === props.runId || dockRunId === "pending"));
-  if (dockOwnsStatus && !props.hasContent) return null;
+  const sessionOwnsStatus = dockRunId !== undefined;
+  if (sessionOwnsStatus && !props.hasContent) return null;
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">
-    {props.agentName && (props.hasContent || dockRunId === undefined || isTerminalRunStatus(props.status)) ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {isTerminalRunStatus(props.status) || dockOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
+    {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
+    {isTerminalRunStatus(props.status) || sessionOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
       continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} working={props.working === true} personStopped={props.personStopped} />}
   </div>;
 }
@@ -243,6 +243,7 @@ export function TaskChatRunnerTurn({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const dockRunId = useTaskChatSessionRun();
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
@@ -306,8 +307,12 @@ export function TaskChatRunnerTurn({
     Boolean(final),
   ));
 
-  const footer = terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
-    state={answerEndState({ duration: formatCompactDuration(startedAtMs == null || finishedAtMs == null ? null : finishedAtMs - startedAtMs), failed: terminalStatusFailed(status), personStopped,
+  const showActivityUnavailable = activityUnavailable && !(dockRunId && dockRunId === runId);
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
+  const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
+  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
+    duration={duration}
+    state={answerEndState({ duration, failed: terminalStatusFailed(status), personStopped,
       waitingLabel: awaitingContinuation ? waitSummary : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)} notice={footerNotice} retry={footerRetry} /> : null;
@@ -317,11 +322,11 @@ export function TaskChatRunnerTurn({
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}
     >
-      {header ?? (showHeader ? <TaskChatRunnerHeader hasContent={taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim())} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
+      {hasContent || dockRunId === undefined ? header ?? (showHeader ? <TaskChatRunnerHeader hasContent={hasContent} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
         status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
-        finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null)}
+        finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null) : null}
       <TaskChatRunHealthBanner failures={mcpStartupFailures} />
-      {activityUnavailable ? (
+      {showActivityUnavailable ? (
         <div
           className="px-1 py-1 text-xs text-muted-foreground"
           role="status"
@@ -385,7 +390,7 @@ export function TaskChatRunnerTurn({
           {footer}
         </div>
       ) : null}
-      {(!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution })
+      {dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel} /> : null}
       {!final ? footer : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>

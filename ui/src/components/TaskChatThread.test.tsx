@@ -7923,22 +7923,22 @@ describe("TaskChatThread live transcript", () => {
   });
 });
 
-// Keep reason: a read-only viewer and an answered-but-open run have no dock
-// status; suppressing their session header must not hide the run's only status.
+// Keep reason: status remains readable without granting Stop, and a finished
+// answer owns its end state even while its underlying run remains open.
 describe("TaskChatThread status surface ownership", () => {
   const run = { runModel: null, id: "status-run", status: "running", runtimeMode: "native" as const,
     invocationSource: "issue", triggerDetail: null, startedAt: "2026-11-25T10:00:00Z", finishedAt: null,
     createdAt: "2026-11-25T10:00:00Z", agentId: "agent-1", agentName: "Assistant", adapterType: "paperclip_runner" };
   const base = { comments: [], onAdd: async () => {}, issueStatus: "in_progress" };
 
-  it("shows the log status for a running run without a Stop control", async () => {
+  it("shows the pinned status for a running run without granting a Stop control", async () => {
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
     render(<TaskChatThread {...base} activeRun={run} />);
     await settleThreadLayout();
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
-    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Preparing run…");
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
   });
 
@@ -7951,7 +7951,17 @@ describe("TaskChatThread status surface ownership", () => {
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
   });
 
-  it("shows the log status when a final answer leaves the run open without a status line", async () => {
+  it.each([false, true])("keeps history failure and pins current reconnect feedback without changing Stop (Stop=%s)", async canStop => {
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    nativeTranscriptState.errorsByRun.set(run.id, new Error("Connection interrupted"));
+    render(<TaskChatThread {...base} activeRun={run} initialHistoryError onCancelRun={canStop ? async () => {} : undefined} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("Some task history could not be loaded.");
+    expect(container.querySelector('[data-testid="task-chat-activity-unavailable"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Reconnecting");
+  });
+
+  it("shows the answer footer when a final answer leaves the run open without a status line", async () => {
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
     nativeTranscriptState.transcriptByRun.set(run.id, [{ kind: "assistant", channel: "final", text: "The review is complete.",
       ts: "2026-11-25T10:00:08Z", itemId: "answer" }]);
@@ -7975,15 +7985,9 @@ describe("TaskChatThread status surface ownership", () => {
     render(<TaskChatThread {...base} activeRun={{ ...run, status: "queued", startedAt: null, execution }}
       onCancelRun={canStop ? async () => {} : undefined} />);
     await settleThreadLayout();
-    if (canStop) {
-      expect(container.textContent?.match(/2 ahead/g)).toHaveLength(1);
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting · 2 ahead");
-      expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
-    } else {
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
-      expect(container.querySelectorAll('[data-testid="agent-queue-wait"]')).toHaveLength(1);
-      expect(container.textContent?.match(/3 of 4 in line/g)).toHaveLength(1);
-    }
+    expect(container.textContent?.match(/2 ahead/g)).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Waiting in line · 2 ahead");
+    expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
   });
 });
 
@@ -8280,6 +8284,69 @@ describe("native opening placement and segment order", () => {
       // No inferred ownership from send time, ACK or the answer text.
       assertBefore("PAGEONE", data.questions[1]!.body);
     });
+  });
+
+  // A moved answer owns its preceding work, not a header left at its old slot.
+  it("moves the whole answered group with its identity and footer (three-message command shape)", async () => {
+    const questions = [0, 11, 20].map((second, index) => ({
+      ...comment(`m${index + 1}`, `Question ${index + 1}`, second), consumedByRunId: runId,
+      ...(index ? { steeredIntoRunId: runId } : {}),
+    }));
+    const answers = [reply("a1", "First answer", 8), reply("a2", "Second answer", 17)]
+      .map((answer, index) => ({ ...answer, clientRequestId: `${answer.clientRequestId}:m${index + 1}` }));
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", channel: "final", text: "First answer", itemId: "a1", ts: at(8), eventSeq: 2, delta: false },
+      { kind: "assistant", channel: "final", text: "Second answer", itemId: "a2", ts: at(17), eventSeq: 3, delta: false },
+      { kind: "system", text: "", ts: at(21), eventSeq: 4, steeringEvent: { kind: "ack", turnId: "turn", commentId: "m3" } },
+      { kind: "system", text: "", ts: at(21), eventSeq: 5, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "tool_call", name: "Bash", toolUseId: "current-command", input: { command: "inspect-third" }, ts: at(41), eventSeq: 6 },
+    ]);
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}}
+      comments={[...questions, ...answers]} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} activeRun={active} />);
+    await settleThreadLayout();
+    const slot = container.querySelector('[data-saved-answer-slot="a2"]')!;
+    expect(slot.textContent).toContain("Second answer");
+    expect(slot.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 17s");
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    assertBefore("Question 2", "Second answer");
+    assertBefore("Second answer", "Question 3");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.textContent).toContain("inspect-third");
+  });
+
+  it("splits a late saved answer with its own work and a plain name while later work keeps the clock", async () => {
+    // Feed the already-computed group into the production renderer: a late
+    // first answer and its work, then another answer's work in the same group.
+    render(<TaskChatAnswerPlacementProvider answers={[{ answerId: "a1", questionId: "m1", transcriptPrefix: `${runId}:msg:a1:` }]}>
+      <div>First question<TaskChatAnswerSlot questionId="m1" /></div>
+      <div>Second question<TaskChatRunnerTurn runId={runId} agentName="Assistant" status="running"
+        startedAtMs={Date.parse(at(12))} continuedAfterSteering
+        items={[
+          { kind: "tool", id: "first-work", name: "Bash", target: "inspect-first", status: "completed" },
+          { kind: "message", id: `${runId}:msg:progress:5`, author: "agent", channel: "progress", text: "Unrelated progress stays here" },
+          { kind: "message", id: `${runId}:msg:a1:6`, author: "agent", channel: "final", text: "Late first answer" },
+          { kind: "tool", id: "second-work", name: "Bash", target: "inspect-second", status: "completed" },
+          { kind: "message", id: `${runId}:msg:a2:9`, author: "agent", channel: "final", text: "Second answer streaming", streaming: true },
+        ]}
+        finalResponse={{ kind: "message", id: `${runId}:msg:a2:9`, author: "agent", channel: "final", text: "Second answer streaming", streaming: true }}
+      /></div>
+    </TaskChatAnswerPlacementProvider>);
+    const slot = container.querySelector('[data-saved-answer-slot="a1"]')!;
+    expect(slot.textContent).toContain("Late first answer");
+    expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    const movedWork = slot.querySelector('[data-activity-group]');
+    expect(movedWork?.getAttribute("data-activity-group")).toContain("first-work");
+    expect(slot.querySelector('[data-activity-group*="second-work"]')).toBeNull();
+    expect(slot.textContent).not.toContain("Unrelated progress stays here");
+    assertBefore("Second question", "Unrelated progress stays here");
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    assertBefore("Late first answer", "Second question");
+    expect(container.textContent).toContain("Second answer streaming");
   });
 
   it("keeps the empty-transcript summary duration independent of opening placement", async () => {
