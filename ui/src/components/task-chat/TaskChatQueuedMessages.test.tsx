@@ -103,6 +103,33 @@ describe("TaskChatQueuedMessages", () => {
     expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-discard-comment-1"]')?.disabled).toBe(true);
   });
 
+  it.each([false, true])("shows the server hold once when the message is already in the thread: %s", (alreadyInThread) => {
+    const message = "Paperclip can't confirm that the previous attempt stopped before it started work, so Retry can't continue from it. Your message is saved.";
+    const entry = queue.entries[0];
+    const heldQueue: IssueQueuedCommentQueue = { ...queue, targetRunId: null,
+      executionWait: { reason: "previous_execution_unverified", message }, entries: [entry] };
+    flushSync(() => root.render(<MemoryRouter><ThemeProvider>
+      {alreadyInThread ? <p data-testid="thread-message">{entry.comment.body}</p> : null}
+      <TaskChatQueuedMessages queue={heldQueue}
+        hiddenCommentIds={alreadyInThread ? new Set([entry.comment.id]) : undefined}
+        onEdit={vi.fn()} onReorder={vi.fn()} onSteer={vi.fn()} onDiscard={vi.fn()} />
+    </ThemeProvider></MemoryRouter>));
+    expect([...container.querySelectorAll('p[role="status"]')].map(node => node.textContent)).toEqual([message]);
+    expect(container.textContent?.split(entry.comment.body)).toHaveLength(2);
+    expect(container.querySelectorAll('[data-testid^="task-chat-queued-message-"]')).toHaveLength(alreadyInThread ? 0 : 1);
+  });
+
+  it("hides the hold explanation when the authoritative queue empties, even if its wait remains", () => {
+    const heldQueue: IssueQueuedCommentQueue = { ...queue, targetRunId: null,
+      executionWait: { reason: "previous_execution_unverified", message: "Your message is saved." },
+      entries: queue.entries.slice(0, 1) };
+    const hiddenCommentIds = new Set([queue.entries[0].comment.id]);
+    render({ queue: heldQueue, hiddenCommentIds });
+    render({ queue: { ...heldQueue, entries: [] }, hiddenCommentIds });
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+    expect(container.textContent).toBe("");
+  });
+
   it("renders each queued message once as a compact one-line row", () => {
     render();
     const pane = container.querySelector(
