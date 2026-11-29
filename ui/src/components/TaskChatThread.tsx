@@ -4,6 +4,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { TaskChatAnswerPlacementProvider, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
@@ -1750,6 +1751,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return result;
   }, [comments, commentsById, requestCommentByRun]);
 
+  // Explicit saved question slots affect drawing only. In particular they do
+  // not alter segment ownership, response selection, clocks or live controls.
+  const savedAnswerPlacements = useMemo<SavedAnswerPlacement[]>(() => {
+    const answers: SavedAnswerPlacement[] = [];
+    for (const comment of comments) {
+      if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      const key = nativeReplyKeysByCommentId.get(comment.id);
+      if (!key?.questionIds.length) continue;
+      const questions = key.questionIds.map(id => commentsById.get(id));
+      // Missing/unknown slots retain the baseline rendering, without guessing
+      // from an ACK, a read cursor or the time the answer was saved.
+      if (questions.some(question => !question || question.deletedAt)) continue;
+      const question = questions.reduce((latest, candidate) =>
+        toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
+        (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
+      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:` });
+    }
+    return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
+  }, [comments, commentsById, nativeReplyKeysByCommentId]);
+
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
     for (const run of runs) {
@@ -1906,9 +1927,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         toMs(commentsById.get(requestCommentByRun.get(runId) ?? "")?.createdAt) || 1;
       // A resumed turn replies below ALL its attributed inputs. The server
       // freezes the IDs, not their order (explicit answers can name them in
-      // any order). Select the last question in canonical send order. A real
-      // read cursor can prove the authored slot, but an unread reservation
-      // leaves all output in segment 0 and proves no answer ownership.
+      // any order). Select the last question in canonical send order when
+      // the transcript is unavailable. If the item has already been authored,
+      // its stream position below wins over later attribution metadata.
       const slots = steeringSlotsByRun.get(runId) ?? [];
       let questionSlot: number | undefined;
       for (const id of questionIds ?? []) {
@@ -1922,9 +1943,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Legacy per-run (unsuffixed) completions belong to the opening request.
       // A saved answer needs no transcript wait: the server already supplies
       // its owner. Timeout, Stop and recovery therefore cannot change it.
-      const authoredSlot = itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined;
-      const unreadQuestion = questionSlot !== undefined && !Number.isFinite(slots[questionSlot - 1]?.readMs);
-      const segmentIndex = (unreadQuestion ? questionSlot : authoredSlot) ?? questionSlot ?? 0;
+      // A saved receipt may enrich already-authored text, never relocate it.
+      const segmentIndex = (itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined) ?? questionSlot ?? 0;
       const atMs = segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt));
       const placement = placementForRun(runId);
       if (itemId) placement.byItem.set(itemId, segmentIndex);
@@ -2055,8 +2075,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const entries: {
       ms: number;
       order: number;
-      questionOrder?: number;
-      authoredMs?: number;
       id: string;
       item: TaskChatItem;
     }[] = [];
@@ -2072,7 +2090,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const item = commentItems[index];
       if (!item || (queuedCommentIds.has(comment.id) && (returnedCommentIds.has(comment.id) || !steeringAnchorByCommentId.has(comment.id)))) return;
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
-      const replyPlacement = !isInput ? replyPlacementByCommentId.get(comment.id) : undefined;
       entries.push({
         // Steering input keeps send order. Session reads split output only.
         ms: item.kind === "message" && isUnrecoveredFilesNotice(item)
@@ -2084,10 +2101,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             : toMs(comment.createdAt),
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
-        order: replyPlacement ? 1.001 :
-          1 + Math.min(isInput ? 0 : comment.conversationAnchorSequence ?? 0, 999) / 1000,
-        questionOrder: replyPlacement?.segmentIndex,
-        authoredMs: toMs(comment.createdAt),
+        order:
+          1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
+            replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
         id: comment.clientId ?? item.id,
         item,
       });
@@ -2273,9 +2289,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     return entries.sort(
-      (a, b) => a.ms - b.ms || a.order - b.order ||
-        (a.questionOrder ?? 0) - (b.questionOrder ?? 0) ||
-        (a.authoredMs ?? a.ms) - (b.authoredMs ?? b.ms) || a.id.localeCompare(b.id),
+      (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
   }, [
     createdProjectItems,
@@ -2371,12 +2385,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
-    const runnerSegmentsById = new Map<string, ComponentProps<typeof TaskChatRunnerTurn> & {
-      afterAnswerItems?: TaskChatMessageItem[];
-      unread?: boolean;
-      headerOnly?: boolean;
-      readHeader?: Pick<ComponentProps<typeof TaskChatRunnerHeader>, "status" | "startedAtMs" | "finishedAtMs" | "continuedAfterSteering" | "personStopped">;
-    }>();
+    const runnerSegmentsById = new Map<string, ComponentProps<typeof TaskChatRunnerTurn>>();
     // Runs whose settled turn made it into the assembled thread — the live tail
     // hands off to this as its "the settled turn has rendered" signal (PAP-462
     // B4), so the transcript stays mounted through the settle gap without ever
@@ -2393,7 +2402,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (runId) sourceRunByItemId.set(item.id, runId);
     }
     const entriesWithFailures = [...orderedEntries];
-    const terminalNoticeOwners = new Map<string, string>();
     for (const question of pendingQuestions.questions) {
       const id = `pending-question:${question.subject.id}`;
       entriesWithFailures.push({ id, ms: toMs(question.createdAt), order: 4, item: { id, kind: "pending_question", question } });
@@ -2907,126 +2915,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const timelineAnchors = sourceIsPaperclipRunner
         ? (steeringAnchorsByRun.get(source.id) ?? [])
         : (legacyTimelineAnchorsByRun.get(source.id) ?? []);
-      const replyPlacements = continuousReplyPlacements.get(source.id);
-      // Header clocks follow session reads, independently of relocating an
-      // unread question's saved answer. Retain the original activity projection
-      // for read-backed segments in a mixed thread.
-      const sessionSegments = sourceIsPaperclipRunner && (deliveryPointsByRun.get(source.id)?.opening || timelineAnchors.some(Number.isFinite)) &&
-        timelineAnchors.some(anchor => !Number.isFinite(anchor))
-        ? splitTranscriptAtAnchors(entries, startSlotMs, timelineAnchors, undefined,
-          steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq)) : undefined;
-      const lastUnreadSegmentIndex = timelineAnchors.findLastIndex(anchor => !Number.isFinite(anchor)) + 1;
-      const lastSavedSegmentIndex = [...(replyPlacements?.bySegment.keys() ?? [])]
-        .reduce((latest, index) => Math.max(latest, index), -1);
-      const releasedProse = new Map<number, TranscriptEntry[]>();
-      const releaseHeldProse = sourceIsPaperclipRunner && isTerminalRunStatus(source.status) && lastUnreadSegmentIndex > 0;
-      // This is prose placement, not a session-read boundary: tools/reasoning
-      // retain their existing owners. A question's send bounds where its words
-      // may be drawn; ACK time never advances the session's activity cursor.
-      const unreadSlots = (steeringSlotsByRun.get(source.id) ?? []).map((slot, index) => ({ ...slot, index: index + 1 }))
-        .filter(slot => !Number.isFinite(slot.readMs) && slot.atMs !== undefined)
-        .sort((a, b) => a.atMs! - b.atMs! || a.id.localeCompare(b.id));
-      const proseSlot = (entry: TranscriptEntry): number | undefined => {
-        const atMs = toMs(entry.firstSeenAt ?? entry.ts);
-        let low = 0, high = unreadSlots.length;
-        while (low < high) {
-          const middle = (low + high) >>> 1;
-          if (unreadSlots[middle]!.atMs! <= atMs) low = middle + 1;
-          else high = middle;
-        }
-        return unreadSlots[low - 1]?.index;
-      };
-      // A joint receipt can place the saved answer in a later slot while
-      // subsequent unowned prose still has the opening transcript segment.
-      // Follow authored order across segments, not just a segment's own final.
-      const precedingSavedSlot = new Map<TranscriptEntry, number>();
-      let savedSlot: number | undefined;
-      for (const entry of entries) {
-        if (entry.kind !== "assistant") continue;
-        const owner = entry.itemId ? replyPlacements?.byItem.get(entry.itemId) : undefined;
-        if (owner !== undefined) savedSlot = owner;
-        else if (savedSlot !== undefined) precedingSavedSlot.set(entry, savedSlot);
-      }
       const segments = splitTranscriptAtAnchors(
         entries,
         startSlotMs,
         timelineAnchors,
-        replyPlacements?.byItem,
+        continuousReplyPlacements.get(source.id)?.byItem,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
-      ).map((segment, index) => {
-        const readBacked = index === 0 ? deliveryPointsByRun.get(source.id)?.opening
-          : Number.isFinite(timelineAnchors[index - 1]);
-        if (!sourceIsPaperclipRunner || index >= lastUnreadSegmentIndex ||
-            (readBacked && !replyPlacements?.bySegment.has(index))) return segment;
-        // Without a later session read, new prose still lands in this saved
-        // answer's segment. Hold it until its own receipt supplies a question
-        // slot; neither an ACK nor a delta channel proves that ownership.
-        // Keep earlier prose and tools, without inventing a read for them.
-        return { ...segment, entries: segment.entries.filter(entry => {
-          const answeredSlot = precedingSavedSlot.get(entry);
-          const receiptSlot = entry.kind === "assistant" && entry.itemId ? replyPlacements?.byItem.get(entry.itemId) : undefined;
-          const keep = entry.kind !== "assistant" || (answeredSlot === undefined && (receiptSlot === undefined || receiptSlot === index));
-          if (!keep && entry.kind === "assistant") {
-            // Commentary is work, not a withheld final answer. Once a later
-            // question bounds its authored position, keep it with that work,
-            // including after the question's final has already been saved.
-            const target = entry.channel !== "final" || releaseHeldProse ? proseSlot(entry) : undefined;
-            const owner = receiptSlot ?? target ?? (entry.channel !== "final" ? answeredSlot : releaseHeldProse ? lastUnreadSegmentIndex : undefined);
-            if (owner !== undefined) {
-              const prose = releasedProse.get(owner) ?? [];
-              // Unclassified commentary must not become the runner's fallback
-              // final and get suppressed beside a different, saved response.
-              prose.push(entry.channel !== "final" || replyPlacements?.bySegment.has(owner)
-                ? { ...entry, channel: "progress" } : entry);
-              releasedProse.set(owner, prose);
-            }
-          }
-          return keep;
-        }) };
-      });
-      // A terminal run may never save another reply, even on success. Release
-      // held words by their start against sends, with the latest unread slot
-      // only as an unknown-position fallback. Rebuild from durable input on reload.
-      for (const [index, prose] of releasedProse) {
-        const target = segments[index]!;
-        segments[index] = { ...target, entries: [...target.entries, ...prose]
-          .sort((a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined
-            ? a.eventSeq - b.eventSeq : toMs(a.ts) - toMs(b.ts)) };
-      }
-      // Prose authored after a saved answer but before another send belongs
-      // after that answer, not in its pre-answer work or a future question.
-      // Read-backed slots retain their existing projection. This is placement
-      // only: it creates neither another answer nor another footer/status owner.
-      const afterAnswerEntries = new Map<number, TranscriptEntry[]>();
-      for (const [index, segment] of segments.entries()) {
-        if (!sourceIsPaperclipRunner || !replyPlacements?.bySegment.has(index) ||
-            (index === 0 && deliveryPointsByRun.get(source.id)?.opening) ||
-            Number.isFinite(timelineAnchors[index === 0 ? 0 : index - 1])) continue;
-        const savedIndex = segment.entries.findLastIndex(entry => entry.kind === "assistant" &&
-          entry.channel === "final" && entry.itemId && replyPlacements.byItem.get(entry.itemId) === index);
-        if (savedIndex < 0) continue;
-        const after = segment.entries.filter((entry, position) => position > savedIndex &&
-          entry.kind === "assistant" && entry.channel !== "final" && (proseSlot(entry) ?? index) === index);
-        if (after.length === 0) continue;
-        afterAnswerEntries.set(index, after);
-        const moved = new Set(after);
-        segments[index] = { ...segment, entries: segment.entries.filter(entry => !moved.has(entry)) };
-      }
+      );
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
         segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
-      // Only an unread transcript owner needs prose-based terminal placement.
-      // A later unread reservation must not move a read segment's terminal.
-      const unreadSegment = (index: number) => entries.length > 0 && (index === 0
-        ? lastUnreadSegmentIndex > 0 && !deliveryPointsByRun.get(source.id)?.opening && !timelineAnchors.some(Number.isFinite)
-        : !Number.isFinite(timelineAnchors[index - 1]));
-      const terminalSegmentIndex = segments.findLastIndex(segment => segment.entries.some(entry => entry.kind === "run_terminal"));
-      if (sourceIsPaperclipRunner && lastUnreadSegmentIndex > 0 && unreadSegment(terminalSegmentIndex)) {
-        const terminal = segments[terminalSegmentIndex]?.entries.findLast(entry => entry.kind === "run_terminal");
-        if (terminal) for (const [index, segment] of segments.entries()) segments[index] = {
-          ...segment, entries: [...segment.entries.filter(entry => entry.kind !== "run_terminal"),
-            ...(index === activeSegmentIndex ? [terminal] : [])],
-        };
-      }
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
       });
@@ -3187,28 +3084,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (completedSegmentFinals[index]) answerStartIndex = index + 1;
         return startMs;
       });
-      const sessionActiveIndex = sessionSegments?.findLastIndex(segment => segment.entries.some(entry => entry.kind !== "run_terminal")) ?? -1;
-      let sessionAnswerStartIndex = 0;
-      const sessionHeaders = sessionSegments?.map((segment, index) => {
-        const parsed = transcriptToTaskChatItems(segment.entries, { runId: source.id, agentName: meta?.agentName, running: openSegments });
-        const final = paperclipRunnerFinalResponse(parsed, { ...yieldedOptions, yielded: sourceYielded });
-        const finalEntry = segment.entries.findLast(entry => entry.kind === "assistant" && entry.channel === "final");
-        const saved = segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" &&
-          entry.itemId && replyByItem.has(entry.itemId));
-        const streaming = finalEntry?.kind === "assistant" && finalEntry.delta === true && !saved;
-        const complete = Boolean(final && !streaming);
-        const start = sessionSegments[sessionAnswerStartIndex]!.startMs;
-        const continuedAfterSteering = index > 0 && sessionAnswerStartIndex < index && Boolean(steeringSlotsByRun.get(source.id)?.[index - 1]);
-        if (saved || finalEntry?.kind === "assistant" && !finalEntry.delta) sessionAnswerStartIndex = index + 1;
-        const end = (complete ? final?.atMs : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : finished);
-        const running = openSegments && !saved && (parsed.some(item => item.kind === "tool" &&
-          (item.status === "in_progress" || item.status === "pending")) || index === sessionActiveIndex && (!final || streaming));
-        const stopped = isUserStop(source.id) && index === sessionActiveIndex;
-        const failed = index === sessionActiveIndex && ((!openSegments && source.status !== "succeeded") || stopped);
-        return { startedAtMs: Number.isFinite(start) ? start : null, finishedAtMs: Number.isFinite(end) ? end : null,
-          status: running || failed ? source.status : "succeeded", personStopped: stopped,
-          continuedAfterSteering };
-      });
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
@@ -3224,10 +3099,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const finalStreaming = finalEntry?.kind === "assistant" && finalEntry.delta === true && !savedFinal;
         const runningTool = parsed.some(item => item.kind === "tool" &&
           (item.status === "in_progress" || item.status === "pending"));
-        // Unread later work cannot reopen the earlier saved answer's footer.
-        // Its tools still keep their call owner; this is only reply grouping.
-        const segmentStreaming = openSegments && !(savedFinal && segmentIndex < lastUnreadSegmentIndex) &&
-          (runningTool || (segmentIndex === activeSegmentIndex && (!finalResponse || finalStreaming)));
+        const segmentStreaming = openSegments && (runningTool || (segmentIndex === activeSegmentIndex &&
+          (!finalResponse || finalStreaming)));
         const runHealth = {
           failures: projectedSegments[segmentIndex]?.mcpStartupFailures ?? [],
           rest: partitionRunHealthItems(omitProgressRepeatedByResponseAcrossSegments(
@@ -3236,19 +3109,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         };
         const children = settledRunChildren(runHealth.rest);
         // Reserved/read input is not work. Empty slots draw no group.
-        // Usage and textless reasoning are retained in the run log but draw
-        // no work. They must not leave a ticking, empty group before a joint
-        // answer that already belongs to a later question.
-        const emptyJointSlot = lastUnreadSegmentIndex > 0 && lastSavedSegmentIndex > segmentIndex &&
-          !children.some(child => child.kind !== "activity_phase" || child.interstitial?.text.trim() ||
-            child.items.some(item => item.kind !== "usage" &&
-              (item.kind !== "thinking" || item.lines.some(line => line.trim()))));
-        const retainedEntries = new Set(segment.entries);
-        const changedReadProjection = sessionSegments?.[segmentIndex]?.entries.some(entry =>
-          entry.kind === "assistant" && entry.text.trim().length > 0 && !retainedEntries.has(entry));
-        const headerOnly = children.length === 0 && !finalResponse && runHealth.failures.length === 0;
-        const readWork = !unreadSegment(segmentIndex) && changedReadProjection;
-        if ((children.length === 0 || emptyJointSlot) && !finalResponse && runHealth.failures.length === 0 && !readWork) {
+        if (children.length === 0 && !finalResponse && runHealth.failures.length === 0) {
           if (sourceIsPaperclipRunner || compactionMarkers.length > 0) settledRunIds.add(source.id);
           continue;
         }
@@ -3272,29 +3133,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 &&
           !completedSegmentFinals[segmentIndex - 1] &&
           Boolean(questionSlot);
-        // With a controlled response, other authored messages are its work,
-        // not a legacy trailing-answer fallback. Otherwise unclassified prose
-        // disappears when the runner removes the final before drawing rows,
-        // including in read-backed segments. Keep the transcript untouched.
-        const responseItems = finalResponse ? parsed.map(item => item.kind === "message" &&
-          item.id !== finalResponse.id && item.channel !== "final"
-          ? { ...item, channel: "progress" as const, interstitial: true } : item) : parsed;
-        if (sourceIsPaperclipRunner && unreadSegment(segmentIndex) && segmentIndex === activeSegmentIndex)
-          terminalNoticeOwners.set(`${source.id}:failure`, turnId);
         if (stableRunnerSegment) runnerSegmentsById.set(turnId, {
           runId: source.id,
-          unread: unreadSegment(segmentIndex),
-          headerOnly,
-          ...(!unreadSegment(segmentIndex) && changedReadProjection && sessionHeaders?.[segmentIndex]
-            ? { readHeader: sessionHeaders[segmentIndex] } : {}),
-          afterAnswerItems: transcriptToTaskChatItems(afterAnswerEntries.get(segmentIndex) ?? [], {
-            runId: source.id, agentName: meta?.agentName, running: openSegments,
-          }).filter((item): item is TaskChatMessageItem => item.kind === "message")
-            .map(item => ({ ...item, channel: "progress", interstitial: false })),
           finalResponse: finalResponse ?? null,
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
-            ? [...responseItems, { ...finalResponse, channel: "final", interstitial: false }]
-            : responseItems,
+            ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
+            : parsed,
           status: segmentStreaming ? source.status : failed ? source.status : "succeeded",
           ...(source.status === "queued" ? { execution: meta?.execution } : {}),
           startedAtMs: Number.isFinite(answerStartMs) ? answerStartMs : null,
@@ -3392,9 +3236,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // their run's start time instead of piling up under the newest message
     // (PAP-367).
     entriesWithFailures.sort(
-      (a, b) => a.ms - b.ms || a.order - b.order ||
-        (a.questionOrder ?? 0) - (b.questionOrder ?? 0) ||
-        (a.authoredMs ?? a.ms) - (b.authoredMs ?? b.ms) || a.id.localeCompare(b.id),
+      (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
     const out = assembleThreadItems(
@@ -3402,18 +3244,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       turnsByAnchor,
       unanchored,
     );
-
-    // Move only the receipt's conversational position. Keep its existing
-    // renderer, retry selection, pending state and actions in the thread view.
-    for (const [noticeId, ownerId] of terminalNoticeOwners) {
-      const noticeIndex = out.findIndex(item => item.id === noticeId);
-      if (noticeIndex < 0 || !out.some(item => item.id === ownerId)) continue;
-      const [notice] = out.splice(noticeIndex, 1);
-      // Assembly already places the receipt after every pre-end message,
-      // including inputs not delivered as steers. Prose can move it forward,
-      // never back across those messages to an earlier answer's slot.
-      out.splice(Math.max(noticeIndex, out.findIndex(item => item.id === ownerId) + 1), 0, notice!);
-    }
 
     // Request anchors can put B before unanchored A, or before A's later failure receipt.
     // Retry lineage, not completion time, orders the whole attempt before its successor.
@@ -3506,7 +3336,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     openingInputsByRun,
     runnerSegmentId,
     continuousReplyPlacements,
-    deliveryPointsByRun,
     replyPlacementByCommentId,
     nativeReplyKeysByCommentId,
     messageItemsById,
@@ -3877,14 +3706,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Read the existing Stop button's active-run signal. Its recovery fallback
   // can also name an ended attempt; that must never light this working line.
   // This is display-only: the Stop/Send control and all failure rows stay as-is.
-  // An unread third (or later) final still lives in the opening raw segment,
-  // while the tail points at the previous saved reply. That reply cannot end
-  // the current writing line. Do not change any other status-line behavior.
-  const latestRawFinal = (transcriptByRun.get(tailRunId ?? "") ?? [])
-    .findLast((entry): entry is Extract<TranscriptEntry, { kind: "assistant" }> => entry.kind === "assistant" && entry.channel === "final");
-  const unplacedFinalStreaming = paperclipRunnerTail && tailTimelineAnchors.some(anchor => !Number.isFinite(anchor)) &&
-    latestRawFinal?.delta === true && !continuousReplyPlacements.get(tailRunId ?? "")?.byItem.has(latestRawFinal.itemId ?? "");
-  const statusLineRun = liveRun && !tailEnded && (!tailHasFinalResponse || unplacedFinalStreaming) && onCancelRun &&
+  const statusLineRun = liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
@@ -3992,9 +3814,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const current = segment.runId === tailRunId && item.id === runnerSegmentId(tailRunId ?? "", tailSegmentIndex);
     const presentation = current ? {
       ...segment,
-      // A controlled answer and its activity must use the same projection.
-      // The raw tail may already contain an unplaced later answer's deltas.
-      items: item.finalResponse ? segment.items : tailItems,
+      items: item.finalResponse && !tailFinalResponse ? segment.items : tailItems,
       status: isTerminalRunStatus(segment.status) ? segment.status : tailStatus,
       startedAtMs: tailStartedAtMs,
       finishedAtMs: isTerminalRunStatus(segment.status) ? segment.finishedAtMs : tailFinishedAtMs,
@@ -4003,26 +3823,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityUnavailable: tailActivityUnavailable,
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
     } : segment;
-    // Answer slots do not create execution headers. Without a session read,
-    // keep the original run-level header, clock and terminal wording.
-    const unread = segment.unread === true;
-    const first = [...runnerSegmentsById].find(([, value]) => value.runId === segment.runId)?.[0] === item.id;
-    const headerEnd = (transcriptByRun.get(segment.runId ?? "") ?? []).findLast(entry => entry.kind === "assistant" && entry.channel === "final");
-    const headerRun = linkedRunMetaById.get(segment.runId ?? "");
-    const headerFailed = headerRun && isTerminalRunStatus(headerRun.status) && headerRun.status !== "succeeded";
-    return <div data-testid={current ? "task-chat-live-transcript" : undefined} data-runner-segment={item.id}>
+    return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatShimmerScope items={presentation.items}>
-      {unread && !first ? null : <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        startedAtMs={unread && first ? openingInputsByRun.get(segment.runId ?? "")?.atMs ?? presentation.startedAtMs : presentation.startedAtMs}
-        finishedAtMs={unread && first && headerEnd ? toMs(headerEnd.ts) : presentation.finishedAtMs}
-        status={unread && first && headerFailed ? headerRun.status : presentation.status}
-        continuedAfterSteering={unread ? false : presentation.continuedAfterSteering}
-        personStopped={unread && first && headerFailed ? isUserStop(segment.runId ?? "") : item.summary.personStopped === true}
-        {...segment.readHeader} />}
-      {!segment.headerOnly && (presentation.items.length > 0 || !presentation.preparationLabel) ?
+      {presentation.items.length > 0 || !presentation.preparationLabel ?
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          afterAnswerItems={segment.afterAnswerItems} terminalAtEnd={unread} showCurrentActivityTail={!unread || first}
-          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> : null}
+          header={<TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+            personStopped={item.summary.personStopped === true} />}
+          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> :
+        <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+          personStopped={item.summary.personStopped === true} />}
       </TaskChatShimmerScope>
     </div>;
   };
@@ -4744,7 +4553,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     void retryPlan();
   };
 
+  const tailUsesRunner = tailRunSource?.adapterType === "paperclip_runner" || optimisticRunnerStartup || tailBeforeTurn;
+  const tailHeader = <TaskChatRunnerHeader
+    runId={tailRunId}
+    agentName={visibleTailAgentName}
+    agentIcon={visibleTailAgentIcon}
+    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+    status={optimisticRunnerStartup ? "queued" : tailStatus}
+    personStopped={isUserStop(tailRunId ?? "")}
+    working={optimisticRunnerStartup ? requestWorking : undefined}
+    execution={!optimisticRunnerStartup && !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
+    preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : liveRun && tailHasFinalResponse && (liveExecution?.phase === "finishing" || tailEntries.some((entry) => entry.kind === "run_terminal" && entry.runState === "succeeded")) ? "Answer ready · Saving…" : undefined)}
+    startedAtMs={tailStartedAtMs}
+    finishedAtMs={tailFinishedAtMs}
+    continuedAfterSteering={tailContinued}
+    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup && !tailProgressLabel && !tailPreparationLabel && !stoppingReply && !isTerminalRunStatus(tailStatus) ? (
+      <TaskChatLiveRunPill runId={tailRunId} status={tailStatus} execution={!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
+        startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
+    ) : undefined}
+  />;
+
   return (
+    <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <ChatTaskTrayMembershipContext.Provider value={publishTrayMembership}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
@@ -4872,29 +4702,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   {tailRunId && tailEntries.length > 0 && cutLogRunIds.has(tailRunId) && !cutLogNoteRunIds.has(tailRunId)
                                     ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
                                   <TaskChatShimmerScope items={tailItems}>
-                                  <TaskChatRunnerHeader
-                                    runId={tailRunId}
-                                    agentName={visibleTailAgentName}
-                                    agentIcon={visibleTailAgentIcon}
-                                    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
-                                    status={optimisticRunnerStartup ? "queued" : tailStatus}
-                                    personStopped={isUserStop(tailRunId ?? "")}
-                                    working={optimisticRunnerStartup ? requestWorking : undefined}
-                                    execution={!optimisticRunnerStartup && !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
-                                    preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : liveRun && tailHasFinalResponse && (liveExecution?.phase === "finishing" || tailEntries.some((entry) => entry.kind === "run_terminal" && entry.runState === "succeeded")) ? "Answer ready · Saving…" : undefined)}
-                                    startedAtMs={tailStartedAtMs}
-                                    finishedAtMs={tailFinishedAtMs}
-                                    continuedAfterSteering={tailContinued}
-                                    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup && !tailProgressLabel && !tailPreparationLabel && !stoppingReply && !isTerminalRunStatus(tailStatus) ? (
-                                      <TaskChatLiveRunPill runId={tailRunId} status={tailStatus} execution={!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
-                                        startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
-                                    ) : undefined}
-                                  />
-                                  {tailRunSource?.adapterType === "paperclip_runner" ||
-                                  optimisticRunnerStartup || tailBeforeTurn ? (
+                                  {!tailUsesRunner ? tailHeader : null}
+                                  {tailUsesRunner ? (
                                     <TaskChatRunnerTurn
                                       key={tailSegmentKey}
                                       showHeader={false}
+                                      header={tailHeader}
                                       preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : undefined)}
                                       runId={tailRunId}
                                       execution={
@@ -5074,7 +4887,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={liveRun && !tailEnded && (!tailHasFinalResponse || unplacedFinalStreaming) && onCancelRun ? () => {
+                          onStop={liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun ? () => {
                             const id = liveRun.id;
                             setStoppedRunIds(ids => new Set(ids).add(id));
                             setStoppingRunId(id);
@@ -5144,5 +4957,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatRequestHistoryContext.Provider>
     </ChatTaskTrayMembershipContext.Provider>
     </TaskChatStatusContext.Provider>
+    </TaskChatAnswerPlacementProvider>
   );
 }

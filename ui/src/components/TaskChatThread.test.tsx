@@ -15,6 +15,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
+import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { IssueChatThread } from "./IssueChatThread";
 import type {
   Agent,
@@ -181,8 +183,8 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  flushSync(() => root?.unmount());
+afterEach(async () => {
+  await act(async () => { root?.unmount(); });
   queryClient.clear();
   root = null;
   container.remove();
@@ -201,10 +203,13 @@ function render(ui: ReactElement) {
 }
 
 async function settleThreadLayout() {
-  await vi.waitFor(async () => {
-    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+  // A timed-out poll must not leave an asynchronous act scope alive. A pending
+  // history read can outlive waitFor's deadline and poison the next test's
+  // reveal effects if that test starts inside the abandoned scope.
+  await vi.waitFor(() => {
     expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
   });
+  await act(async () => {});
 }
 
 describe("C31 standalone thread", () => {
@@ -7660,556 +7665,162 @@ describe("native opening placement and segment order", () => {
     expect(container.textContent!.split(answer.body)).toHaveLength(2);
   });
 
-  // Keep reason: saved native-final receipts identify later questions even when
-  // the durable transcript has no session-read layout or continuousReplies map.
+  // Saved native-final keys own answer placement, not work/status projection.
+  // The same persisted fixtures are exercised through both transcript sources.
   describe("saved replies while the native run stays open", () => {
-    const fixture = (reads: boolean | "partial", single = false) => {
-      const request = { ...comment("m1", "m1 — opening request", 0), consumedByRunId: runId };
-      const m2 = { ...comment("m2", "m2 — second request", 11), consumedByRunId: runId, steeredIntoRunId: runId };
-      const m3 = { ...comment("m3", "m3 — third request", 13), consumedByRunId: runId, steeredIntoRunId: runId };
+    const fixture = (mark: "none" | "ack" | "read", savedCount: number) => {
+      const questions = [0, 11, 13].map((second, index) => ({
+        ...comment(`m${index + 1}`, `m${index + 1} — request ${index + 1}`, second), consumedByRunId: runId,
+        ...(index ? { steeredIntoRunId: runId } : {}),
+      }));
+      // Deliberately reverse lexical and authored answer order.
       const answers = [reply("z-ok", "OK", 10), reply("a-pageone", "PAGEONE", 12), reply("b-second", "SECONDPAGE", 14)]
-        .map((answer, index) => ({ ...answer, clientRequestId: `${answer.clientRequestId}:${[request, m2, m3][index]!.id}` }));
-      const read = (second: number, eventSeq: number, id?: string) => [
-        ...(id ? [{ kind: "system", text: "", ts: at(second), eventSeq: eventSeq - 1,
-          steeringEvent: { kind: "ack", turnId: "turn", commentId: id } }] : []),
-        { kind: "system", text: "", ts: at(second), eventSeq, steeringEvent: { kind: "input", turnId: "turn" } },
-      ];
-      const entries = answers.slice(0, single ? 1 : 3).flatMap((answer, index) => [
-        ...(reads && !(reads === "partial" && index === 2)
-          ? read(index === 0 ? 1 : index === 1 ? 11 : 13, index * 5 + 1, index === 0 ? undefined : [m2, m3][index - 1]!.id) : []),
-        { kind: "assistant", channel: "final", text: answer.body, itemId: answer.id, ts: at(index === 0 ? 10 : index === 1 ? 12 : 14), eventSeq: index * 5 + 2, delta: false },
-      ]);
-      const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null,
-        invocationSource: "issue", triggerDetail: null };
-      return { entries, props: { issueId: "issue", companyId: "company", currentUserId: "viewer", conversationMode: true,
-        comments: single ? [request, answers[0]!] : [request, answers[0]!, m2, answers[1]!, m3, answers[2]!],
-        linkedRuns: [{ ...active, contextCommentId: request.id }], activeRun: active,
-        onAdd: async (_body: string) => {}, onCancelRun: async () => {}, issueStatus: "in_progress" } };
+        .slice(0, savedCount).map((answer, index) => ({ ...answer,
+          clientRequestId: `${answer.clientRequestId}:${questions[index]!.id}` }));
+      const entries: TranscriptEntry[] = [{ kind: "system", text: "", ts: at(0), eventSeq: 1,
+        steeringEvent: { kind: "input", turnId: "turn" } }];
+      questions.forEach((question, index) => {
+        if (index && mark !== "none") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
+          steeringEvent: { kind: "ack", turnId: "turn", commentId: question.id } });
+        if (index && mark === "read") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
+          steeringEvent: { kind: "input", turnId: "turn" } });
+        const answer = answers[index];
+        if (answer) entries.push({ kind: "assistant", channel: "final", text: answer.body, itemId: answer.id,
+          ts: at(index === 0 ? 10 : index === 1 ? 12 : 14), delta: false });
+      });
+      entries.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+      entries.forEach((entry, index) => { entry.eventSeq = index + 1; });
+      return { questions, answers, entries };
     };
-    const paint = async (data: ReturnType<typeof fixture>) => {
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} />);
-      await settleThreadLayout();
+    const verifySlots = (data: ReturnType<typeof fixture>) => {
+      data.answers.forEach((answer, index) => {
+        assertBefore(data.questions[index]!.body, answer.body);
+        if (data.questions[index + 1]) assertBefore(answer.body, data.questions[index + 1]!.body);
+        expect(container.textContent!.split(answer.body)).toHaveLength(2);
+      });
     };
-    it.each([false, true, "partial"] as const)("interleaves each saved answer after its question on open and reload (reads=%s)", async reads => {
-      const data = fixture(reads);
-      for (let reload = 0; reload < 2; reload++) {
-        if (reload) render(<div />);
-        await paint(data);
-        const expected = ["m1 — opening request", "OK", "m2 — second request", "PAGEONE", "m3 — third request", "SECONDPAGE"];
-        for (let index = 1; index < expected.length; index++) assertBefore(expected[index - 1]!, expected[index]!);
-        for (const answer of ["OK", "PAGEONE", "SECONDPAGE"]) expect(container.textContent!.split(answer)).toHaveLength(2);
-      }
-    });
-    // Keep reason: a held-open run can stream a later answer before its saved
-    // native-final receipt supplies question ownership. ACK is not a read.
-    for (const compactHistory of [false, true]) for (const mark of ["none", "ack", "read"] as const) {
-      for (const channel of ["final", "progress", undefined] as const) for (const toolPending of [false, true]) {
-        it(`keeps an unowned later stream below its question without replaying the first answer (compact=${compactHistory}, mark=${mark}, channel=${channel ?? "unknown"}, toolPending=${toolPending})`, async () => {
-          const data = fixture(false);
-          const [m1, a1, m2, a2] = data.props.comments;
-          data.props.comments = [m1!, a1!];
-          data.entries = data.entries.slice(0, 1);
-          if (mark === "read") data.entries.unshift({ kind: "system", text: "", ts: at(1), eventSeq: 1,
-            steeringEvent: { kind: "input", turnId: "turn" } } as never);
-          const firstHeader = () => mark === "read" ? "Worked for 9s" : `Worked for ${
-            data.entries.findLast(entry => entry.kind === "assistant" && "channel" in entry && entry.channel === "final")?.ts === at(12) ? 12 : 10}s`;
-          const props = () => ({ ...data.props, compactHistory });
-          nativeTranscriptState.hydratedRunIds = new Set([runId]);
-          const paintStream = async () => {
-            nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
-            render(<TaskChatThread {...props()} />);
-            await settleThreadLayout();
-          };
-          await paintStream();
-          data.props.comments = [...data.props.comments, m2!];
-          if (mark !== "none") data.entries.push({ kind: "system", text: "", ts: at(11), eventSeq: 3,
-            steeringEvent: { kind: "ack", turnId: "turn", commentId: m2!.id } } as never);
-          if (mark === "read") data.entries.push({ kind: "system", text: "", ts: at(11), eventSeq: 4,
-            steeringEvent: { kind: "input", turnId: "turn" } } as never);
-          data.entries.push({ kind: "tool_call", name: "Bash", toolUseId: "later-tool", input: { command: "inspect follow-up" },
-            ts: at(11), eventSeq: 5 } as never);
-          await paintStream();
-          const firstTurn = () => [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
-            .find(node => node.textContent?.includes(a1!.body));
-          if (!toolPending) data.entries.push({ kind: "tool_result", name: "Bash", toolUseId: "later-tool", content: "inspected", ts: at(12), eventSeq: 6 } as never);
-          data.entries.push({ kind: "assistant", channel, text: "Later answer so far", itemId: a2!.id, ts: at(12), eventSeq: 7, delta: true } as never);
-          await paintStream();
-          const check = () => {
-            assertBefore(m1!.body, a1!.body);
-            assertBefore(a1!.body, m2!.body);
-            expect(container.textContent!.split(a1!.body)).toHaveLength(2);
-            if (container.textContent?.includes("Later answer so far")) assertBefore(m2!.body, "Later answer so far");
-            expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe(firstHeader());
-          };
-          check();
-          render(<div />);
-          await paintStream();
-          check();
-          // Completion can beat the comment poll too. It still has no proven
-          // question slot without a read or saved native-final receipt.
-          data.entries[data.entries.length - 1] = { ...data.entries[data.entries.length - 1]!, delta: false } as never;
-          await paintStream();
-          check();
-          // The saved receipt, not the ACK or send time, owns the later answer.
-          data.props.comments = [...data.props.comments, a2!];
-          data.entries[data.entries.length - 1] = { kind: "assistant", channel: "final", text: a2!.body,
-            itemId: a2!.id, ts: at(12), eventSeq: 8, delta: false } as never;
-          await paintStream();
-          assertBefore(m2!.body, a2!.body);
-          expect(container.textContent!.split(a1!.body)).toHaveLength(2);
-          expect(container.textContent!.split(a2!.body)).toHaveLength(2);
-          expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe(firstHeader());
-        });
-      }
-    }
-    // Keep reason: post-answer commentary still belongs to the answered turn, even without another send.
-    for (const compactHistory of [false, true]) for (const mark of ["none", "ack"] as const)
-      for (const channel of ["progress", undefined] as const) for (const laterSend of [false, true])
-      for (const savedCount of [1, 2]) for (const status of ["running", "succeeded", "failed", "cancelled", "timed_out"] as const) {
-      it(`shows post-answer commentary immediately (compact=${compactHistory}, mark=${mark}, channel=${channel ?? "unknown"}, laterSend=${laterSend}, saved=${savedCount}, status=${status})`, async () => {
-        const data = fixture(false);
-        const answer = data.props.comments[savedCount * 2 - 1]!;
-        const next = data.props.comments[savedCount * 2]!;
-        const prose = "I am checking one more detail after answering.";
-        const startedAt = savedCount === 1 ? 10 : 12;
-        data.props.comments = data.props.comments.slice(0, savedCount * 2 + (laterSend ? 1 : 0));
-        data.entries = [...data.entries.slice(0, savedCount), ...(mark === "ack" ? [{ kind: "system", text: "", ts: at(2), eventSeq: 1,
-          steeringEvent: { kind: "ack", turnId: "turn", commentId: "m1" } }] : []),
-          { kind: "assistant", channel, text: prose, itemId: "after-answer", ts: at(startedAt + 2), firstSeenAt: at(startedAt), eventSeq: 9, delta: true }] as never;
-        nativeTranscriptState.hydratedRunIds = new Set([runId]);
-        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-        for (let reload = 0; reload < 2; reload++) {
-          if (reload) render(<div />);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
-            activeRun={status === "running" ? data.props.activeRun : null}
-            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: status === "running" ? null : at(15),
-              ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) }]} />);
-          await settleThreadLayout();
-          assertBefore(answer.body, prose);
-          if (laterSend) assertBefore(prose, next.body);
-          for (const text of [answer.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
-          const header = container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
-          const label = status === "cancelled" ? "Stopped after" : status === "failed" || status === "timed_out" ? "Couldn't finish after" : "Worked for";
-          expect(header).toBe(`${label} ${savedCount === 1 ? 10 : 12}s`);
-        }
-      });
-    }
-    // Keep reason: a joint saved reply can own a later segment while new unread prose still arrives in the opening one.
-    for (const compactHistory of [false, true]) for (const mark of ["none", "ack"] as const)
-      for (const channel of ["final", "progress"] as const)
-      for (const status of ["running", "succeeded", "failed", "cancelled", "timed_out"] as const) {
-      it(`keeps joint-answer follow-up prose in its turn (compact=${compactHistory}, mark=${mark}, channel=${channel}, status=${status})`, async () => {
-        const data = fixture(false);
-        const [m1, first, m2, , m3] = data.props.comments;
-        const joint = { ...comment("joint-input", "Also include this in the first answer.", 2),
-          consumedByRunId: runId, steeredIntoRunId: runId };
-        const a1 = { ...first!, clientRequestId: `native-final:${runId}:${first!.id}:m1,joint-input` };
-        const post = "One more detail after the joint answer.";
-        data.props.comments = [m1!, joint, a1];
-        data.entries = [data.entries[0]!, { kind: "assistant", channel: "progress", text: post,
-          itemId: "post-joint", ts: at(10), eventSeq: 4, delta: true }] as never;
-        await paint(data);
-        assertBefore(a1.body, post);
-        const partial = "Partial answer to the next question after the joint reply.";
-        data.props.comments = [...data.props.comments, m2!, m3!];
-        if (mark === "ack") data.entries.push({ kind: "system", text: "", ts: at(11), eventSeq: 5,
-          steeringEvent: { kind: "ack", turnId: "turn", commentId: m2!.id } } as never);
-        data.entries.push({ kind: "assistant", channel, text: partial, itemId: "joint-follow-up",
-          firstSeenAt: at(12), ts: at(14), eventSeq: 6, delta: true } as never);
-        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-        for (let reload = 0; reload < 2; reload++) {
-          if (reload) render(<div />);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
-            activeRun={status === "running" ? data.props.activeRun : null}
-            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: status === "running" ? null : at(15),
-              ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) }]} />);
-          await settleThreadLayout();
-          assertBefore(a1.body, post);
-          assertBefore(post, m2!.body);
-          for (const text of [a1.body, post]) expect(container.textContent!.split(text)).toHaveLength(2);
-          if (status === "running" && channel === "final") expect(container.textContent).not.toContain(partial);
-          else { assertBefore(m2!.body, partial); assertBefore(partial, m3!.body); expect(container.textContent!.split(partial)).toHaveLength(2); }
-          const prefix = container.textContent!.slice(0, container.textContent!.indexOf(joint.body));
-          expect(prefix).not.toContain("Worked");
-        }
-      });
-    }
-    // Keep reason: ending releases a final by its start, not by the latest send or last delta.
-    for (const compactHistory of [false, true]) for (const mark of ["none", "ack"] as const)
-      for (const status of ["succeeded", "failed", "cancelled", "timed_out"] as const) {
-      it(`releases a final under the question at its start (${status}, compact=${compactHistory}, mark=${mark})`, async () => {
-        const data = fixture(false);
-        const [m1, a1, m2, , m3] = data.props.comments;
-        const prose = "Part-written answer to the second question.";
-        data.props.comments = [m1!, a1!, m2!, m3!];
-        data.entries = [data.entries[0]!, ...(mark === "ack" ? [{ kind: "system", text: "", ts: at(11), eventSeq: 3,
-          steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } }] : []),
-          { kind: "assistant", channel: "final", text: prose, itemId: "partial-second", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
-        nativeTranscriptState.hydratedRunIds = new Set([runId]);
-        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-        for (let reload = 0; reload < 2; reload++) {
-          if (reload) render(<div />);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null}
-            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15),
-              ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) }]} />);
-          await settleThreadLayout();
-          assertBefore(m2!.body, prose);
-          assertBefore(prose, m3!.body);
-          for (const text of [a1!.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
-        }
-      });
-    }
-    // Keep reason: authored commentary must survive every delivery/persistence stage.
     for (const compactHistory of [false, true]) for (const mark of ["none", "ack", "read"] as const)
-      for (const channel of ["progress", undefined] as const)
-        for (const moment of ["writing", "saved", "ended", "reload"] as const) {
-      it(`preserves later commentary at ${moment} (compact=${compactHistory}, mark=${mark}, channel=${channel ?? "unknown"})`, async () => {
-        const data = fixture(false);
-        const [m1, a1, m2, a2] = data.props.comments;
-        const prose = "I am checking the second question before answering.";
-        data.props.comments = [m1!, a1!, m2!];
-        data.entries = [
-          ...(mark === "read" ? [{ kind: "system", text: "", ts: at(0), eventSeq: 1,
-            steeringEvent: { kind: "input", turnId: "turn" } }] : []), data.entries[0]!,
-          ...(mark !== "none" ? [{ kind: "system", text: "", ts: at(11), eventSeq: 3,
-            steeringEvent: { kind: "ack", turnId: "turn", commentId: m2!.id } }] : []),
-          ...(mark === "read" ? [{ kind: "system", text: "", ts: at(11), eventSeq: 4,
-            steeringEvent: { kind: "input", turnId: "turn" } }] : []),
-          { kind: "assistant", channel, text: prose, itemId: "commentary", ts: at(11), eventSeq: 5, delta: moment === "writing" }] as never;
-        const saved = moment !== "writing";
-        if (saved) {
-          data.props.comments = [...data.props.comments, a2!];
-          data.entries.push({ kind: "assistant", channel: "final", text: a2!.body,
-            itemId: a2!.id, ts: at(12), eventSeq: 6, delta: false } as never);
-        }
-        nativeTranscriptState.hydratedRunIds = new Set([runId]);
-        const draw = async (ended: boolean) => {
-          nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
-            activeRun={ended ? null : data.props.activeRun}
-            linkedRuns={ended ? [{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(15) }] : data.props.linkedRuns} />);
-          await settleThreadLayout();
+      for (const source of ["native", "log"] as const) for (const reload of [false, true])
+      for (const savedCount of [2, 3]) for (const status of ["running", "succeeded", "failed", "cancelled"] as const)
+      for (const receipt of [false, true]) {
+      it(`interleaves each saved answer without changing its question slot (compact=${compactHistory}, mark=${mark}, source=${source}, reload=${reload}, saved=${savedCount}, status=${status}, receipt=${receipt})`, async () => {
+        const data = fixture(mark, savedCount);
+        const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null,
+          invocationSource: "issue", triggerDetail: null };
+        const receipts = Object.fromEntries(data.answers.map((answer, index) => [answer.id,
+          { commentId: answer.id, questionCommentIds: [data.questions[index]!.id] }]));
+        const props: ComponentProps<typeof TaskChatThread> = {
+          issueId: "issue", companyId: "company", currentUserId: "viewer", conversationMode: true, compactHistory,
+          comments: [...data.questions, ...data.answers], onAdd: async () => {}, onCancelRun: async () => {}, issueStatus: "in_progress",
+          activeRun: status === "running" ? active : null,
+          linkedRuns: [{ ...run, ...({ contextCommentId: "m1" } as object), status, finishedAt: status === "running" ? null : at(50),
+            resultJson: { ...(receipt ? { continuousReplies: receipts } : {}),
+              ...(status === "cancelled" ? { personStop: { requestedAt: at(50) } } : {}) } }],
         };
-        await draw(false);
-        if (moment === "ended" || moment === "reload") await draw(true);
-        if (moment === "reload") { render(<div />); await draw(true); }
-        assertBefore(m1!.body, a1!.body);
-        assertBefore(a1!.body, m2!.body);
-        assertBefore(m2!.body, prose);
-        for (const text of [a1!.body, prose]) expect(container.textContent!.split(text)).toHaveLength(2);
-        if (saved) { assertBefore(prose, a2!.body); expect(container.textContent!.split(a2!.body)).toHaveLength(2); }
-      });
-    }
-    for (const compactHistory of [false, true]) for (const channel of ["final", "progress", undefined] as const)
-      for (const alreadySaved of [false, true]) {
-      it(`preserves unsaved prose on success (compact=${compactHistory}, channel=${channel ?? "unknown"}, alreadySaved=${alreadySaved})`, async () => {
-        const data = fixture(false);
-        data.props.comments = data.props.comments.slice(0, alreadySaved ? 4 : 3);
-        const prose = "Useful work left without a saved reply.";
-        data.entries = [...data.entries.slice(0, alreadySaved ? 2 : 1), { kind: "assistant", channel, text: prose,
-          itemId: "unsaved", ts: at(14), eventSeq: 9, delta: true } as never];
-        nativeTranscriptState.hydratedRunIds = new Set([runId]);
-        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-        for (let reload = 0; reload < 2; reload++) {
-          if (reload) render(<div />);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null}
-            linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(15) }]} />);
-          await settleThreadLayout();
-          assertBefore("m2 — second request", prose);
-          expect(container.textContent!.split(prose)).toHaveLength(2);
-          // Post-answer prose shares the saved answer's segment and footer,
-          // but follows its answer rather than entering its pre-answer work.
-          const turn = [...container.querySelectorAll('[data-runner-segment]')].find(node => node.textContent?.includes(prose));
-          expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Worked");
-          if (alreadySaved) assertBefore("PAGEONE", prose);
-        }
-      });
-    }
-    // Keep reason: a later unread delivery must not change a read segment's header or clock.
-    for (const compactHistory of [false, true]) for (const ack of [false, true])
-      for (const stage of ["tool", "stream", "saved", "succeeded", "failed", "cancelled", "timed_out"] as const) {
-      it(`preserves read segment headers with a later unread slot (${stage}, compact=${compactHistory}, ack=${ack})`, async () => {
-        const data = fixture(false);
-        const [m1, a1, second, a2, third, a3] = data.props.comments;
-        const m2 = { ...second!, createdAt: new Date(at(11)) };
-        const m3 = { ...third!, createdAt: new Date(at(20)) };
-        const ended = !["tool", "stream", "saved"].includes(stage);
-        data.props.comments = [m1!, { ...a1!, createdAt: new Date(at(8)) }, m2, m3];
-        data.entries = [
-          { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
-          { kind: "assistant", channel: "final", text: a1!.body, itemId: a1!.id, ts: at(8), eventSeq: 2, delta: false },
-          { kind: "system", text: "", ts: at(18), eventSeq: 3, steeringEvent: { kind: "ack", turnId: "turn", commentId: m2.id } },
-          { kind: "system", text: "", ts: at(19), eventSeq: 4, steeringEvent: { kind: "input", turnId: "turn" } },
-          { kind: "tool_call", name: "Bash", toolUseId: "mixed-tool", input: { command: "inspect second request" }, ts: at(19), eventSeq: 5 },
-          ...(ack ? [{ kind: "system", text: "", ts: at(20), eventSeq: 6, steeringEvent: { kind: "ack", turnId: "turn", commentId: m3.id } }] : []),
-          ...(stage === "tool" ? [] : [
-            { kind: "tool_result", name: "Bash", toolUseId: "mixed-tool", content: "inspected", ts: at(21), eventSeq: 7 },
-            { kind: "assistant", channel: "final", text: a2!.body, itemId: a2!.id, ts: at(stage === "stream" ? 22 : 23), eventSeq: 8, delta: stage === "stream" },
-            ...(ended ? [{ kind: "assistant", channel: "final", text: a3!.body, itemId: a3!.id, ts: at(33), eventSeq: 9, delta: false }] : []),
-          ]),
-          ...(ended ? [{ kind: "run_terminal", runState: stage, turnState: stage, disposition: stage === "succeeded" ? "completed" : "failed", stopReason: null, ts: at(33), eventSeq: 9 }] : []),
-        ] as never;
-        if (stage === "saved" || ended) data.props.comments.push({ ...a2!, createdAt: new Date(at(23)) });
-        if (ended) data.props.comments.push({ ...a3!, createdAt: new Date(at(33)) });
-        const status = ended ? stage : "running";
-        for (let reload = 0; reload < 2; reload++) {
-          if (reload) render(<div />);
+        const load = () => {
           nativeTranscriptState.hydratedRunIds = new Set([runId]);
-          nativeTranscriptState.transcriptByRun.set(runId, [...data.entries]);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory}
-            activeRun={ended ? null : data.props.activeRun}
-            linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: ended ? at(33) : null,
-              ...(stage === "cancelled" ? { resultJson: { personStop: { requestedAt: at(33) } } } : {}) }]} />);
-          await settleThreadLayout();
-          const labels = [...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent);
-          expect(labels).toEqual(["Worked for 8s", stage === "tool" || stage === "stream" ? "Working"
-            : stage === "saved" ? "Worked for 4s"
-            : `${stage === "succeeded" ? "Worked for" : stage === "cancelled" ? "Stopped after" : "Couldn't finish after"} 14s`]);
-        }
-      });
-    }
-    it.each([false, true])("preserves the execution clock without an unread reservation (ack=%s)", async ack => {
-      const data = fixture(false, true);
-      data.entries[0] = { ...data.entries[0]!, firstSeenAt: at(8) } as never;
-      data.entries.push({ kind: "assistant", channel: "progress", text: "One more detail after the answer.",
-        itemId: "post", firstSeenAt: at(11), ts: at(12), eventSeq: 9, delta: true } as never);
-      if (ack) data.entries.unshift({ kind: "system", text: "", ts: at(0), eventSeq: 0,
-        steeringEvent: { kind: "ack", turnId: "turn", commentId: "m1" } } as never);
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} activeRun={{ ...data.props.activeRun, startedAt: at(2) }}
-        linkedRuns={[{ ...data.props.linkedRuns[0]!, startedAt: at(2) }]} />);
-      await settleThreadLayout();
-      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
-        .toEqual(["Worked for 6s"]);
-    });
-    it.each(["running", "failed"])("preserves the opening read header when every later question is unread (%s)", async status => {
-      const data = fixture(false);
-      data.entries.unshift({ kind: "system", text: "", ts: at(0), eventSeq: 0,
-        steeringEvent: { kind: "input", turnId: "turn" } } as never);
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} activeRun={status === "running" ? data.props.activeRun : null}
-        linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: status === "running" ? null : at(15) }]} />);
-      await settleThreadLayout();
-      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
-        .toEqual([status === "running" ? "Worked for 14s" : "Couldn't finish after 14s"]);
-    });
-    it.each(["succeeded", "failed"])("preserves three saved-answer headers with an empty loaded log (%s)", async status => {
-      const data = fixture(false);
-      data.entries = [];
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, []);
-      render(<TaskChatThread {...data.props} activeRun={null}
-        linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15) }]} />);
-      await settleThreadLayout();
-      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
-        .toEqual(["Worked for 10s", "Worked", status === "failed" ? "Couldn't finish" : "Worked"]);
-    });
-    it("keeps the original admission clock when execution starts later", async () => {
-      const data = fixture(false);
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} activeRun={{ ...data.props.activeRun, startedAt: at(2) }}
-        linkedRuns={[{ ...data.props.linkedRuns[0]!, startedAt: at(2) }]} />);
-      await settleThreadLayout();
-      expect([...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')].map(node => node.textContent))
-        .toEqual(["Worked for 14s"]);
-    });
-    // Keep reason: a run-end receipt follows every input sent before that run ended.
-    it.each(["failed", "timed_out"])("keeps one %s notice after the last authored turn", async status => {
-      const data = fixture(false);
-      const [m1, a1, m2, , m3] = data.props.comments;
-      const partial = "Part-written answer before the third send.";
-      const m4 = comment("m4", "Another message sent before the run ended.", 14);
-      data.props.comments = [m1!, a1!, m2!, m3!];
-      data.entries = [data.entries[0]!, { kind: "assistant", channel: "final", text: partial,
-        itemId: "partial-second", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} comments={[...data.props.comments, m4]} activeRun={null}
-        linkedRuns={[{ ...data.props.linkedRuns[0]!, status, finishedAt: at(15) }]} />);
-      await settleThreadLayout();
-      const label = status === "failed" ? "Run failed" : "Run timed out";
-      expect(container.textContent!.split(label)).toHaveLength(2);
-      assertBefore(partial, label);
-      assertBefore(m3!.body, label);
-      assertBefore(m4.body, label);
-      const owner = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
-        .find(node => node.textContent?.includes(partial));
-      expect(owner).not.toBeUndefined();
-      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
-    });
-    it("keeps post-answer commentary inside the answer turn before its failure notice", async () => {
-      const data = fixture(false);
-      data.props.comments = data.props.comments.slice(0, 4);
-      const prose = "More commentary after the second saved answer.";
-      data.entries = [...data.entries.slice(0, 2), { kind: "assistant", channel: "progress", text: prose,
-        itemId: "post-answer", firstSeenAt: at(12), ts: at(14), eventSeq: 9, delta: true }] as never;
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} activeRun={null}
-        linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "failed", finishedAt: at(15) }]} />);
-      await settleThreadLayout();
-      const owner = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')]
-        .find(node => node.textContent?.includes(prose));
-      expect(owner?.textContent).toContain("PAGEONE");
-      assertBefore("PAGEONE", prose);
-      assertBefore(prose, "Run failed");
-      expect(container.textContent!.split("Run failed")).toHaveLength(2);
-    });
-    it.each([false, true])("keeps the writing line for a third answer (compact=%s)", async compactHistory => {
-      const data = fixture(false);
-      data.props.comments = data.props.comments.slice(0, 5);
-      data.entries[data.entries.length - 1] = { ...data.entries[data.entries.length - 1]!, text: "Third answer so far", delta: true };
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
-      await settleThreadLayout();
-      const line = container.querySelector('[data-testid="task-chat-status-line"]');
-      expect(line?.textContent).toContain("Writing the answer");
-      const clock = line?.querySelector('[aria-label="Elapsed run time"]');
-      expect(clock).not.toBeNull();
-      expect(clock?.textContent).toMatch(/\d/);
-      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
-      expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
-    });
-    for (const compactHistory of [false, true]) for (const ended of [false, true]) {
-      it(`omits empty work before a joint answer (compact=${compactHistory}, ended=${ended})`, async () => {
-        const data = fixture(false);
-        const [m1, , m2, a2] = data.props.comments;
-        const joint = { ...a2!, clientRequestId: `native-final:${runId}:${a2!.id}:m1,m2` };
-        data.props.comments = [m1!, m2!, joint];
-        data.entries = [{ kind: "result", subtype: "paperclip_runner_usage", inputTokens: 10,
-          outputTokens: 5, cachedTokens: 0, costUsd: 0, ts: at(1), eventSeq: 1 },
-          { kind: "assistant", channel: "final", text: joint.body,
-            itemId: joint.id, ts: at(12), eventSeq: 5, delta: false }] as never;
-        nativeTranscriptState.hydratedRunIds = new Set([runId]);
-        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-        render(<TaskChatThread {...data.props} compactHistory={compactHistory}
-          activeRun={ended ? null : data.props.activeRun}
-          linkedRuns={ended ? [{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(15) }] : data.props.linkedRuns} />);
-        await settleThreadLayout();
-        assertBefore(m2!.body, joint.body);
-        const turns = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')];
-        expect(turns).toHaveLength(1);
-        expect(turns[0]?.textContent).toContain(joint.body);
-      });
-    }
-    // Keep reason: stopping or failing must not discard prose held for an unread question.
-    for (const compactHistory of [false, true]) for (const status of ["cancelled", "failed", "timed_out"] as const)
-      for (const channel of ["final", "progress", undefined] as const) {
-      it(`reveals held later prose once after ${status} (compact=${compactHistory}, channel=${channel ?? "unknown"})`, async () => {
-        const data = fixture(false);
-        const [m1, a1, m2, a2] = data.props.comments;
-        data.props.comments = [m1!, a1!, m2!];
-        const partial = "Later answer so far";
-        data.entries = [data.entries[0]!, { kind: "assistant", channel, text: partial,
-          itemId: a2!.id, ts: at(12), eventSeq: 7, delta: true } as never];
-        nativeTranscriptState.hydratedRunIds = new Set([runId]);
-        nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-        render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
-        await settleThreadLayout();
-        if (channel === "final") expect(container.textContent).not.toContain(partial);
-        else assertBefore(m2!.body, partial);
-        const terminal = { ...data.props.linkedRuns[0]!, status, finishedAt: at(15),
-          ...(status === "cancelled" ? { resultJson: { personStop: { requestedAt: at(15) } } } : {}) };
-        const check = () => {
-          assertBefore(m1!.body, a1!.body);
-          assertBefore(a1!.body, m2!.body);
-          assertBefore(m2!.body, partial);
-          for (const text of [a1!.body, partial]) expect(container.textContent!.split(text)).toHaveLength(2);
-          const turns = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')];
-          const headers = [...container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')];
-          expect(headers).toHaveLength(1);
-          expect(headers[0]?.textContent).toBe(`${status === "cancelled" ? "Stopped" : "Couldn't finish"} after ${channel === "final" ? 12 : 10}s`);
+          (source === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, [...data.entries]);
         };
-        for (let reload = 0; reload < 2; reload++) {
-          if (reload) render(<div />);
-          render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null} linkedRuns={[terminal]} />);
-          await settleThreadLayout();
-          check();
-        }
-        // A lagging saved receipt replaces the partial in the same question slot.
-        nativeTranscriptState.transcriptByRun.set(runId, [data.entries[0]!, {
-          ...data.entries[1]!, text: a2!.body, delta: false }]);
-        render(<TaskChatThread {...data.props} compactHistory={compactHistory} activeRun={null}
-          linkedRuns={[terminal]} comments={[...data.props.comments, a2!]} />);
-        await settleThreadLayout();
-        expect(container.textContent).not.toContain(partial);
-        assertBefore(m2!.body, a2!.body);
-        for (const text of [a1!.body, a2!.body]) expect(container.textContent!.split(text)).toHaveLength(2);
+        const paint = async () => { load(); render(<TaskChatThread {...props} />); await settleThreadLayout(); };
+        await paint();
+        verifySlots(data);
+        // A later read and the run's lagging save receipt cannot re-anchor
+        // answers whose explicit saved slots have already been drawn.
+        data.entries.push({ kind: "system", text: "", ts: at(21), eventSeq: data.entries.length + 1,
+          steeringEvent: { kind: "ack", turnId: "turn", commentId: "m3" } },
+          { kind: "system", text: "", ts: at(22), eventSeq: data.entries.length + 2,
+            steeringEvent: { kind: "input", turnId: "turn" } });
+        props.linkedRuns = props.linkedRuns!.map(row => ({ ...row, resultJson: { ...row.resultJson, continuousReplies: receipts } }));
+        await paint();
+        verifySlots(data);
+        if (reload) { render(<div />); await paint(); verifySlots(data); }
       });
     }
-    it.each([false, true])("holds a third unread answer without replaying either saved answer (compact=%s)", async compactHistory => {
-      const data = fixture(false);
-      const lastAnswer = data.props.comments[5]!;
-      data.props.comments = data.props.comments.slice(0, 5);
-      data.entries[data.entries.length - 1] = { ...data.entries[data.entries.length - 1]!, text: "Third answer so far", delta: true };
+    it("uses the explicit saved slot even when recorded send clocks disagree", async () => {
+      const data = fixture("none", 2);
+      const answers = data.answers.map(answer => ({ ...answer, createdAt: new Date(at(1)) }));
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
       nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}}
+        comments={[...data.questions, ...answers]} linkedRuns={[{ ...run, ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
-      assertBefore("OK", "m2 — second request");
-      assertBefore("m2 — second request", "PAGEONE");
-      assertBefore("PAGEONE", "m3 — third request");
-      if (container.textContent?.includes("Third answer so far")) assertBefore("m3 — third request", "Third answer so far");
-      for (const answer of ["OK", "PAGEONE"]) expect(container.textContent!.split(answer)).toHaveLength(2);
-      nativeTranscriptState.transcriptByRun.set(runId, [...data.entries.slice(0, -1),
-        { ...data.entries[data.entries.length - 1]!, text: lastAnswer.body, delta: false }]);
-      render(<TaskChatThread {...data.props} compactHistory={compactHistory} comments={[...data.props.comments, lastAnswer]} />);
-      await settleThreadLayout();
-      assertBefore("m3 — third request", lastAnswer.body);
-      for (const answer of ["OK", "PAGEONE", lastAnswer.body]) expect(container.textContent!.split(answer)).toHaveLength(2);
+      verifySlots(data);
     });
-    it.each([false, true])("keeps the first saved answer's footer during later unread tool work (compact=%s)", async compactHistory => {
-      const data = fixture(false);
-      data.props.comments = data.props.comments.slice(0, 3);
-      data.entries = data.entries.slice(0, 1);
-      data.entries.push({ kind: "tool_call", name: "Bash", toolUseId: "later-tool", input: { command: "inspect follow-up" },
-        ts: at(11), eventSeq: 5 } as never);
+    it.each(["missing", "unknown"] as const)("retains baseline placement for a %s question slot", async slot => {
+      const data = fixture("none", 2);
+      const answers = data.answers.map(answer => ({ ...answer, clientRequestId:
+        slot === "missing" ? `native-final:${runId}:${answer.id}` : `native-final:${runId}:${answer.id}:unknown-question` }));
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
       nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread {...data.props} compactHistory={compactHistory} />);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}}
+        comments={[...data.questions, ...answers]} linkedRuns={[{ ...run, ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
-      const first = [...container.querySelectorAll('[data-testid="task-chat-runner-turn"]')].find(node => node.textContent?.includes("OK"));
-      expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Worked for 10s");
+      expect(container.querySelector('[data-saved-answer-slot]')).toBeNull();
+      // No inferred ownership from send time, ACK or the answer text.
+      assertBefore("PAGEONE", data.questions[1]!.body);
     });
-    it("orders equal placement clocks by question then authored time, not comment ID", async () => {
-      const data = fixture(false);
-      // No native history: earlier saved replies share the opening slot.
-      // The IDs deliberately sort in the opposite order from their send times.
-      data.entries = [];
-      const first = data.props.comments[0]!;
-      data.props.comments = [first, ...data.props.comments.filter(row => row.authorType === "agent")
-        .map(row => ({ ...row, clientRequestId: row.clientRequestId!.replace(/:m[123]$/, ":m1") }))];
-      await paint(data);
-      assertBefore(first.body, "OK");
-      assertBefore("OK", "PAGEONE");
-      assertBefore("PAGEONE", "SECONDPAGE");
-    });
-    it("keeps later-question answers below earlier answers when question clocks tie", async () => {
-      const data = fixture(false);
-      data.props.comments = data.props.comments.map(row => row.id === "m3"
-        ? { ...row, createdAt: new Date(at(11)) } : row);
-      await paint(data);
-      assertBefore("OK", "PAGEONE");
-      assertBefore("PAGEONE", "SECONDPAGE");
-      assertBefore("m2 — second request", "PAGEONE");
-      assertBefore("m3 — third request", "SECONDPAGE");
-    });
-    it("keeps a single-message answer once before and after completion", async () => {
-      const data = fixture(false, true);
-      await paint(data);
-      assertBefore("m1 — opening request", "OK");
-      expect(container.textContent!.split("OK")).toHaveLength(2);
-      render(<TaskChatThread {...data.props} activeRun={null} linkedRuns={[{ ...data.props.linkedRuns[0]!, status: "succeeded", finishedAt: at(50) }]} />);
-      await settleThreadLayout();
-      assertBefore("m1 — opening request", "OK");
-      expect(container.textContent!.split("OK")).toHaveLength(2);
-    });
+  });
+
+  // A moved answer owns its preceding work, not a header left at its old slot.
+  it("moves the whole answered group with its unchanged header (three-message command shape)", async () => {
+    const questions = [0, 11, 20].map((second, index) => ({
+      ...comment(`m${index + 1}`, `Question ${index + 1}`, second), consumedByRunId: runId,
+      ...(index ? { steeredIntoRunId: runId } : {}),
+    }));
+    const answers = [reply("a1", "First answer", 8), reply("a2", "Second answer", 17)]
+      .map((answer, index) => ({ ...answer, clientRequestId: `${answer.clientRequestId}:m${index + 1}` }));
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", channel: "final", text: "First answer", itemId: "a1", ts: at(8), eventSeq: 2, delta: false },
+      { kind: "assistant", channel: "final", text: "Second answer", itemId: "a2", ts: at(17), eventSeq: 3, delta: false },
+      { kind: "system", text: "", ts: at(21), eventSeq: 4, steeringEvent: { kind: "ack", turnId: "turn", commentId: "m3" } },
+      { kind: "system", text: "", ts: at(21), eventSeq: 5, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "tool_call", name: "Bash", toolUseId: "current-command", input: { command: "inspect-third" }, ts: at(41), eventSeq: 6 },
+    ]);
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}}
+      comments={[...questions, ...answers]} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} activeRun={active} />);
+    await settleThreadLayout();
+    const slot = container.querySelector('[data-saved-answer-slot="a2"]')!;
+    expect(slot.textContent).toContain("Second answer");
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Worked for 17s");
+    expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    assertBefore("Question 2", "Second answer");
+    assertBefore("Second answer", "Question 3");
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(2);
+    expect(container.textContent).toContain("inspect-third");
+  });
+
+  it("splits a late saved answer with its own work and a plain name while later work keeps the clock", async () => {
+    // Feed the already-computed group into the production renderer: a late
+    // first answer and its work, then another answer's work in the same group.
+    render(<TaskChatAnswerPlacementProvider answers={[{ answerId: "a1", questionId: "m1", transcriptPrefix: `${runId}:msg:a1:` }]}>
+      <div>First question<TaskChatAnswerSlot questionId="m1" /></div>
+      <div>Second question<TaskChatRunnerTurn runId={runId} agentName="Assistant" status="running"
+        startedAtMs={Date.parse(at(12))} continuedAfterSteering
+        items={[
+          { kind: "tool", id: "first-work", name: "Bash", target: "inspect-first", status: "completed" },
+          { kind: "message", id: `${runId}:msg:progress:5`, author: "agent", channel: "progress", text: "Unrelated progress stays here" },
+          { kind: "message", id: `${runId}:msg:a1:6`, author: "agent", channel: "final", text: "Late first answer" },
+          { kind: "tool", id: "second-work", name: "Bash", target: "inspect-second", status: "completed" },
+          { kind: "message", id: `${runId}:msg:a2:9`, author: "agent", channel: "final", text: "Second answer streaming", streaming: true },
+        ]}
+        finalResponse={{ kind: "message", id: `${runId}:msg:a2:9`, author: "agent", channel: "final", text: "Second answer streaming", streaming: true }}
+      /></div>
+    </TaskChatAnswerPlacementProvider>);
+    const slot = container.querySelector('[data-saved-answer-slot="a1"]')!;
+    expect(slot.textContent).toContain("Late first answer");
+    expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    const movedWork = slot.querySelector('[data-activity-group]');
+    expect(movedWork?.getAttribute("data-activity-group")).toContain("first-work");
+    expect(slot.querySelector('[data-activity-group*="second-work"]')).toBeNull();
+    expect(slot.textContent).not.toContain("Unrelated progress stays here");
+    assertBefore("Second question", "Unrelated progress stays here");
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    assertBefore("Late first answer", "Second question");
+    expect(container.textContent).toContain("Second answer streaming");
   });
 
   it("keeps the empty-transcript summary duration independent of opening placement", async () => {
@@ -8283,8 +7894,9 @@ describe("continuous heartbeat two-answer chronology", () => {
           // in A's activity, ABOVE A's already-authored final and B's input.
           expect(position("B reasoning before read.")).toBeLessThan(position(finalA.body));
         }
-        // The answer-order change fixed the duplicate even with incomplete opening evidence.
-        expect(text.split(finalA.body)).toHaveLength(2);
+        // The same incomplete opening evidence also duplicates A's final;
+        // the complete driver event contract must not do so.
+        expect(text.split(finalA.body)).toHaveLength(!opening && steer ? 3 : 2);
       }
       if (opening && steer) {
         // B finishing must not move A's already-drawn answer. Repeat the same

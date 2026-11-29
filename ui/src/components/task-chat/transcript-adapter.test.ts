@@ -314,28 +314,6 @@ function toolCall(name: string, input?: unknown): TranscriptEntry {
 }
 
 describe("splitTranscriptAtAnchors", () => {
-  it.each([false, true])("uses resolved final owners without moving tools off their real read cursors (reads=%s)", reads => {
-    const at = "2026-08-25T17:20:50.000Z";
-    const entries: TranscriptEntry[] = [
-      { kind: "tool_call", ts: at, eventSeq: 1, name: "Bash", toolUseId: "opening", input: {} },
-      { kind: "assistant", ts: at, eventSeq: 2, channel: "final", itemId: "first", text: "OK", delta: false },
-      { kind: "tool_call", ts: at, eventSeq: 12, name: "Read", toolUseId: "second", input: {} },
-      { kind: "assistant", ts: at, eventSeq: 13, channel: "final", itemId: "later", text: "PAGEONE", delta: false },
-      { kind: "tool_result", ts: at, eventSeq: 22, toolUseId: "opening", content: "done", isError: false },
-      { kind: "tool_result", ts: at, eventSeq: 23, toolUseId: "second", content: "done", isError: false },
-      { kind: "assistant", ts: at, eventSeq: 24, channel: "final", itemId: "last", text: "SECONDPAGE", delta: false },
-    ];
-    const segments = splitTranscriptAtAnchors(entries, Date.parse(at), reads ? [Date.parse(at), Date.parse(at)] : [Infinity, Infinity],
-      new Map([["first", 0], ["later", 1], ["last", 2]]), reads ? [10, 20] : undefined);
-    const tools = (index: number) => segments[index]!.entries.filter(entry => entry.kind === "tool_call" || entry.kind === "tool_result")
-      .map(entry => entry.toolUseId);
-    expect(tools(0)).toEqual(reads ? ["opening", "opening"] : ["opening", "second", "opening", "second"]);
-    expect(tools(1)).toEqual(reads ? ["second", "second"] : []);
-    expect(tools(2)).toEqual([]);
-    expect(segments.map(segment => segment.entries.filter(entry => entry.kind === "assistant").map(entry => entry.itemId)))
-      .toEqual([["first"], ["later"], ["last"]]);
-  });
-
   const assistant = (ts: string, text: string): TranscriptEntry =>
     ({ kind: "assistant", ts, channel: "progress", text }) as TranscriptEntry;
 

@@ -111,16 +111,15 @@ export interface TranscriptTimeSegment {
 }
 
 /**
- * Split activity at session-read cursors, never ACK time. Finals use the
- * resolved reply owner when supplied (an unread slot alone cannot prove
- * ownership). Tool updates keep their call even when the result arrives after
- * a read. Live and reload agree.
+ * Split at session-read cursors, never ACK time. A final keeps its first
+ * output position; saved attribution cannot move it. Tool updates keep their
+ * call even when the result arrives after a read. Live and reload agree.
  */
 export function splitTranscriptAtAnchors(
   entries: readonly TranscriptEntry[],
   startMs: number,
   rawAnchors: readonly number[],
-  replySegments?: ReadonlyMap<string, number>,
+  _replySegments?: ReadonlyMap<string, number>,
   anchorCursors?: readonly (number | undefined)[],
 ): TranscriptTimeSegment[] {
   // Callers supply ordered question slots, not unique clock values. Equal
@@ -160,9 +159,7 @@ export function splitTranscriptAtAnchors(
     }
     let index = low;
     if (entry.kind === "assistant" && entry.channel === "final" && entry.itemId) {
-      const replySegment = replySegments?.get(entry.itemId);
-      index = authoredSegments.get(entry.itemId) ??
-        (replySegment !== undefined && replySegment >= 0 && replySegment < segments.length ? replySegment : index);
+      index = authoredSegments.get(entry.itemId) ?? index;
       authoredSegments.set(entry.itemId, index);
     }
     if ((entry.kind === "tool_call" || entry.kind === "tool_result" || entry.kind === "diff") && entry.toolUseId) {
