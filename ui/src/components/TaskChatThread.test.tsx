@@ -2049,11 +2049,13 @@ describe("native read source stability", () => {
   });
   it.each(["assistant", "thinking"] as const)("recovers native read placement from a streamed %s prefix", async kind => {
     const data = fixture();
-    const completed = { kind, ts: at(7.1), text: "Streaming prefix, now completed.", itemId: "streamed", eventSeq: 6,
-      ...(kind === "assistant" ? { channel: "progress" as const } : {}) };
+    const completedFields = { ts: at(7.1), text: "Streaming prefix, now completed.", itemId: "streamed", eventSeq: 6 };
+    const completed = kind === "assistant"
+      ? { ...completedFields, kind: "assistant" as const, channel: "progress" as const }
+      : { ...completedFields, kind: "thinking" as const };
     data.entries.splice(-1, 0, completed);
     load(data);
-    transcriptState.transcriptByRun.set(data.id, log(data, 1).map(row => row.itemId === "streamed"
+    transcriptState.transcriptByRun.set(data.id, log(data, 1).map(row => "itemId" in row && row.itemId === "streamed"
       ? { ...row, text: "Streaming prefix" } : row));
     nativeTranscriptState.errorsByRun.set(data.id, { message: "Native read unavailable" });
     render(<TaskChatThread {...data.props} />);
