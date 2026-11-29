@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +18,8 @@ import { assertSyncOperationsConfined, type SandboxSyncOperation } from "@paperc
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { environmentService } from "../environments.js";
 import { subscribeCompanyLiveEvents } from "../live-events.js";
-import { environmentRuntimeService, type EnvironmentRuntimeService } from "../environment-runtime.js";
+import { environmentRuntimeService, ReusableSandboxResumeError, RunnerHarnessBackupUnavailableError, type EnvironmentRuntimeService } from "../environment-runtime.js";
+import { createNativeHarnessBackupStamp, nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
 import * as targets from "../environment-execution-target.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { RetainedSandboxAbsentError } from "../retained-sandbox-absent-error.js";
@@ -101,6 +102,7 @@ describe("workspace-owned copy-back after a settled turn", () => {
       call: async (_id: string, method: string) => {
         calls.push(method);
         if (method === "environmentResumeLease") return provider.resume();
+        if (method === "environmentDestroyLease") return undefined;
         if (method === "environmentAcquireLease") {
           if (provider.failAcquire) throw new Error("injected replacement creation failure");
           const initial = ++acquisitions === 1;
@@ -720,6 +722,130 @@ describe("workspace-owned copy-back after a settled turn", () => {
     expect(await fs.readFile(path.join(f.box, "file"), "utf8")).toBe("durable turn\n");
     expect(next.execution!.task.prompt).not.toContain("still on the previous sandbox");
     expect(await nativeCopyBackTransferPendingForLease(db, f.companyId, first.lease.id)).toBe(false);
+  });
+
+  // catch: https://github.com/Smarty-Pants-Inc/paperclip/commit/80ed6a00f5
+  // BUG58: the captured continuation marker also covers SAVED copies. Only
+  // pending copies need the default-OFF abandonment road, not saved files.
+  it.each([true, false])("BUG58 SAVED + gone takes the stock replacement road with a verified backup (expired: %s)", async expired => {
+    const f = await fixture(false, true), first = await f.turn();
+    await fs.writeFile(path.join(f.box, "file"), "saved turn\n"); await f.capture(first);
+    await resumeNativeWorkspaceSync({ db, runId: first.runId, target: first.target });
+    await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId);
+    expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("active");
+    const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId));
+    expect(before.runnerProfileJson?.nativeWorkspaceSync).toMatchObject({ copyBackCaptured: true });
+    expect(readNativeWorkspaceCopyBack(before.runnerProfileJson?.nativeWorkspaceCopyBack)?.state).toBe("saved");
+
+    // Use the real lease-bound verifier, not this suite's pending-copy stub.
+    vi.restoreAllMocks();
+    const sessionScopeId = randomUUID(), runnerInstanceId = randomUUID();
+    const backupRoot = path.join(nativeHarnessStateBase(), createHash("sha256").update(sessionScopeId).digest("hex"), "failover-backups", "current");
+    await fs.mkdir(path.join(backupRoot, "runner"), { recursive: true });
+    await fs.mkdir(path.join(backupRoot, "codex-home", "sessions"), { recursive: true });
+    await fs.writeFile(path.join(backupRoot, "runner", "runner-state.json"), "runner-state");
+    await fs.writeFile(path.join(backupRoot, "codex-home", "sessions", "thread.jsonl"), "same-conversation\n");
+    const { buildNativeHarnessBackupManifest } = await import("./native-session-executor.js");
+    const manifest = buildNativeHarnessBackupManifest({ backupRoot, runnerInstanceId,
+      execution: { ...first.execution!, provider: { kind: "codex", model: null, approvalPolicy: "never" },
+        session: { ...first.execution!.session, driverKind: "codex_app_server", protocolVersion: 1 } } as never,
+      providerSessionIdentity: { providerSessionId: "thread-1", providerBackendSessionId: "session-1", providerSessionIdentity: null },
+      sourceProviderLeaseId: f.providerLeaseId });
+    const manifestPath = path.join(backupRoot, "manifest.json");
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+    const stamp = createNativeHarnessBackupStamp({ manifestPath, sessionScopeId, runnerInstanceId,
+      authorizedProviderLeaseId: f.providerLeaseId, normalizedSessionId: f.sessionId, completedAt: manifest.completedAt });
+    await f.service.updateLeaseMetadata(first.lease.id, { ...first.lease.metadata, nativeHarnessBackup: stamp });
+    expect(await harnessBackups.verifyRecoverableNativeHarnessBackup({ db, companyId: f.companyId, stamp, providerLeaseId: f.providerLeaseId })).toBe(true);
+    process.env.PAPERCLIP_NATIVE_COPY_BACK_GONE_CONTINUATION = "false";
+    f.provider.resume = async () => ({ providerLeaseId: null, metadata: { expired } });
+    await fs.rm(f.box, { recursive: true }); await fs.mkdir(f.box);
+
+    const next = await f.turn(first.lease.id);
+    expect(next.lease.providerLeaseId).toBe(`${f.providerLeaseId}-replacement`);
+    expect(next.lease.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "replacement", reason: expired ? "not_found" : "expired" });
+    expect(next.execution!.session.normalizedSessionId).toBe(f.sessionId);
+    expect(await fs.readFile(path.join(f.box, "file"), "utf8")).toBe("saved turn\n");
+    expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("saved turn\n");
+    expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("expired");
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId));
+    expect(after.runnerProfileJson?.nativeWorkspaceCopyBack).toEqual(before.runnerProfileJson?.nativeWorkspaceCopyBack);
+    expect(after.sessionIdAfter).toBe(before.sessionIdAfter);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
+  });
+
+  it("BUG58 PENDING + gone + switch OFF preserves the source and carries the real inner cause", async () => {
+    process.env.PAPERCLIP_NATIVE_COPY_BACK_GONE_CONTINUATION = "false";
+    const f = await fixture(false, true), first = await f.turn(); await f.capture(first);
+    const error = await f.turn(first.lease.id).catch(error => error);
+    expect(error).toBeInstanceOf(ReusableSandboxResumeError);
+    expect(error.message).toContain("cause=native_workspace_copy_back_source_must_be_retained");
+    expect(error.message).toContain("the lease was preserved and no replacement was created");
+    expect(error.cause).toMatchObject({ code: "native_workspace_copy_back_source_must_be_retained", message: "native_workspace_copy_back_source_must_be_retained" });
+    expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("active");
+    expect((await f.service.listLeases(f.environment.id))).toHaveLength(1);
+    expect(await nativeCopyBackTransferPendingForLease(db, f.companyId, first.lease.id)).toBe(true);
+    expect(f.calls.filter(call => call === "environmentAcquireLease")).toHaveLength(1);
+    expect(f.calls).not.toContain("environmentDestroyLease");
+  });
+
+  it("BUG58 a capture becoming INCOMPLETE during gone resume remains guarded until positively SAVED", async () => {
+    process.env.PAPERCLIP_NATIVE_COPY_BACK_GONE_CONTINUATION = "false";
+    const f = await fixture(false, true), first = await f.turn();
+    await fs.writeFile(path.join(f.box, "file"), "uncopied turn\n"); await f.capture(first);
+    f.provider.resume = async () => {
+      await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId, { reason: "sandbox_copy_unavailable", permanent: true });
+      return { providerLeaseId: null, metadata: { expired: true, absence: "not_found_proven" } };
+    };
+    const error = await f.turn(first.lease.id).catch(error => error);
+    expect(f.calls).not.toContain("environmentDestroyLease");
+    expect((await f.service.listLeases(f.environment.id))).toHaveLength(1);
+    expect(error).toBeInstanceOf(ReusableSandboxResumeError);
+    expect(error.message).toContain("cause=native_workspace_copy_back_source_must_be_retained");
+    expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("active");
+    expect(await nativeCopyBackTransferPendingForLease(db, f.companyId, first.lease.id)).toBe(true);
+    expect(await fs.readFile(path.join(f.host, "file"), "utf8")).toBe("old\n");
+    expect(await fs.readFile(path.join(f.box, "file"), "utf8")).toBe("uncopied turn\n");
+  });
+
+  it.each(["pending", "saved"] as const)("BUG58 %s + gone without a verified backup preserves the stock safety refusal", async state => {
+    const f = await fixture(false, true), first = await f.turn(); await f.capture(first);
+    if (state === "saved") {
+      await resumeNativeWorkspaceSync({ db, runId: first.runId, target: first.target });
+      await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId);
+    }
+    await f.service.updateLeaseMetadata(first.lease.id, { ...first.lease.metadata, nativeHarnessBackup: null });
+    const error = await f.turn(first.lease.id).catch(error => error);
+    if (state === "pending") {
+      expect(error).toBeInstanceOf(ReusableSandboxResumeError);
+      expect(error.message).toContain("cause=runner_harness_backup_unavailable");
+      expect(error.message).toContain("the lease was preserved and no replacement was created");
+      expect(error.cause).toBeInstanceOf(RunnerHarnessBackupUnavailableError);
+      expect(error.cause).toMatchObject({ code: "runner_harness_backup_unavailable", message: expect.stringContaining("no complete verified failover backup is available") });
+    } else expect(error).toBeInstanceOf(RunnerHarnessBackupUnavailableError);
+    expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("active");
+    expect((await f.service.listLeases(f.environment.id))).toHaveLength(1);
+    expect(f.calls.filter(call => call === "environmentAcquireLease")).toHaveLength(1);
+    expect(f.calls).not.toContain("environmentDestroyLease");
+  });
+
+  it.each(["pending", "saved"] as const)("BUG58 %s capture still admits active-lease continuation on the same allocation", async state => {
+    const f = await fixture(false, true), first = await f.turn();
+    await fs.writeFile(path.join(f.box, "file"), "captured turn\n"); await f.capture(first);
+    if (state === "saved") {
+      await resumeNativeWorkspaceSync({ db, runId: first.runId, target: first.target });
+      await settleNativeWorkspaceCopyBack(db, f.companyId, first.runId);
+    }
+    expect((await f.service.getLeaseById(first.lease.id))?.status).toBe("active");
+    f.provider.resume = async () => ({ providerLeaseId: f.providerLeaseId, metadata: { remoteCwd: f.box } });
+    const next = await f.turn(first.lease.id);
+    expect(next.lease.providerLeaseId).toBe(f.providerLeaseId);
+    expect(next.lease.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "resumed" });
+    expect(next.prepared.mode).toBe("adopt_remote");
+    expect(next.execution!.session.normalizedSessionId).toBe(f.sessionId);
+    expect(await fs.readFile(path.join(f.box, "file"), "utf8")).toBe("captured turn\n");
+    expect(f.calls.filter(call => call === "environmentAcquireLease")).toHaveLength(1);
+    expect(f.calls).not.toContain("environmentDestroyLease");
   });
 
   it.each(["not_found_proven", "data_expired", "cancelled"] as const)("guarded gone (%s) resumes a pending copy on the replacement road, with one notice and agent input, never a destroy", async absence => {
