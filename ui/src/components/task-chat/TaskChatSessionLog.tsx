@@ -1,9 +1,9 @@
 import { createContext, useContext, type ReactNode } from "react";
 import type { TaskChatItem } from "./task-chat-model";
 
-/** undefined = standalone renderer; null = history; a run id = current run.
- * The existing dock owns current status. This policy only removes duplicates
- * from the session log; it does not change the dock's state or clock. */
+/** undefined = standalone renderer; null = no status line; a run id = the run
+ * whose status the dock actually shows. Only that run's duplicate status is
+ * hidden in the log; active runs without a dock status keep their status. */
 export const TaskChatSessionLogContext = createContext<string | null | undefined>(undefined);
 export const useTaskChatSessionRun = () => useContext(TaskChatSessionLogContext);
 
