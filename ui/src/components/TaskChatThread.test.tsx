@@ -7726,6 +7726,16 @@ describe("TaskChatThread status surface ownership", () => {
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
   });
 
+  it.each([false, true])("keeps history failure but only hides current reconnect feedback with a dock (Stop=%s)", async canStop => {
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    nativeTranscriptState.errorsByRun.set(run.id, new Error("Connection interrupted"));
+    render(<TaskChatThread {...base} activeRun={run} initialHistoryError onCancelRun={canStop ? async () => {} : undefined} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("Some task history could not be loaded.");
+    expect(Boolean(container.querySelector('[data-testid="task-chat-activity-unavailable"]'))).toBe(!canStop);
+    if (canStop) expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Reconnecting");
+  });
+
   it("shows the log status when a final answer leaves the run open without a status line", async () => {
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
     nativeTranscriptState.transcriptByRun.set(run.id, [{ kind: "assistant", channel: "final", text: "The review is complete.",
@@ -7762,7 +7772,7 @@ describe("TaskChatThread status surface ownership", () => {
     await settleThreadLayout();
     if (canStop) {
       expect(container.textContent?.match(/2 ahead/g)).toHaveLength(1);
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting · 2 ahead");
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Waiting in line · 2 ahead");
       expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
     } else {
       expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();

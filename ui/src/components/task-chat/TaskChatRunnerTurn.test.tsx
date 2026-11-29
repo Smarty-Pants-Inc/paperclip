@@ -281,14 +281,38 @@ describe("TaskChatRunnerTurn", () => {
     ]} /></ThemeProvider></MemoryRouter>));
     const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
     const label = footer.querySelector('[data-testid="task-chat-answer-end-state"]')!;
-    expect(label.textContent).toBe("Run failed");
+    expect(label.textContent).toBe("Run failed after 3m 38s");
     expect(label.classList.contains("truncate")).toBe(false);
     expect(label.classList.contains("whitespace-normal")).toBe(true);
     expect(label.parentElement?.hasAttribute("title")).toBe(false);
     expect(container.textContent?.split("Run failed")).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't finish");
+    act(() => (label.parentElement as HTMLButtonElement).click());
+    expect(footer.querySelector('[data-testid="task-chat-answer-details"]')?.textContent).toContain("The provider stopped before it could finish.");
     act(() => (footer.querySelector('[data-testid="task-chat-run-failed-try-again"]') as HTMLButtonElement).click());
     return vi.waitFor(() => expect(retry).toHaveBeenCalledWith("run-1"));
+  });
+
+  it.each([true, false])("keeps failure duration, neutral Retry and timestamp baseline (known=%s)", known => {
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatRunnerTurn runId="run-1" agentName="Assistant"
+      status="failed" items={[]} startedAtMs={known ? 0 : null} finishedAtMs={30_000}
+      footerNotice={{ id: "failure", kind: "marker", variant: "interrupted", tone: "error", label: "Run failed" }}
+      footerRetry={<button data-variant="outline">Try again</button>} />
+    </ThemeProvider></MemoryRouter>));
+    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
+    expect(footer.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(known ? "Run failed after 30s" : "Run failed");
+    const line = footer.querySelector('[data-testid="task-chat-answer-footer-line"]')!;
+    expect(line.classList.contains("items-baseline")).toBe(true);
+    expect(line.firstElementChild?.classList.contains("text-destructive")).toBe(true);
+    expect(footer.className).toContain("[&_[data-variant=outline]]:text-foreground");
+  });
+
+  it.each(["prose", "tool", "reasoning", "empty"])("reserves the shared footer gap after %s", content => {
+    const items: TaskChatItem[] = content === "prose" ? [{ id: "final", kind: "message", author: "agent", text: "Ready.", channel: "final" }]
+      : content === "tool" ? [{ id: "tool", kind: "tool", name: "Bash", target: "git status", status: "completed" }]
+      : content === "reasoning" ? [{ id: "reason", kind: "thinking", lines: ["Checking the release notes."] }] : [];
+    render(items, "succeeded");
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.classList.contains("pt-2")).toBe(true);
   });
 
   it("keeps both steered segments' durations in their own footer, including history", () => {
