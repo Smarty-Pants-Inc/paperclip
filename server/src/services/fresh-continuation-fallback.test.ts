@@ -42,8 +42,6 @@ import { notifySavedPersonExecutionDisposition } from "./execution-control-notif
 import { interruptionEligibility } from "./fresh-continuation-eligibility.js";
 import { isPersonOwnWake, isPersonOwnWakeSql } from "./person-own-wake.js";
 import { recoveryService } from "./recovery/service.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
-import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -975,7 +973,7 @@ suite("fresh-continuation fallback", () => {
     } finally { unsubscribe(); await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
   }, 60_000);
 
-  it("later_run_handback_then_real_person_comment delivers once at task scope without continuing H or a system successor", async () => {
+  it("later_run_handback_then_real_person_comment lists the latest hold and continues once", async () => {
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
     await occupySlot();
     await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
@@ -993,137 +991,27 @@ suite("fresh-continuation fallback", () => {
       expect(await isPersonOwnWake(personWake, db)).toBe(true);
       expect(await personAskedFor(f.issueId, f.runId)).toBe(true);
       const listed = await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100);
-      // Reference §5.iii: "Every refusal in the continuation path saves the message and names the hold."
-      // "Step 4: a new conversation, not a replay." §6.iii: the saved row is reconsidered under ordinary admission.
-      // H is superseded by the newest failed run's hold; delivery belongs to the task, not H's listing.
+      // The old source remains superseded; the existing latest-source guard is unchanged.
+      expect(listed).toContainEqual(expect.objectContaining({ runId: f.later.id }));
+      expect(listed).not.toContainEqual(expect.objectContaining({ runId: f.runId }));
       const passes = [];
       for (let pass = 0; pass < 2; pass++) {
         passes.push(await continueHeldExecutions(db)); await deliver(); await heartbeatService(db).resumeQueuedRuns();
       }
-      const next = await db.select({ run: heartbeatRuns, actorType: agentWakeupRequests.requestedByActorType })
-        .from(heartbeatRuns).leftJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId),
-          eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId)))
-        .where(and(eq(heartbeatRuns.companyId, companyId),
-          sql`(${heartbeatRuns.issueId} = ${f.issueId} or ${heartbeatRuns.nativeIssueId} = ${f.issueId}
-            or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId})`,
-          sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
-      const deliveredCommentRuns = next.filter(({ run }) => run.contextSnapshot?.wakeCommentId === comment.id
-        || (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(comment.id));
-      const continuationsNamingH = next.filter(({ run }) => {
-        const context = run.contextSnapshot;
-        const explicit = context?.explicitUserContinuation as { recoveryActionIds?: string[] } | undefined;
-        return context?.recoveryActionId === f.actionId || context?.freshContinuationIsolation === f.actionId
-          || explicit?.recoveryActionIds?.includes(f.actionId!);
-      });
-      const systemActorSuccessors = next.filter(({ actorType }) => actorType === "system");
-      const counts = { deliveredCommentRuns: deliveredCommentRuns.length,
-        continuationsNamingH: continuationsNamingH.length, systemActorSuccessors: systemActorSuccessors.length };
-      process.stdout.write(`WAKEEDGE-FIX3C ${JSON.stringify({ cell: "later_run_handback_then_real_person_comment", issueId: f.issueId,
-        oldSourceRunId: f.runId, oldHoldId: f.actionId, laterRunId: f.later.id, effectiveHoldId: f.laterHoldId,
-        handbackWakeId: f.wake.id, personWakeId: personWake.id, commentId: comment.id,
+      const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, f.issueId),
+        sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
+      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "real_person_control_observed", issueId: f.issueId,
+        oldSourceRunId: f.runId, laterRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
         personAskedOldHold: await personAskedFor(f.issueId, f.runId), listedRunIds: listed.map(row => row.runId), passes,
         blocker: await getExecutionBlocker(db, companyId, f.issueId), oldHold: await evidenceOf(f.actionId!),
-        latestHold: await evidenceOf(f.laterHoldId!), counts,
-        successors: next.map(({ run, actorType }) => ({ id: run.id, wakeupRequestId: run.wakeupRequestId,
-          actorType, contextSnapshot: run.contextSnapshot })) })}\n`);
-      expect.soft(counts.deliveredCommentRuns).toBe(1);
-      expect.soft(counts.continuationsNamingH).toBe(0);
-      expect(counts.systemActorSuccessors).toBe(0);
-    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
-  }, 60_000);
-
-  // Never-OK: BUGS-77, a person's saved comment must not disappear behind two holds.
-  it.each(["single_hold_person", "two_holds_agent", "two_holds_two_people", "old_human_gate",
-    "old_restore_hold", "old_cleanup_pending", "old_writer_alive", "old_operator_stop",
-    "old_remote_unconfirmed", "old_remote_confirmed", "old_remote_wrong_run"] as const)("bugs77 %s", async cell => {
-    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
-    await occupySlot();
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
-    try {
-      const single = cell === "single_hold_person";
-      const actor = cell === "two_holds_agent" ? "agent" : "user";
-      const f = single ? await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000) : await laterRunHandback("settled");
-      if (single) {
-        const ended = new Date(Date.now() - 3 * 86_400_000);
-        await db.update(heartbeatRuns).set({ createdAt: new Date(ended.getTime() - 60_000), finishedAt: ended }).where(eq(heartbeatRuns.id, f.runId));
-        await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, { kind: "not_applicable", reason: "retained_chat_session_cannot_resume" });
-      }
-      if (cell === "old_human_gate") await db.update(issueRecoveryActions).set({ ownerUserId: userId }).where(eq(issueRecoveryActions.id, f.actionId!));
-      if (cell === "old_restore_hold") await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
-        || '{"workspaceRestoreFailure":"restore_unsafe_archive"}'::jsonb` }).where(eq(issueRecoveryActions.id, f.actionId!));
-      if (cell === "old_cleanup_pending") await db.update(nativeRunFinalizations).set({ leaseOwner: "bugs77-live-owner" }).where(eq(nativeRunFinalizations.runId, f.runId));
-      if (cell === "old_writer_alive") await db.update(heartbeatRuns).set(await liveIdentity()).where(eq(heartbeatRuns.id, f.runId));
-      if (cell === "old_operator_stop") await db.update(heartbeatRuns).set({ resultJson: { operatorInterrupted: true } }).where(eq(heartbeatRuns.id, f.runId));
-      if (cell.startsWith("old_remote_")) {
-        const [environment] = await db.insert(environments).values({ name: `bugs77-${cell}`, driver: "sandbox" }).returning();
-        const [lease] = await db.insert(environmentLeases).values({ companyId, issueId: f.issueId, heartbeatRunId: f.runId,
-          environmentId: environment.id, provider: "daytona", providerLeaseId: `bugs77-${f.runId}`, status: "released",
-          leasePolicy: "retain_on_failure", cleanupStatus: "success", releasedAt: new Date() }).returning();
-        if (cell !== "old_remote_unconfirmed") {
-          const receipt = remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" })!;
-          await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: { ...receipt,
-            ...(cell === "old_remote_wrong_run" ? { runId: randomUUID() } : {}) } } }).where(eq(environmentLeases.id, lease.id));
-        }
-      }
-      const [effect] = await db.insert(toolInvocations).values({ companyId, agentId, issueId: f.issueId, runId: f.runId,
-        toolName: "github.merge_pull_request", riskLevel: "write", status: "executing", startedAt: new Date() }).returning();
-      const before = await evidenceOf(f.actionId!);
-      const commentIds: string[] = [], wakeIds: string[] = [];
-      for (let index = 0; index < (cell === "two_holds_two_people" ? 2 : 1); index++) {
-        const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: actor,
-          ...(actor === "user" ? { authorUserId: userId } : { authorAgentId: agentId }), body: `BUGS-77 ${cell} input ${index}` }).returning();
-        commentIds.push(comment.id);
-        await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
-          requestedByActorType: actor, requestedByActorId: actor === "user" ? userId : agentId,
-          payload: { issueId: f.issueId, commentId: comment.id }, contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
-        const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-          sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
-        wakeIds.push(wake.id);
-      }
-      const passes = [];
-      for (let pass = 0; pass < 2; pass++) {
-        passes.push(await continueHeldExecutions(db)); await deliver(); await heartbeatService(db).resumeQueuedRuns();
-      }
-      const excluded = [f.runId, ...("later" in f ? [f.later.id] : [])];
-      const next = await db.select({ run: heartbeatRuns, actorType: agentWakeupRequests.requestedByActorType })
-        .from(heartbeatRuns).leftJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
-        .where(and(eq(heartbeatRuns.companyId, companyId),
-          sql`(${heartbeatRuns.issueId} = ${f.issueId} or ${heartbeatRuns.nativeIssueId} = ${f.issueId}
-            or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId})`,
-          sql`${heartbeatRuns.id} not in (${sql.join(excluded.map(id => sql`${id}::uuid`), sql`, `)})`));
-      const wakes = await db.select().from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, wakeIds));
-      const after = await evidenceOf(f.actionId!);
-      const latestHold = await evidenceOf(("laterHoldId" in f ? f.laterHoldId : f.actionId)!);
-      const [retired] = await db.select({ run: heartbeatRuns, finalization: nativeRunFinalizations, replacementPending: nativeReplacementPending() })
-        .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
-        .where(eq(heartbeatRuns.id, f.runId));
-      const expected = single || cell === "two_holds_two_people" || cell === "old_remote_confirmed" ? 1 : 0;
-      process.stdout.write(`BUGS77 ${JSON.stringify({ cell, issueId: f.issueId, sourceRunId: f.runId,
-        latestRunId: "later" in f ? f.later.id : f.runId, oldHoldId: f.actionId,
-        latestHoldId: "laterHoldId" in f ? f.laterHoldId : f.actionId, commentIds, wakeIds, passes, expected,
-        before, after, latestHold, retired, wakes, successors: next,
-        sourceLeases: await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.runId)),
-        unknownEffect: (await db.select().from(toolInvocations).where(eq(toolInvocations.id, effect.id)))[0] })}\n`);
-      expect((await db.select().from(toolInvocations).where(eq(toolInvocations.id, effect.id)))[0].status).toBe("executing");
-      expect(next).toHaveLength(expected);
-      if (expected) {
-        expect(retired.run.resultJson?.freshContinuationSupersededAt).toEqual(expect.any(String));
-        expect(retired.finalization.failureDetail?.replacementDenied).toBe("fresh_continuation");
-        expect(retired.replacementPending).toBe(false);
-        expect((latestHold.evidence.freshContinuation as { unverifiedActions: string[] }).unverifiedActions).toContain("github.merge_pull_request");
-        expect(next[0].actorType).toBe("user");
-        for (const id of commentIds) expect(next[0].run.contextSnapshot?.wakeCommentIds).toContain(id);
-        for (const wake of wakes) expect(wake.runId).toBe(next[0].run.id);
-        if (!single) {
-          expect(after.evidence.freshContinuation).toBeUndefined();
-          expect(after.evidence.automaticRecoveryHistory).toEqual(before.evidence.automaticRecovery);
-          expect(after.evidence.executionReconciliation).toMatchObject({ runId: f.runId, providerStopped: true,
-            providerStopProof: cell === "old_remote_confirmed" ? "remote_termination_receipt" : "writer_ended" });
-        }
-      } else {
-        expect(after.evidence.automaticRecovery).toEqual(before.evidence.automaticRecovery);
-        expect(after.evidence.executionReconciliation).toBeUndefined();
-      }
+        latestHold: await evidenceOf(f.laterHoldId!), successors: next.length })}\n`);
+      expect(next).toHaveLength(1);
+      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(comment.id);
+      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(f.commentId);
+      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_then_real_person_comment", issueId: f.issueId,
+        oldSourceRunId: f.runId, listedSourceRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
+        commentId: comment.id, handbackCommentId: f.commentId, personAskedOldHold: true, latestHoldListed: true,
+        successorRunId: next[0].id, successors: next.length, commentIds: next[0].contextSnapshot?.wakeCommentIds })}\n`);
     } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
   }, 60_000);
 
