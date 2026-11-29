@@ -173,7 +173,7 @@ const blockerAction: Record<string, string> = {
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
 export function ExecutionBlockerNotice({ presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
-  /** One-line answer-footer presentation; wording and capabilities are unchanged. */
+  /** Compact answer-footer presentation; wording and capabilities are unchanged. */
   compact?: boolean;
   observedStatus?: string;
   /** Admission wait for a message still in the server's queue. */
@@ -218,8 +218,8 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
   // Only C31 owns this new explanation/remedy path, including during optimism.
   // Ordinary server failure projections retain base wording, Retry and /new.
   if (retryRefused && presentation?.state === "failed" && presentation.failure) return <div role="status" aria-label="Task status"
-    className={cn(compact ? "flex min-w-0 items-center gap-2 text-xs text-muted-foreground" : "flex flex-col items-start gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center", className)}>
-    <span title={compact ? `${presentation.failure.title} ${presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}` : undefined} className={compact ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 whitespace-pre-line break-words"}><span className={compact ? "font-medium text-foreground" : "block font-medium text-foreground"}>{presentation.failure.title}</span>{compact ? " " : null}{presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}</span>
+    className={cn(compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground" : "flex flex-col items-start gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center", className)}>
+    <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1 whitespace-pre-line break-words"}><span className={compact ? "font-medium text-foreground" : "block font-medium text-foreground"}>{presentation.failure.title}</span>{compact ? " " : null}{presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}</span>
     {C31_REMEDY_BUTTONS && <RefusalRemedyActions key={`${presentation.observedRunId}:${JSON.stringify(executionFailureCause(presentation.failure, observedResultJson)?.remedies)}`}
       remedies={executionFailureCause(presentation.failure, observedResultJson)?.remedies ?? []} controls={remedyControls} />}
   </div>;
@@ -276,13 +276,13 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
     const message = recovering ? retryTime ? `Trying again at ${retryTime}` : "Preparing your reply…" : recoveryFailure;
     return <div className={cn(!compact && personActionRequired && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 items-center gap-2 text-xs text-muted-foreground" : personActionRequired
+      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground" : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
         {compact ? null : personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : recovering ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : <PauseCircle className="size-4 shrink-0" aria-hidden="true" />}
-        <span title={compact && typeof message === "string" ? message : undefined} className={compact ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1"}>{message}</span>
+        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{message}</span>
         {retryRequired &&
           <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
@@ -389,12 +389,12 @@ export function ExecutionBlockerNotice({ presentation, observedStatus, observedR
     : "Couldn’t finish this attempt. Your message is saved.";
   return (
     <div className={cn(!compact && presentation.state === "failed" && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 items-center gap-2 text-xs text-muted-foreground" : cn(
+      <div role="status" aria-label="Task status" className={compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground" : cn(
         "flex items-center justify-between gap-3 text-sm",
         presentation.state === "failed" ? "rounded-lg bg-destructive/10 p-4 text-foreground" : "text-muted-foreground",
       )}>
         {!compact && presentation.state === "failed" && <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span title={compact && typeof message === "string" ? message : undefined} className={compact ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1"}>{message}
+        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{message}
           {!presentation.retryWait && !presentation.workspaceFailure && !presentation.setupFailure ? newSession : null}
         </span>
         {canRetry && presentation.canRetry && <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={optimistic} onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}

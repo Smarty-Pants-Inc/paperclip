@@ -34,6 +34,18 @@ describe("C31 standalone refusal", () => {
       <ExecutionBlockerNotice presentation={refusal} canRetry onRetry={retry} conversationMode onNewSession={newSession} {...options} />
     </QueryClientProvider>));
   }
+  it("wraps the complete compact refusal instead of hiding it in a title", async () => {
+    container.style.width = "250px";
+    await mount({ compact: true });
+    const status = container.querySelector('[role="status"]')!;
+    const message = status.querySelector("span")!;
+    expect(message.textContent).toBe(`${refusal.failure.title} ${refusal.failure.detail}`);
+    expect(message.classList.contains("truncate")).toBe(false);
+    expect(message.classList.contains("whitespace-normal")).toBe(true);
+    expect(message.hasAttribute("title")).toBe(false);
+    expect(status.classList.contains("flex-wrap")).toBe(true);
+    expect(container.querySelector("button")).toBeNull();
+  });
   it("keeps a runless C31 projection text-only even when it contains a measured cause", async () => {
     await mount({ presentation: { ...refusal, observedRunId: null, sourceRunIds: [], failure: { ...refusal.failure,
       ...{ cause: { kind: "command", bytes: 600000, measure: "prompt" } } } } });
