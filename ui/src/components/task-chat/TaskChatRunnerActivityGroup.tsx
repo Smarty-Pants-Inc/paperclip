@@ -257,9 +257,9 @@ function ActivityRowContent({
   const shimmer = useTaskChatShimmer(item.id);
   const dockRunId = useTaskChatSessionRun();
   if (!presented) return null;
-  // The line names the current action; the transcript keeps its subject.
+  // The pinned line owns the live verb and motion; retain the icon and subject.
   const row = dockRunId && presented.running ? { ...presented, running: false,
-    label: presented.target ? "" : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
+    label: presented.target ? "" : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
   const exitCode = "exitCode" in row ? row.exitCode : null;
