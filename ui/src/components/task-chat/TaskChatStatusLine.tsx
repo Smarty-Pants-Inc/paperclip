@@ -1,5 +1,9 @@
 import { createContext, useContext } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type { ExecutionProjection } from "@paperclipai/shared";
+import { heartbeatsApi } from "@/api/heartbeats";
+import { agentsApi } from "@/api/agents";
+import { queryKeys } from "@/lib/queryKeys";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
@@ -136,6 +140,28 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   return { label, working: !label.startsWith("Waiting") };
 }
 
+function StatusLineAvatar({ agent, name }: { agent?: AvatarAgent | null; name?: string | null }) {
+  return <span className="inline-flex shrink-0" data-testid="task-chat-status-avatar">
+    <AgentAvatar agent={agent} name={name ?? undefined} label={name ?? agent?.name ?? "Agent"} size={16} />
+  </span>;
+}
+
+/** Resolve the run's owner, never the current draft recipient. A separate keyed
+ * child drops the old avatar immediately when the run changes. Cache/query
+ * ownership stays with the existing API; no timers or extra polling. */
+function StatusLineRunAvatar({ runId }: { runId: string }) {
+  const run = useQuery({ queryKey: queryKeys.runDetail(runId), queryFn: () => heartbeatsApi.get(runId), retry: false });
+  const agentId = run.data?.agentId;
+  const agent = useQuery({
+    queryKey: queryKeys.agents.detail(agentId ?? ""),
+    queryFn: () => agentsApi.get(agentId!, run.data!.companyId),
+    enabled: Boolean(agentId && run.data?.companyId), retry: false,
+  });
+  if (run.isError || agent.isError || !run.data || run.data.id !== runId ||
+      !agent.data || agent.data.id !== agentId || agent.data.companyId !== run.data.companyId) return null;
+  return <StatusLineAvatar agent={agent.data} name={agent.data.name} />;
+}
+
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
 export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentName }: {
   state: TaskChatLineState;
@@ -145,13 +171,13 @@ export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentN
   agent?: AvatarAgent | null;
   agentName?: string | null;
 }) {
+  const runId = useTaskChatStatusLine();
   useSecondTick(true);
   const elapsed = startedAtMs == null ? null : Math.max(0, Date.now() - startedAtMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
-    {agent || agentName ? <span className="inline-flex shrink-0" data-testid="task-chat-status-avatar">
-      <AgentAvatar agent={agent} name={agentName ?? undefined} label={agentName ?? agent?.name ?? "Agent"} size={16} />
-    </span> : null}
+    {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
+      : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
     <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
