@@ -254,7 +254,7 @@ function writeNew(path, bytes) {
     // Intent precedes any staged/control write; an interrupted tree is never ordinary unavailable state.
     saveIntent("pending", "staged");
     fs.mkdirSync(stage, { mode: 448 }); fs.mkdirSync(p.join(stage, "runner"), { mode: 448 }); flush(directory); flush(stage);
-    writeNew(projectedPath, JSON.stringify({ ...found.state, lifecycle: "suspended", settledOwnDiskProjection: b }));
+    writeNew(projectedPath, JSON.stringify({ ...found.state, settledOwnDiskProjection: b }));
     return process.stdout.write(JSON.stringify({ state: "staged" }));
   }
   if (!owned) refuse("restore_interrupted");
@@ -262,7 +262,7 @@ function writeNew(path, bytes) {
     if (prior.state !== "pending" || prior.phase !== "staged") refuse("restore_interrupted");
     const found = await inspect(); matches(found.proof);
     const projected = readSmall(projectedPath, 33554432);
-    if (!projected.equals(Buffer.from(JSON.stringify({ ...found.state, lifecycle: "suspended", settledOwnDiskProjection: b })))) refuse("projection_mismatch");
+    if (!projected.equals(Buffer.from(JSON.stringify({ ...found.state, settledOwnDiskProjection: b })))) refuse("projection_mismatch");
     // Raw original retained by rename, not edited. Pending intent protects the two-rename gap.
     fs.renameSync(canonicalPath, originalPath); flush(stage); flush(directory);
     fs.renameSync(projectedPath, canonicalPath); flush(directory); flush(p.dirname(projectedPath));
@@ -275,7 +275,7 @@ function writeNew(path, bytes) {
     // PRP rotation may already have archived the projection. Its exact source-value/proof is checked there.
     try {
       const current = parse(readSmall(canonicalPath, 33554432), "projection_mismatch");
-      if (canonical(current) !== canonical({ ...found.state, lifecycle: "suspended", settledOwnDiskProjection: b })) refuse("projection_mismatch");
+      if (canonical(current) !== canonical({ ...found.state, settledOwnDiskProjection: b })) refuse("projection_mismatch");
     } catch (error) { if (error.code !== "ENOENT" || input.action !== "verify") throw error; }
     if (input.action === "commit") {
       if (prior.state !== "pending" || prior.phase !== "published") refuse("restore_interrupted");

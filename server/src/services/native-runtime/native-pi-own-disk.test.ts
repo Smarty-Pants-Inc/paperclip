@@ -212,7 +212,7 @@ describe("metadata-only, checked new-boot Pi own-disk projection", () => {
     await assertNativePiOwnDiskPublication({ runner: f.runner, runnerDirectory: f.directory, allowedProjection: cut.proof });
     await expect(assertNativePiOwnDiskPublication({ runner: f.runner, runnerDirectory: f.directory })).rejects.toMatchObject({ reason: "projection_mismatch" });
     const projected = JSON.parse(await readFile(f.runnerPath, "utf8"));
-    expect(projected).toEqual({ ...f.runnerState, lifecycle: "suspended", settledOwnDiskProjection: cut.proof });
+    expect(projected).toEqual({ ...f.runnerState, settledOwnDiskProjection: cut.proof });
     const originalPath = join(f.directory, `.pi-own-disk-stage-${cut.proof.attemptId}`, "original-runner-state.json");
     expect(await readFile(originalPath, "utf8")).toBe(f.runnerBytes); expect((await stat(originalPath)).ino).toBe(oldRunnerInode);
     for (const [index, path] of paths.entries()) { expect(await readFile(path)).toEqual(before[index]!.bytes); expect((await stat(path)).ino).toBe(before[index]!.ino); }

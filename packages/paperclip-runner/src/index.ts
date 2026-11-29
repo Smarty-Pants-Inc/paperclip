@@ -141,6 +141,7 @@ export { RunnerdDotDriver, type RunnerdDotDriverOptions } from "./drivers/dot/ru
 
 export type { RunnerExecutionDriver, RunnerReleaseResumeOutcome } from "./control-plane/runner-execution-driver.js";
 export type { SettledOwnDiskCut, SettledOwnDiskProjection } from "./control-plane/settled-own-disk-cut.js";
+export { assertSettledOwnDiskProjection } from "./control-plane/settled-own-disk-cut.js";
 
 export { RUNNER_GITHUB_LAUNCHER_VERSION, bindRunnerLaunchResources, createRunnerProviderLaunch, runnerProviderLaunchRequirements, runnerLaunchPreparationDigest, runnerLaunchRequirementsDigest, runnerLaunchRunDigest, validatePreparedRunnerLaunch } from "./live/runner-provider-launch.js";
 export type { RunnerProviderLaunchRequirements, RunnerProviderLaunchEnvironment, PreparedRunnerProviderLaunch, RunnerLaunchPreparer } from "./live/runner-provider-launch.js";

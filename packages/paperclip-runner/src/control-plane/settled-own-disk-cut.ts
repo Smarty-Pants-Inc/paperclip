@@ -75,11 +75,11 @@ export function assertSettledOwnDiskProjection(input: {
     || !Number.isSafeInteger(cut.sessionBytes) || cut.sessionBytes <= 0
     || !cut.source || Object.keys(cut.source).length !== fields.length
     || fields.some(field => !id(cut.source[field]) || cut.source[field] !== input.source[field] || input.state[field] !== input.source[field])
-    || input.state.schema !== "paperclip.runner.durable.state.v1" || input.state.lifecycle !== "suspended"
+    || input.state.schema !== "paperclip.runner.durable.state.v1" || input.state.lifecycle !== "ready"
     || !isDeepStrictEqual(projected, cut)) return refuse();
-  // A projection changes only this lifecycle and adds its proof. No delivery ledger, command,
-  // sequence, provider-active field or other source value may be rewritten to make it pass.
-  const original: Record<string, unknown> = { ...input.state, lifecycle: "ready" };
+  // A projection adds ONLY its proof. It never claims that a dead ready Runner suspended.
+  // No lifecycle, delivery ledger, command, sequence or provider field may be rewritten to pass.
+  const original: Record<string, unknown> = { ...input.state };
   delete original.settledOwnDiskProjection;
   if (ownDiskRunnerValueSha256(original) !== cut.runnerStateValueSha256) refuse();
 }

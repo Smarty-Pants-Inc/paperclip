@@ -22,7 +22,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
-import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { assertSettledOwnDiskProjection, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
@@ -18937,7 +18937,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ) {
       throw new Error("runner_harness_state_mismatch: runner_identity");
     }
-    if (runnerState.lifecycle !== "suspended") {
+    if (runnerState.lifecycle !== "suspended" && !(ownDiskRecoveryPending && ownDiskCut)) {
       const notSuspendedRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
       if (source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId) {
         await inspectOwnUnpreparedBootstrap();
@@ -18949,6 +18949,11 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "not_suspended",
         notSuspendedRunId,
       };
+    }
+    if (ownDiskRecoveryPending && ownDiskCut) {
+      await ownDiskCut.revalidate();
+      assertSettledOwnDiskProjection({ state: runnerState, source: ownDiskCut.proof.source,
+        targetRunId: input.execution.binding.runId, provider: input.execution.provider.kind, cut: ownDiskCut.proof });
     }
     let providerState: Record<string, unknown>;
     try {

@@ -20921,12 +20921,13 @@ describe("runnerd provider runtime wiring", () => {
       await mkdir(join(pack, "dist/cli"), { recursive: true }); await mkdir(join(pack, "node_modules/node/bin"), { recursive: true });
       await mkdir(join(pack, "pi-runtime")); await mkdir(join(pack, "pi-resources"));
       await writeFile(join(pack, "dist/cli/pi-app-server-proxy.cjs"), "proxy\n");
-      await writeFile(join(pack, "node_modules/node/bin/node"), "node\n"); await writeFile(join(pack, "pnpm-lock.yaml"), "lock\n");
+      const nodeLauncher = `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`;
+      await writeFile(join(pack, "node_modules/node/bin/node"), nodeLauncher, { mode: 0o700 }); await writeFile(join(pack, "pnpm-lock.yaml"), "lock\n");
       await writeFile(join(pack, "pi-runtime/cli.js"), "pi\n"); await writeFile(join(pack, "pi-resources/resources.json"), "{}\n");
       const packPayload = { compatibility: { pi_rpc: (PROVIDER_PACK_COMPATIBILITY as Record<string, unknown>).pi_rpc },
         pins: { nodeMinimum: "24.11.0" }, target: { platform: "linux", architecture: "x64" }, runnerSourceRevision: "1".repeat(40),
         distDigest: sha256DirectoryTree(join(pack, "dist")), artifacts: {
-          nodeCommand: { path: "node_modules/node/bin/node", sha256: digest("node\n") }, productionLock: { path: "pnpm-lock.yaml", sha256: digest("lock\n") } },
+          nodeCommand: { path: "node_modules/node/bin/node", sha256: digest(nodeLauncher) }, productionLock: { path: "pnpm-lock.yaml", sha256: digest("lock\n") } },
         pi_rpc: { version: "1.7.0", runtime: { path: "pi-runtime", sha256: sha256DirectoryTree(join(pack, "pi-runtime")) },
           resources: { path: "pi-resources", sha256: sha256DirectoryTree(join(pack, "pi-resources")) } } };
       await writeFile(join(pack, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", digest: `sha256:${nativeSha256(packPayload)}`, payload: packPayload }));
@@ -20969,6 +20970,9 @@ describe("runnerd provider runtime wiring", () => {
         } finally { await session.close(); await collecting; }
       }
       const execute = vi.fn(async (request: { command: string; args: string[]; stdin?: string }) => {
+        if (request.args[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+          durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws", "dial_wss"] }) };
         const args = [...request.args];
         if (mode === "legacy-retirement-unknown-boot" && args[1]) args[1] = args[1].replace('fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()', '(() => { throw new Error("boot unreadable"); })()');
         const child = spawn(request.command, args, { stdio: ["pipe", "pipe", "pipe"] }); let stdout = "", stderr = "";
@@ -20979,7 +20983,8 @@ describe("runnerd provider runtime wiring", () => {
       let copied = 0;
       const syncIn = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
         for (const operation of operations) for (const file of operation.files) await cp(file.sourcePath, file.targetPath, { recursive: true });
-        copied++;
+        // Native binary / provider-pack staging is not a restored conversation tree.
+        if (operations.some(operation => operation.files.some(file => file.sourcePath.endsWith("/runner")))) copied++;
       });
       const syncOut = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
         for (const operation of operations) for (const file of operation.files) {
@@ -21095,9 +21100,12 @@ describe("runnerd provider runtime wiring", () => {
         snapshot: async () => ({ ...snapshot, identity: { ...snapshot.identity, runId: next.binding.runId } }) };
       const recover = vi.fn(async () => {
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
-        const transport = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { settledOwnDiskCut?: unknown };
+        const transport = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+          settledOwnDiskCut?: unknown; prepareExternalRunnerState: () => Promise<void> };
         expect(Boolean(transport.settledOwnDiskCut)).toBe(mode === "exact" || mode === "receipt-retirement");
-        expect(JSON.parse(await readFile(join(directory, "runner-state.json"), "utf8")).lifecycle).toBe("suspended");
+        expect(transport.prepareExternalRunnerState).toBeTypeOf("function");
+        await transport.prepareExternalRunnerState(); // Real host/harness gates too, not only a transport-options spy.
+        expect(JSON.parse(await readFile(join(directory, "runner-state.json"), "utf8")).lifecycle).toBe(mode === "exact" || mode === "receipt-retirement" ? "ready" : "suspended");
         return { recovered: true, session: recovered };
       });
       state.createBackend.mockImplementation(() => ({ kind: "test", recoverSession: recover }) as never);
