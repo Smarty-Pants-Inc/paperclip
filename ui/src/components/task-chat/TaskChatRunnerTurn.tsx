@@ -358,7 +358,7 @@ export function TaskChatRunnerTurn({
       parts.push({ key: fragment.id, answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
     }
   }
-  const footer = terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped}
+  const footer = terminal ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
     state={answerEndState({ duration: formatCompactDuration(startedAtMs == null || finishedAtMs == null ? null : finishedAtMs - startedAtMs), failed: terminalStatusFailed(status), personStopped,
       waitingLabel: awaitingContinuation ? waitSummary : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
