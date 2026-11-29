@@ -5571,6 +5571,34 @@ impl CodexCommandExecutor {
                     }
                 }
                 CodexProviderEvent::Notification { method, params } => {
+                    // These notifications have passed provider-owned root
+                    // thread/turn binding checks. Completion alone, a provider
+                    // pipe write, and the independent PRP event ACK cannot
+                    // release a body. The provider must echo this exact result.
+                    let acknowledged_result = self.provider.as_ref().and_then(|provider| {
+                        CodexProvider::acknowledged_tool_result(
+                            &method,
+                            &params,
+                            provider.thread_id(),
+                            provider.active_provider_turn_id(),
+                        )
+                    });
+                    if let Some(result) = acknowledged_result {
+                        let acknowledged = self
+                            .state
+                            .as_mut()
+                            .expect("Codex state remains available while polling")
+                            .tool_bridge
+                            .acknowledge_result_delivery(&result)
+                            .map_err(|error| {
+                                DurableRunnerError::invalid(format!(
+                                    "provider tool result acknowledgement was rejected: {error}"
+                                ))
+                            })?;
+                        if acknowledged {
+                            self.unsaved_frame_state.set(true);
+                        }
+                    }
                     let active_provider_turn_id = if method == "turn/started" {
                         self.provider
                             .as_ref()

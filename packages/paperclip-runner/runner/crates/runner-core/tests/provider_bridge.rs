@@ -526,6 +526,17 @@ fn turn_settlement_cannot_be_blocked_by_completed_value_pressure() {
         .expect("settlement releases prior turn value retention");
 }
 
+// Bridge-only fixtures explicitly supply the provider ACK; apply_result must
+// never imply it. The facade's source of this evidence is item/completed with
+// the full echoed result, not pipe-write success or controller event ACK.
+fn acknowledge_result(bridge: &mut ProviderToolBridge, call_id: &str, input: &serde_json::Value) {
+    let result = bridge
+        .replay_result(call_id, "get_task_context", input)
+        .unwrap()
+        .unwrap();
+    bridge.acknowledge_result_delivery(&result).unwrap();
+}
+
 #[test]
 fn releases_the_largest_completed_body_first() {
     let mut bridge = ProviderToolBridge::default();
@@ -541,6 +552,7 @@ fn releases_the_largest_completed_body_first() {
             result: json!({"value": "x".repeat(if index == 5 { 750 * 1024 } else { 700 * 1024 })}),
             is_error: false,
         }).unwrap();
+        acknowledge_result(&mut bridge, &format!("largest-call-{index:02}"), &json!({}));
     }
     bridge
         .begin_call(
@@ -584,7 +596,9 @@ fn previous_release_state_with_a_pending_call_still_loads() {
     bridge
         .begin_call("old-pending".into(), "get_task_context".into(), json!({}))
         .unwrap();
-    let encoded = serde_json::to_value(&bridge).unwrap();
+    let mut encoded = serde_json::to_value(&bridge).unwrap();
+    // State from before this branch and from 8f4e84128c has no delivery ledger.
+    encoded.as_object_mut().unwrap().remove("resultDelivery");
     assert!(encoded["completed"]["old-completed"]
         .get("releasedResultDigest")
         .is_none());
@@ -598,6 +612,8 @@ fn previous_release_state_with_a_pending_call_still_loads() {
             .result,
         json!({"old": true})
     );
+    let defaulted = serde_json::to_value(&recovered).unwrap();
+    assert!(defaulted.get("resultDelivery").is_none());
     recovered
         .apply_result(ToolResult {
             call_id: "old-pending".into(),
@@ -609,6 +625,68 @@ fn previous_release_state_with_a_pending_call_still_loads() {
     assert!(recovered
         .begin_call("old-completed".into(), "get_task_context".into(), json!({}))
         .is_err());
+}
+
+// Regression for opaque provider IDs, including durable recovery.
+#[test]
+fn equal_size_release_keeps_the_newest_completion_after_reload() {
+    for reload in [false, true] {
+        let mut bridge = ProviderToolBridge::default();
+        bridge.prepare(tools("computed")).unwrap();
+        let large = json!({"value": "x".repeat(700 * 1024)});
+        for call_id in (0..10)
+            .map(|index| format!("z-older-{index:02}"))
+            .chain(std::iter::once("a-newest".into()))
+        {
+            bridge
+                .begin_call(call_id.clone(), "get_task_context".into(), json!({}))
+                .unwrap();
+            bridge
+                .apply_result(ToolResult {
+                    call_id: call_id.clone(),
+                    operation_id: "get_task_context".into(),
+                    result: large.clone(),
+                    is_error: false,
+                })
+                .unwrap();
+        }
+        // ACK order and duplicate authoritative deliveries must not rewrite
+        // completion recency: acknowledge newest first and the oldest last.
+        for call_id in std::iter::once("a-newest".to_owned())
+            .chain((0..10).rev().map(|index| format!("z-older-{index:02}")))
+        {
+            acknowledge_result(&mut bridge, &call_id, &json!({}));
+        }
+        let oldest = bridge
+            .replay_result("z-older-00", "get_task_context", &json!({}))
+            .unwrap()
+            .unwrap();
+        bridge.apply_result(oldest).unwrap();
+        if reload {
+            bridge = serde_json::from_value(serde_json::to_value(&bridge).unwrap()).unwrap();
+            bridge.attach_existing_run().unwrap();
+        }
+        bridge
+            .begin_call("trigger".into(), "get_task_context".into(), json!({}))
+            .unwrap();
+        assert_eq!(
+            bridge
+                .replay_result("a-newest", "get_task_context", &json!({}))
+                .unwrap()
+                .unwrap()
+                .result,
+            large,
+            "newest completion survives the next admission (reload={reload})"
+        );
+        assert_eq!(
+            bridge
+                .replay_result("z-older-00", "get_task_context", &json!({}))
+                .unwrap()
+                .unwrap()
+                .result["error"]["code"],
+            "tool_result_released"
+        );
+    }
 }
 
 // Regression for upstream paperclipai/paperclip#20870: release bridge replay
@@ -630,6 +708,7 @@ fn forty_large_results_release_bodies_and_recover_without_reexecuting() {
             is_error: false,
         };
         assert_eq!(bridge.apply_result(result.clone()).unwrap(), large);
+        bridge.acknowledge_result_delivery(&result).unwrap();
         assert_eq!(
             bridge
                 .replay_result(&call_id, "get_task_context", &json!({}))
@@ -712,6 +791,15 @@ fn forty_large_results_release_bodies_and_recover_without_reexecuting() {
             .contains("conflicting duplicate tool result"));
     }
     bridge.settle_turn("provider_turn_terminated").unwrap();
+    // 8f4e84128c can already contain released digests, but no delivery ledger.
+    let mut legacy = serde_json::to_value(&bridge).unwrap();
+    legacy.as_object_mut().unwrap().remove("resultDelivery");
+    let mut legacy_recovered: ProviderToolBridge = serde_json::from_value(legacy).unwrap();
+    legacy_recovered.attach_existing_run().unwrap();
+    assert_eq!(
+        legacy_recovered.apply_result(original.clone()).unwrap(),
+        released.result
+    );
     let mut recovered: ProviderToolBridge =
         serde_json::from_str(&serde_json::to_string(&bridge).unwrap()).unwrap();
     recovered.attach_existing_run().unwrap();
@@ -767,9 +855,12 @@ fn recovered_turn_releases_results_at_the_value_boundary_without_reusing_ids() {
             .unwrap();
     }
 
+    for index in 0..5 {
+        acknowledge_result(&mut bridge, &format!("call-{index}"), &large);
+    }
     bridge
         .begin_call("call-next".into(), "get_task_context".into(), large.clone())
-        .expect("release a completed body rather than refuse later work");
+        .expect("release an acknowledged body rather than refuse later work");
     assert!(!bridge.durable_run_receipt_limit_reached());
     let released = bridge
         .replay_result("call-0", "get_task_context", &large)
@@ -1239,6 +1330,7 @@ fn reserves_settled_result_bytes_by_releasing_completed_bodies_before_admission(
                 is_error: false,
             })
             .expect("an admitted call has reserved its maximum durable result");
+        acknowledge_result(&mut bridge, &format!("large-call-{index:02}"), &json!({}));
     }
     bridge
         .settle_turn("provider_turn_terminated")

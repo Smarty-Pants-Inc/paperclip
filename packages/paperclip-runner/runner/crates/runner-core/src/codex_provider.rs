@@ -3673,6 +3673,42 @@ impl CodexProvider {
         Ok(None)
     }
 
+    /// A provider's completed dynamic-tool item echoes the result it consumed.
+    /// A pipe flush and the controller's PRP event ACK do not prove that. Only
+    /// accept the full response shape we sent, including its success flag; a
+    /// missing/truncated output or a proxy without this receipt is not an ACK.
+    /// Require an explicit match to the currently active root thread and turn,
+    /// even though the caller already validated normal notification binding.
+    pub(crate) fn acknowledged_tool_result(
+        method: &str,
+        params: &Value,
+        thread_id: &str,
+        active_turn_id: Option<&str>,
+    ) -> Option<ToolResult> {
+        if method != "item/completed"
+            || params.get("threadId")?.as_str()? != thread_id
+            || Some(params.get("turnId")?.as_str()?) != active_turn_id
+        {
+            return None;
+        }
+        let item = params.get("item")?;
+        if item.get("type")?.as_str()? != "dynamicToolCall"
+            || !matches!(item.get("status")?.as_str()?, "completed" | "failed")
+        {
+            return None;
+        }
+        let content = item.get("contentItems")?.as_array()?;
+        if content.len() != 1 || content[0].get("type")?.as_str()? != "inputText" {
+            return None;
+        }
+        Some(ToolResult {
+            call_id: item.get("id")?.as_str()?.to_owned(),
+            operation_id: item.get("tool")?.as_str()?.to_owned(),
+            result: serde_json::from_str(content[0].get("text")?.as_str()?).ok()?,
+            is_error: !item.get("success")?.as_bool()?,
+        })
+    }
+
     pub fn deliver_tool_result(&mut self, result: &ToolResult) -> Result<(), LocalRunnerError> {
         self.deliver_tool_result_with_courtesy(result, false)
     }
