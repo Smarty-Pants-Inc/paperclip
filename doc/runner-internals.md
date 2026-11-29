@@ -694,6 +694,28 @@ terminal, and its saved goal must be absent or complete. This lets the accepted
 checkpoint publish the fresh session as the next continuation baseline. A
 different session without current task authority, an unfinished or unreadable
 goal, a reset conversation, and delayed predecessor events retain their fences.
+A separate configuration-freshness reset can establish a fresh baseline only at
+an accepted successful goal-less terminal checkpoint. Preparation supplies the
+exact discarded task-session row, session, last run and source epoch. Publication
+requires that same locked baseline, the current task execution lock and assignee,
+and same-task/same-agent terminal pointer and epoch predecessors finished before
+the current run started. It reuses the goal projector's absent-or-complete goal
+condition: an unfinished or unreadable old goal leaves the baseline unchanged
+with `suppressed_newer`, so later empty snapshots cannot inherit and rewrite it
+through the fresh session's epoch. For an admitted baseline it advances the source
+epoch and stored fingerprint without modifying the old goal or conversation
+history. A newer row/pointer/epoch, missing predecessor proof, cancellation or
+chat reset remains fenced.
+A turn whose workspace selection applies fresh isolation keeps a required fresh
+session boundary and fingerprints the selected isolated mode: the new workspace
+does not contain the old conversation's files. On later ordinary wakes, continuous
+native Pi fingerprints the configured workspace mode, not the one-attempt
+fresh-isolation override. Historical forced-isolation fingerprints are compared
+using the current policies/settings in the old shape only when the saved run has
+committed fresh-continuation isolation evidence; other workspace changes still
+reset. An accepted ordinary follow-up can publish the configured-mode baseline;
+later comments can then compare directly against it, subject to the existing
+selection and publication fences.
 The goal-less regression in `native-session-resumption.test.ts` holds provider
 cleanup open and then exercises a normal follow-up and an explicit session reset.
 Its fresh-session case keeps the prior task-session row, opens one new provider
