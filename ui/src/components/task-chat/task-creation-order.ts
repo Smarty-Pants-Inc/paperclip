@@ -17,7 +17,8 @@ export function embedTaskHandoffsAtCreateBoundaries(
     const start = "startedAtMs" in item ? item.startedAtMs : "atMs" in item ? item.atMs : undefined;
     const end = item.kind === "tool" ? item.status === "in_progress" || item.status === "pending" ? undefined : item.finishedAtMs
       : activity?.status === "running" ? undefined : activity?.updatedAtMs;
-    return { segment, index, start, end, tool: item.kind === "tool" || !!activity,
+    const authoredAt = "atMs" in item ? item.atMs : start;
+    return { segment, index, start, end, authoredAt, tool: item.kind === "tool" || !!activity,
       creation: !!name?.replaceAll("-", "_").toLowerCase().match(/(^|[_.])create_task$/),
       result: item.kind === "tool" ? item.detail ?? "" : activity?.output ?? "" };
   }));
@@ -38,7 +39,10 @@ export function embedTaskHandoffsAtCreateBoundaries(
     const segment = anchor?.segment ?? Math.max(0, clean.length - 1);
     const index = anchor?.index ?? (clean[segment]?.length ?? 0) - 1;
     const key = `${segment}:${index}`;
-    after.set(key, [...(after.get(key) ?? []), card]);
+    // Keep the card on the same heard-input side as its whole creating call,
+    // even when the result arrives after another input acknowledgement.
+    const atMs = call?.authoredAt ?? call?.start ?? at;
+    after.set(key, [...(after.get(key) ?? []), { ...card, atMs }]);
   });
   if (!clean.length) clean.push([]);
   return clean.map((items, segment) => [

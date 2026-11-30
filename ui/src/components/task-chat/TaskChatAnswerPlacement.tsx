@@ -432,6 +432,7 @@ function TaskChatProvenancedItem({ item, children }: { item: TaskChatItem; child
 
 /** Timestamp metadata is used only to choose a drawing boundary. */
 export function taskChatAuthoredAt(item: TaskChatItem): number | undefined {
+  if (item.kind === "task_handoff") return item.atMs ?? Date.parse(item.handoff.createdAt);
   if (item.kind === "activity_phase") return (item.interstitial ? taskChatAuthoredAt(item.interstitial) : undefined) ?? item.items.map(taskChatAuthoredAt).find(time => time !== undefined);
   if (item.kind === "turn") return item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? (item.finalResponse ? taskChatAuthoredAt(item.finalResponse) : undefined);
   if (item.kind === "message" && item.authoredAtMs !== undefined) return item.authoredAtMs;
