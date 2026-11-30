@@ -180,6 +180,7 @@ function TaskChatBubbleContent({
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
+  const answerTarget = useTaskChatAnswerTarget(item.id, item.author === "agent" && footer !== undefined);
   const coordinator = useCoordinatorPresentation();
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
@@ -320,8 +321,8 @@ function TaskChatBubbleContent({
             {bodyText}
           </MarkdownBody>
         </div>
-        {/* The completed end state belongs to the placed answer, not its source turn. */}
-        {!isHuman ? footer : null}
+        {/* Only relocated prose takes its footer; retained files stay at source. */}
+        {!isHuman && answerTarget ? footer : null}
         </TaskChatPlacedAnswer>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
@@ -439,7 +440,7 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
-      {footer !== undefined ? (!isHuman && bodyText.length > 0 ? null : footer) : item.optimistic ? (
+      {footer !== undefined ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
@@ -513,6 +514,8 @@ function TaskChatBubbleContent({
           </ArtifactRowGroup>
         </div>
       ) : null}
+      {/* Unmoved answers finish after every image, file and verification caveat. */}
+      {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? footer : null}
       {lightboxSrc !== null && lightboxIndex >= 0 ? (
         <ImageGalleryModal
           items={galleryItems}
