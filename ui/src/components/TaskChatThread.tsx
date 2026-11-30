@@ -2064,7 +2064,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // comments and ACKs arrived may choose a different slot on another device.
   const { continuousReplyPlacements, replyPlacementByCommentId } = useMemo(() => {
     const replyPlacementByCommentId = new Map<string, { segmentIndex: number; atMs: number }>();
-    const placements = new Map<string, { byItem: Map<string, number>; bySegment: Map<number, string> }>();
+    const placements = new Map<string, { byItem: Map<string, number>; bySegment: Map<number, string[]> }>();
     const authoredByKey = new Map<string, Extract<TranscriptEntry, { kind: "assistant" }>>();
     const authoredSlotsByRun = new Map<string, Map<string, number>>();
     for (const [runId, entries] of transcriptByRun) {
@@ -2118,11 +2118,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // its owner. Timeout, Stop and recovery therefore cannot change it.
       // A saved receipt may enrich already-authored text, never relocate it.
       const segmentIndex = (itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined) ?? questionSlot ?? 0;
-      const atMs = segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt));
+      const nativeAnswer = itemId ? authoredByKey.get(`native-final:${runId}:${itemId}`) : undefined;
+      const authoredMs = nativeAnswer ? toMs(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : 0;
+      const atMs = authoredMs || (segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt)));
       const placement = placementForRun(runId);
       if (itemId) placement.byItem.set(itemId, segmentIndex);
       if (comment && atMs !== undefined) {
-        placement.bySegment.set(segmentIndex, commentId);
+        const replies = placement.bySegment.get(segmentIndex) ?? [];
+        if (!replies.includes(commentId)) replies.push(commentId);
+        placement.bySegment.set(segmentIndex, replies);
         replyPlacementByCommentId.set(commentId, { segmentIndex, atMs });
       }
     };
@@ -3199,7 +3203,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         parsed: readonly TaskChatItem[],
       ): TaskChatMessageItem | undefined => {
         if (!sourceIsPaperclipRunner) return undefined;
-        const mappedReplyId = continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex);
+        const mappedReplyId = continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.at(-1);
         const mappedReply = mappedReplyId ? messageItemsById.get(mappedReplyId) : undefined;
         const final = authoredFinals[segmentIndex];
         const finalEntry = final?.transcriptIndex == null ? undefined : segments[segmentIndex]!.entries[final.transcriptIndex];
@@ -3322,6 +3326,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (stableRunnerSegment) runnerSegmentsById.set(turnId, {
           runId: source.id,
           finalResponse: finalResponse ?? null,
+          savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
+            const saved = messageItemsById.get(id);
+            const atMs = replyPlacementByCommentId.get(id)?.atMs;
+            return saved ? [{ ...saved, authoredAtMs: atMs }] : [];
+          }),
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
             : parsed,
@@ -3429,6 +3438,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
+    // A segment owns every saved native answer it still draws, not just its
+    // current final. Saving a later answer must not return an earlier one to
+    // the standalone backbone ahead of the segment's already-drawn work.
+    for (const [runId, placement] of continuousReplyPlacements) {
+      for (const [segmentIndex, replyIds] of placement.bySegment) {
+        const segment = runnerSegmentsById.get(runnerSegmentId(runId, segmentIndex));
+        if (!segment) continue;
+        for (const replyId of replyIds) {
+          if (segment.savedResponses?.some(reply => reply.id === replyId)) responseIds.add(replyId);
+        }
+      }
+    }
     const out = assembleThreadItems(
       entriesWithFailures.filter((entry) => !responseIds.has(entry.id)),
       turnsByAnchor,

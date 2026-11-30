@@ -189,6 +189,7 @@ export function TaskChatRunnerTurn({
   agent,
   items,
   finalResponse,
+  savedResponses,
   readReceipt,
   status,
   execution,
@@ -217,6 +218,8 @@ export function TaskChatRunnerTurn({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** Every durable answer owned by this segment, in addition to its final. */
+  savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
   status: string;
   execution?: ExecutionProjection | null;
@@ -312,7 +315,10 @@ export function TaskChatRunnerTurn({
   // Standalone turns retain their replay latch; controlled segments must not
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
-  const timelineItems = paperclipRunnerTimelineItems(turnItems.map((item) =>
+  const savedIds = new Set(savedResponses?.map(reply => reply.id));
+  const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
+    item.kind !== "message" || !savedIds.has(answerFor(item.id)?.answerId ?? item.id),
+  ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
   const currentActivityItems = currentActivityStatusItems(timelineItems);
@@ -381,7 +387,25 @@ export function TaskChatRunnerTurn({
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
     }
   }
-  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
+  // Earlier saved answers remain in this segment when a newer final arrives.
+  // Their native first-authored times choose insertion points independently of
+  // the current final's completion clock or the order of persistence receipts.
+  for (const reply of savedResponses ?? []) {
+    if (reply.id === final?.id) continue;
+    const authoredAtMs = reply.authoredAtMs ?? taskChatAuthoredAt(reply);
+    const laterIndex = authoredAtMs === undefined ? -1 : parts.findIndex(part =>
+      part.authoredAtMs !== undefined && part.authoredAtMs > authoredAtMs);
+    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, {
+      key: reply.id, answerId: reply.id, authoredAtMs,
+      placement: answerFor(reply.id) ? undefined : placeWorkAt(authoredAtMs),
+      content: <div className="w-full" data-testid="task-chat-saved-response">
+        <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
+        <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
+          animateEntry={false} hideAgentIdentity />
+      </div>,
+    });
+  }
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim()) || Boolean(savedResponses?.length);
   const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
   // Only a successful answer owns its completion footer. Other terminal
   // notices belong after the run's work, even when its saved prose moves.
