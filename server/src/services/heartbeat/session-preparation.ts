@@ -28,6 +28,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { issueExecutionWorkspaceSettingsSchema } from "@paperclipai/shared";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -73,6 +74,7 @@ export interface HeartbeatSessionPreparationInput {
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
     reusableExistingExecutionWorkspace: WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"];
+    requestedShouldReuseExisting?: boolean;
   };
   environment: Pick<WorkspaceInput["environment"], "environmentResolution" | "selectedEnvironmentId" | "selectedEnvironmentForConfig">;
   getLatestAgentConfigRevision: RunState["getLatestAgentConfigRevision"];
@@ -162,7 +164,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         : null,
     };
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
-  const storedFingerprint = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson)?.fingerprint : undefined;
+  const storedConfig = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson) : null;
+  const storedFingerprint = storedConfig?.fingerprint;
   const storedFingerprintDiffers = Boolean(taskSession) && storedFingerprint !== sessionConfigMetadata.fingerprint;
   const compatibleInputs: SessionMetadataInput[] = [];
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
@@ -237,6 +240,60 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const continuableConfigChange = continuousPi && sessionConfigFreshness.changedCategories.length > 0 &&
     sessionConfigFreshness.changedCategories.every(category =>
       ["instructions", "environment", "envBindings", "secrets", "runtimeSkills"].includes(category));
+  let workspaceConfigCarry: "issueSettings.mode" | undefined;
+  // Matching rows never enter this block. Name all workspaceConfig refusals,
+  // but consult the previous-release carry ONLY for a sole workspaceConfig
+  // reset. Every save still uses Paperclip's unchanged current fingerprint.
+  if (agent.adapterType === "paperclip_runner" && continuousPi && taskSession &&
+      sessionConfigFreshness.reset && sessionConfigFreshness.changedCategories.includes("workspaceConfig")) {
+    const carryEligible = sessionConfigFreshness.changedCategories.length === 1 &&
+      sessionConfigFreshness.reasons.length === 1 &&
+      sessionConfigFreshness.reasons[0]?.startsWith("effective run configuration changed: ") &&
+      context.explicitFreshSession !== true && context.conversationReset !== true;
+    let cause = "workspaceConfig";
+    const storedIdentity = taskSession.sessionParamsJson?.paperclipAiCredentialIdentity;
+    const sameCredentialIdentity = managedAiRuntime
+      ? storedIdentity === managedAiRuntime.sessionIdentity : storedIdentity == null;
+    if (!sameCredentialIdentity) cause = "paperclipAiCredentialIdentity";
+    else if (reusableExistingExecutionWorkspace && reusableExistingExecutionWorkspace.mode !== requestedExecutionWorkspaceMode) cause = "requestedMode";
+    else if (reusableExistingExecutionWorkspace && reusableExistingExecutionWorkspace.mode !== effectiveExecutionWorkspaceMode) cause = "effectiveMode";
+    // Binding writes the realized mode. A person's reverse edit (even if a
+    // policy still requests isolation) must not masquerade as that write.
+    else if (reusableExistingExecutionWorkspace && issueExecutionWorkspaceSettings?.mode !== reusableExistingExecutionWorkspace.mode) cause = "issueSettings.mode";
+    else if (!input.workspace.requestedShouldReuseExisting || !reusableExistingExecutionWorkspace) cause = "executionWorkspaceId";
+    else if (carryEligible) {
+      const [previous] = taskSession.lastRunId && taskSession.lastRunId !== run.id && issueRef
+        ? await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
+          eq(heartbeatRuns.id, taskSession.lastRunId), lte(heartbeatRuns.createdAt, run.createdAt),
+          or(eq(heartbeatRuns.issueId, issueRef.id), eq(heartbeatRuns.nativeIssueId, issueRef.id),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRef.id}`),
+        )).limit(1) : [];
+      if (previous?.context?.executionWorkspaceId !== reusableExistingExecutionWorkspace.id) cause = "executionWorkspaceId";
+      else {
+        // The closed mode set comes from Paperclip's schema, with the known
+        // shared -> realized transition first. Change ONLY issueSettings.mode;
+        // a policy edit or any other settings edit cannot pass this hash proof.
+        const modes = issueExecutionWorkspaceSettingsSchema.shape.mode.unwrap().options;
+        for (const mode of ["shared_workspace", ...modes.filter(mode => mode !== "shared_workspace")]) {
+          if (mode === issueExecutionWorkspaceSettings?.mode) continue;
+          const candidate = await buildEffectiveRunSessionConfigMetadata({ ...sessionConfigMetadataInput,
+            workspaceConfig: { ...sessionConfigMetadataInput.workspaceConfig,
+              issueSettings: { ...issueExecutionWorkspaceSettings, mode } },
+          });
+          if (candidate.categoryFingerprints.workspaceConfig === storedConfig?.categoryFingerprints.workspaceConfig) {
+            workspaceConfigCarry = "issueSettings.mode";
+            sessionConfigFreshness.reset = false;
+            sessionConfigFreshness.reasons.length = 0;
+            break;
+          }
+        }
+      }
+    }
+    // Hashes cannot tell which unmatched policy/settings key changed. Name the
+    // unproven category rather than inventing a field diff or exposing values.
+    if (!workspaceConfigCarry) sessionConfigFreshness.reasons.push(`continuous_pi_workspace_config_changed:${cause}`);
+  }
   let warmRecoveryResetRequired = false;
   let warmRecoveryRetainSessionId: string | null = null;
   let warmRecoveryReplacementSessionId: string | null = null;
@@ -430,7 +487,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, taskSessionForRun,
+  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, workspaceConfigCarry, resetTaskSession, sessionResetReason, taskSessionForRun,
     taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, warmRecoveryRetainSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
@@ -566,6 +623,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       credentialIdentityResetRunId: prepared.credentialIdentityResetRunId,
       resetReasons: sessionConfigFreshness.reasons,
       changedCategories: sessionConfigFreshness.changedCategories,
+      ...(prepared.workspaceConfigCarry ? { workspaceConfigCarry: prepared.workspaceConfigCarry } : {}),
       taskSessionAvailable: taskSession != null,
       taskSessionReused: taskSessionForRun != null,
       storedFingerprintPresent: Boolean(
