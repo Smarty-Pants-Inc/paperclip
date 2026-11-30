@@ -361,8 +361,8 @@ describe("TaskChatRunnerTurn", () => {
     expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.classList.contains("pt-2")).toBe(true);
   });
 
-  it("keeps both steered segments' durations in their own footer, including history", () => {
-    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} items={[
+  it.each(["turn", "attached", "native"])("ends a steered run once below its last answer (%s)", renderer => {
+    const items: TaskChatItem[] = [
       { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, historical: true, settled: true, agentName: "Assistant", items: [],
         finalResponse: { id: "first", kind: "message", author: "agent", text: "The first answer." },
         summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0 } },
@@ -370,8 +370,17 @@ describe("TaskChatRunnerTurn", () => {
       { id: "run-1:turn:1", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [],
         finalResponse: { id: "second", kind: "message", author: "agent", text: "The second answer." },
         summary: { durationLabel: "1h 12m", toolCount: 0, added: 0, removed: 0 } },
-    ]} /></ThemeProvider></MemoryRouter>));
-    expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent)).toEqual(["Worked for 3m 38s", "Worked for 1h 12m"]);
+    ];
+    const renderedItems = renderer === "attached" ? items.map(item => item.kind === "turn" && item.finalResponse
+      ? { ...item.finalResponse, attachedTurn: item } : item) : items;
+    act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} items={renderedItems}
+      renderTurn={renderer === "native" ? item => <TaskChatRunnerTurn runId="run-1" agentName={item.agentName}
+        status="succeeded" startedAtMs={0} finishedAtMs={4_320_000} items={[]} finalResponse={item.finalResponse} /> : undefined}
+    /></ThemeProvider></MemoryRouter>));
+    const endings = container.querySelectorAll('[data-testid="task-chat-answer-end-state"]');
+    expect([...endings].map(node => node.textContent)).toEqual(["Worked for 1h 12m"]);
+    const lastAnswer = [...container.querySelectorAll('[data-testid="task-chat-agent-bubble"]')].find(node => node.textContent?.includes("The second answer."))!;
+    expect(lastAnswer.compareDocumentPosition(endings[0]! ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelectorAll('[aria-label="Copy message"]')).toHaveLength(2);
   });
 

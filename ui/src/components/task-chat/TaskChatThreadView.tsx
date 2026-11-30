@@ -403,15 +403,20 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
-  // A failed run may contain several answer segments. The notice's last
-  // turn owns its ending; earlier answers still retain their copy/time actions.
+  // A run may contain several answer segments. Only its last turn owns
+  // the ending; earlier answers still retain their copy/time actions.
   const endStateOwners = useMemo(() => {
     const owners = new Map<string, TaskChatTurnItem>();
     for (const item of groupedItems) {
       const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
-      if (turn?.standaloneHeader) owners.set(turn.id.split(":turn")[0]!, turn);
+      if (!turn?.standaloneHeader) continue;
+      const runId = turn.id.split(":turn")[0]!;
+      // Empty successful discovery slots do not render a native ending. They
+      // must not take it from the last saved answer that actually has content.
+      if (!owners.has(runId) || !turn.settled || turn.summary.failed || turn.waitingLabel || turn.footerNotice ||
+          item.kind === "message" || turn.finalResponse || turn.items.length) owners.set(runId, turn);
     }
-    return new Map([...owners].filter(([, turn]) => turn.summary.failed || turn.footerNotice));
+    return owners;
   }, [groupedItems]);
   const visibleItems = useMemo(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));

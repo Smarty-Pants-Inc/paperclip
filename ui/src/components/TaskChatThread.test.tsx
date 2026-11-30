@@ -8165,7 +8165,10 @@ describe("native opening placement and segment order", () => {
       expect(container.textContent!.split(opening.body)).toHaveLength(2);
       expect(container.textContent!.split(later.body)).toHaveLength(2);
       expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent))
-        .toEqual(["Worked for 4s", "Worked for 1s"]);
+        .toEqual(["Worked for 1s"]);
+      const ending = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+      const laterAnswer = [...container.querySelectorAll('[data-testid="task-chat-agent-bubble"]')].find(node => node.textContent === later.body)!;
+      expect(laterAnswer.compareDocumentPosition(ending) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
   });
 
