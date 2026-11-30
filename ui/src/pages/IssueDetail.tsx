@@ -2767,6 +2767,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 inputFacts.isLoading
               )))
             }
+            savedAnswerHistoryPending={!!issueId && conversationMode && (
+              initialMetadataPending || linkedRunsPending || commentRuns.isLoading || inputFacts.isLoading
+            )}
             initialHistoryError={
               initialHistoryError ||
               activityError ||

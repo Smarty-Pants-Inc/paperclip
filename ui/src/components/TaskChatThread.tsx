@@ -624,6 +624,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   historyControl?: ReactNode;
   onExpandHistory?: () => void;
   initialHistoryPending?: boolean;
+  /** Only run-owned saved answers wait for their final drawing structure. */
+  savedAnswerHistoryPending?: boolean;
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
@@ -4509,6 +4511,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       : logsAreInitiallyHydrating;
   });
   const transcriptHistoryPending = pendingTranscriptRuns.length > 0;
+  // Paint questions first, but never paint a saved native answer standalone.
+  // Release its owned groups together: partial regrouping also rounds spacing.
+  const pendingSavedAnswers = conversationMode && (props.savedAnswerHistoryPending || transcriptHistoryPending);
+  const revealedSavedAnswers = useRef<typeof historyKey | undefined>(undefined);
+  const savedAnswerRunIds = new Set([...nativeReplyKeysByCommentId.values()].map(reply => reply.runId));
+  const drawableThreadItems = pendingSavedAnswers && revealedSavedAnswers.current !== historyKey ? threadItems.filter(item =>
+    !nativeReplyKeysByCommentId.has(item.id) && (item.kind !== "turn" ||
+      !savedAnswerRunIds.has(runnerSegmentsById.get(item.id)?.runId ?? item.id.split(":turn")[0]!)),
+  ) : threadItems;
   // Only these may stop holding the reveal after the budget. See
   // selectBudgetedTranscriptRuns for the live, steered and settled rules.
   // Finished native turns are visible history, not deferrable diagnostics.
@@ -4550,8 +4561,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     if (historyRevealed) {
       drawnByRunRef.current = transcriptByRun;
       drawnCutLogRunIdsRef.current = cutLogRunIds;
+      if (!pendingSavedAnswers) revealedSavedAnswers.current = historyKey;
     }
-  }, [historyRevealed, transcriptByRun, cutLogRunIds]);
+  }, [historyRevealed, transcriptByRun, cutLogRunIds, pendingSavedAnswers, historyKey]);
   useEffect(() => {
     if (revealCachedHeader) setRevealedHistoryKey(historyKey);
   }, [revealCachedHeader, historyKey]);
@@ -4756,7 +4768,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       </div>
                     ) : (
                       <TaskChatThreadView
-                        items={requestPending ? threadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : threadItems}
+                        items={requestPending ? drawableThreadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : drawableThreadItems}
                         scrollingHistory={scrollingHistory}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
