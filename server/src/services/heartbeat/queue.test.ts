@@ -13,7 +13,8 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./ru
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { buildPaperclipWakePayload, enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
-import { getAdapterSessionCodec } from "./run-state.js";
+import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
+import { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "./session-preparation.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
@@ -1083,7 +1084,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await f.queue.claimQueuedRun(ownRun!)).toBeNull();
     // Even after this person's turn ends and the original backoff expires, the old retry is terminal.
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ownRun!.id));
-    const promotion = await f.deps.runDispatch.promoteDueScheduledRetries({ now: dueAt, cutoff: null });
+    const promotion = await createRunDispatch(db).promoteDueScheduledRetries({ now: dueAt, cutoff: null });
     expect(promotion.runIds).toEqual([]);
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id));
     const receipts = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id));
@@ -1148,7 +1149,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: {} as never,
         requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
       environment: { environmentResolution: { environmentId: null, source: "default" }, selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null }, getLatestAgentConfigRevision: f.deps.getLatestAgentConfigRevision,
+        selectedEnvironmentForConfig: null }, getLatestAgentConfigRevision: createHeartbeatRunState(db).getLatestAgentConfigRevision,
     };
     const baseline = await prepareHeartbeatSession(db, preparation);
     const [session] = await db.insert(agentTaskSessions).values({ companyId: f.company.id, agentId: agent.id,

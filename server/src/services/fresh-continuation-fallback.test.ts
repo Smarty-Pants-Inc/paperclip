@@ -1042,7 +1042,9 @@ suite("fresh-continuation fallback", () => {
     try {
       const single = cell === "single_hold_person";
       const actor = cell === "two_holds_agent" ? "agent" : "user";
-      const f = single ? await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000) : await laterRunHandback("settled");
+      const f: Awaited<ReturnType<typeof heldBacklog>> & {
+        later?: typeof heartbeatRuns.$inferSelect; laterHoldId?: string | null;
+      } = single ? await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000) : await laterRunHandback("settled");
       if (single) {
         const ended = new Date(Date.now() - 3 * 86_400_000);
         await db.update(heartbeatRuns).set({ createdAt: new Date(ended.getTime() - 60_000), finishedAt: ended }).where(eq(heartbeatRuns.id, f.runId));
@@ -1084,7 +1086,7 @@ suite("fresh-continuation fallback", () => {
       for (let pass = 0; pass < 2; pass++) {
         passes.push(await continueHeldExecutions(db)); await deliver(); await heartbeatService(db).resumeQueuedRuns();
       }
-      const excluded = [f.runId, ...("later" in f ? [f.later.id] : [])];
+      const excluded = [f.runId, ...(f.later ? [f.later.id] : [])];
       const next = await db.select({ run: heartbeatRuns, actorType: agentWakeupRequests.requestedByActorType })
         .from(heartbeatRuns).leftJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
         .where(and(eq(heartbeatRuns.companyId, companyId),
@@ -1093,14 +1095,14 @@ suite("fresh-continuation fallback", () => {
           sql`${heartbeatRuns.id} not in (${sql.join(excluded.map(id => sql`${id}::uuid`), sql`, `)})`));
       const wakes = await db.select().from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, wakeIds));
       const after = await evidenceOf(f.actionId!);
-      const latestHold = await evidenceOf(("laterHoldId" in f ? f.laterHoldId : f.actionId)!);
-      const [retired] = await db.select({ run: heartbeatRuns, finalization: nativeRunFinalizations, replacementPending: nativeReplacementPending() })
+      const latestHold = await evidenceOf((f.laterHoldId ?? f.actionId)!);
+      const [retired] = await db.select({ run: heartbeatRuns, finalization: nativeRunFinalizations, replacementPending: nativeReplacementPending()! })
         .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
         .where(eq(heartbeatRuns.id, f.runId));
       const expected = single || cell === "two_holds_two_people" || cell === "old_remote_confirmed" ? 1 : 0;
       process.stdout.write(`BUGS77 ${JSON.stringify({ cell, issueId: f.issueId, sourceRunId: f.runId,
-        latestRunId: "later" in f ? f.later.id : f.runId, oldHoldId: f.actionId,
-        latestHoldId: "laterHoldId" in f ? f.laterHoldId : f.actionId, commentIds, wakeIds, passes, expected,
+        latestRunId: f.later?.id ?? f.runId, oldHoldId: f.actionId,
+        latestHoldId: f.laterHoldId ?? f.actionId, commentIds, wakeIds, passes, expected,
         before, after, latestHold, retired, wakes, successors: next,
         sourceLeases: await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.runId)),
         unknownEffect: (await db.select().from(toolInvocations).where(eq(toolInvocations.id, effect.id)))[0] })}\n`);

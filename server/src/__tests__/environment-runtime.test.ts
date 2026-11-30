@@ -1088,7 +1088,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       issueId: null, agentId: seeded.agentId, adapterType: "paperclip_runner",
       persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" as const } };
     const first = await runtime.acquireRunLease({ ...input, heartbeatRunId: seeded.runId });
-    expect(first.lease.metadata.runLeaseRenewal).toMatchObject({ runId: seeded.runId });
+    expect(first.lease.metadata?.runLeaseRenewal).toMatchObject({ runId: seeded.runId });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, seeded.runId));
     await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, first.lease.id));
@@ -1102,8 +1102,8 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     } else {
       const stored = (await environmentService(db).getLeaseById(resumed.lease.id))!;
       expect(stored.heartbeatRunId).toBe(runId);
-      expect(stored.metadata.runLeaseRenewal).toMatchObject({ runId });
-      expect(stored.metadata.runLeaseRenewal).not.toMatchObject({ runId: seeded.runId });
+      expect(stored.metadata?.runLeaseRenewal).toMatchObject({ runId });
+      expect(stored.metadata?.runLeaseRenewal).not.toMatchObject({ runId: seeded.runId });
     }
   });
 
