@@ -1,0 +1,339 @@
+[
+  {
+    "name": "plain continuous Pi",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": []
+    },
+    "fingerprint": "v1:sha256:6d2e06b16d980940e9ca91309a76dc2ac4bf375cbb1aee1163654465ce8a9285",
+    "adapterHash": "v1:sha256:b0d8e9b945bcfb8018b6c001f0f559942f8e15041da6fdbc6e2d014ab717ab1f"
+  },
+  {
+    "name": "managed authority without bindings",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": [],
+      "managedInstructions": {
+        "entryFile": "AGENTS.md",
+        "contentHash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "fingerprint": "v1:sha256:6f95fb0812cab2e2a19b8447aa85da8247040af7c47b3b89ceaa2bbaf720a9ed",
+    "adapterHash": "v1:sha256:b0d8e9b945bcfb8018b6c001f0f559942f8e15041da6fdbc6e2d014ab717ab1f"
+  },
+  {
+    "name": "managed authority with bindings",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null,
+        "instructionsBundleMode": "managed",
+        "instructionsRootPath": "/old/companies/company/agents/agent/instructions",
+        "instructionsFilePath": "/old/companies/company/agents/agent/instructions/AGENTS.md",
+        "instructionsEntryFile": "AGENTS.md"
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": [],
+      "managedInstructions": {
+        "entryFile": "AGENTS.md",
+        "contentHash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "fingerprint": "v1:sha256:e489743f300039c1a9efba72db7a44fc0c8fa47aa338d007ac0af42fc9686d15",
+    "adapterHash": "v1:sha256:978d2c5c88ec747d7297d28019041ab4e3cb4096f67b611003d318fec3b3e21f"
+  },
+  {
+    "name": "old instruction working-copy path",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null,
+        "instructionsBundleMode": "managed",
+        "instructionsRootPath": "/old/companies/company/agents/agent/instructions",
+        "instructionsFilePath": "/old/run/working-copy/AGENTS.md",
+        "instructionsEntryFile": "AGENTS.md"
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": [],
+      "managedInstructions": {
+        "entryFile": "AGENTS.md",
+        "contentHash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "retainManagedInstructionPaths": true
+    },
+    "fingerprint": "v1:sha256:81b61fbd8708cac6aface7db726dfb20a9055babd8dcb46938b6004342dd70a6",
+    "adapterHash": "v1:sha256:30e33e1224d29b652ef650b6a9af2f95982ed05489f8316bd3de34ade054a074"
+  },
+  {
+    "name": "connection instructions in effective config",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": {
+          "version": 1,
+          "connections": [
+            {
+              "id": "connection",
+              "instructions": "Use the assigned workspace."
+            }
+          ]
+        }
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": []
+    },
+    "fingerprint": "v1:sha256:8148f621be6a0560f35fd27902af2b1694791424351b3d36e1de57afdb88a49c",
+    "adapterHash": "v1:sha256:814492b61012d39be7c3c4284aa8ada3abb97a728f407edf2371141683eb964e"
+  },
+  {
+    "name": "managed credential identity boundary",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null,
+        "managedAiConnection": {
+          "identity": "owner/grant/secret/epoch",
+          "sessionIdentity": "owner/grant/secret/epoch"
+        }
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": []
+    },
+    "fingerprint": "v1:sha256:8826c3cc9d8911020d0cb1691c786fb0a9235339c74c9861a8af464c761584e7",
+    "adapterHash": "v1:sha256:32ade9c44ee482174a432ffa2545c4485d015a276b2c276ea5fe19123344e7a7"
+  },
+  {
+    "name": "isolated task assignee override",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/issue-model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null,
+        "homeMode": "preconfigured"
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": {
+        "adapterConfig": {
+          "model": "provider/issue-model",
+          "homeMode": "preconfigured"
+        }
+      },
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": []
+    },
+    "fingerprint": "v1:sha256:6c407b577c32c5d132408c32f314d9cb77b0e8301b2da3d4a1643e344e35e8d2",
+    "adapterHash": "v1:sha256:dbfb91177a9523e8345e593e54677ed6d4d70095f5924512cdcc9653f9668cff"
+  },
+  {
+    "name": "old model_inputs composition",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": [],
+      "continuousPiFingerprintComposition": "model_inputs"
+    },
+    "fingerprint": "v1:sha256:d047abca299a9c09605c14837e8bb809856427583824a568a1039e94f7f35736",
+    "adapterHash": "v1:sha256:f08928dc41970d5b2f98b86b5080ab258389a00aec0aacc333cda5576bf2f70f"
+  },
+  {
+    "name": "old environment and skills composition",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "continuous",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null,
+        "env": {
+          "LANG": "C.UTF-8"
+        },
+        "paperclipRuntimeSkills": [
+          {
+            "key": "skill",
+            "runtimeName": "skill",
+            "versionId": "v1",
+            "sourcePath": "/old/skill"
+          }
+        ]
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": [],
+      "retainAdapterConfigEnvironment": true,
+      "retainSkillKeys": true
+    },
+    "fingerprint": "v1:sha256:a513bf7ed3a0eca16bd7b380df464e56fda2d7861093047acf0c578200aa0607",
+    "adapterHash": "v1:sha256:982ed372861c8ae3251fe8d78c1e7391b8ae12cc581820bfb7bb68bb275efa6d"
+  },
+  {
+    "name": "non-Pi codex",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "codex",
+        "model": "model",
+        "codexPermissionMode": "never"
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": []
+    },
+    "fingerprint": "v1:sha256:15af41b9b404d6e3463920d3bdf637ab510a52bc66eab4bc49cddc86b392cbd8",
+    "adapterHash": "v1:sha256:41a89cdbd260953b6791ece91cdfd9058ab9aaabb62dac6945d3d3656a903a4e"
+  },
+  {
+    "name": "non-continuous Pi",
+    "input": {
+      "adapterType": "paperclip_runner",
+      "effectiveAdapterConfig": {
+        "provider": "pi_rpc",
+        "sessionContinuity": "paperclip",
+        "model": "provider/model",
+        "piRpcThinkingLevel": "high",
+        "paperclipConnectionInstructions": null
+      },
+      "agentRuntimeConfig": {},
+      "issueOverrides": null,
+      "workspaceConfig": {
+        "requestedMode": "isolated_workspace",
+        "effectiveMode": "isolated_workspace"
+      },
+      "environment": {},
+      "environmentEnv": null,
+      "projectEnv": null,
+      "routineEnv": null,
+      "runtimeSkills": []
+    },
+    "fingerprint": "v1:sha256:d047abca299a9c09605c14837e8bb809856427583824a568a1039e94f7f35736",
+    "adapterHash": "v1:sha256:f08928dc41970d5b2f98b86b5080ab258389a00aec0aacc333cda5576bf2f70f"
+  }
+]
