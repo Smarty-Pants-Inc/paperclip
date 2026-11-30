@@ -1,3 +1,4 @@
+import { continuousPiAdapterConfigCompatibility } from "./continuous-pi-adapter-config.js";
 import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, desc, eq, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRunEvents, heartbeatRuns, issues, type Db, type agents, type agentTaskSessions, type projects } from "@paperclipai/db";
@@ -22,7 +23,7 @@ import {
   truncateDisplayId, type createHeartbeatRunState, type getAdapterSessionCodec,
 } from "./run-state.js";
 import {
-  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams,
+  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, SESSION_CONTINUOUS_PI_ADAPTER_CONFIG_KEY,
   readConfiguredModelFromAdapterConfig, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams,
 } from "./workspaces.js";
@@ -189,13 +190,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const continuousPi = runtimeConfig.provider === "pi_rpc" &&
     resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous";
   const historicalInputs: SessionMetadataInput[] = [];
+  const previousCompositions = [
+    { retainSkillKeys: true },
+    { retainAdapterConfigEnvironment: true, retainSkillKeys: true },
+    { continuousPiFingerprintComposition: "issue_overrides" as const, retainAdapterConfigEnvironment: true, retainSkillKeys: true },
+    { continuousPiFingerprintComposition: "model_inputs" as const },
+  ];
   if (storedFingerprintDiffers && agent.adapterType === "paperclip_runner" && continuousPi) {
-    const previousCompositions = [
-      { retainSkillKeys: true },
-      { retainAdapterConfigEnvironment: true, retainSkillKeys: true },
-      { continuousPiFingerprintComposition: "issue_overrides" as const, retainAdapterConfigEnvironment: true, retainSkillKeys: true },
-      { continuousPiFingerprintComposition: "model_inputs" as const },
-    ];
     // Category compatibility uses only old shapes of the current inputs, never
     // alternate account/revision candidates that could mask a real change.
     historicalInputs.push(...previousCompositions.map(composition => ({ ...sessionConfigMetadataInput, ...composition })));
@@ -210,6 +211,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     Promise.all([...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))),
     Promise.all(historicalInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))),
   ]);
+  const adapterConfigCompatibility = agent.adapterType === "paperclip_runner" &&
+    (continuousPi || taskSession?.sessionParamsJson?.[SESSION_CONTINUOUS_PI_ADAPTER_CONFIG_KEY] != null)
+    ? await continuousPiAdapterConfigCompatibility(db, {
+      agent, metadataInput: sessionConfigMetadataInput, currentMetadata: sessionConfigMetadata,
+      storedParams: taskSession?.sessionParamsJson, previousRunId: taskSession?.lastRunId, allowKeep: continuousPi,
+      // Both directions of managed binding/path composition are tried even if
+      // the current entry has no content hash. Only proven per-key diffs join.
+      compositions: [{}, ...previousCompositions].flatMap(composition => [
+        composition, { ...composition, retainManagedInstructionPaths: true },
+      ]),
+    }) : null;
+  if (adapterConfigCompatibility) {
+    if (continuousPi) sessionConfigMetadata.continuousPiAdapterConfig = adapterConfigCompatibility.receipt;
+    historicalConfigMetadata.push(...adapterConfigCompatibility.compatibleMetadata);
+  }
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
@@ -231,7 +247,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
-  // Adapter config exemptions are per-key in the fingerprint, never per-category.
+  if (adapterConfigCompatibility?.resetReason && sessionConfigFreshness.changedCategories.includes("adapterConfig")) {
+    sessionConfigFreshness.reasons.push(adapterConfigCompatibility.resetReason);
+  }
+  // Adapter config compatibility above is a stored-hash proof, never a category exemption.
   // Instruction content, environment/binding/secret revisions and skill lists may advance here;
   // each run resolves current values; missing/versioned metadata and mixed changes still reset.
   const continuableConfigChange = continuousPi && sessionConfigFreshness.changedCategories.length > 0 &&

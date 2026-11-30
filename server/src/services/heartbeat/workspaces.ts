@@ -2119,7 +2119,10 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+export const SESSION_CONTINUOUS_PI_ADAPTER_CONFIG_KEY = "__smartyContinuousPiAdapterConfig";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_CONTINUOUS_PI_ADAPTER_CONFIG_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
@@ -2161,6 +2164,7 @@ type EffectiveRunWorkspaceConfigCategory =
   (typeof EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES)[number];
 
 export type EffectiveRunSessionConfigMetadata = {
+  continuousPiAdapterConfig?: { version: 1; fingerprintVersion: number; fingerprint: string; keyFingerprints: Record<string, string> };
   aiCredentialIdentity?: string;
   version: typeof EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION;
   fingerprint: string;
@@ -3201,6 +3205,7 @@ export function attachPaperclipSessionMetadataToSessionParams(
   const next = { ...(sessionParams ?? {}) };
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
   if (configMetadata) {
+    if (configMetadata.continuousPiAdapterConfig) next[SESSION_CONTINUOUS_PI_ADAPTER_CONFIG_KEY] = configMetadata.continuousPiAdapterConfig;
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
