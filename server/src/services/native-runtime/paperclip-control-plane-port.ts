@@ -2,12 +2,11 @@ import { notifyNativeResultCommit } from "../native-result-commit-notifications.
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
-import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
-  issueComments,
   issues,
   nativeRunFinalizations,
   nativeRunResults,
@@ -34,8 +33,8 @@ import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeart
   type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
-import { insertIssueComment } from "../issue-comment-writes.js";
-import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { publishActivity, type ActivityPublication } from "../activity-log.js";
+import { writeFreshSessionMarker } from "./fresh-session-notice.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
@@ -46,9 +45,6 @@ import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, valid
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
-import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -517,15 +513,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
       ));
     }
-    if (event.eventType === "session.started" && persisted.disposition === "committed") {
+    if (event.eventType === "session.started") {
+      let namedFresh = false;
+      let freshContinuity: Record<string, unknown> = {};
       try {
         let publication: ActivityPublication | null = null;
         // The receipt has committed. Marker failure must never roll it back or fail the run.
+        // Named fresh selections remain durable in the run's sessionContinuity record.
         await this.#db.transaction(async (tx) => {
         const [issue] = await tx.select().from(issues).where(and(eq(issues.id, this.#binding.issueId),
           eq(issues.companyId, this.#binding.companyId))).for("no key update");
         const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.#binding.runId));
-        if (issue && run && this.#matchesPersistedBinding(run)
+        freshContinuity = record(record(run?.runnerProfileJson).sessionContinuity);
+        namedFresh = freshContinuity.freshWithPriorConversation === true;
+        if ((persisted.disposition === "committed" || namedFresh) && issue && run && this.#matchesPersistedBinding(run)
           && issue.assigneeAgentId === this.#binding.agentId
           && (!issue.conversationAgentId || (issue.conversationAgentId === this.#binding.agentId
             && record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration))) {
@@ -540,59 +541,27 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
               eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
               sql`${heartbeatRuns.id} <> ${run.id}`,
               issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.conversationSessionGeneration)}` : undefined)).limit(1);
-          // Keep soft-deleted markers in the dedupe set: deletion is not a retry.
-          const [marker] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-            sql`${issueComments.conversationSessionGeneration} is not null`,
-            sql`${issueComments.presentation}->>'kind' = 'system_notice'`,
-            sql`${issueComments.metadata}->>'sourceRunId' = ${run.id}`)).limit(1);
-          if (prior && !marker) {
-            const context = record(run.contextSnapshot);
-            const continuity = issueCommentMetadataSchema.shape.workspaceContinuity.safeParse(context.workspaceContinuity);
-            const workspaceContinuity: NonNullable<IssueCommentMetadata["workspaceContinuity"]> =
-              continuity.success && continuity.data ? continuity.data
-                : { mode: "unknown", sourceRunId: null, contentOrigin: "unknown" };
-            const wakeIds = [...new Set([...queuedCommentIdsFromRunContext(context),
-              ...[context.wakeCommentId, context.commentId].filter((id): id is string => typeof id === "string" && id.length > 0)])];
-            const [wake] = wakeIds.length ? await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
-              .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-                inArray(issueComments.id, wakeIds)))
-              .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1) : [];
-            let markerAt = run.createdAt;
-            if (wake) {
-              const [previous] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
-                .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
-                .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-                  eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, run.agentId),
-                  eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
-                  lt(heartbeatRuns.createdAt, run.createdAt)))
-                .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-              // Strict millisecond gaps avoid depending on the thread's UUID tie-breaker.
-              markerAt = new Date(Math.max(wake.createdAt.getTime() - 1,
-                previous ? previous.createdAt.getTime() + 1 : -Infinity));
-            }
-            const [comment] = await insertIssueComment(tx, {
-              companyId: issue.companyId, issueId: issue.id, authorType: "system",
-              authorAgentId: null, authorUserId: null, createdByRunId: null,
-              conversationSessionGeneration: issue.conversationSessionGeneration,
-              body: NATIVE_FRESH_SESSION_MARKER,
-              presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
-              metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections: [] }, createdAt: markerAt,
-            });
-            publication = (await persistActivity(tx as unknown as Db, {
-              companyId: issue.companyId, actorType: "system", actorId: "conversation",
-              action: "issue.conversation_session_started", entityType: "issue", entityId: issue.id, runId: run.id,
-              details: { automatic: true, source: "session.started", generation: issue.conversationSessionGeneration,
-                commentId: comment!.id, sourceRunId: run.id, workspaceContinuity },
-            })).publication;
-          }
+          publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: Boolean(prior || namedFresh) });
         }
         this.#assertActive(options);
         });
         if (publication) publishActivity(publication);
       } catch (err) {
-        logger.warn({ err, runId: this.#binding.runId, issueId: this.#binding.issueId },
-          "Could not record fresh-session marker; continuing after committed session.started");
+        // A read may fail before the marker transaction reaches the run. Recover
+        // its durable selection name for the warning only; diagnostics are best effort too.
+        if (!namedFresh) {
+          try {
+            const [run] = await this.#db.select({ runnerProfileJson: heartbeatRuns.runnerProfileJson })
+              .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, this.#binding.companyId),
+                eq(heartbeatRuns.id, this.#binding.runId)));
+            freshContinuity = record(record(run?.runnerProfileJson).sessionContinuity);
+            namedFresh = freshContinuity.freshWithPriorConversation === true;
+          } catch { /* A failed diagnostic read must not fail the committed start. */ }
+        }
+        logger.warn({ err, runId: this.#binding.runId, issueId: this.#binding.issueId,
+          namedFresh, reason: freshContinuity.reason }, namedFresh
+          ? "Could not record NAMED fresh-session marker; continuing after committed session.started"
+          : "Could not record fresh-session marker; continuing after committed session.started");
       }
     }
     const committedAtMs = Date.now();

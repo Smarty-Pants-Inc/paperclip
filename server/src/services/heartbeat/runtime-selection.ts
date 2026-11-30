@@ -1,4 +1,7 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { describeFreshSessionSelection, persistFreshSessionSelection } from "./session-continuity.js";
+import { logger } from "../../middleware/logger.js";
+import { deriveTaskKey } from "./run-preparation.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -124,6 +127,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    configFreshness?: Record<string, unknown>;
     /** An automatic fresh attempt already spent this incident's one replacement. */
     warmRecoveryRetainSessionId?: string | null;
     isFailedChatRunRetry: boolean;
@@ -1045,6 +1049,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
     }));
     await beforeNativeRuntimeSelection?.(run.id);
+    const freshSelection: { input?: Parameters<typeof describeFreshSessionSelection>[1]; nativeSessionId?: string } = {};
     const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
       const lockedRun = await measureRunPhase("runtime_selection.row_lock", () => tx
         .select()
@@ -1084,7 +1089,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
-      await measureRunPhase("runtime_selection.run_write", () => tx
+      // Capture selection inputs only. The diagnostic's history reads must not
+      // extend this run lock or participate in the admission transaction.
+      freshSelection.input = {
+        run: lockedRun, taskKey: deriveTaskKey(context, null) ?? issueRef.id,
+        adapterType: agent.adapterType, taskResumeSessionId,
+        previousNativeRunFound: previousNativeRun !== null,
+        hasCheckpoint: nativeResumeCheckpoint !== null || lockedProfile.sessionCheckpoint != null,
+        persistedInput: persistedNativeExecutionInput !== null,
+        configFreshness: input.session.configFreshness,
+      };
+      freshSelection.nativeSessionId = persistedNativeSessionId;
+      const [selectionWrite] = await measureRunPhase("runtime_selection.run_write", () => tx
         .update(heartbeatRuns)
         .set({
           runtimeMode: "native",
@@ -1190,7 +1206,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             lockedRun.nativePhaseUpdatedAt ?? new Date(),
           updatedAt: new Date(),
         })
-        .where(eq(heartbeatRuns.id, run.id)));
+        .where(eq(heartbeatRuns.id, run.id)).returning({ at: sql<string>`statement_timestamp()::text` }));
+      freshSelection.input!.selectionRecordedAt = selectionWrite!.at;
       await measureRunPhase("runtime_selection.finalization_write", () => tx
         .insert(nativeRunFinalizations)
         .values({
@@ -1203,6 +1220,23 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       return true;
     });
     if (!nativeSelected) return { selected: false };
+    // Admission has committed. Detached naming must not delay dispatch; a failed
+    // read/write cannot undo selection or leave its transaction aborted.
+    void (async () => {
+    try {
+      const sessionContinuity = freshSelection.input
+        ? await describeFreshSessionSelection(db, freshSelection.input) : null;
+      if (sessionContinuity) await persistFreshSessionSelection(db, {
+        companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id,
+        nativeSessionId: freshSelection.nativeSessionId!, continuity: sessionContinuity,
+      });
+    } catch (err) {
+      logger.warn({ err, runId: run.id, issueId: issueRef.id },
+        "Could not describe NAMED fresh-session selection; continuing without sessionContinuity");
+    } finally {
+      logger.debug({ runId: run.id }, "Fresh-session diagnostic settled");
+    }
+    })();
     stopControllerLease();
     if (nativeExecution?.provider.kind !== "cursor_cloud" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
     nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
