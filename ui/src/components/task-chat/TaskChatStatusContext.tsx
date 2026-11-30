@@ -18,7 +18,7 @@ export function statusSentences(text: string): string[] {
  * Keep the server's cause and any non-instruction clauses verbatim. */
 export function retryInstructionText(text: string, enabled: boolean) {
   if (enabled) return text;
-  const retryInstruction = /\bretry\s+to\b|\b(?:press|click|choose|select|then)\s+retry\b/i;
+  const retryInstruction = /\bretry\s+(?:to|checks)\b|\b(?:press|click|choose|select|then)\s+retry\b/i;
   return statusSentences(text).flatMap(sentence => retryInstruction.test(sentence) ? sentence.split(/(?<=;)\s*/u) : [sentence]).map(part => {
     const instruction = retryInstruction.exec(part);
     if (!instruction) return part;

@@ -7,6 +7,7 @@ import type { AnchorHTMLAttributes, ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { issuesApi } from "../api/issues";
 import { ProjectAccessNotice } from "./ProjectAccessNotice";
+import { retryInstructionText } from "./task-chat/TaskChatStatusContext";
 import { ExecutionBlockerNotice, isExecutionRetryRefused } from "./ExecutionBlockerNotice";
 
 vi.mock("@/lib/router", () => ({
@@ -17,6 +18,22 @@ const failed: TaskInterruptionPresentation = {
   intentId: "intent", responsibility: "system", state: "failed", nextRetryAt: null,
   canRetry: true, userAction: null, sourceRunIds: ["source"], observedRunId: "source",
 };
+it("keeps Retry facts but shows Retry instructions only beside an enabled action", () => {
+  const cases = [
+    ["Press Retry to start it with yours.", ""],
+    ["Retry to try again.", ""],
+    ["Check the saved files, then retry.", "Check the saved files."],
+    ["Or press Retry to start it with yours.", ""],
+    ["Retry checks the saved files again.", ""],
+    ["Retry could not start with the requesting user's access.", "Retry could not start with the requesting user's access."],
+    ["Retry is waiting for the previous environment to stop.", "Retry is waiting for the previous environment to stop."],
+  ] as const;
+  for (const [sentence, withoutAction] of cases) {
+    expect.soft(retryInstructionText(sentence, false), sentence).toBe(withoutAction);
+    expect.soft(retryInstructionText(sentence, true), sentence).toBe(sentence);
+  }
+});
+
 describe("C31 standalone refusal", () => {
   let root: Root, container: HTMLDivElement, client: QueryClient;
   const retry = vi.fn(), newSession = vi.fn<() => Promise<void>>();
@@ -369,6 +386,26 @@ describe("ordinary task interruption", () => {
     expect(container.textContent).toBe(pausedConversation);
     expect(container.querySelector("button")).toBeNull();
   });
+  it("takes stop or wait tone from server state rather than recovery words", async () => {
+    const cases = [
+      { state: "failed", message: "Paperclip is recovering saved work.", stopped: true },
+      { state: "failed", message: "Your message is saved until recovery finishes.", stopped: true },
+      { state: "working", message: "Paperclip is recovering saved work.", stopped: false },
+      { state: "working", message: "Saving files failed.", stopped: false },
+      { state: "retry_scheduled", message: "Saving files failed.", stopped: false },
+      { state: "waiting_for_user", message: "Paperclip is recovering saved work.", stopped: true },
+    ] as const;
+    for (const row of cases) for (const repair of [false, true]) {
+      await act(async () => root.render(<ExecutionBlockerNotice
+        presentation={{ ...failed, state: row.state, userAction: row.state === "waiting_for_user" ? "unblock" : null,
+          retryWait: { reason: repair ? "workspace_repair_required" : "remote_cleanup", message: row.message } }}
+        observedStatus="failed" canRetry onRetry={retry} conversationMode
+        blocker={repair ? { ...recoveredBlocker, workspaceRepairRequired: true, nextAction: row.message } : undefined} />));
+      const notice = container.querySelector('[role="status"]')!;
+      expect(notice.className.includes("bg-destructive/10"), `${row.state}: ${row.message}, repair=${repair}`).toBe(row.stopped);
+      if (row.state !== "waiting_for_user" || repair) expect(notice.textContent).toContain(row.message);
+    }
+  });
   // Tone follows who owns the next step, independently of the server's words.
   // Eleven lifecycle/authority states crossed with five server next actions.
   const toneStates = [
@@ -393,9 +430,8 @@ describe("ordinary task interruption", () => {
           nextAction: row.nextAction, workspaceRecovery: row.workspaceRecovery }}
         canRetry={row.pageRetry ?? true} optimistic={row.optimistic} onRetry={retry} conversationMode />));
       const notice = container.querySelector('[role="status"][aria-label="Task status"]')!;
-      const scheduled = row.name === "scheduled recovery" || row.name === "failed projection with next retry";
-      const waiting = ["active recovery", "scheduled recovery", "failed projection with next retry",
-        "queued workspace recovery", "running workspace recovery"].includes(row.name);
+      const scheduled = row.presentation?.state === "retry_scheduled";
+      const waiting = row.presentation?.state === "working" || scheduled;
       const needsPerson = !waiting;
       expect(notice.className).toBe(needsPerson
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
@@ -468,8 +504,8 @@ describe("ordinary task interruption", () => {
         observedErrorCode="cancelled" observedResultJson={observedResultJson} canRetry onRetry={retry}
         blocker={{ runId: "source", workspaceRepairRequired: true, canRetry: false, nextAction: repairMessage } as never} />));
       const allowed = true; // The page-authorized legacy repair action survives without a presentation.
-      expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage}${repairRetrySentence}Retry`);
-      expect(container.querySelector('[role="status"]')?.className).not.toContain("destructive");
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage}${presentation === null ? repairRetrySentence : " Press Retry to continue from your saved work."}Retry`);
+      expect(container.querySelector('[role="status"]')?.className.includes("destructive")).toBe(presentation !== null);
       expect(container.textContent).not.toMatch(/failed|Couldn't resume/);
       if (allowed) await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
       else expect(container.querySelector('button')).toBeNull();
@@ -490,10 +526,8 @@ describe("ordinary task interruption", () => {
           : "Your 2 messages are saved. This task is on hold after the Stop and can't continue from here yet.");
         expect(notice?.textContent).not.toMatch(/send.*new message|Preparing your reply/);
         expect(notice?.getAttribute("role")).toBe("status");
-        expect(notice?.className).toBe(allowed
-          ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
-          : "flex items-center gap-3 text-sm text-muted-foreground");
-        expect(notice?.querySelector("svg")?.classList.contains(allowed ? "lucide-circle-alert" : "lucide-circle-pause")).toBe(true);
+        expect(notice?.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
+        expect(notice?.querySelector("svg")?.classList.contains("lucide-circle-pause")).toBe(true);
         expect(notice?.querySelector("svg")?.getAttribute("class")).not.toMatch(/animate|spin/);
         expect(Boolean(notice?.querySelector("button"))).toBe(allowed);
       }
@@ -507,13 +541,13 @@ describe("ordinary task interruption", () => {
         blocker={{ recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "legacy_execution_requires_reconciliation",
           nextAction: "Send a new message.", savedMessageCount: 1, canRetry: blockerCanRetry, canContinue: false }} />));
       expect(container.textContent).toBe("Your 1 message is saved. This task is on hold after the Stop and can't continue from here yet.");
-      expect(container.querySelector('[role="status"]')?.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
-      expect(container.querySelector('[class*="destructive"], button')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.className).toBe("flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
+      expect(container.querySelector('button')).toBeNull();
     }
   });
   it.each(["working", "failed"] as const)("uses the existing neutral waiting style with a still icon for a no-action Stop hold (%s projection)", async state => {
     // Keep the neutral surface, but only active recovery promises movement.
-    await act(async () => root.render(<ExecutionBlockerNotice presentation={failed} canRetry onRetry={retry}
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: "working" }} canRetry onRetry={retry}
       blocker={{ workspaceRepairRequired: true, nextAction: "Recovering saved work…",
         workspaceRecovery: { status: "recovering", canRetry: false } } as never} />));
     const waiting = container.querySelector('[role="status"]')!;
@@ -525,13 +559,15 @@ describe("ordinary task interruption", () => {
       blocker={{ recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "native_continuation_requires_reconciliation",
         nextAction: "Continue from saved work.", savedMessageCount: 2, canRetry: false, canContinue: false }} />));
     const notice = container.querySelector('[role="status"][aria-label="Task status"]')!;
-    expect(notice.className).toBe(waitingClass);
-    expect(notice.querySelector("svg")?.classList.contains("lucide-circle-pause")).toBe(true);
+    expect(notice.className).toBe(state === "working" ? waitingClass
+      : "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
+    expect(notice.querySelector("svg")?.classList.contains(state === "working" ? "lucide-circle-pause" : "lucide-circle-alert")).toBe(true);
     expect(notice.querySelector("svg")?.getAttribute("class")).not.toMatch(/animate|spin/);
     expect(notice.querySelector("svg")?.style.animation).toBe("");
     expect(notice.querySelector("animate, animateTransform, animateMotion")).toBeNull();
     expect(notice.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
-    expect(container.querySelector('[class*="destructive"], button')).toBeNull();
+    expect(container.querySelector('button')).toBeNull();
+    expect(Boolean(container.querySelector('[class*="bg-destructive"]'))).toBe(state === "failed");
     expect(notice.textContent).toBe("Your 2 messages are saved. This task is on hold after the Stop and can't continue from here yet.");
     expect(retry).not.toHaveBeenCalled();
   });
@@ -579,14 +615,15 @@ describe("ordinary task interruption", () => {
     expect(container.textContent?.match(/Taking longer than usual…/g)).toHaveLength(1);
     expect(container.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(1);
     expect(container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')?.disabled).toBe(false);
-    expect(container.textContent).toContain(repairRetrySentence.trim());
-    expect(container.textContent).not.toContain("Press Retry to continue from your saved work.");
+    expect(container.textContent).toContain("Press Retry to continue from your saved work.");
+    expect(container.textContent).not.toContain(repairRetrySentence.trim());
   });
   it("keeps the server's projected repair wait above generic conversation recovery after Stop", async () => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed,
       retryWait: { reason: "workspace_repair_required", message: repairMessage } }} observedStatus="cancelled"
       observedResultJson={personStops[0]} canRetry onRetry={retry} />));
-    expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage}${repairRetrySentence}Retry`);
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage} Press Retry to continue from your saved work.Retry`);
+    expect(container.querySelector('[role="status"]')?.className).toContain("bg-destructive/10");
     await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
     expect(retry).toHaveBeenCalledOnce();
   });
@@ -608,7 +645,7 @@ describe("ordinary task interruption", () => {
     }
   });
   it.each(["queued", "recovering"] as const)("keeps an explicitly %s workspace recovery neutral without inviting interruption", async status => {
-    await act(async () => root.render(<ExecutionBlockerNotice presentation={failed} observedStatus="cancelled"
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: "working" }} observedStatus="cancelled"
       observedResultJson={personStops[0]} canRetry onRetry={retry}
       blocker={{ workspaceRepairRequired: true, nextAction: "Recovering saved work…",
         workspaceRecovery: { status, stage: "restoring_files", canRetry: false, message: "Recovering saved work…" } } as never} />));
@@ -820,8 +857,11 @@ describe("ordinary task interruption", () => {
         recoveryStep: "saving_previous_files", providerFailure, retryWait }} observedStatus="failed" conversationMode={conversationMode}
         blocker={{ ...recoveredBlocker, ...row, savedMessageCount: 2 }} canRetry onRetry={retry} />));
       expect(container.textContent).toContain(row.nextAction || "Your 2 messages are saved.");
-      expect(container.querySelector('[role="status"] > span')?.textContent).toMatch(/^Preparing your reply…/);
-      expect(container.textContent).not.toContain(pausedConversation);
+      expect(container.querySelector('[role="status"]')?.className.includes("bg-destructive/10")).toBe(state === "failed");
+      if (state !== "failed") {
+        expect(container.querySelector('[role="status"] > span')?.textContent).toMatch(/^Preparing your reply…/);
+        expect(container.textContent).not.toContain(pausedConversation);
+      }
       expect(container.textContent).toContain("OpenAI: Provider at capacity.");
       expect(container.textContent).toContain(providerFailure.message);
       expect(container.textContent).toContain(retryWait.message);
@@ -834,11 +874,11 @@ describe("ordinary task interruption", () => {
         observedStatus="failed" conversationMode={conversationMode} canRetry onRetry={retry}
         queuedMessageWait={{ reason: "heartbeat.disabled", message: "Waiting for task execution to be enabled. Your message is saved." }}
         blocker={{ ...recoveredBlocker, nextAction: "", canRetry: false, canContinue, savedMessageCount: 3 }} />));
-      expect(container.querySelector('[role="status"] > span')?.textContent).toMatch(/^Preparing your reply…/);
+      expect(container.querySelector('[role="status"]')?.className).toContain("bg-destructive/10");
+      expect(container.textContent).not.toContain("Preparing your reply…");
       expect(container.textContent).toContain("Your 3 messages are saved.");
       expect(container.textContent).toContain(canContinue ? "Send a message to continue." : "This task is on hold and can't continue from here yet.");
-      if (canContinue) expect(container.textContent).toContain("Or wait for recovery to finish.");
-      expect(container.textContent).not.toContain(pausedConversation);
+      expect(container.textContent).not.toContain("Or wait for recovery to finish.");
       expect(container.querySelector('button')).toBeNull();
     }
   });

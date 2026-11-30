@@ -4151,10 +4151,7 @@ describe("IssueDetail", () => {
         idempotencyKey: expect.any(String), observedRunId: "previous-run",
       }));
     }
-    if (reason === "remote_cleanup") {
-      expect(container.textContent).toContain("Preparing your reply…");
-      expect(container.textContent).not.toContain("This conversation paused after a problem on our side.");
-    } else expect(container.textContent).not.toContain("Preparing your reply");
+    expect(container.textContent).not.toContain("Preparing your reply");
   });
 
   it("wires the owed-message Retry to the guarded task endpoint rather than resource settlement", async () => {
@@ -4214,13 +4211,13 @@ describe("IssueDetail", () => {
       expect(mockIssuesApi.retryTask).not.toHaveBeenCalled();
       return;
     }
-    expect(notice?.textContent).toBe(`${message} Or press Retry to try again now.Retry`);
-    expect(notice?.className).not.toContain("destructive");
+    expect(notice?.textContent).toBe(`${message} Press Retry to continue from your saved work.Retry`);
+    expect(notice?.className).toContain("bg-destructive/10");
     expect(notice?.querySelector('[class*="animate-spin"]')).toBeNull();
     // A persisted generic failure elsewhere in the thread must not dedupe
     // away the current hold or its task-level recovery control.
     await act(async () => mockIssueChatThreadRender.mock.calls.at(-1)![0].onFailureNoticeChange("stopped-run"));
-    expect(container.querySelector('[aria-label="Task status"]')?.textContent).toBe(`${message} Or press Retry to try again now.Retry`);
+    expect(container.querySelector('[aria-label="Task status"]')?.textContent).toBe(`${message} Press Retry to continue from your saved work.Retry`);
     const retry = notice!.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!;
     await act(async () => retry.click());
     await waitForAssertion(() => expect(mockIssuesApi.retryTask).toHaveBeenCalledExactlyOnceWith(issue.id, {
