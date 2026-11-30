@@ -33,7 +33,7 @@ export function ComposerAddMenu({
   mode, onModeChange, onAttachFile, attachDisabled, onGoal, privacy, disabled, mobile: mobileProp, triggerTestId, menuTestId,
 }: ComposerAddMenuProps) {
   const [open, setOpen] = useState(false);
-  const mobileViewportStyle = useMobileEntityPickerViewportStyle();
+  const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const goalFocusRef = useRef(false);
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(MOBILE_SHELL_QUERY).matches);
   useEffect(() => {
