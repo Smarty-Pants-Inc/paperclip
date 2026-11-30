@@ -706,6 +706,31 @@ const HELD_BY_RECOVERY_REASONS = new Set([
   "cleanup_pending", "local_cleanup", "remote_cleanup", "finalizing_saved_result", "execution_owner_active",
 ]);
 
+// The projection rebuilds plain presentation data when any transcript changes.
+// Keep an unchanged run's element tree (and its local expansion state) intact;
+// placement subscribers still update at that run's own ACK/answer boundaries.
+function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, onRuntimeRequestDecision }: {
+  presentation: Omit<ComponentProps<typeof TaskChatRunnerTurn>, "header" | "onRuntimeRequestDecision">;
+  agentName: ComponentProps<typeof TaskChatRunnerTurn>["agentName"];
+  agentIcon: ComponentProps<typeof TaskChatRunnerTurn>["agentIcon"];
+  agent: ComponentProps<typeof TaskChatRunnerTurn>["agent"];
+  personStopped: boolean;
+  onRuntimeRequestDecision: ComponentProps<typeof TaskChatRunnerTurn>["onRuntimeRequestDecision"];
+}) {
+  const presentationKey = JSON.stringify(presentation);
+  const agentKey = JSON.stringify(agent);
+  return useMemo(() => <TaskChatShimmerScope items={presentation.items}>
+    {presentation.items.length > 0 || !presentation.preparationLabel
+      ? <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={agentName} agentIcon={agentIcon} agent={agent}
+          header={<TaskChatRunnerHeader {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
+          onRuntimeRequestDecision={onRuntimeRequestDecision} />
+      : <TaskChatRunnerHeader {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
+  </TaskChatShimmerScope>,
+  // Both keys describe plain projection data, not React nodes or callbacks.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [presentationKey, agentName, agentIcon, agentKey, personStopped, onRuntimeRequestDecision]);
+}
+
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -1866,14 +1891,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const queuedTargets = new Map([
       ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
     ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
+    const runsById = new Map(runs.map(run => [run.id, run]));
     const pinned = new Set<string>();
-    for (const comment of comments) {
+    let olderUnheard = false;
+    for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id)) continue;
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id);
-      if (!runId || openingInputsByRun.get(runId)?.questionIds.has(comment.id)) continue;
-      const run = runs.find(run => run.id === runId);
-      if (!run || toMs(comment.createdAt) <= toMs(run.createdAt)) continue;
-      pinned.add(comment.id);
+      const openingRunId = comment.consumedByRunId;
+      const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
+        openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
+      if (heardOpening) continue;
+      const run = runId ? runsById.get(runId) : undefined;
+      const midRun = run && !openingInputsByRun.get(run.id)?.questionIds.has(comment.id) &&
+        toMs(comment.createdAt) > toMs(run.createdAt);
+      // An admission (or a newer send with no run yet) is not its own receipt.
+      // Until heard, later inputs join the same send-ordered pending tail.
+      if (midRun || olderUnheard) {
+        pinned.add(comment.id);
+        olderUnheard = true;
+      }
     }
     return pinned;
   }, [comments, runs, runPlacementBoundaries, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, nativeReplyKeysByCommentId]);
@@ -3918,15 +3954,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
     } : segment;
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
-      <TaskChatShimmerScope items={presentation.items}>
-      {presentation.items.length > 0 || !presentation.preparationLabel ?
-        <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          header={<TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-            personStopped={item.summary.personStopped === true} />}
-          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> :
-        <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          personStopped={item.summary.personStopped === true} />}
-      </TaskChatShimmerScope>
+      <TaskChatRunnerSegment presentation={presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+        personStopped={item.summary.personStopped === true} onRuntimeRequestDecision={handleRuntimeRequestDecision} />
     </div>;
   };
   const pendingComposerInputs = useMemo<PendingComposerInput[]>(() => {
