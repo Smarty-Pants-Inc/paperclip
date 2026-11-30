@@ -203,7 +203,6 @@ export interface TaskChatThinkingItem {
   atMs?: number;
   lines: string[];
   streaming?: boolean;
-  atMs?: number;
   /** When true, render collapsed ("Worked for N") with an expand affordance. */
   collapsed?: boolean;
   /** Human-readable elapsed label for the collapsed header. */
@@ -713,7 +712,7 @@ export interface TaskChatBrowserItem {
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
-  | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
+  | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean; atMs?: number }
   | TaskChatBrowserItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
