@@ -174,6 +174,7 @@ import {
 } from "@/lib/issue-artifacts";
 import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
+import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
@@ -831,9 +832,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const questionReads = useQueries({ queries: replyQuestions.missing.map(id => ({
     queryKey: ["issues", issueId, "reply-question", id],
     queryFn: ({ signal }: { signal: AbortSignal }) => readTranscriptRequest(async signal => {
-      const comment = await issuesApi.getComment(issueId!, id, { signal });
-      if (comment.id !== id || comment.issueId !== issueId) throw new Error("Reply question could not be loaded.");
-      return comment;
+      try {
+        const comment = await issuesApi.getComment(issueId!, id, { signal });
+        if (comment.issueId !== issueId) return null;
+        if (comment.id !== id) throw new Error("Reply question could not be loaded.");
+        return comment;
+      } catch (error) {
+        // Stale or invalid attribution is not a failure to load this task's history.
+        if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return null;
+        throw error;
+      }
     }, signal),
     enabled: Boolean(issueId), staleTime: Infinity, retry: false,
   })) });
