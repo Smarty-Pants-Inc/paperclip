@@ -17,21 +17,23 @@ export function useMobileEntityPickerViewportStyle(enabled = true): MobileEntity
     enabled,
     height: enabled && typeof window !== "undefined" ? readVisualViewportHeight() : null,
   }));
-  // Closed sheets have no viewport-dependent output. Read on opening, during
-  // render, so the first mounted sheet still receives the live keyboard size.
+  // Read on opening, during render, so the first mounted sheet receives the
+  // live keyboard size. Keep that size through the dialog's closing animation.
   if (viewportState.enabled !== enabled) {
-    setViewportState({ enabled, height: enabled ? readVisualViewportHeight() : null });
+    setViewportState({ enabled, height: enabled ? readVisualViewportHeight() : viewportState.height });
   }
   const height = viewportState.height;
 
   useEffect(() => {
     const viewport = window.visualViewport;
-    if (!enabled || !viewport) return;
+    if (!viewport) return;
     const update = () => {
       const next = readVisualViewportHeight();
-      if (next !== null) setViewportState(previous => previous.height === next ? previous : { enabled: true, height: next });
+      if (next !== null) setViewportState(previous => previous.height === next ? previous : { ...previous, height: next });
     };
-    update();
+    // Avoid the initial closed-sheet read, but retain live resize handling
+    // through exit animations, just as for the original always-enabled hook.
+    if (enabled) update();
     viewport.addEventListener("resize", update);
     viewport.addEventListener("scroll", update);
     return () => {
