@@ -59,6 +59,25 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
     acks: string[]; ackHead: number;
     reads: { point: Point; generation: number }[]; readHead: number;
   };
+  // Reserve named reads before FIFO pairing: a legacy read must not consume
+  // an ACK owned by an identified input, even if that input arrives later.
+  const ackIds = new Map<string | null, Set<string>>();
+  const namedInputs = new Map<string | null, Set<string>>();
+  const inputIdentity = (event: NonNullable<TranscriptEntry["steeringEvent"]>) => {
+    const prefix = `${event.turnId}:input:`;
+    return event.kind === "input" && event.turnId !== null && event.inputId?.startsWith(prefix)
+      ? event.inputId.slice(prefix.length) || undefined : undefined;
+  };
+  for (const entry of entries) {
+    const event = entry.steeringEvent;
+    if (!event) continue;
+    const id = event.kind === "ack" ? event.commentId : inputIdentity(event);
+    if (!id || (event.kind === "input" && id === "opening")) continue;
+    const index = event.kind === "ack" ? ackIds : namedInputs;
+    let ids = index.get(event.turnId);
+    if (!ids) index.set(event.turnId, ids = new Set());
+    ids.add(id);
+  }
   const byQuestion = new Map<string, Point>();
   const turns = new Map<string | null, Turn>();
   const seen = new Set<string>();
@@ -83,6 +102,7 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
     if (event.kind === "ack") {
       if (!event.commentId || seen.has(event.commentId)) continue;
       seen.add(event.commentId);
+      if (namedInputs.get(event.turnId)?.has(event.commentId)) continue;
       const read = turn.reads[turn.readHead];
       if (read) {
         turn.readHead++;
@@ -92,11 +112,16 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
     }
     hasInputs = true;
     const point = { atMs: Date.parse(entry.ts), afterEventSeq: entry.eventSeq };
-    // The first userMessage is the turn's own starting input, NOT a steer.
-    // Its actual read position also puts the opening work below comments
-    // folded into that input, even if the polled fold receipt arrives later.
-    opening ??= point;
-    if (!turn.inputSeen) { turn.inputSeen = true; continue; }
+    const identity = inputIdentity(event);
+    if (identity !== undefined) {
+      turn.inputSeen = true;
+      if (identity === "opening") opening ??= point;
+      else if (ackIds.get(event.turnId)?.has(identity) && !byQuestion.has(identity)) byQuestion.set(identity, point);
+      // An identified but unacknowledged input is not another question's read.
+      continue;
+    }
+    // Older drivers and other adapters retain first-is-opening + FIFO.
+    if (!turn.inputSeen) { opening ??= point; turn.inputSeen = true; continue; }
     const id = turn.acks[turn.ackHead];
     if (id) { turn.ackHead++; byQuestion.set(id, point); }
     else turn.reads.push({ point, generation });
