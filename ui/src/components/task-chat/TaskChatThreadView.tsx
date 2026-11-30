@@ -24,7 +24,7 @@ import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
-import { TaskChatAnswerFooter, answerEndState } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatAnswerFooterScope, answerEndState } from "./TaskChatAnswerFooter";
 import { Button } from "@/components/ui/button";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
@@ -488,11 +488,11 @@ export function TaskChatThreadView({
                   item.kind === "message" ? item.author : item.kind
                 }
               >
-                <TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
+                <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
                   {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
                   <TaskChatChronologicalItem item={item}>{content}</TaskChatChronologicalItem>
                   {answerSlot(item)}
-                </TaskChatQuestionGroup>
+                </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
               </div>
             ))
           : visibleItems.map((item, index) => (
@@ -512,11 +512,11 @@ export function TaskChatThreadView({
                     "-mt-3",
                 )}
               >
-                <TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
+                <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
                   {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
                   <TaskChatChronologicalItem item={item}>{renderVisibleItem(item)}</TaskChatChronologicalItem>
                   {answerSlot(item)}
-                </TaskChatQuestionGroup>
+                </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
               </div>
             ))}
       </>

@@ -8,12 +8,19 @@ import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
+import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
 
 /** Rich recovery notices retain their own wording/actions, but have one owner. */
 export const TaskChatAnswerNoticeContext = createContext<{ runId: string; content: ReactNode } | null>(null);
+const FooterQuestion = createContext<string | undefined>(undefined);
+
+/** The existing rendered question is a footer destination, not an answer rule. */
+export function TaskChatAnswerFooterScope({ questionId, children }: { questionId?: string; children: ReactNode }) {
+  return <FooterQuestion.Provider value={questionId}>{children}</FooterQuestion.Provider>;
+}
 
 export function formatAnswerDuration(ms: number | null): string | null {
   if (ms == null || !Number.isFinite(ms)) return null;
@@ -54,6 +61,12 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   notice?: TaskChatAnswerNotice;
   retry?: ReactNode;
 }) {
+  const placeAt = useTaskChatRunItemPlacement(runId, true);
+  const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
+  const questionId = useContext(FooterQuestion);
+  const answerQuestions = useTaskChatAnswerQuestions();
+  const placement = placeAt(recordedAtMs) ?? (answerQuestions && questionId
+    ? { questionId, atMs: recordedAtMs ?? Number.MAX_SAFE_INTEGER, runId: runId ?? undefined } : undefined);
   const ownedNotice = useContext(TaskChatAnswerNoticeContext);
   const override = failed && ownedNotice && ownedNotice.runId === runId ? ownedNotice.content : undefined;
   const [open, setOpen] = useState(false);
@@ -71,7 +84,7 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   const errorTone = marker?.tone === "error" || humanized?.tone === "danger" || failed && !waiting;
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
-  return <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer">
+  const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer">
     <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-baseline" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
       <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
         {override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
@@ -92,4 +105,8 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
       {marker?.planHref ? <Link to={marker.planHref}>View saved plan</Link> : null}
     </div> : null}
   </div>;
+  // The answer-order renderer owns prose and work independently. Use its
+  // existing chronological boundary for this end-state only, never its identity.
+  return placement ? <TaskChatPlacedGroup header={null} identity={null}
+    parts={[{ key: "answer-footer", placement, content: footer }]} /> : footer;
 }
