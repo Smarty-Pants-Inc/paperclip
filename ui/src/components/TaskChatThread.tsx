@@ -5,7 +5,7 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerPlacementProvider, type RunPlacementBoundary, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type RunPlacementBoundary, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
@@ -3422,6 +3422,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       turnsByAnchor,
       unanchored,
     );
+
+    // A sender retains its local send time through the saved-comment handoff.
+    // Session notices can arrive later, backdated before that saved input.
+    // Insert only those dividers using canonical time; never re-sort drawn work.
+    const sessionMarkers = out.filter((item): item is TaskChatMarkerItem =>
+      item.kind === "marker" && item.variant === "session_start" && commentsById.get(item.id)?.authorType === "system");
+    if (sessionMarkers.length) {
+      const markers = new Set<TaskChatItem>(sessionMarkers);
+      const retained = out.filter(item => !markers.has(item));
+      for (const marker of sessionMarkers.sort((a, b) => (taskChatAuthoredAt(a) ?? 0) - (taskChatAuthoredAt(b) ?? 0))) {
+        const atMs = taskChatAuthoredAt(marker) ?? 0;
+        const next = retained.findIndex(item => {
+          const comment = commentsById.get(item.id);
+          const time = comment?.authorType === "user"
+            ? toMs(comment.serverCreatedAt ?? comment.createdAt) : taskChatAuthoredAt(item);
+          return time !== undefined && time > atMs;
+        });
+        retained.splice(next < 0 ? retained.length : next, 0, marker);
+      }
+      out.splice(0, out.length, ...retained);
+    }
 
     // Request anchors can put B before unanchored A, or before A's later failure receipt.
     // Retry lineage, not completion time, orders the whole attempt before its successor.

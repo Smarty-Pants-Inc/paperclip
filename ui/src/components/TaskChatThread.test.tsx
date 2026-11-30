@@ -8205,6 +8205,45 @@ describe("native opening placement and segment order", () => {
     }
   });
 
+  // Keep reason: reset notices use server time, even when a sender retains its local send clock.
+  it.each(["native", "log"])("places a late session marker without reordering drawn output on %s", async transport => {
+    const earlier = comment("earlier", "An earlier question.", 0);
+    const serverTime = new Date(Date.parse(at(10)) + 200);
+    const request = { ...comment("request", "Reply OK only.", 10), clientId: "local-send", serverCreatedAt: serverTime };
+    const answer = { ...reply("answer", "OK", 19), clientRequestId: `native-final:${runId}:answer:request` };
+    const marker = { ...comment("session", "New session", 10),
+      createdAt: new Date(serverTime.getTime() - 1), updatedAt: new Date(at(11)),
+      authorType: "system" as const, authorUserId: null, conversationAnchorAt: null,
+      conversationSessionGeneration: 0, presentation: { kind: "system_notice" as const, tone: "neutral" as const, detailsDefaultOpen: false } };
+    const props: ComponentProps<typeof TaskChatThread> = { issueId: "issue", currentUserId: "viewer",
+      conversationMode: true, onAdd: async () => {}, comments: [earlier, request, answer],
+      linkedRuns: [{ ...run, createdAt: at(11), startedAt: at(11), finishedAt: at(20),
+        ...({ contextCommentId: request.id } as object) }] };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    (transport === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, [
+      { kind: "system", text: "", ts: at(11), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", text: answer.body, channel: "final", ts: at(18), eventSeq: 2, itemId: answer.id },
+    ]);
+    const order = () => [...container.querySelectorAll('[data-testid="task-chat-human-bubble"], [data-testid="task-chat-agent-bubble"], [data-testid="task-chat-answer-footer"]')]
+      .map(node => node.textContent);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    const before = order();
+    expect(container.textContent).toContain("Worked for");
+    props.comments = [earlier, request, answer, marker];
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    assertBefore("New session", request.body);
+    expect(order()).toEqual(before);
+    const live = container.textContent;
+    render(<div />);
+    props.comments = [earlier, { ...request, clientId: undefined, createdAt: serverTime }, answer, marker];
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    expect(container.textContent).toEqual(live);
+    expect(order()).toEqual(before);
+  });
+
   it("keeps a folded non-steered starting input before the opening reply", async () => {
     const request = comment("request", "Start the review.", 10);
     const folded = { ...comment("folded", "Include the appendix in the starting request.", 20), consumedByRunId: runId };

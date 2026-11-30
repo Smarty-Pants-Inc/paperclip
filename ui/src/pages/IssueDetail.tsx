@@ -472,6 +472,7 @@ type ActionableIssueThreadInteraction =
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
 type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
+  serverCreatedAt?: Date | string;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -495,7 +496,10 @@ function reconcileThreadComments(comments: readonly IssueDetailComment[]): Issue
     const saved = previous && !previous.id.startsWith("optimistic-") ? previous : comment;
     const echo = "clientId" in comment && comment.clientId ? comment : previous;
     const clientId = echo && "clientId" in echo ? echo.clientId : undefined;
-    const canonical = { ...saved, ...(clientId ? { clientId, createdAt: echo!.createdAt } : {}) };
+    const canonical = { ...saved, ...(clientId ? {
+      clientId, createdAt: echo!.createdAt,
+      serverCreatedAt: saved.serverCreatedAt ?? (!saved.id.startsWith("optimistic-") ? saved.createdAt : undefined),
+    } : {}) };
     if (previous) byId.delete(previous.id);
     byId.set(canonical.id, canonical);
     if (key) byRequest.set(key, canonical);
@@ -4429,7 +4433,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         if ("clientId" in comment && comment.clientId)
           commentRenderKeys.current.set(comment.id, comment.clientId);
         const clientId = commentRenderKeys.current.get(comment.id);
-        return clientId ? { ...comment, clientId, createdAt: commentSubmissionTimes.current.get(clientId) ?? comment.createdAt } : comment;
+        return clientId ? { ...comment, clientId,
+          serverCreatedAt: comment.serverCreatedAt ?? (!comment.id.startsWith("optimistic-") ? comment.createdAt : undefined),
+          createdAt: commentSubmissionTimes.current.get(clientId) ?? comment.createdAt,
+        } : comment;
       });
     },
     [comments, optimisticComments],
