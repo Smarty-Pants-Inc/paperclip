@@ -1,4 +1,4 @@
-import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, taskChatAuthoredAt, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -498,6 +498,7 @@ export function TaskChatThreadView({
           {header}
         </div>
       ) : null}
+      <TaskChatQuestionOrder items={visibleItems}>
       {history}
       {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4")}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
@@ -506,6 +507,7 @@ export function TaskChatThreadView({
           {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
         </TaskChatQuestionGroup>
       </div>)}
+      </TaskChatQuestionOrder>
     </div>
   );
 

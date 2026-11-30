@@ -52,12 +52,17 @@ function authorKind(comment: IssueChatComment): TaskChatAuthorKind {
   return "agent";
 }
 
+// A formatter is immutable and shared across a history's footers. Constructing
+// one through Date.toLocaleTimeString for every row repeats locale setup.
+let timestampFormatter: Intl.DateTimeFormat | undefined;
+
 /** Shared bubble-footer time format ("2:34 PM") — also used by the description bubble (PAP-375). */
 export function formatTaskChatTimestamp(value: unknown): string | undefined {
   if (!value) return undefined;
   const d = value instanceof Date ? value : new Date(value as string);
   if (Number.isNaN(d.getTime())) return undefined;
-  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  timestampFormatter ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+  return timestampFormatter.format(d);
 }
 
 /** Keep every comment footer on the same compact, user-visible timestamp. */
