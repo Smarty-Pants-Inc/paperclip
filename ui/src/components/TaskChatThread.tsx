@@ -1592,7 +1592,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // A bounded log can serialize the same tool result differently. At
           // the same content watermark, complete native history keeps its
           // chronology instead of replacing it with an already-covered tail.
-          (truncatedRunIds.has(run.id) && terminalHydratedRunIds.has(run.id) &&
+          (truncatedRunIds.has(run.id) && hydratedNativeRunIds.has(run.id) &&
+            // A held run can be fully paged without being terminal.
+            (!isTerminalRunStatus(run.status) || terminalHydratedRunIds.has(run.id)) &&
             !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript))) &&
           (!nativeTranscriptErrorsByRun.has(run.id) || !containsTranscriptWords(logTranscript, nativeTranscript))))) {
         next.set(run.id, nativeTranscript);
