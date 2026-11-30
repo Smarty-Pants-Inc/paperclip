@@ -34,7 +34,7 @@ import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
-import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
+import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   memo,
   useCallback,
@@ -4623,6 +4623,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => window.clearTimeout(timer);
   }, [historyRevealed, savedHistoryPending, hasBudgetedTranscriptRuns, historyKey, issueId]);
   const historyShellRef = useRef<HTMLDivElement>(null);
+  const initialOverflowRef = useRef<{ key: typeof historyKey; overflow: boolean } | null>(null);
   const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
   const scrollCommentId = scrollTarget?.startsWith("comment-") ? scrollTarget.slice("comment-".length) : null;
   const scrollWaitKey = scrollCommentId ? JSON.stringify([issueId, scrollNavigation.key, scrollNavigation.hash]) : "";
@@ -4661,8 +4662,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const bounds = shell?.getBoundingClientRect();
       const scroller = shell?.querySelector('[data-testid="task-chat-scroller"]');
       const composer = shell?.querySelector('[data-testid="task-chat-composer-dock"]');
+      const viewportHeight = scroller?.clientHeight;
+      const scrollHeight = scroller?.scrollHeight;
+      initialOverflowRef.current = {
+        key: historyKey,
+        overflow: (viewportHeight ?? 0) > 0 && scroller?.scrollTop === 0 && (scrollHeight ?? 0) > (viewportHeight ?? 0),
+      };
       const geometry = JSON.stringify([bounds?.x, bounds?.y, bounds?.width, bounds?.height,
-        scroller?.clientHeight, scroller?.scrollHeight, scroller?.scrollTop, composer?.getBoundingClientRect().height]);
+        viewportHeight, scrollHeight, scroller?.scrollTop, composer?.getBoundingClientRect().height]);
       const fontsPending = document.fonts?.status === "loading" && performance.now() - fontWaitStarted < INITIAL_FONT_REVEAL_TIMEOUT_MS;
       stableFrames = geometry === previousGeometry && !fontsPending ? stableFrames + 1 : 0;
       previousGeometry = geometry;
@@ -4713,6 +4720,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
+      <TaskChatInitialOverflow.Provider value={Boolean(issueId) && historyRevealed && initialOverflowRef.current?.key === historyKey && initialOverflowRef.current?.overflow === true}>
       <TaskChatScrollReady.Provider value={scrollLayoutReady && !scrollTargetPending}>
         <TaskChatPresentationProvider
           mode={streamlinedUiEnabled ? "streamlined" : "production"}
@@ -5085,6 +5093,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           </div>
         </TaskChatPresentationProvider>
       </TaskChatScrollReady.Provider>
+      </TaskChatInitialOverflow.Provider>
     </TaskChatExpansionState.Provider>
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>
