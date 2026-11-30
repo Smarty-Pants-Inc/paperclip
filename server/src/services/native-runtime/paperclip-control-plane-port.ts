@@ -47,6 +47,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
 import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
+import { keyValueRow, runLinkRow } from "../recovery/notice-format.js";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 
@@ -517,15 +518,20 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
       ));
     }
-    if (event.eventType === "session.started" && persisted.disposition === "committed") {
+    if (event.eventType === "session.started") {
+      let namedFresh = false;
+      let freshContinuity: Record<string, unknown> = {};
       try {
         let publication: ActivityPublication | null = null;
         // The receipt has committed. Marker failure must never roll it back or fail the run.
+        // Named fresh selections remain durable in the run's sessionContinuity record.
         await this.#db.transaction(async (tx) => {
         const [issue] = await tx.select().from(issues).where(and(eq(issues.id, this.#binding.issueId),
           eq(issues.companyId, this.#binding.companyId))).for("no key update");
         const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.#binding.runId));
-        if (issue && run && this.#matchesPersistedBinding(run)
+        freshContinuity = record(record(run?.runnerProfileJson).sessionContinuity);
+        namedFresh = freshContinuity.freshWithPriorConversation === true;
+        if ((persisted.disposition === "committed" || namedFresh) && issue && run && this.#matchesPersistedBinding(run)
           && issue.assigneeAgentId === this.#binding.agentId
           && (!issue.conversationAgentId || (issue.conversationAgentId === this.#binding.agentId
             && record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration))) {
@@ -546,7 +552,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             sql`${issueComments.conversationSessionGeneration} is not null`,
             sql`${issueComments.presentation}->>'kind' = 'system_notice'`,
             sql`${issueComments.metadata}->>'sourceRunId' = ${run.id}`)).limit(1);
-          if (prior && !marker) {
+          let markerId = marker?.id;
+          if ((prior || namedFresh) && !marker) {
             const context = record(run.contextSnapshot);
             const continuity = issueCommentMetadataSchema.shape.workspaceContinuity.safeParse(context.workspaceContinuity);
             const workspaceContinuity: NonNullable<IssueCommentMetadata["workspaceContinuity"]> =
@@ -577,8 +584,12 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
               conversationSessionGeneration: issue.conversationSessionGeneration,
               body: NATIVE_FRESH_SESSION_MARKER,
               presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
-              metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections: [] }, createdAt: markerAt,
+              metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections: namedFresh ? [{ title: "Conversation", rows: [
+                keyValueRow("Reason", String(freshContinuity.reason)),
+                runLinkRow("Run", { id: run.id, status: run.status, agentId: run.agentId }),
+              ] }] : [] }, createdAt: markerAt,
             });
+            markerId = comment!.id;
             publication = (await persistActivity(tx as unknown as Db, {
               companyId: issue.companyId, actorType: "system", actorId: "conversation",
               action: "issue.conversation_session_started", entityType: "issue", entityId: issue.id, runId: run.id,
@@ -586,13 +597,29 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
                 commentId: comment!.id, sourceRunId: run.id, workspaceContinuity },
             })).publication;
           }
+          if (namedFresh && markerId && freshContinuity.noticeId !== markerId) await tx.update(heartbeatRuns).set({
+            runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionContinuity,noticeId}', ${JSON.stringify(markerId)}::jsonb)`,
+          }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
         }
         this.#assertActive(options);
         });
         if (publication) publishActivity(publication);
       } catch (err) {
-        logger.warn({ err, runId: this.#binding.runId, issueId: this.#binding.issueId },
-          "Could not record fresh-session marker; continuing after committed session.started");
+        // A read may fail before the marker transaction reaches the run. Recover
+        // its durable selection name for the warning only; diagnostics are best effort too.
+        if (!namedFresh) {
+          try {
+            const [run] = await this.#db.select({ runnerProfileJson: heartbeatRuns.runnerProfileJson })
+              .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, this.#binding.companyId),
+                eq(heartbeatRuns.id, this.#binding.runId)));
+            freshContinuity = record(record(run?.runnerProfileJson).sessionContinuity);
+            namedFresh = freshContinuity.freshWithPriorConversation === true;
+          } catch { /* A failed diagnostic read must not fail the committed start. */ }
+        }
+        logger.warn({ err, runId: this.#binding.runId, issueId: this.#binding.issueId,
+          namedFresh, reason: freshContinuity.reason }, namedFresh
+          ? "Could not record NAMED fresh-session marker; continuing after committed session.started"
+          : "Could not record fresh-session marker; continuing after committed session.started");
       }
     }
     const committedAtMs = Date.now();
