@@ -645,6 +645,9 @@ function FoldedActivityGroup({
       !(dockRunId && activity.kind === "thinking" && !activity.lines.some(line => line.trim())),
   );
   const latest = activities.at(-1);
+  // Whole prose can leave finished work in the trailing live phase. Its
+  // expanded title still names that work; the collapsed live row is unchanged.
+  const showSummary = !item.active || (expanded && !activities.some((activity) => presentation(activity, true)?.running));
   const summary = completedActivitySummary(activities);
   const SummaryIcon = summary.icon;
   const countLabel = `${activities.length} ${activities.length === 1 ? "activity" : "activities"}`;
@@ -683,9 +686,9 @@ function FoldedActivityGroup({
             onClick={() => setExpanded(!expanded)}
             aria-expanded={expanded}
             aria-controls={expanded ? historyId : undefined}
-            aria-label={`${expanded ? "Collapse" : "Expand"} ${item.active ? countLabel : `${summary.fullLabel.toLowerCase()} (${countLabel})`}`}
+            aria-label={`${expanded ? "Collapse" : "Expand"} ${showSummary ? `${summary.fullLabel.toLowerCase()} (${countLabel})` : countLabel}`}
           >
-            {!item.active ? (
+            {showSummary ? (
               <span
                 className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs"
                 data-completed-summary
