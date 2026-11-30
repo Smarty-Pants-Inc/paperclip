@@ -1,4 +1,3 @@
-import { TaskChatPlacedAnswer } from "./TaskChatAnswerPlacement";
 import { useId, useState, type ReactNode } from "react";
 import { completedActivitySummary } from "./completed-activity-summary";
 import {
@@ -656,7 +655,7 @@ function FoldedActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <TaskChatPlacedAnswer itemId={item.interstitial.id}><div
+        <div
           className="min-w-0 px-1 text-sm text-foreground/90"
           data-testid="task-chat-phase-interstitial"
           data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
@@ -664,7 +663,7 @@ function FoldedActivityGroup({
           <MarkdownBody softBreaks linkIssueReferences>
             {item.interstitial.text}
           </MarkdownBody>
-        </div></TaskChatPlacedAnswer>
+        </div>
       ) : null}
       {latest ? (
         <div className="min-w-0">
