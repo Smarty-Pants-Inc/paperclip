@@ -14,6 +14,20 @@ export function statusSentences(text: string): string[] {
   return normalized ? normalized.split(/(?<=[.!?…])\s+/u) : [];
 }
 
+/** An instruction belongs only beside an enabled action for this viewer.
+ * Keep the server's cause and any non-instruction clauses verbatim. */
+export function retryInstructionText(text: string, enabled: boolean) {
+  if (enabled) return text;
+  const retryInstruction = /\bretry\s+to\b|\b(?:press|click|choose|select|then)\s+retry\b/i;
+  return statusSentences(text).flatMap(sentence => retryInstruction.test(sentence) ? sentence.split(/(?<=;)\s*/u) : [sentence]).map(part => {
+    const instruction = retryInstruction.exec(part);
+    if (!instruction) return part;
+    const fact = part.slice(0, instruction.index)
+      .replace(/(?:,?\s*\b(?:or|and|alternatively))?[,\s]*$/iu, "").trim();
+    return fact ? /[.!?…]$/u.test(fact) ? fact : `${fact}.` : "";
+  }).filter(Boolean).join(" ").trim();
+}
+
 export function statusSentenceKey(text: string) {
   return text.replace(/\s+/g, " ").trim().replace(/\p{P}+$/u, "").toLowerCase();
 }

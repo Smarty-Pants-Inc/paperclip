@@ -2,7 +2,7 @@ import { describeError } from "@/api/errors";
 import { AlertCircle, ShieldX, ArrowRight } from "lucide-react";
 import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
-import { TaskStatusCopy } from "./task-chat/TaskChatStatusContext";
+import { retryInstructionText, TaskStatusCopy } from "./task-chat/TaskChatStatusContext";
 
 export interface ProjectAccessNoticeProps {
   agentName?: string;
@@ -18,7 +18,7 @@ export interface ProjectAccessNoticeProps {
 
 export function ProjectAccessNotice({ agentName = "This agent", projectName, ready, canManage, canRetry, onManage, onRetry, error, className }: ProjectAccessNoticeProps) {
   const title = ready ? "Project access is ready" : `${agentName} can’t access this project`;
-  const message = ready ? "The agent can now access the required project. Retry to continue with your saved message."
+  const message = ready ? retryInstructionText("The agent can now access the required project. Retry to continue with your saved message.", canRetry)
     : `This task needs ${projectName ?? "a project"} outside the agent’s allowed projects. The agent hasn’t started. Your message is saved.`;
   return <TaskStatusCopy text={`${title}. ${message}`}><section role={ready ? "status" : "alert"} aria-label="Project access" className={cn("space-y-4 rounded-lg bg-destructive/10 p-4 text-foreground", className)}>
     <div className="flex items-start gap-3">
