@@ -15,7 +15,7 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 describe("TaskChatRunnerTurn task rows", () => {
-  it("keeps created cards at their tool boundaries when a saved answer carries its work to its question", async () => {
+  it("keeps created cards at their tool boundaries when saved prose moves to another question", async () => {
     const host = document.createElement("div"); document.body.append(host);
     const root = createRoot(host);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -38,9 +38,11 @@ describe("TaskChatRunnerTurn task rows", () => {
       expect(rows.map(row => row.getAttribute("data-timeline-row-id")?.split(":")[0]))
         .toEqual(["one", "first", "two", "second", "three"]);
       const slot = host.querySelector('[data-saved-answer-slot="answer"]')!;
-      expect(slot.querySelectorAll(".coordinator-created-task")).toHaveLength(2);
+      expect(slot.querySelectorAll(".coordinator-created-task")).toHaveLength(0);
       expect(host.querySelectorAll(".coordinator-created-task")).toHaveLength(2);
-      expect(slot.querySelector('[data-testid="task-chat-final-response"]')?.textContent).toContain("The tasks are ready.");
+      expect(rows[1].querySelector('a[href="/issues/first"]')?.textContent).toContain("Created first");
+      expect(rows[3].querySelector('a[href="/issues/second"]')?.textContent).toContain("Created second");
+      expect(slot.textContent).toContain("The tasks are ready.");
     } finally {
       await act(() => root.unmount()); host.remove(); client.clear(); vi.restoreAllMocks();
     }

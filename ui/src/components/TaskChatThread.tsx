@@ -1857,16 +1857,36 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Missing/unknown slots retain the baseline rendering, without guessing
       // from an ACK, a read cursor or the time the answer was saved.
       if (questions.some(question => !question || question.deletedAt)) continue;
-      const question = questions.reduce((latest, candidate) =>
+      let question = questions.reduce((latest, candidate) =>
         toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
         (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
       const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
       const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
-      answers.push({ answerId: comment.id, questionId: question.id, runId: key.runId, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
+      // Saved attribution identifies the answer, not its drawing position.
+      // Once a later input is heard, all subsequently authored output stays
+      // below it, including an answer that names an earlier question. Resolve
+      // from the same durable read record on first save and on reload.
+      let chronological = false;
+      if (authoredAtMs !== undefined && Number.isFinite(authoredAtMs)) {
+        let heardAtMs = -Infinity;
+        for (const boundary of runPlacementBoundaries) {
+          if (boundary.runId !== key.runId) continue;
+          const heardQuestion = commentsById.get(boundary.questionId);
+          // The named native steering acknowledgement is the run's taken
+          // record. A separate user-message event is not required to hear it.
+          if (heardQuestion && !heardQuestion.deletedAt && (chronological || toMs(heardQuestion.createdAt) >= toMs(question.createdAt)) &&
+              boundary.atMs <= authoredAtMs && boundary.atMs > heardAtMs) {
+            question = heardQuestion;
+            heardAtMs = boundary.atMs;
+            chronological = true;
+          }
+        }
+      }
+      answers.push({ answerId: comment.id, questionId: question.id, chronological, runId: key.runId, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
         authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
     }
     return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
-  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun]);
+  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, runPlacementBoundaries]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();

@@ -1,5 +1,5 @@
 import { groupImageResources } from "./image-resources";
-import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, useTaskChatAnswerLookup, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -248,6 +248,7 @@ export function TaskChatRunnerTurn({
   const answerFor = useTaskChatAnswerLookup();
   const dockRunId = useTaskChatSessionRun();
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
+  const crossesAnswer = useTaskChatAnswerBoundary(runId);
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
@@ -349,7 +350,9 @@ export function TaskChatRunnerTurn({
     for (const activity of row.items) {
       const placement = placeWorkAt(taskChatAuthoredAt(activity));
       const previous = pieces.at(-1);
-      if (previous && previous.placement?.questionId === placement?.questionId) previous.items.push(activity);
+      const previousAt = previous?.items.at(-1) ?? previous?.interstitial;
+      if (previous && previous.placement?.questionId === placement?.questionId &&
+          !crossesAnswer(previousAt ? taskChatAuthoredAt(previousAt) : undefined, taskChatAuthoredAt(activity))) previous.items.push(activity);
       else pieces.push({ items: [activity], placement });
     }
     if (!pieces.length) pieces.push({ items: [], placement: undefined });

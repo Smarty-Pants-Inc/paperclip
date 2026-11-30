@@ -11,6 +11,8 @@ export interface SavedAnswerPlacement {
   atMs?: number;
   /** Native first-authored time, independent of a final display/read clock. */
   authoredAtMs?: number;
+  /** Keep the authored slot even within the current heard-input group. */
+  chronological?: boolean;
 }
 
 export interface RunPlacementBoundary { runId: string; questionId: string; atMs: number }
@@ -212,7 +214,7 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
       runKeys.set(runId, keys);
       const logical: unknown[] = [];
       for (const boundary of boundariesByRun.get(runId) ?? []) logical.push(boundary.questionId, boundary.atMs);
-      for (const answer of answersByRun.get(runId) ?? []) logical.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId));
+      for (const answer of answersByRun.get(runId) ?? []) logical.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId), answer.chronological);
       logicalRunKeys.set(runId, logical);
     }
     return { authoredByAnswer, positionByAnswer, answersByPosition, firstIdentityIds, boundariesByRun, answersByRun, endByQuestion, runKeys, logicalRunKeys };
@@ -297,10 +299,10 @@ export function useTaskChatAnswerTarget(itemId: string, enabled = true) {
   const questionId = useContext(Question);
   const context = usePlacementContext(context => {
     const answer = answerFor(context, itemId);
-    return [questionId, answer?.questionId, answer ? context.targets.get(answer.answerId) : undefined];
+    return [questionId, answer?.questionId, answer?.chronological, answer ? context.targets.get(answer.answerId) : undefined];
   }, enabled);
   const answer = answerFor(context, itemId);
-  if (!context || !answer || answer.questionId === questionId) return undefined;
+  if (!context || !answer || (answer.questionId === questionId && !answer.chronological)) return undefined;
   return context.targets.get(answer.answerId);
 }
 
@@ -324,7 +326,7 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
   const questionId = useContext(Question);
   const context = usePlacementContext(context => [context.ready, ...parts.flatMap(part => {
     const answer = part.answerId ? answerFor(context, part.answerId) : undefined;
-    return [answer?.questionId, answer ? context.positionByAnswer.get(answer.answerId) : undefined,
+    return [answer?.questionId, answer?.chronological, answer ? context.positionByAnswer.get(answer.answerId) : undefined,
       ...(part.placement ? (context.byQuestion.get(part.placement.questionId) ?? []).filter(answer => answer.transcriptPrefix).flatMap(answer => [answer.answerId, authoredAt(context, answer)]) : [])];
   })]);
   const [retainedContent, setRetainedContent] = useState<ReadonlySet<string>>(() => new Set());
@@ -336,7 +338,7 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
   }), []);
   const moves = (part: AnswerGroupPart) => {
     const answer = part.answerId ? answerFor(context, part.answerId) : undefined;
-    return !!(context && answer && answer.questionId !== questionId && context.positions.has(positionFor(context, answer) ?? ""));
+    return !!(context && answer && (answer.questionId !== questionId || answer.chronological) && context.positions.has(positionFor(context, answer) ?? ""));
   };
   const empty = !retainedContent.size && parts.length > 0 && parts.every(part => part.placement || (!part.retained && moves(part)));
   const blocks: AnswerGroupPart[][] = [];
@@ -366,6 +368,15 @@ export function TaskChatRetainedContent({ present = true, children }: { present?
     return () => retain?.(id, false);
   }, [retain, id, present]);
   return children;
+}
+
+/** Keep folded work on either side of a saved answer's authored position. */
+export function useTaskChatAnswerBoundary(runId?: string | null) {
+  const questionId = useContext(Question);
+  const context = usePlacementContext(context => [questionId, ...(runId ? context.logicalRunKeys.get(runId) ?? [] : [])]);
+  return (before: number | undefined, after: number | undefined) => before !== undefined && after !== undefined &&
+    (context?.answersByRun.get(runId ?? "") ?? []).some(answer => answer.chronological && answer.questionId === questionId &&
+      authoredAt(context!, answer) > before && authoredAt(context!, answer) < after);
 }
 
 /** Explicit ACKs can move later-authored work forward, never backward. */
@@ -462,7 +473,7 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
   const questionId = useContext(Question);
   const context = usePlacementContext(context => {
     const answer = answerFor(context, itemId);
-    return [context.registerSource, answer?.answerId, context.ready, answer ? context.positionByAnswer.get(answer.answerId) : undefined, firstIdentity(context, answer)];
+    return [context.registerSource, answer?.answerId, answer?.chronological, context.ready, answer ? context.positionByAnswer.get(answer.answerId) : undefined, firstIdentity(context, answer)];
   });
   const answer = answerFor(context, itemId);
   const id = useId();
@@ -474,7 +485,7 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
   const target = useTaskChatAnswerTarget(itemId);
   // Discover the destination in layout before parsing/drawing the same saved
   // prose twice. Missing/unmounted questions still keep their source fallback.
-  if (!target && context && answer && answer.questionId !== questionId &&
+  if (!target && context && answer && (answer.questionId !== questionId || answer.chronological) &&
       (!context.ready || context.positionByAnswer.has(answer.answerId))) return null;
   return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}{children}</>, target, itemId) : children;
 }
