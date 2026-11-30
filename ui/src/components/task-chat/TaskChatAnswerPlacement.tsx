@@ -380,11 +380,10 @@ export function TaskChatRetainedContent({ present = true, children }: { present?
 
 /** Keep folded work on either side of a saved answer's authored position. */
 export function useTaskChatAnswerBoundary(runId?: string | null) {
-  const questionId = useContext(Question);
-  const context = usePlacementContext(context => [questionId, ...(runId ? context.logicalRunKeys.get(runId) ?? [] : [])]);
+  const context = usePlacementContext(context => [...(runId ? context.logicalRunKeys.get(runId) ?? [] : [])]);
   return (before: number | undefined, after: number | undefined) => before !== undefined && after !== undefined &&
-    (context?.answersByRun.get(runId ?? "") ?? []).some(answer => answer.chronological && answer.questionId === questionId &&
-      authoredAt(context!, answer) > before && authoredAt(context!, answer) < after);
+    (context?.answersByRun.get(runId ?? "") ?? []).some(answer => answer.chronological &&
+      authoredAt(context!, answer) >= before && authoredAt(context!, answer) < after);
 }
 
 /** Explicit ACKs can move later-authored work forward, never backward. */

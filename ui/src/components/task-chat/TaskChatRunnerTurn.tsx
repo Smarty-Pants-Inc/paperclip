@@ -329,7 +329,11 @@ export function TaskChatRunnerTurn({
       : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
   </div>;
   const finalId = final ? readReceipt?.id ?? final.id : undefined;
-  const parts: AnswerGroupPart[] = [];
+  const parts: (AnswerGroupPart & { authoredAtMs?: number })[] = [];
+  // A newer native final can advance the segment clock while an earlier saved
+  // reply still owns this renderer. Its first-authored position stays fixed.
+  const finalAuthoredAt = (finalId ? answerFor(finalId)?.authoredAtMs : undefined) ??
+    (final ? taskChatAuthoredAt(final) : undefined);
   const showActivityUnavailable = activityUnavailable && !(dockRunId && dockRunId === runId);
   if (mcpStartupFailures.length || showActivityUnavailable) parts.push({ key: "health", content: <>
     <TaskChatRunHealthBanner failures={mcpStartupFailures} />
@@ -339,11 +343,11 @@ export function TaskChatRunnerTurn({
   </> });
   for (const row of timelineRows) {
     if (row.kind !== "activity_phase") {
-      parts.push({ key: row.id, placement: placeWorkAt(taskChatAuthoredAt(row)), timeline: true, content: renderRow(row) });
+      parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row)), timeline: true, content: renderRow(row) });
       continue;
     }
-    // Split a phase only at an explicit receipt boundary. Each activity item
-    // stays whole, including a tool's result and all of its later updates.
+    // Split at receipt and authored answer boundaries from the first frame.
+    // Each tool stays whole, including its result and all later updates.
     const pieces: { interstitial?: TaskChatMessageItem; items: typeof row.items; placement?: AnswerGroupPart["placement"] }[] = [];
     if (row.interstitial) pieces.push({ interstitial: row.interstitial, items: [],
       placement: answerFor(row.interstitial.id) ? undefined : placeWorkAt(taskChatAuthoredAt(row.interstitial)) });
@@ -351,8 +355,12 @@ export function TaskChatRunnerTurn({
       const placement = placeWorkAt(taskChatAuthoredAt(activity));
       const previous = pieces.at(-1);
       const previousAt = previous?.items.at(-1) ?? previous?.interstitial;
-      if (previous && previous.placement?.questionId === placement?.questionId &&
-          !crossesAnswer(previousAt ? taskChatAuthoredAt(previousAt) : undefined, taskChatAuthoredAt(activity))) previous.items.push(activity);
+      const before = previousAt ? taskChatAuthoredAt(previousAt) : undefined;
+      const after = taskChatAuthoredAt(activity);
+      const crossesFinal = finalAuthoredAt !== undefined && before !== undefined && after !== undefined &&
+        before <= finalAuthoredAt && finalAuthoredAt < after;
+      if (previous && previous.placement?.questionId === placement?.questionId && !crossesFinal &&
+          !crossesAnswer(before, after)) previous.items.push(activity);
       else pieces.push({ items: [activity], placement });
     }
     if (!pieces.length) pieces.push({ items: [], placement: undefined });
@@ -360,7 +368,7 @@ export function TaskChatRunnerTurn({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      parts.push({ key: fragment.id, answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
+      parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
     }
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
@@ -374,14 +382,20 @@ export function TaskChatRunnerTurn({
       waitingLabel: awaitingContinuation ? waitSummary : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)} notice={footerNotice} retry={footerRetry} /> : null;
-  if (final) parts.push({ key: finalId!, answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(taskChatAuthoredAt(final)), content: <div className="w-full" data-testid="task-chat-final-response">
-    <TaskChatAnswerSlot atMs={taskChatAuthoredAt(final) ?? -Infinity} />
+  if (final) {
+    // Saving changes the answer's identity, not where its prose was authored.
+    // Insert before later source work even while no saved answer exists yet.
+    const laterIndex = finalAuthoredAt === undefined ? -1 : parts.findIndex(part =>
+      part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
+    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: finalId!, answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <div className="w-full" data-testid="task-chat-final-response">
+    <TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
       animateEntry={false} hideAgentIdentity footer={footerWithAnswer ? footer : undefined}
     />
   </div> });
+  }
   if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
