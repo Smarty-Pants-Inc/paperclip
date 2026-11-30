@@ -118,6 +118,21 @@ describe("TaskChatRunnerTurn", () => {
     expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
   });
 
+  // Keep reason: this reason preserves an active task pause, not an admitted response wake.
+  it("draws a preserved task pause with the stop tone", () => {
+    const label = runWaitLabel({ continuation: { kind: "response_wake" } },
+      { finalizationReasonCode: "response_wait_pause_preserved" }, [], "run-1");
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" status="succeeded" awaitingContinuation continuationLabel={label}
+        startedAtMs={0} finishedAtMs={20_000}
+        items={[{ id: "answer", kind: "message", author: "agent", channel: "final", text: "The first part is ready." }]} />
+    </ThemeProvider></MemoryRouter>));
+    const line = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!;
+    expect(line.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Paused.");
+    expect(line.querySelector(".text-destructive")).not.toBeNull();
+    expect(container.textContent).not.toContain("Waiting for the next message.");
+  });
+
   // Keep reason: a transcript yield alone cannot identify who owes a response.
   it("does not name a person from a transcript-only yield without an addressee", () => {
     render([{ id: "yield", kind: "protocol", surface: "run_result", disposition: "yielded", summary: "Choose a region.",
@@ -250,6 +265,14 @@ describe("TaskChatRunnerTurn", () => {
     expect(pendingRunWaitLabel("failed", null, { state: "retry_scheduled", responsibility: "system", canRetry: false,
       retryWait: { reason: "workspace_busy", message: "Waiting for workspace" }, intentId: null, nextRetryAt: null,
       userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1" })).toBe("Waiting for workspace");
+  });
+
+  // Keep reason: stale retry state cannot grant a user-owned confirmation to a second surface.
+  it("does not turn a user-owned stop confirmation into a retry admission wait", () => {
+    expect(pendingRunWaitLabel("failed", null, { state: "retry_scheduled", responsibility: "user", canRetry: false,
+      retryWait: { reason: "process_identity_missing", message: "Confirm that the previous run stopped." },
+      intentId: null, nextRetryAt: null, userAction: "confirm_run_stopped", sourceRunIds: ["run-1"],
+      observedRunId: "run-1" })).toBeNull();
   });
 
   // Keep reason: server-owned waits do not become red endings merely because saved prose exists.

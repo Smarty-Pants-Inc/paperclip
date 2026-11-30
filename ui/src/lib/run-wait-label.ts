@@ -3,7 +3,7 @@ import type { ExecutionProjection, IssueThreadInteraction, TaskInterruptionPrese
 /** A server-owned retry/provider hold is not a final failed attempt. */
 export function pendingRunWaitLabel(status: string, execution?: ExecutionProjection | null, interruption?: TaskInterruptionPresentation | null): string | null {
   if (execution && ["retry_scheduled", "waiting_for_provider"].includes(execution.phase)) return execution.label;
-  if (interruption?.state === "retry_scheduled") return interruption.retryWait?.message ?? "Retry scheduled";
+  if (interruption?.state === "retry_scheduled" && interruption.responsibility !== "user") return interruption.retryWait?.message ?? "Retry scheduled";
   return status === "scheduled_retry" || status === "retry_scheduled" ? "Retry scheduled" : null;
 }
 
