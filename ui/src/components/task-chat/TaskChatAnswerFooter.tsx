@@ -48,7 +48,7 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
 }
 
 /** One answer owns one end-state line, including answers with no prose. */
-export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry }: {
+export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
   runId?: string | null;
   failed?: boolean;
   waiting?: boolean;
@@ -60,6 +60,7 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   actions?: ReactNode;
   notice?: TaskChatAnswerNotice;
   retry?: ReactNode;
+  placedWithAnswer?: boolean;
 }) {
   const placeAt = useTaskChatRunItemPlacement(runId, true);
   const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
@@ -107,6 +108,6 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   </div>;
   // The answer-order renderer owns prose and work independently. Use its
   // existing chronological boundary for this end-state only, never its identity.
-  return placement ? <TaskChatPlacedGroup header={null} identity={null}
+  return placement && !placedWithAnswer ? <TaskChatPlacedGroup header={null} identity={null}
     parts={[{ key: "answer-footer", placement, content: footer }]} /> : footer;
 }
