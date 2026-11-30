@@ -20322,6 +20322,30 @@ async function createRunnerdBackendWithinSessionClaim(
       } catch (error) { cursorCloudRuntime?.unregister(); throw error; }
     },
     openReplacementSession: async (sessionInput, previous) => {
+      // Smarty: automatic recovery cannot archive a refused backup and
+      // replace its conversation. Explicit replacement keeps its stock road.
+      if (previous.providerRecoveryPolicy && remoteTarget?.transport === "sandbox" && remoteTarget.reusableLeaseConfigured === true && !remoteHarnessStatePrepared
+        && ["created", "resumed"].includes(sandboxLeaseAcquisition?.outcome ?? "")
+        && harnessBackupCandidates(root).some(candidate => existsSync(resolve(candidate, "manifest.json")))) {
+        try {
+          if (!prepareExternalRunnerState) throw new Error("restore_not_prepared");
+          await prepareExternalRunnerState();
+          // Resume the restored provider before the stock archive-and-open path.
+          const restored = await backend.recoverSession?.(previous, {
+            signal: sessionInput.signal ?? new AbortController().signal,
+          });
+          if (!restored?.recovered || !restored.session) throw new Error("restored_session_not_recovered");
+          const managed = wrapManagedSession(restored.session);
+          await recordAdmittedProviderPack(managed, previous.identity, Boolean(adoptedProcess));
+          return managed;
+        } catch {
+          const reason = "runner_harness_backup_restore_refused";
+          if (input.onLog) {
+            try { await input.onLog("stderr", `[paperclip-runner] ${reason}: saved conversation kept; replacement refused\n`); } catch {}
+          } else logger.warn({ runId: input.execution.binding.runId }, reason);
+          throw new NativeProviderStateIncompatibleError(reason);
+        }
+      }
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");

@@ -31,7 +31,7 @@ import { DurablePrpControlPlane, executeNativeSession, QUALIFIED_ACPX_PROFILES, 
 // checkpoint publication/stamps, routes, lease acquisition and SQL stay real.
 const roadTransport = vi.hoisted(() => ({ factory: undefined as (() => unknown) | undefined,
   options: {} as { prepareExternalRunnerState?: () => Promise<void> }, freshCalls: 0,
-  restoreFailure: null as string | null,
+  restoreFailure: null as string | null, recoverFailuresRemaining: 0,
   resume: undefined as ((snapshot: PersistedNativeSession) => Promise<NativeSession>) | undefined }));
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => ({
   ...await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>(),
@@ -43,6 +43,10 @@ vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => ({
         capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
       recoverSession: async (snapshot: PersistedNativeSession) => {
         options.codexTransportFactory!();
+        // One transient refusal reaches openReplacementSession BEFORE a restore.
+        // Its guard must resume the restored conversation, never fresh-open it.
+        if (roadTransport.recoverFailuresRemaining-- > 0)
+          return { recovered: false, reason: "BUG101_TRANSIENT_RECOVERY_FAILURE_BEFORE_RESTORE" };
         try { await roadTransport.options.prepareExternalRunnerState!(); }
         catch (error) { roadTransport.restoreFailure = String(error); return { recovered: false, reason: String(error) }; }
         return { recovered: true, session: await roadTransport.resume!(snapshot) };
@@ -346,6 +350,7 @@ describeDb("retired native backup source authority", () => {
 
   const roadCells = [
     { name: "per_turn_done", mode: "per_turn", reason: "issue_terminal_done", receipt: "stopped", later: false, restores: true },
+    { name: "restore_succeeds_in_replacement_guard", mode: "per_turn", reason: "issue_terminal_done", receipt: "stopped", later: false, restores: true },
     { name: "per_turn_cancelled", mode: "per_turn", reason: "issue_terminal_cancelled", receipt: "stopped", later: false, restores: true },
     { name: "warm_older_save", mode: "warm", reason: "issue_terminal_done", receipt: "stopped", later: true, restores: false },
     { name: "warm_cancelled_older_save", mode: "warm", reason: "issue_terminal_cancelled", receipt: "stopped", later: true, restores: false },
@@ -356,14 +361,10 @@ describeDb("retired native backup source authority", () => {
     { name: "unlisted_control", mode: "per_turn", reason: "pending_cleanup_retry", receipt: "stopped", later: false, restores: false },
   ] as const;
 
-  // A alone deliberately retains today's replacement road. Keep every refusal
-  // cell (especially older saves): the B-dependent named-stop expectation is
-  // expected-to-differ here, NOT a skipped no-rewind safety assertion.
-  it.each(roadCells.map(cell => ({ ...cell, roadExpectation: cell.restores
-    ? "A-only same conversation" : "A-only; B-dependent named stop expected-to-differ" })))(
-    "BUGS-101 real-row road: $name [$roadExpectation]", async cell => {
+  it.each(roadCells)("BUGS-101 real-row road: $name", async cell => {
     roadTransport.freshCalls = 0;
     roadTransport.restoreFailure = null;
+    roadTransport.recoverFailuresRemaining = cell.name === "restore_succeeds_in_replacement_guard" ? 1 : 0;
     roadTransport.resume = undefined;
     const root = await mkdtemp(join(tmpdir(), "bug101-road-"));
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "controller"));
@@ -608,8 +609,7 @@ describeDb("retired native backup source authority", () => {
       }
       const failure = roadTransport.restoreFailure;
       const continuityArchives = await readdir(join(scopedRunnerdStateRoot(execution), "continuity-breaks")).catch(() => [] as string[]);
-      console.log("BUG101_CELL=" + JSON.stringify({ name: cell.name, roadExpectation: cell.roadExpectation,
-        expectedToDifferWithoutB: !cell.restores, continuityArchives: continuityArchives.length,
+      console.log("BUG101_CELL=" + JSON.stringify({ name: cell.name, continuityArchives: continuityArchives.length,
         companyId, issueId, sourceRunId, currentRunId,
         sourceLeaseId: source.id, targetLeaseId: target.id, sourceProviderLeaseId: source.providerLeaseId, targetProviderLeaseId: target.providerLeaseId,
         sessionId, lifecycle: cell.mode, reason: retired!.failureReason, receipt: cell.receipt, stamp,
@@ -624,23 +624,17 @@ describeDb("retired native backup source authority", () => {
         expect(resumedTurns).toBe(1);
         expect(roadTransport.freshCalls).toBe(0);
         expect(restored).toEqual(conversation);
+        expect(continuityArchives).toHaveLength(0);
+        expect(spans.some(span => span.name === "provider.session.archive_before_replacement")).toBe(false);
         expect(spans.some(span => span.name === "harness_state.failover_restore")).toBe(true);
       } else {
         expect(failure).toContain("runner_harness_state_mismatch: backup_without_reusable_lease");
-        // A-only observation: refusal is not a named stop without B. The stock
-        // road archives the old authority and attempts ONE fresh conversation;
-        // the controlled provider tripwire ends that attempt before any turn.
-        expect(String(runtimeFailure)).toContain("BUG101_NEW_CONVERSATION_ATTEMPT");
-        expect(roadTransport.freshCalls).toBe(1);
-        expect(runLogs.filter(line => line.includes("runner_harness_backup_restore_refused"))).toHaveLength(0);
-        expect(resumedTurns).toBe(0);
-        expect(restored).toBeNull();
+        expect(String(runtimeFailure)).toContain("runner_harness_backup_restore_refused");
+        expect((runtimeFailure as { code?: string }).code).toBe("native_provider_state_incompatible");
+        expect(roadTransport.freshCalls).toBe(0);
+        expect(runLogs.filter(line => line.includes("runner_harness_backup_restore_refused"))).toHaveLength(1);
         expect(spans.some(span => span.name === "harness_state.failover_restore")).toBe(false);
-        expect(continuityArchives).toHaveLength(1);
-        await expect(readFile(join(remoteSession(target), "filesystem/codex-home/conversation.json"), "utf8")).rejects.toThrow();
-        const archivedBackup = join(scopedRunnerdStateRoot(execution), "continuity-breaks", continuityArchives[0]!,
-          "failover-backups/current/codex-home/conversation.json");
-        expect(JSON.parse(await readFile(archivedBackup, "utf8"))).toEqual(conversation);
+        expect(JSON.parse(await readFile(join(backupRoot, "codex-home/conversation.json"), "utf8"))).toEqual(conversation);
       }
       expect(heartbeat.getTaskDrainStatus().ownerId).toBe(hold.ownerId);
     } finally {
