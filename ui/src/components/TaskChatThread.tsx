@@ -28,6 +28,7 @@ import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from 
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
+import { recordedTaskHandoffs, type RecordedTaskHandoff } from "@/components/task-chat/task-creation-records";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useConnectivity } from "@/lib/connectivity";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -2555,11 +2556,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // heavy assembly memo doesn't recompute on every parent render.
   const hasBrief = Boolean(issueBrief);
 
-  const taskHandoffItems = useMemo(() =>
-    standaloneChatHandoffs(taskHandoffs.handoffs, interactions ?? [])
+  const creationHistory = useRef<{ scope: string; records: Map<string, RecordedTaskHandoff>; observed: Set<string> }>({ scope: "", records: new Map(), observed: new Set() });
+  const creationScope = `${companyId}:${currentUserId}:${issueId}`;
+  if (creationHistory.current.scope !== creationScope) creationHistory.current = { scope: creationScope, records: new Map(), observed: new Set() };
+  const taskHandoffItems = useMemo(() => {
+    if (!conversationMode) return [];
+    const records = creationHistory.current.records;
+    for (const handoff of recordedTaskHandoffs(
+      [logTranscriptByRun, transcriptByRun], taskHandoffs.handoffs, props.creationActivity ?? [],
+    )) {
+      const drawn = records.get(handoff.issueId);
+      records.set(handoff.issueId, drawn ? { ...drawn, status: handoff.status, deleted: drawn.deleted || handoff.deleted } : handoff);
+    }
+    if (taskHandoffs.isSuccess && !taskHandoffs.hasNextPage) {
+      const currentIds = new Set(taskHandoffs.handoffs.map(handoff => handoff.issueId));
+      for (const id of creationHistory.current.observed) {
+        const record = records.get(id);
+        if (record && !currentIds.has(id)) records.set(id, { ...record, deleted: true });
+      }
+      for (const id of currentIds) creationHistory.current.observed.add(id);
+    }
+    return standaloneChatHandoffs([...records.values()], interactions ?? [])
       .filter(handoff => toMs(handoff.createdAt) >= conversationWindowStart)
-      .map(handoff => ({ id: handoff.id, kind: "task_handoff" as const, handoff, animateEntry: liveHandoffIds.has(handoff.id) })),
-  [taskHandoffs.handoffs, interactions, conversationWindowStart, liveHandoffIds]);
+      .map(handoff => ({ id: handoff.id, kind: "task_handoff" as const, handoff, animateEntry: liveHandoffIds.has(handoff.id) }));
+  }, [creationScope, conversationMode, logTranscriptByRun, transcriptByRun, props.creationActivity,
+    taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
   const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
     const embeddedHandoffIds = new Set<string>();
     // A native segment owns the same renderer in the chronological body while
