@@ -8104,6 +8104,30 @@ describe("native opening placement and segment order", () => {
     }
   });
 
+  it.each([false, true])("keeps pending sends ordered unless the newer send has its own ACK (heard=%s)", async heard => {
+    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
+    const older = { ...comment("m2", "Older unheard send", 5), consumedByRunId: runId, steeredIntoRunId: runId };
+    const newer = { ...comment("m3", "Newer send", 7), ...(heard ? { consumedByRunId: runId, steeredIntoRunId: runId } : {}) };
+    const output = { ...comment("notice", "Live output after both sends", 9), authorType: "system" as const, authorUserId: null, createdByRunId: runId };
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "system", text: "", ts: at(0), steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false },
+      ...(heard ? [{ kind: "system", text: "", ts: at(8), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m3" } } as TranscriptEntry] : []),
+    ]);
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[newer, first, older, output]}
+        activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+      await settleThreadLayout();
+      assertBefore(output.body, older.body);
+      assertBefore(heard ? newer.body : older.body, heard ? older.body : newer.body);
+      expect(container.textContent).not.toContain("eslint-disable");
+      expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe("unheard");
+    }
+  });
+
   it("releases the faded send at its explicit ACK without reordering the preceding run notice", async () => {
     const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
     const steer = { ...comment("m2", "Unheard follow-up", 5), consumedByRunId: runId, steeredIntoRunId: runId };
