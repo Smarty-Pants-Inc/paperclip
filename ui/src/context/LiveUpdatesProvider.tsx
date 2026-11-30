@@ -21,6 +21,7 @@ import {
   useQuery,
   useQueryClient,
   type InfiniteData,
+  type Query,
   type QueryClient,
 } from "@tanstack/react-query";
 import {
@@ -106,6 +107,9 @@ const LiveEventSubscriptionContext =
   createContext<LiveEventSubscription | null>(null);
 
 const CompanyLiveConnectionContext = createContext<string | null>(null);
+// Shared observers must not follow an event-owned read with a duplicate read.
+// Reads already in flight before the event still need their usual follow-up.
+const visibleRunEventReads = new WeakSet<Query>();
 
 export function useHasCompanyLiveConnection(companyId: string | null | undefined): boolean {
   const connectedCompanyId = useContext(CompanyLiveConnectionContext);
@@ -166,6 +170,7 @@ export function useTaskRunLiveUpdates(scope: {
     if (!owner?.active) return;
     for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
       const query = queryClient.getQueryCache().find({ queryKey });
+      if (coveredByVisibleRoute && query && visibleRunEventReads.has(query)) continue;
       if (query?.state.fetchStatus === "fetching") {
         void (query.promise ?? queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }))
           .catch(() => undefined).then(() => {
@@ -616,6 +621,8 @@ function invalidateVisibleIssueRunQueries(
   if (!runEventMatchesVisibleIssue(context, payload)) return false;
 
   const status = readString(payload.status);
+  const newVisibleRun = Boolean(runId && !context.runIds.has(runId) &&
+    (!status || status === "queued" || status === "running"));
   if (runId && status && TERMINAL_RUN_STATUSES.has(status)) {
     for (const issueRef of context.issueRefs) {
       // Finalization may commit the selected reply without comment_added.
@@ -645,7 +652,20 @@ function invalidateVisibleIssueRunQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueRef) });
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(issueRef) });
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueRef) });
-    queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueRef) });
+    if (newVisibleRun) {
+      // The watching device has no local send to own its line. Read only its
+      // visible conversation's new run now, not after the invalidation batch.
+      // Queued/status events share an in-flight read instead of restarting it.
+      const queryKey = queryKeys.issues.liveRuns(issueRef);
+      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+      const startsRead = query && query.state.fetchStatus !== "fetching";
+      if (startsRead) visibleRunEventReads.add(query);
+      queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+      const read = queryClient.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false });
+      if (startsRead) void read.then(() => visibleRunEventReads.delete(query), () => visibleRunEventReads.delete(query));
+    } else {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueRef) });
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(issueRef) });
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
       // A final comment can race the last in-flight history fetch. Reconcile
