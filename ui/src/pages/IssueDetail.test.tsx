@@ -2169,6 +2169,8 @@ describe("IssueDetail", () => {
     await flushReact();
     expect(ensureIssue).not.toHaveBeenCalled();
     expect(mockIssuesApi.markRead).not.toHaveBeenCalled();
+    const thread = container.querySelector('[data-testid="task-chat-thread"]');
+    expect(thread).not.toBeNull();
     const props = mockIssueChatThreadRender.mock.calls.at(-1)?.[0] as {
       onAdd: (body: string) => Promise<void>;
       onAttachImage: (file: File) => Promise<IssueAttachment>;
@@ -2185,6 +2187,9 @@ describe("IssueDetail", () => {
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail(canonical.id) });
     }
     expect(ensureIssue).toHaveBeenCalledTimes(1);
+    await act(async () => renderIssueView(<TaskDetailSurface conversation={{ agent, issue: canonical, ensureIssue }} />));
+    await flushReact();
+    expect(container.querySelector('[data-testid="task-chat-thread"]')).toBe(thread);
   });
 
   it("retries the chosen initial chat mode after creation succeeded but mode persistence failed", async () => {
