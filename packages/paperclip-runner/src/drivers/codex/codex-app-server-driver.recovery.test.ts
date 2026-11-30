@@ -284,10 +284,27 @@ describe("Codex app-server Codex driver", () => {
         "codex_history_read_failed: thread/turns/list requires supported paginated history; Error: provider_transport_failed: PRP command session.snapshot timed out")],
     ])("detaches and keeps the Runner and its turn when %s", async (_title, error) => {
       const { recovery, close, detach, recoveryTransport } = await recoverWith(rejectRead(error));
-      expect(await recovery).toMatchObject({ recovered: false, reason: expect.stringContaining("session.snapshot timed out") });
+      await expect(recovery).rejects.toMatchObject({ message: expect.stringMatching(/^provider_transport_failed:/), cause: error });
       expect(detach).toHaveBeenCalledTimes(1);
       expect(close).not.toHaveBeenCalled();
       expect(recoveryTransport.calls.some(call => ["turn/start", "thread/start", "turn/interrupt"].includes(call.method))).toBe(false);
+    });
+
+    it.each([
+      ["Boat unavailable timeout", new Error("runner_ingress_unavailable: runnerd process failed: Boat API call failed (unavailable) (timeout)")],
+      ["structured ingress unavailable", Object.assign(new Error("connection unavailable"), { code: "runner_ingress_unavailable" })],
+      ["run.attach failed", Object.defineProperty(new Error("PRP command run.attach failed: Provider request failed"), "runnerCommandResult", { value: {
+        commandType: "run.attach", status: "failed", result: { code: "command_execution_failed", message: "Provider request failed" },
+      } })],
+      ["run.attach provider timeout", Object.defineProperty(new Error("Provider request failed"), "runnerCommandResult", { value: {
+        commandType: "run.attach", status: "failed", result: { code: "command_execution_failed", message: "Provider request failed",
+          providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi", phase: "startup", category: "timeout", message: "timed out", retryability: "transient" } },
+      } })],
+    ])("throws a retryable transport failure without stopping the Runner after %s", async (_title, error) => {
+      const { recovery, close, detach } = await recoverWith(rejectRead(error));
+      await expect(recovery).rejects.toMatchObject({ message: expect.stringMatching(/^provider_transport_failed:/), cause: error });
+      expect(detach).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
     });
 
     async function abortHungRead(reason: Error, recoversForStop = false) {
@@ -330,6 +347,15 @@ describe("Codex app-server Codex driver", () => {
       ["an adopted provider identity mismatch", new Error("native_adopted_provider_identity_mismatch")],
       ["an identity refusal that also timed out", new Error("provider_transport_failed: PRP command session.snapshot timed out; native_adopted_provider_identity_mismatch")],
       ["an unclassified failure", new Error("codex_history_incomplete: thread/turns/list omitted data")],
+      ["a Pi startup refusal", new Error("pi_startup_refused")],
+      ["structured auth failure with timeout text", Object.assign(new Error("provider_transport_failed: timeout"), { code: "runner_ingress_auth_failed" })],
+      ["run.attach protected identity refusal", Object.defineProperty(new Error("Provider request failed: timeout"), "runnerCommandResult", { value: {
+        commandType: "run.attach", status: "failed", result: { code: "command_execution_failed", message: "Provider request failed", classification: "provider_attach_refused" },
+      } })],
+      ["run.attach provider authentication", Object.defineProperty(new Error("Provider request failed"), "runnerCommandResult", { value: {
+        commandType: "run.attach", status: "failed", result: { code: "command_execution_failed", message: "Provider request failed",
+          providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi", phase: "startup", category: "authentication", message: "timeout", retryability: "requires_action" } },
+      } })],
     ])("still stops the Runner after %s", async (_title, error) => {
       const { recovery, close, detach } = await recoverWith(rejectRead(error));
       expect(await recovery).toMatchObject({ recovered: false });

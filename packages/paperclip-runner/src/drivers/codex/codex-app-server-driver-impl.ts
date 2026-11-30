@@ -1,4 +1,5 @@
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
+import { readProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { codexProviderFailure } from "./provider-failure.js";
 import { writeManagedCodexObservability, redactObservabilityDiagnostic } from "../agent-observability.js";
 import { trustCodexStartupRoot } from "./codex-startup-trust.js";
@@ -87,11 +88,37 @@ interface BootstrapCancellation {
 /** A recovery failure that says nothing about the Runner's identity or state:
  * a command or transport timed out or was lost. Any identity or authority
  * refusal, even one that also mentions a timeout, is not transient. */
-export function isTransientRunnerRecoveryFailure(error: unknown): boolean {
-  if (error instanceof NativeSessionProtocolIntegrityError) return false;
+export function isTransientRunnerRecoveryFailure(error: unknown, depth = 0): boolean {
+  if (depth > 5 || error instanceof NativeSessionProtocolIntegrityError
+    || runnerRecoveryFailureClass(error) || isRunnerResumeStateUnavailable(error)) return false;
+  const value = record(error);
   const message = error instanceof Error ? error.message : String(error);
-  if (/mismatch|different|identity|authority|integrity|incompatible/i.test(message)) return false;
-  return /provider_transport_failed|PRP command \S+ timed out|runnerd transport closed while waiting/.test(message);
+  if (/mismatch|different|identity|authority|integrity|incompatible|pi_startup_refused/i.test(message)) return false;
+  // waitForRunnerCommand preserves the authenticated result even when its
+  // message hides provider diagnostics. A failed command alone is not proof
+  // of a transport fault; closed refusals and provider action failures win.
+  const command = record(value.runnerCommandResult);
+  if (Object.keys(command).length > 0) {
+    const detail = record(command.result);
+    if (detail.classification !== undefined) return false;
+    if (command.commandType !== "run.attach" || command.status !== "failed"
+      || detail.code !== "command_execution_failed") return false;
+    if (detail.providerFailure !== undefined) {
+      const failure = readProviderFailure(detail.providerFailure);
+      return failure?.category === "timeout";
+    }
+    return typeof detail.message === "string"
+      && /^(?:Provider request failed|provider_request_timeout)(?::|$)/.test(detail.message);
+  }
+  // Some ingress errors carry a code; process supervision and PRP deadlines
+  // currently carry only a closed code prefix in Error.message. Never let
+  // message text override a structured code (notably an auth refusal).
+  if (typeof value.code === "string") {
+    return ["runner_ingress_unavailable", "provider_transport_failed", "provider_request_timeout"].includes(value.code);
+  }
+  if (/^(?:runner_ingress_unavailable): runnerd process failed: Boat API call failed \((?:unavailable|timeout)\)(?: \(timeout\))?$/.test(message)) return true;
+  if (/provider_transport_failed|PRP command \S+ timed out|runnerd transport closed while waiting/.test(message)) return true;
+  return value.cause !== undefined && isTransientRunnerRecoveryFailure(value.cause, depth + 1);
 }
 
 function bootstrapCancellation(
@@ -800,10 +827,15 @@ export class CodexAppServerDriver implements HarnessDriver {
         session,
       };
     } catch (error) {
-      await cancellation.close(isTransientRunnerRecoveryFailure(error)).catch(() => {});
+      const transient = isTransientRunnerRecoveryFailure(error);
+      await cancellation.close(transient).catch(() => {});
       if (error instanceof NativeSessionProtocolIntegrityError) throw error;
       if (error instanceof Error && error.message === "native_runner_reuse_unavailable") throw error;
       if (options.signal.aborted) options.signal.throwIfAborted();
+      // Unavailable transport is not evidence that the saved conversation is
+      // unrecoverable. Throw the existing retryable source code, preserving
+      // the structured cause, rather than authorizing replacement and archive.
+      if (transient) throw new Error("provider_transport_failed: session recovery transport unavailable", { cause: error });
       // A Runner with no saved control-plane state for this session can never
       // resume it here. With nothing in flight, the runtime's recovery policy
       // decides, as for a moved workspace root. An in-flight session keeps the
