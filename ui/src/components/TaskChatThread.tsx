@@ -1377,6 +1377,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return byRun;
   }, [linkedRuns, liveRuns, activeRun]);
+  const requestedMissingComments = useRef("");
+  useEffect(() => {
+    if (!issueId) return;
+    const missing = runs.flatMap(run => {
+      const commentId = requestCommentByRun.get(run.id);
+      return commentId && !commentsById.has(commentId) && !isTerminalRunStatus(run.status) ? [commentId] : [];
+    });
+    const key = `${issueId}:${[...new Set(missing)].sort().join(",")}`;
+    if (requestedMissingComments.current === key) return;
+    requestedMissingComments.current = key;
+    if (missing.length) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }, { cancelRefetch: false });
+  }, [issueId, runs, requestCommentByRun, commentsById, queryClient]);
   const [stoppedRunIds, setStoppedRunIds] = useState(() => new Set<string>());
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null);
   useEffect(() => {
