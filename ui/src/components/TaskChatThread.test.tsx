@@ -15,7 +15,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
-import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot, TaskChatQuestionGroup } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { IssueChatThread } from "./IssueChatThread";
 import type {
@@ -7867,8 +7867,8 @@ describe("native opening placement and segment order", () => {
     });
   });
 
-  // A moved answer owns its preceding work, not a header left at its old slot.
-  it("moves the whole answered group with its unchanged header (three-message command shape)", async () => {
+  // A saved answer never takes the run's header, clock or work with it.
+  it("moves only the answer text in the three-message command shape", async () => {
     const questions = [0, 11, 20].map((second, index) => ({
       ...comment(`m${index + 1}`, `Question ${index + 1}`, second), consumedByRunId: runId,
       ...(index ? { steeredIntoRunId: runId } : {}),
@@ -7890,17 +7890,19 @@ describe("native opening placement and segment order", () => {
     await settleThreadLayout();
     const slot = container.querySelector('[data-saved-answer-slot="a2"]')!;
     expect(slot.textContent).toContain("Second answer");
-    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Worked for 17s");
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(slot.querySelector('[data-activity-group]')).toBeNull();
     expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
     assertBefore("Question 2", "Second answer");
     assertBefore("Second answer", "Question 3");
-    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(2);
+    // The emptied answered group has no header; the live command keeps its own.
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
     expect(container.textContent).toContain("inspect-third");
   });
 
-  it("splits a late saved answer with its own work and a plain name while later work keeps the clock", async () => {
-    // Feed the already-computed group into the production renderer: a late
-    // first answer and its work, then another answer's work in the same group.
+  it("places a late answer with a plain name while all work and the clock stay at base", async () => {
+    // Feed the already-computed group into the production renderer. Neither
+    // earlier work nor later work belongs to the placed answer's text block.
     render(<TaskChatAnswerPlacementProvider answers={[{ answerId: "a1", questionId: "m1", transcriptPrefix: `${runId}:msg:a1:` }]}>
       <div>First question<TaskChatAnswerSlot questionId="m1" /></div>
       <div>Second question<TaskChatRunnerTurn runId={runId} agentName="Assistant" status="running"
@@ -7919,14 +7921,166 @@ describe("native opening placement and segment order", () => {
     expect(slot.textContent).toContain("Late first answer");
     expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
     expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
-    const movedWork = slot.querySelector('[data-activity-group]');
-    expect(movedWork?.getAttribute("data-activity-group")).toContain("first-work");
-    expect(slot.querySelector('[data-activity-group*="second-work"]')).toBeNull();
+    expect(slot.querySelector('[data-activity-group]')).toBeNull();
+    expect(container.querySelector('[data-activity-group*="first-work"]')).not.toBeNull();
+    expect(container.querySelector('[data-activity-group*="second-work"]')).not.toBeNull();
     expect(slot.textContent).not.toContain("Unrelated progress stays here");
     assertBefore("Second question", "Unrelated progress stays here");
     expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
     assertBefore("Late first answer", "Second question");
     expect(container.textContent).toContain("Second answer streaming");
+  });
+
+  it.each([8, 43])("inserts by native authoring time, not a final display clock of %s", async displaySecond => {
+    render(<TaskChatAnswerPlacementProvider answers={[{ answerId: "a1", questionId: "m1", transcriptPrefix: `${runId}:msg:a1:`, atMs: Date.parse(at(9)), authoredAtMs: Date.parse(at(8)) }]}>
+      <TaskChatQuestionGroup questionId="m1">
+        <div>First question</div>
+        <TaskChatRunnerTurn runId="earlier" agentName="Assistant" status="running" startedAtMs={Date.parse(at(0))}
+          items={[{ kind: "message", id: "later-progress", author: "agent", channel: "progress", text: "Later progress for another question", atMs: Date.parse(at(20)) }]}
+          finalResponse={null} />
+        <TaskChatAnswerSlot />
+      </TaskChatQuestionGroup>
+      <TaskChatQuestionGroup questionId="m2">
+        <div>Second question</div>
+        <TaskChatRunnerTurn runId={runId} agentName="Assistant" status="succeeded" startedAtMs={Date.parse(at(0))} finishedAtMs={Date.parse(at(30))}
+          items={[]} finalResponse={{ kind: "message", id: "a1", author: "agent", channel: "final", text: "Earlier finished answer", atMs: Date.parse(at(displaySecond)) }} />
+      </TaskChatQuestionGroup>
+    </TaskChatAnswerPlacementProvider>);
+    assertBefore("Earlier finished answer", "Later progress for another question");
+    assertBefore("Later progress for another question", "Second question");
+    const slot = container.querySelector('[data-saved-answer-slot="a1"]')!;
+    expect(slot.textContent).toContain("Earlier finished answer");
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+  });
+
+  it("inserts before later prose inside work already placed at the question's end", async () => {
+    render(<TaskChatAnswerPlacementProvider answers={[{ answerId: "a2", questionId: "m2", transcriptPrefix: `${runId}:msg:a2:`, authoredAtMs: Date.parse(at(45)) }]}
+      boundaries={[{ runId, questionId: "m2", atMs: Date.parse(at(12)) }]}>
+      <TaskChatQuestionGroup questionId="m1"><div>First question</div>
+        <TaskChatRunnerTurn runId={runId} agentName="Assistant" status="succeeded" startedAtMs={Date.parse(at(0))} finishedAtMs={Date.parse(at(48))}
+          items={[
+            { kind: "tool", id: "before-answer", name: "Bash", target: "earlier-tool", status: "completed", atMs: Date.parse(at(41)) },
+            { kind: "message", id: "after-answer", author: "agent", channel: "progress", text: "Prose authored after the saved answer", atMs: Date.parse(at(47)) },
+          ]}
+          finalResponse={{ kind: "message", id: "a2", author: "agent", channel: "final", text: "Saved answer before later prose", atMs: Date.parse(at(45)) }} />
+        <TaskChatAnswerSlot />
+      </TaskChatQuestionGroup>
+      <TaskChatQuestionGroup questionId="m2"><div>Second question<TaskChatAnswerSlot /></div></TaskChatQuestionGroup>
+    </TaskChatAnswerPlacementProvider>);
+    await act(async () => {});
+    assertBefore("Second question", "Ran commands");
+    assertBefore("Ran commands", "Saved answer before later prose");
+    assertBefore("Saved answer before later prose", "Prose authored after the saved answer");
+    expect(container.querySelector('[data-saved-answer-slot="a2"]')?.querySelector('[data-activity-group]')).toBeNull();
+  });
+
+  it("leaves an answer's files at base and retains the header over them", () => {
+    render(<TaskChatAnswerPlacementProvider answers={[{ answerId: "a1", questionId: "m1", transcriptPrefix: `${runId}:msg:a1:`, atMs: Date.parse(at(8)) }]}>
+      <TaskChatQuestionGroup questionId="m1"><div>First question<TaskChatAnswerSlot /></div></TaskChatQuestionGroup>
+      <TaskChatQuestionGroup questionId="m2"><div>Second question</div>
+        <TaskChatRunnerTurn runId={runId} agentName="Assistant" status="succeeded" startedAtMs={Date.parse(at(0))} finishedAtMs={Date.parse(at(30))}
+          items={[]} finalResponse={{ kind: "message", id: "a1", author: "agent", channel: "final", text: "Moved answer text\n\n[report.pdf](/api/attachments/report/content)", atMs: Date.parse(at(8)) }} />
+      </TaskChatQuestionGroup>
+    </TaskChatAnswerPlacementProvider>);
+    const slot = container.querySelector('[data-saved-answer-slot="a1"]')!;
+    expect(slot.textContent).toContain("Moved answer text");
+    expect(slot.textContent).not.toContain("report.pdf");
+    expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    assertBefore("Second question", "report.pdf");
+  });
+
+  it.each(["failed", "timed_out"])("leaves an already placed single-question answer before its %s end notice", async status => {
+    const question = { ...comment("m1", "Only question", 0), consumedByRunId: runId };
+    const answer = { ...reply("a1", "Only answer", 8), clientRequestId: `native-final:${runId}:a1:m1` };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", channel: "final", text: answer.body, itemId: "a1", ts: at(8), eventSeq: 2, delta: false },
+      { kind: "run_terminal", runState: status, turnState: status, disposition: "failed", stopReason: null, ts: at(10), eventSeq: 3 },
+    ] as TranscriptEntry[]);
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} onRetryFailedRun={async () => {}}
+        comments={[question, answer]} linkedRuns={[{ ...run, status, finishedAt: at(10), ...({ contextCommentId: "m1" } as object) }]} />);
+      await settleThreadLayout();
+      assertBefore(answer.body, status === "failed" ? "Run failed" : "Run timed out");
+      expect(container.querySelector('[data-saved-answer-slot="a1"]')?.textContent ?? "").not.toContain(answer.body);
+      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    }
+  });
+
+  it.each(["native", "log"] as const)("uses the named native ACK envelope for progress and a joint final on %s", async source => {
+    const questions = [comment("m1", "List files, sleep 20, say DONE-1b", 7), comment("m2", "What is 2+2? Answer as A2.", 12), comment("m3", "What is 3+3? Answer as A3.", 18)]
+      .map((question, index) => ({ ...question, consumedByRunId: runId, ...(index ? { steeredIntoRunId: runId } : {}) }));
+    const ack = (seq: number, second: number, questionId: string) => ({
+      id: seq, companyId: "company", runId, agentId: "assistant", seq, eventType: "item.completed", stream: "system", level: "info", color: null, message: null, createdAt: new Date(at(second)),
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceEventId: `ack-${seq}`, sourceSeq: seq,
+        sourceInstanceId: "runner", sourceKind: "runner", runId, normalizedSessionId: "session", eventType: "item.completed", priority: 1,
+        emittedAt: at(second), turnId: "turn", itemId: `turn:steer:${questionId}`,
+        payload: { kind: "steering_acknowledgement", text: "Steering acknowledged for the active turn.", status: "acknowledged" } } },
+    } as Parameters<typeof nativeRunEventsToTranscript>[0][number]);
+    const receipts = nativeRunEventsToTranscript([ack(109, 13, "m2"), ack(122, 20, "m3")]);
+    expect(receipts.map(entry => entry.steeringEvent)).toEqual([
+      { kind: "ack", turnId: "turn", commentId: "m2" }, { kind: "ack", turnId: "turn", commentId: "m3" },
+    ]);
+    const progress = "The workspace contains files. A2: 4. I'll now run sleep 20.";
+    const final = { ...reply("joint", "A2: 4 A3: 6 DONE-1b", 45), clientRequestId: `native-final:${runId}:turn:m5:b0:m2,m3` };
+    const entries: TranscriptEntry[] = [
+      { kind: "tool_call", name: "Bash", toolUseId: "list", input: { command: "list-files" }, ts: at(8), eventSeq: 92 },
+      { kind: "tool_result", toolName: "Bash", toolUseId: "list", content: "files", isError: false, ts: at(9), eventSeq: 95 },
+      receipts[0]!,
+      { kind: "assistant", channel: "progress", text: progress, itemId: "turn:m3:b1", ts: at(19), eventSeq: 118, delta: false },
+      receipts[1]!,
+      { kind: "assistant", channel: "final", text: final.body, itemId: "turn:m5:b0", ts: at(45), eventSeq: 127, delta: false },
+    ];
+    const load = () => {
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      (source === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, entries);
+    };
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      load();
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[...questions, final]}
+        activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+      await settleThreadLayout();
+      for (const toggle of container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-activity-phase-toggle"]')) if (toggle.getAttribute("aria-expanded") === "false") flushSync(() => toggle.click());
+      assertBefore("list-files", questions[1]!.body);
+      assertBefore(questions[1]!.body, progress);
+      assertBefore(progress, questions[2]!.body);
+      assertBefore(questions[2]!.body, final.body);
+      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    }
+  });
+
+  it.each([false, true])("keeps a tool and its result before an ACK inside that tool (completed=%s)", async completed => {
+    const first = { ...comment("m1", "First request", 0), consumedByRunId: runId };
+    const steer = { ...comment("m2", "Steered request", 11), consumedByRunId: runId, steeredIntoRunId: runId };
+    const entries: TranscriptEntry[] = [
+      { kind: "tool_call", name: "Bash", toolUseId: "long", input: { command: "long-before-ack" }, ts: at(10), eventSeq: 1 },
+      { kind: "system", text: "", ts: at(12), eventSeq: 2, steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } },
+      ...(completed ? [{ kind: "tool_result", toolName: "Bash", toolUseId: "long", content: "late result", isError: false, ts: at(20), eventSeq: 3 } as TranscriptEntry] : []),
+      { kind: "thinking", text: "Thinking after acknowledgement", ts: at(21), eventSeq: 4, itemId: "thinking" },
+      { kind: "assistant", channel: "progress", text: "Progress after acknowledgement", ts: at(22), eventSeq: 5, itemId: "progress", delta: true },
+    ];
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      nativeTranscriptState.transcriptByRun.set(runId, entries);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer]}
+        activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+      await settleThreadLayout();
+      // Expand the pre-ACK activity so a completed call's target is visible.
+      for (const toggle of container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-activity-phase-toggle"]')) if (toggle.getAttribute("aria-expanded") === "false") flushSync(() => toggle.click());
+      assertBefore("long-before-ack", steer.body);
+      assertBefore(steer.body, "Thinking after acknowledgement");
+      assertBefore(steer.body, "Progress after acknowledgement");
+      expect(container.querySelectorAll('[data-activity-item-id$="tool:long"]')).toHaveLength(1);
+      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    }
   });
 
   it("keeps the empty-transcript summary duration independent of opening placement", async () => {
@@ -7996,9 +8150,11 @@ describe("continuous heartbeat two-answer chronology", () => {
           expect(position("B reasoning before read.")).toBeLessThan(position(steerB.body));
           expect(position(steerB.body)).toBeLessThan(position("B reasoning after read."));
         } else if (!steer) {
-          // Diagnosis, not desired behavior: the unseparated B prefix is drawn
-          // in A's activity, ABOVE A's already-authored final and B's input.
-          expect(position("B reasoning before read.")).toBeLessThan(position(finalA.body));
+          // The fixture keeps the named ACK even when it omits session reads.
+          // That explicit receipt now places B's prefix after B, without
+          // pushing A's finished answer below the later reasoning.
+          expect(position(finalA.body)).toBeLessThan(position(requestB.body));
+          expect(position(requestB.body)).toBeLessThan(position("B reasoning before read."));
         }
         // The same incomplete opening evidence also duplicates A's final;
         // the complete driver event contract must not do so.
