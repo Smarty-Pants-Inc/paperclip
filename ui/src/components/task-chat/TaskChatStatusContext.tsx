@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useLayoutEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 
 /** Queue custody, not cached run status, determines whether a request is held. */
@@ -50,13 +50,27 @@ const TaskChatStatusContext = createContext({
 });
 
 /** Each task owns source strings selected by its mounted status presenters. */
-export function TaskChatStatusProvider({ children, canRetry }: { children: ReactNode; canRetry: boolean }) {
+export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId }: {
+  children: ReactNode; canRetry: boolean; taskId?: string; draftTaskId?: string;
+}) {
   const [copies, setCopies] = useState<Record<string, { place: Place; text: string }>>({});
   const [heldOwners, setHeldOwners] = useState<Record<string, boolean>>({});
+  const previousTaskId = useRef(taskId);
+  const [reportEpoch, setReportEpoch] = useState(0);
+  useLayoutEffect(() => {
+    const previous = previousTaskId.current;
+    previousTaskId.current = taskId;
+    // Persisting a draft gives this same chat an id, not a new surface.
+    if (previous === taskId || previous === draftTaskId) return;
+    setCopies({});
+    setHeldOwners({});
+    // Mounted presenters report again after the in-place reset.
+    setReportEpoch(epoch => epoch + 1);
+  }, [taskId, draftTaskId]);
   const heldVisible = Object.values(heldOwners).some(Boolean);
   const reportHeld = useCallback((owner: string, visible: boolean) => {
     setHeldOwners(current => Boolean(current[owner]) === visible ? current : { ...current, [owner]: visible });
-  }, []);
+  }, [reportEpoch]);
   const report = useCallback((place: Place, owner: string, text: string) => {
     setCopies(current => {
       if (current[owner]?.text === text && current[owner]?.place === place || !text && !current[owner]) return current;
@@ -64,7 +78,7 @@ export function TaskChatStatusProvider({ children, canRetry }: { children: React
       if (text) next[owner] = { place, text }; else delete next[owner];
       return next;
     });
-  }, []);
+  }, [reportEpoch]);
   const text = useMemo(() => ({
     top: Object.values(copies).filter(copy => copy.place === "top").map(copy => copy.text).join(" "),
     footer: Object.values(copies).filter(copy => copy.place === "footer").map(copy => copy.text).join(" "),
