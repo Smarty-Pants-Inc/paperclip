@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { ExecutionProjection } from "@paperclipai/shared";
+import type { ExecutionProjection, IssueThreadInteraction } from "@paperclipai/shared";
 import { act } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/queryKeys";
@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { MemoryRouter } from "@/lib/router";
 import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
-import { runWaitLabel } from "@/lib/run-wait-label";
+import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatSessionLogContext } from "./TaskChatSessionLog";
 import { TaskChatThreadView } from "./TaskChatThreadView";
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext } from "./TaskChatAnswerFooter";
@@ -216,6 +216,20 @@ describe("TaskChatRunnerTurn", () => {
     expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
   });
 
+  // Keep reason: an ending placed after the work must not leave a second clock on the answer.
+  it.each(["failed", "succeeded"])("renders one answer clock with a separate %s ending", status => {
+    const start = Date.parse("2026-11-28T12:00:00Z");
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" status={status} awaitingContinuation continuationLabel="Waiting for your answer."
+        startedAtMs={start} finishedAtMs={start + 20_000}
+        finalResponse={{ id: "saved", kind: "message", author: "agent", channel: "final", text: "The first part is ready.", timestamp: "12:00 PM", atMs: start + 10_000 }}
+        items={[]} />
+    </ThemeProvider></MemoryRouter>));
+    expect(container.querySelectorAll("time")).toHaveLength(1);
+    expect(container.textContent).not.toContain("12:00 PM");
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"] [aria-label="Copy message"]')).not.toBeNull();
+  });
+
   // Keep reason: a pending question never replaces a failure or timeout ending.
   it.each(["failed", "timed_out"])("keeps %s red with one retry even after a yield", status => {
     const start = Date.parse("2026-11-28T10:00:00Z");
@@ -231,6 +245,30 @@ describe("TaskChatRunnerTurn", () => {
     expect([...line.querySelectorAll("button")].filter(button => button.textContent === "Try again")).toHaveLength(1);
   });
 
+  // Keep reason: admission waits can arrive before the run's execution projection refreshes.
+  it("keeps the exact interruption's named retry wait without an execution projection", () => {
+    expect(pendingRunWaitLabel("failed", null, { state: "retry_scheduled", responsibility: "system", canRetry: false,
+      retryWait: { reason: "workspace_busy", message: "Waiting for workspace" }, intentId: null, nextRetryAt: null,
+      userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1" })).toBe("Waiting for workspace");
+  });
+
+  // Keep reason: server-owned waits do not become red endings merely because saved prose exists.
+  it.each(["retry_scheduled", "waiting_for_provider"] as const)("keeps a saved answer calm during %s", phase => {
+    const execution: ExecutionProjection = { phase, label: phase === "retry_scheduled" ? "Retry scheduled" : "Waiting for the provider",
+      cause: "provider_usage_limit", lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3,
+      recoveryOwner: "agent", nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null };
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" status="failed" execution={execution} startedAtMs={0} finishedAtMs={20_000}
+        finalResponse={{ id: "saved", kind: "message", author: "agent", channel: "final", text: "The first part is ready." }}
+        items={[]} footerRetry={<button>Try again</button>} />
+    </ThemeProvider></MemoryRouter>));
+    const line = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!;
+    expect(line.textContent).toContain(execution.label);
+    expect(line.querySelector(".text-destructive")).toBeNull();
+    expect(line.textContent).not.toContain("Try again");
+    expect(line.textContent).not.toContain("Waiting for your answer.");
+  });
+
   // Keep reason: continuation kinds identify timers, tasks and agents, not a person.
   it.each([
     ["monitor", "Waiting for the scheduled check."],
@@ -241,6 +279,18 @@ describe("TaskChatRunnerTurn", () => {
     ["response_wake", null],
   ])("labels only the named continuation kind %s", (kind, expected) => {
     expect(runWaitLabel({ continuation: { kind } }, {}, [], "run-1")).toBe(expected);
+  });
+
+  // Keep reason: a question addressed to another person or agent is not the viewer's answer debt.
+  it.each([
+    [null, null, "Waiting for your answer."],
+    ["viewer", null, "Waiting for your answer."],
+    ["other-person", null, "Waiting for an answer."],
+    [null, "other-agent", "Waiting for another agent."],
+  ])("names the saved question's addressee (%s/%s)", (addresseeUserId, addresseeAgentId, expected) => {
+    const question = { id: "question", sourceRunId: "run-1", kind: "ask_user_questions", status: "pending",
+      addresseeUserId, addresseeAgentId } as IssueThreadInteraction;
+    expect(runWaitLabel(null, null, [question], "run-1", "viewer")).toBe(expected);
   });
 
   // Keep reason: failure disclosures must expand below their unchanged status line.

@@ -403,7 +403,9 @@ export function TaskChatRunnerTurn({
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
-      animateEntry={false} hideAgentIdentity footer={footerWithAnswer ? footer : undefined}
+      // A separate run ending still owns this answer's time/copy actions.
+      // null suppresses the bubble's default clock without moving the ending.
+      animateEntry={false} hideAgentIdentity footer={footerWithAnswer ? footer : footer ? null : undefined}
     />
   </div> });
   }
