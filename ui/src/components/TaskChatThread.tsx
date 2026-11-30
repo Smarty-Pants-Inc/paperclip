@@ -147,7 +147,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
-import { isRequestHeld, TaskStatusBoundary, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
+import { isRequestHeld, TaskStatusBoundary } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -706,8 +706,6 @@ const HELD_BY_RECOVERY_REASONS = new Set([
 ]);
 
 export function TaskChatThread(props: TaskChatThreadProps) {
-  const { canRetry: pageRetryCapability } = useTaskChatStatus();
-  const serverRetryAllowed = pageRetryCapability ?? props.interruption?.canRetry;
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
   const historyRecoveryGrace = recoveredAt !== null && Date.now() - recoveredAt < 10_000;
@@ -4127,8 +4125,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const failedRunId = [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
       const retryAnswered = failedRunId && [...runChainIdsById].some(([id, chain]) => id !== failedRunId && chain.includes(failedRunId) &&
         linkedRunMetaById.get(id)?.status === "succeeded" && settledReplyRunIds.has(id));
-      if (failedRunId && !(serverRetryAllowed === false && failedRunId === props.interruption?.observedRunId)
-        && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
+      if (failedRunId && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
         disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing}
         onClick={() => { void Promise.resolve().then(() => retryFailedRunHandler?.(failedRunId)).catch(() => undefined); }}>
         {retryFailedRunId === failedRunId ? "Retrying…" : "Retry"}</Button>;
@@ -4151,7 +4148,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       );
     },
     [
-      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, serverRetryAllowed, props.interruption?.observedRunId, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
+      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
       runChainIdsById, linkedRunMetaById, settledReplyRunIds,
       onVote,
       feedbackVoteByTargetId,
