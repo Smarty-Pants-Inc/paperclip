@@ -6,19 +6,21 @@ import { decideNativeContinuation, isWarmRecoveryRefusal, NATIVE_FRESH_SESSION_M
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-it("projects the continuous Pi open-turn default while preserving configured overrides and stock modes", () => {
+it("ends every Pi turn after its answer without changing saved-session continuity or stock providers", () => {
   const project = (provider: unknown, setting: unknown, environment: NodeJS.ProcessEnv = {}) =>
     configuredEnvironmentProjection(withPiOpenTurnDefault(provider, setting, environment));
-  for (const setting of [undefined, "continuous"]) {
-    const projected = project("pi_rpc", setting, { CUSTOM_VALUE: "kept" });
-    expect(projected.PAPERCLIP_PI_OPEN_TURN_MS).toBe("600000");
-    expect(projected.CUSTOM_VALUE).toBe("kept");
-    expect(JSON.parse(projected.PAPERCLIP_CONFIGURED_ENV_KEYS!)).toContain("PAPERCLIP_PI_OPEN_TURN_MS");
-    expect(project("pi_rpc", setting, { PAPERCLIP_PI_OPEN_TURN_MS: "0" }).PAPERCLIP_PI_OPEN_TURN_MS).toBe("0");
+  for (const setting of [undefined, "continuous", "paperclip"]) {
+    for (const hold of [undefined, "0", "600000", "28800000", "invalid"]) {
+      const configured = { CUSTOM_VALUE: "kept", ...(hold === undefined ? {} : { PAPERCLIP_PI_OPEN_TURN_MS: hold }) };
+      const projected = project("pi_rpc", setting, configured);
+      expect(projected.PAPERCLIP_PI_OPEN_TURN_MS).toBe("0");
+      expect(projected.CUSTOM_VALUE).toBe("kept");
+      expect(JSON.parse(projected.PAPERCLIP_CONFIGURED_ENV_KEYS!)).toContain("PAPERCLIP_PI_OPEN_TURN_MS");
+      expect(configured.PAPERCLIP_PI_OPEN_TURN_MS).toBe(hold);
+    }
   }
+  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true }).continue).toBe(true);
   const configured = { CUSTOM_VALUE: "kept" };
-  expect(project("pi_rpc", "paperclip", configured)).toEqual(configuredEnvironmentProjection(configured));
-  expect(project("pi_rpc", "paperclip", configured)).not.toHaveProperty("PAPERCLIP_PI_OPEN_TURN_MS");
   for (const provider of ["codex", "acpx", "openai_dot"]) {
     expect(project(provider, "continuous", configured)).toEqual(configuredEnvironmentProjection(configured));
   }
