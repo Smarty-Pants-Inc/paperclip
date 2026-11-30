@@ -2760,6 +2760,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               initialHistoryPending ||
               commentsInitialLoading ||
               !runtimeSelectionKnown ||
+              // Resolve run membership before the first paint: an unknown
+              // legacy owner may be local (hold its answer) or another task
+              // (draw it now). This read does not wait for transcript logs.
+              (conversationMode && commentRuns.isLoading) ||
               (!conversationMode && (
                 initialMetadataPending ||
                 activityPending ||

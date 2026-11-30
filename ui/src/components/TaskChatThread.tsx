@@ -4511,26 +4511,42 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       : logsAreInitiallyHydrating;
   });
   const transcriptHistoryPending = pendingTranscriptRuns.length > 0;
-  // Paint questions first, but never paint a saved native answer standalone.
-  // Release its owned groups together: partial regrouping also rounds spacing.
-  const pendingSavedAnswers = conversationMode && (props.savedAnswerHistoryPending || transcriptHistoryPending);
+  // Paint questions first, but never paint a run-owned saved answer standalone.
+  // Legacy comments can also become a turn's final when its matching log lands.
+  // Release owned groups together: partial regrouping also rounds spacing.
+  const knownRunIds = new Set(runs.map(run => run.id));
+  const savedAnswerRunIds = new Set([
+    ...[...nativeReplyKeysByCommentId.values()].map(reply => reply.runId),
+    // An agent can post from another task. That comment has no turn here and
+    // must paint early, not wait for a source this page will never request.
+    ...[...replyCommentsByRun.keys()].filter(id => knownRunIds.has(id)),
+  ]);
+  const savedAnswerCommentIds = new Set([
+    ...nativeReplyKeysByCommentId.keys(),
+    ...[...replyCommentsByRun].flatMap(([id, replies]) => savedAnswerRunIds.has(id) ? replies.map(reply => reply.id) : []),
+  ]);
+  // A failed source cannot hold its saved answer forever. Use the same reveal
+  // deadline as pending transcripts, including after questions have painted.
+  const unavailableSavedAnswerRunIds = conversationMode && !props.savedAnswerHistoryPending && !initialHistoryPending
+    ? [...savedAnswerRunIds].filter(id => !slowTranscriptRunIds.has(id) &&
+      transcriptHistoryErrors.has(id)) : [];
+  const pendingSavedAnswers = conversationMode && (props.savedAnswerHistoryPending || transcriptHistoryPending || unavailableSavedAnswerRunIds.length > 0);
   const revealedSavedAnswers = useRef<typeof historyKey | undefined>(undefined);
-  const savedAnswerRunIds = new Set([...nativeReplyKeysByCommentId.values()].map(reply => reply.runId));
   const drawableThreadItems = pendingSavedAnswers && revealedSavedAnswers.current !== historyKey ? threadItems.filter(item =>
-    !nativeReplyKeysByCommentId.has(item.id) && (item.kind !== "turn" ||
+    !savedAnswerCommentIds.has(item.id) && (item.kind !== "turn" ||
       !savedAnswerRunIds.has(runnerSegmentsById.get(item.id)?.runId ?? item.id.split(":turn")[0]!)),
   ) : threadItems;
   // Only these may stop holding the reveal after the budget. See
   // selectBudgetedTranscriptRuns for the live, steered and settled rules.
   // Finished native turns are visible history, not deferrable diagnostics.
   // Wait for their own records; a newer success must never evict their activity.
-  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns.filter(run =>
+  const budgetedTranscriptRuns = [...selectBudgetedTranscriptRuns(pendingTranscriptRuns.filter(run =>
     run.runtimeMode !== "native" || !isTerminalRunStatus(run.status)), {
     compactDeferral: compactTranscriptDeferral,
     hasTimelineAnchors: (run) => ((isNativePaperclipRunnerRun(run)
       ? steeringAnchorsByRun.get(run.id)
       : legacyTimelineAnchorsByRun.get(run.id))?.length ?? 0) > 0,
-  });
+  }), ...unavailableSavedAnswerRunIds.map(runId => ({ runId, settled: false }))];
   // The budget timer reads the runs that are still pending when it fires, so
   // a transcript that hydrates early does not restart the budget.
   const budgetedTranscriptRunsRef = useRef(budgetedTranscriptRuns);
@@ -4571,7 +4587,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // saved history is ready, and later changes to the pending runs keep it.
   const transcriptRevealDeadline = useRef<{ historyKey: typeof historyKey; at: number } | null>(null);
   useEffect(() => {
-    if (historyRevealed || savedHistoryPending) return;
+    if ((historyRevealed && unavailableSavedAnswerRunIds.length === 0) || savedHistoryPending) return;
     if (transcriptRevealDeadline.current?.historyKey !== historyKey) {
       transcriptRevealDeadline.current = { historyKey, at: Date.now() + INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS };
     }
@@ -4592,7 +4608,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }, Math.max(0, transcriptRevealDeadline.current.at - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [historyRevealed, savedHistoryPending, hasBudgetedTranscriptRuns, historyKey, issueId]);
+  }, [historyRevealed, savedHistoryPending, hasBudgetedTranscriptRuns, unavailableSavedAnswerRunIds.length, historyKey, issueId]);
   const historyShellRef = useRef<HTMLDivElement>(null);
   const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
   const scrollCommentId = scrollTarget?.startsWith("comment-") ? scrollTarget.slice("comment-".length) : null;
