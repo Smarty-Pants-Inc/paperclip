@@ -5,6 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding, ExecutionContinua
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { prepareContinuousManagedAiPersonCarry } from "./continuous-person-carry.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { decideNativeContinuation, isWarmRecoveryRefusal, resolveSessionContinuity, sessionCannotContinue } from "../native-runtime/continued-session.js";
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
@@ -242,6 +243,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const workspaceConfigCarry = await carrySmartyWorkspaceConfig(
     db, input, continuousPi, sessionConfigFreshness, sessionConfigMetadataInput,
     sessionConfigMetadata.version, wakeSessionResetReason);
+  // Independent carries, ordered: workspace-only first, then person-only proof.
+  const personCarry = await prepareContinuousManagedAiPersonCarry(db, input, sessionConfigMetadataInput, sessionConfigFreshness);
   let warmRecoveryResetRequired = false;
   let warmRecoveryRetainSessionId: string | null = null;
   let warmRecoveryReplacementSessionId: string | null = null;
@@ -381,7 +384,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
-  const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
+  const taskSessionCredentialCompatible = personCarry.carried || !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
     managedAiRuntime.sessionIdentity,
     managedAiRuntime.identity,
