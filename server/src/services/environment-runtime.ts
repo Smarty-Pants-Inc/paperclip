@@ -87,7 +87,7 @@ import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
-import { assertNativeReplacementBackupCurrent } from "./native-runtime/native-retired-backup-source.js";
+import { assertNativeReplacementBackupCurrent } from "./native-runtime/smarty-backup-currentness-guard.js";
 import {
   collectEnvironmentSecretRefs,
   parseEnvironmentDriverConfig,
