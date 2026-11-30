@@ -3737,13 +3737,20 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     { category: "missing", retain: false },
     { category: "version", retain: false },
     { category: "fingerprint", retain: false, workspaceChanged: true },
-  ])("continuous Pi freshness $category (workspace changed=$workspaceChanged) retains session: $retain", async ({ category, retain, workspaceChanged }) => {
+  ].flatMap(row => [
+    { provider: "pi_rpc", sessionContinuity: "continuous", lifecycleMode: "warm" },
+    { provider: "pi_rpc", sessionContinuity: "paperclip", lifecycleMode: "per_turn" },
+    { provider: "codex", sessionContinuity: "continuous", lifecycleMode: "per_turn" },
+  ].flatMap(config => [false, true].flatMap(reworded => [false, true].map(secondReason => ({ ...row, ...config, reworded, secondReason,
+    retain: row.retain && config.provider === "pi_rpc" && config.sessionContinuity === "continuous" && !secondReason })))))
+  )("freshness $provider/$sessionContinuity $category (workspace changed=$workspaceChanged, reworded=$reworded, secondReason=$secondReason) retains session: $retain", async ({ category, retain, workspaceChanged, provider, sessionContinuity, lifecycleMode, reworded, secondReason }) => {
     const f = await seed(), sessionId = randomUUID();
+    let restoreWording = () => {};
     const cwd = workspaceChanged ? await mkdtemp(join(tmpdir(), "workspace-freshness-")) : undefined;
     const mode = workspaceChanged ? vi.spyOn(nativeRuntimeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({ kind: "legacy", reason: "persisted_legacy_selection", resolverVersion: nativeRuntimeMode.NATIVE_RUNTIME_PROFILE_RESOLVER_VERSION }) : undefined;
     if (workspaceChanged) registerServerAdapter({ ...getServerAdapter(adapterType), type: "paperclip_runner" });
     try {
-      await db.update(agents).set({ ...(workspaceChanged ? { adapterType: "paperclip_runner" } : {}), adapterConfig: { provider: "pi_rpc", model: "fixture/model", fixtureSessionId: sessionId, ...(cwd ? { cwd } : {}) } }).where(eq(agents.id, f.agentId));
+      await db.update(agents).set({ ...(workspaceChanged ? { adapterType: "paperclip_runner" } : {}), adapterConfig: { provider, sessionContinuity, lifecycleMode, model: "fixture/model", fixtureSessionId: sessionId, ...(cwd ? { cwd } : {}) } }).where(eq(agents.id, f.agentId));
       await execute(f);
       const [saved] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
       const params = structuredClone(saved.sessionParamsJson!);
@@ -3752,10 +3759,27 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       else if (category === "version") params.__paperclipConfigFingerprintVersion = 999;
       else if (category !== "fingerprint") for (const key of category.split(",")) (params.__paperclipConfigCategoryFingerprints as Record<string, string>)[key] = "old-category";
       await db.update(agentTaskSessions).set({ sessionParamsJson: params }).where(eq(agentTaskSessions.id, saved.id));
+      if (reworded || secondReason) {
+        const resolve = sessionMetadata.resolveTaskSessionConfigFreshness;
+        const wording = vi.spyOn(sessionMetadata, "resolveTaskSessionConfigFreshness").mockImplementation(input => {
+          const result = resolve(input);
+          return { ...result, reasons: [
+            ...result.reasons.map(reason => !reworded || reason === input.wakeResetReason ? reason : "Upstream diagnostic wording changed"),
+            ...(secondReason ? ["synthetic_second_config_reset"] : []),
+          ] };
+        });
+        restoreWording = () => wording.mockRestore();
+      }
       const next = await execute(f, { workspaceSelectionChanged: workspaceChanged === true });
+      const freshness = next.finished.resultJson?.configFreshness as { session: Record<string, unknown> };
+      process.stdout.write(`REASONCODE_CELL ${JSON.stringify({ provider, sessionContinuity, lifecycleMode, category, workspaceChanged: workspaceChanged === true, reworded, secondReason,
+        reused: next.input.runtime.sessionId === sessionId, params: next.input.runtime.sessionParams ? { ...next.input.runtime.sessionParams, sessionId: "SAVED" } : null,
+        session: { ...freshness.session, nextFingerprint: "<run-specific>" } })}\n`);
       expect(next.input.runtime.sessionId).toBe(retain ? sessionId : null);
       expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: !retain, taskSessionReused: retain } } });
+      if (secondReason) expect(freshness.session.resetReasons).toContain("synthetic_second_config_reset");
     } finally {
+      restoreWording();
       mode?.mockRestore();
       if (workspaceChanged) unregisterServerAdapter("paperclip_runner");
       if (cwd) await rm(cwd, { recursive: true, force: true });

@@ -28,7 +28,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
-import { carrySmartyWorkspaceConfig } from "./smarty-workspace-carry.js";
+import { carrySmartyWorkspaceConfig, hasRequiredSmartyConfigReset } from "./smarty-workspace-carry.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -240,7 +240,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     sessionConfigFreshness.changedCategories.every(category =>
       ["instructions", "environment", "envBindings", "secrets", "runtimeSkills"].includes(category));
   const workspaceConfigCarry = await carrySmartyWorkspaceConfig(
-    db, input, continuousPi, sessionConfigFreshness, sessionConfigMetadataInput);
+    db, input, continuousPi, sessionConfigFreshness, sessionConfigMetadataInput,
+    sessionConfigMetadata.version, wakeSessionResetReason);
   let warmRecoveryResetRequired = false;
   let warmRecoveryRetainSessionId: string | null = null;
   let warmRecoveryReplacementSessionId: string | null = null;
@@ -373,8 +374,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     provider: runtimeConfig.provider, sessionContinuity: runtimeConfig.sessionContinuity, hasSession: taskSession != null || warmRecoveryRetainSessionId != null, wakeReset: true,
     resetRequired: warmRecoveryResetRequired || context.explicitFreshSession === true || context.conversationReset === true ||
       (context.workspaceSelectionChanged === true && (agent.adapterType !== "paperclip_runner" || runtimeConfig.provider !== "pi_rpc")) ||
-      sessionConfigFreshness.reasons.some(reason => reason !== wakeSessionResetReason &&
-        !(continuableConfigChange && reason.startsWith("effective run configuration changed: "))) ||
+      hasRequiredSmartyConfigReset(continuableConfigChange, taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
+        sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
       (context.wakeReason === "heartbeat_timer" && !deriveTaskKey(context, null)),
   }).continue) resetTaskSession = false;
   const sessionResetReason =
