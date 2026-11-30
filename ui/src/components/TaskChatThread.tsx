@@ -3286,7 +3286,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta));
       let answerStartIndex = 0;
       const answerStartTimes = segments.map((_, index) => {
-        const startMs = segments[answerStartIndex]!.startMs;
+        // The opening input may arrive long after admission. The first answer
+        // keeps the run-start clock already shown live; later answers retain
+        // their own steering/answer boundary in a continuous legacy run.
+        const startMs = sourceIsPaperclipRunner && answerStartIndex === 0
+          ? toMs(meta?.startedAt ?? source.createdAt) || segments[0]!.startMs
+          : segments[answerStartIndex]!.startMs;
         if (completedSegmentFinals[index]) answerStartIndex = index + 1;
         return startMs;
       });
@@ -3328,7 +3333,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // A successful answer owns its end. A failed/stopped run ends only
         // after its remaining items, not at an earlier saved answer's clock.
         const segmentFinishedMs = (segmented && answerComplete && !failed
-          ? finalResponse.atMs ?? (!failed && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
+          ? (finalEntry?.kind === "assistant" && !finalEntry.delta ? toMs(finalEntry.completedAt ?? finalEntry.ts) : undefined)
+            ?? (savedFinal && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
+            ?? finalResponse.atMs
           : undefined) ?? (Number.isFinite(segment.endMs)
           ? segment.endMs
           : finished);
@@ -3958,7 +3965,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailEndStatus = isTerminalRunStatus(tailRunStatus) ? tailRunStatus :
     tailTerminal?.runState ?? (tailHasFinalResponse ? "succeeded" : tailRunStatus);
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
-  const tailFinishedAtMs = (tailStatus === "succeeded" && tailHasFinalResponse ? tailFinalRef.current.item?.atMs : undefined)
+  const tailCompletedAnswer = tailEntries.findLast(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
+  const tailFinishedAtMs = (tailStatus === "succeeded" && tailHasFinalResponse
+    ? (tailCompletedAnswer ? toMs(tailCompletedAnswer.completedAt ?? tailCompletedAnswer.ts) : undefined) ?? tailFinalRef.current.item?.atMs : undefined)
     ?? tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : tailFinalRef.current.item?.atMs ?? null);
   const latestUserComment = useMemo(() => comments
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
