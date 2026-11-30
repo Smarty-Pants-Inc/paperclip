@@ -349,4 +349,56 @@ describe("Coordinator task creation ordering", () => {
     await paint({ interactions: [suggestion("accepted")] });
     before(anchor("final"), anchor("interaction:suggestion"));
   });
+
+  it("shows an embedded handoff once when Coordinator presentation is disabled", async () => {
+    state.coordinator = true;
+    state.handoffs = [handoff()];
+    await act(() => root.render(<QueryClientProvider client={client}><ThemeProvider>
+      <CoordinatorPresentation value={false}>
+        <TaskChatThread issueId="chat" conversationMode currentUserId="viewer" comments={[
+          comment("final", "Your task is ready.", 9, "source-run"), comment("next", "A later question.", 20),
+        ]} linkedRuns={[sourceRun]} onAdd={async () => {}} />
+      </CoordinatorPresentation>
+    </ThemeProvider></QueryClientProvider>));
+    expect(host.querySelectorAll('[data-thread-anchor="chat_handoff:task"]')).toHaveLength(1);
+    expect(anchor("source-run:turn:0").contains(anchor("chat_handoff:task"))).toBe(true);
+  });
+
+  it("keeps a task created before a steer in the first segment while live, settling, and settled", async () => {
+    state.handoffs = [handoff()];
+    state.transcripts.set("source-run", [
+      { kind: "system", text: "", ts: at(0), steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "tool_call", ts: at(1), toolUseId: "create", name: "create_task", input: {} },
+      { kind: "tool_result", ts: at(2), toolUseId: "create", content: { id: "task" }, isError: false },
+      { kind: "system", text: "", ts: at(5), steeringEvent: { kind: "ack", turnId: "turn", commentId: "steer" } },
+      { kind: "system", text: "", ts: at(5), steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "tool_call", ts: at(6), toolUseId: "later", name: "read", input: {} },
+      { kind: "tool_result", ts: at(7), toolUseId: "later", content: "Read complete", isError: false },
+      { kind: "assistant", channel: "final", text: "Your task is ready.", ts: at(9) },
+    ]);
+    const steer = { ...comment("steer", "Keep the task small.", 5),
+      steeredIntoRunId: "source-run", conversationAnchorAt: at(5) };
+    const check = () => {
+      expect(host.querySelectorAll('[data-thread-anchor="chat_handoff:task"]')).toHaveLength(1);
+      const firstSegment = anchor("source-run:turn:0");
+      const laterSegment = anchor("source-run:turn:question:steer");
+      expect(firstSegment.contains(anchor("chat_handoff:task"))).toBe(true);
+      expect(laterSegment.contains(anchor("chat_handoff:task"))).toBe(false);
+      before(anchor("chat_handoff:task"), anchor("steer"));
+      before(anchor("steer"), laterSegment);
+      const rows = [...firstSegment.querySelectorAll('[data-testid="task-chat-turn-timeline-row"]')];
+      expect(rows.map(row => row.querySelector(".coordinator-created-task") ? "card" : "tool"))
+        .toEqual(["tool", "card"]);
+    };
+    const live: LiveRunForIssue = { id: "source-run", agentId: "agent", agentName: "Assistant",
+      adapterType: "paperclip_runner", runModel: null, runtimeMode: "native", status: "running",
+      invocationSource: "on_demand", triggerDetail: null, createdAt: at(0), startedAt: at(0), finishedAt: null };
+    await paint({ comments: [steer], linkedRuns: [{ ...sourceRun, status: "running", finishedAt: null }], liveRuns: [live] });
+    check();
+    await paint({ comments: [steer], linkedRuns: [{ ...sourceRun, status: "running", finishedAt: null }] });
+    check();
+    await paint({ comments: [steer, comment("final", "Your task is ready.", 9, "source-run"),
+      comment("next", "A later question.", 20)] });
+    check();
+  });
 });
