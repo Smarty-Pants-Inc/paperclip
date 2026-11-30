@@ -8195,7 +8195,7 @@ describe("native opening placement and segment order", () => {
       assertBefore(lost.body, answer.body);
       assertBefore(request.body, lost.body);
       expect(container.textContent).toContain("New session");
-      expect(container.textContent).toContain("Earlier messages are kept. Files the stopped run did not save or push were not brought into this workspace.");
+      expect(container.textContent).toContain("This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace.");
       expect(container.textContent).not.toContain("Earlier messages and files are still available.");
       expect(container.querySelector('#comment-lost button[aria-expanded]')).toBeNull();
       expect(container.querySelector('#comment-lost [data-testid="task-chat-system-notice-details"]')?.textContent).toContain(lost.body);
