@@ -852,25 +852,6 @@ export type WarmNativeSessionCloseResult = {
   failures: WarmNativeSessionCloseFailure[];
 };
 
-// Conversation checkpoints are session-scoped; stopped instruction saves merge
-// into one company+agent directory. Queue only that shared step, including warm
-// closes initiated outside the restart sweep. The DB/directory locks still fence
-// other controllers, and a rejected save must not poison the next owner's turn.
-const warmNativeInstructionCollections = new Map<string, Promise<void>>();
-async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveInstructionsForRunId?: string): Promise<void> {
-  const key = canonicalJson([entry.companyId, entry.agentId]);
-  const previous = warmNativeInstructionCollections.get(key);
-  const collecting = Promise.resolve(previous).catch(() => undefined).then(async () => {
-    await entry.instructionWorkingCopy?.collectStopped();
-    if (entry.instructionCopy?.runId !== preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
-  });
-  warmNativeInstructionCollections.set(key, collecting);
-  try { await collecting; }
-  finally {
-    if (warmNativeInstructionCollections.get(key) === collecting) warmNativeInstructionCollections.delete(key);
-  }
-}
-
 async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, options?: {
   preserveInstructionsForRunId?: string;
   discardUnsettledSession?: boolean;
@@ -913,7 +894,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         throw error;
       }
     }
-    await collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
+    await entry.instructionWorkingCopy?.collectStopped();
+    if (entry.instructionCopy?.runId !== options?.preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
   }
   finally { await stopping; }
 }
@@ -1363,7 +1345,6 @@ export async function closeIdleWarmNativeSessionsForRestart(input: {
     reason: "controller restart",
     closeBusyOnRelease: true,
     detachReleased: true,
-    parallelSandboxes: true,
     abort: input.abort,
   });
 }
@@ -1380,7 +1361,6 @@ async function closeIdleWarmNativeSessions(input: {
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
-  parallelSandboxes?: boolean;
   abort?: AbortSignal;
   canRetire?: () => boolean;
   forceStopUnsettled?: boolean;
@@ -1451,8 +1431,7 @@ async function closeIdleWarmNativeSessions(input: {
       releaseIdleSessionToolAuthority(sessionId);
     }
   };
-  const closeQueues = new Map<string, [string, WarmNativeSession][]>();
-  const unreached = new Map<string, WarmNativeSession>();
+  const agentQueues = new Map<string, [string, WarmNativeSession][]>();
   // Budgeted restart admission visits recent owners first. A close already
   // admitted is always awaited to settlement; abort only fences the next owner.
   const owners = [...warmNativeSessions];
@@ -1460,42 +1439,24 @@ async function closeIdleWarmNativeSessions(input: {
   for (const [sessionId, entry] of owners) {
     if (input.environmentId !== undefined && entry.environmentId !== input.environmentId) continue;
     if (input.providerLeaseId !== undefined && entry.providerLeaseId !== input.providerLeaseId) continue;
-    // Different sandboxes have independent Runner state and conversation
-    // backups. Only their agent-file collection shares a directory (queued
-    // above). Keep local and same-allocation closes serialized as before.
-    const queueKey = canonicalJson([entry.companyId, entry.agentId,
-      input.parallelSandboxes && entry.providerLeaseId && !entry.released
-        ? [entry.environmentId, entry.providerLeaseId] : null]);
-    const queue = closeQueues.get(queueKey);
-    if (queue) queue.push([sessionId, entry]); else closeQueues.set(queueKey, [[sessionId, entry]]);
-    unreached.set(sessionId, entry);
+    const agentKey = `${entry.companyId}:${entry.agentId}`;
+    const queue = agentQueues.get(agentKey);
+    if (queue) queue.push([sessionId, entry]); else agentQueues.set(agentKey, [[sessionId, entry]]);
   }
-  // The outer shutdown deadline stops waiting before admitted closes settle.
-  // Report at abort, not after their I/O, so a slow save cannot hide queue tails.
-  const reportUnreached = () => logger.warn({ reason: input.reason, unreachedCount: unreached.size,
-    unreached: [...unreached.values()].map(entry => ({ companyId: entry.companyId, agentId: entry.agentId,
-      runId: entry.runId, issueId: entry.issueId, normalizedSessionId: entry.normalizedSessionId,
-      environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null })) },
-  "idle warm native session sweep budget exhausted; owners unreached");
-  const pendingQueues = [...closeQueues.values()];
-  const closeOwnerQueues = async () => {
-    for (let queue = pendingQueues.shift(); queue; queue = pendingQueues.shift()) {
+  const pendingAgents = [...agentQueues.values()];
+  const closeAgentQueues = async () => {
+    for (let queue = pendingAgents.shift(); queue; queue = pendingAgents.shift()) {
       for (const [sessionId, entry] of queue) {
         if (stopped || input.abort?.aborted || (input.canRetire && !input.canRetire())) {
           stopped = true;
           return;
         }
-        unreached.delete(sessionId);
         await closeEntry(sessionId, entry);
       }
     }
   };
   const concurrency = input.canRetire ? 1 : WARM_NATIVE_SESSION_CLOSE_CONCURRENCY;
-  input.abort?.addEventListener("abort", reportUnreached, { once: true });
-  try {
-    if (input.abort?.aborted) reportUnreached();
-    await Promise.all(Array.from({ length: Math.min(concurrency, pendingQueues.length) }, closeOwnerQueues));
-  } finally { input.abort?.removeEventListener("abort", reportUnreached); }
+  await Promise.all(Array.from({ length: Math.min(concurrency, pendingAgents.length) }, closeAgentQueues));
   if (failures.length > 0) logger.warn({ reason: input.reason, failures }, "idle warm native sessions did not close");
   for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
   return { closed, busy, failed, failures };
