@@ -169,7 +169,7 @@ describe("TaskChatRunnerTurn", () => {
     { failed: true, waiting: false, retry: true, alert: true },
     { failed: true, waiting: false, retry: false, alert: true },
     { failed: false, waiting: true, retry: false, alert: false },
-    { failed: true, waiting: true, retry: true, alert: false },
+    { failed: true, waiting: true, retry: true, alert: true },
   ])("alerts for every error-toned footer, with or without Retry ($failed/$waiting/$retry)", ({ failed, waiting, retry, alert }) => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatAnswerFooter failed={failed} waiting={waiting} state={waiting ? "Waiting for your approval." : "Couldn't finish"}
@@ -200,7 +200,7 @@ describe("TaskChatRunnerTurn", () => {
     { status: "failed", personStopped: false, waiting: false, label: "Couldn't finish after 3m 38s", alert: true },
     { status: "cancelled", personStopped: true, waiting: false, label: "Stopped after 3m 38s", alert: false },
     { status: "succeeded", personStopped: false, waiting: false, label: "Worked for 3m 38s", alert: false },
-    { status: "failed", personStopped: false, waiting: true, label: "Waiting for your answer.", alert: false },
+    { status: "failed", personStopped: false, waiting: true, label: "Couldn't finish after 3m 38s", alert: true },
   ])("keeps a bare $status footer's tone independent of Retry (waiting=$waiting)", ({ status, personStopped, waiting, label, alert }) => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
@@ -214,6 +214,21 @@ describe("TaskChatRunnerTurn", () => {
     expect(left.querySelector("svg.lucide-circle-alert") !== null).toBe(alert);
     expect(left.querySelector("button")).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
+  });
+
+  // Keep reason: a pending question never replaces a failure or timeout ending.
+  it.each(["failed", "timed_out"])("keeps %s red with one retry even after a yield", status => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    act(() => root.render(<MemoryRouter><ThemeProvider>
+      <TaskChatRunnerTurn runId="run-1" status={status} awaitingContinuation continuationLabel="Waiting for your answer."
+        startedAtMs={start} finishedAtMs={start + 20_000} footerRetry={<button>Try again</button>}
+        items={[{ id: "answer", kind: "message", author: "agent", channel: "final", text: "The first part is ready." }]} />
+    </ThemeProvider></MemoryRouter>));
+    const line = container.querySelector('[data-testid="task-chat-answer-footer-line"]')!;
+    expect(line.textContent).toContain("Couldn't finish after 20s");
+    expect(line.querySelector(".text-destructive")).not.toBeNull();
+    expect(container.textContent).not.toContain("Waiting for your answer.");
+    expect([...line.querySelectorAll("button")].filter(button => button.textContent === "Try again")).toHaveLength(1);
   });
 
   // Keep reason: continuation kinds identify timers, tasks and agents, not a person.

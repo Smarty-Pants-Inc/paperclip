@@ -1,4 +1,11 @@
-import type { IssueThreadInteraction } from "@paperclipai/shared";
+import type { ExecutionProjection, IssueThreadInteraction, TaskInterruptionPresentation } from "@paperclipai/shared";
+
+/** A server-owned retry/provider hold is not a final failed attempt. */
+export function pendingRunWaitLabel(status: string, execution?: ExecutionProjection | null, interruption?: TaskInterruptionPresentation | null): string | null {
+  if (execution && ["retry_scheduled", "waiting_for_provider"].includes(execution.phase)) return execution.label;
+  if (interruption?.state === "retry_scheduled") return interruption.retryWait?.message ?? "Retry scheduled";
+  return status === "scheduled_retry" || status === "retry_scheduled" ? "Retry scheduled" : null;
+}
 
 /** Yield is continuation authority, not evidence that a person owes an answer. */
 export function runWaitLabel(

@@ -19,6 +19,7 @@ import type {
   TaskChatRuntimeRequestItem,
 } from "./task-chat-model";
 import { TaskChatAgentIdentity, TaskChatBubble } from "./TaskChatBubble";
+import { pendingRunWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -198,6 +199,7 @@ export function TaskChatRunnerTurn({
   allowSummaryFallback = true,
   awaitingContinuation = false,
   continuationLabel = null,
+  pendingWaitLabel = null,
   waitSummary = null,
   continuedAfterSteering = false,
   personStopped = false,
@@ -232,6 +234,8 @@ export function TaskChatRunnerTurn({
   awaitingContinuation?: boolean;
   /** Read-side reason/addressee evidence; a yield alone never names a person. */
   continuationLabel?: string | null;
+  /** A retry admission wait owned by this exact run's interruption projection. */
+  pendingWaitLabel?: string | null;
   /** The accepted yielded result's wait summary, when known. */
   waitSummary?: string | null;
   /** The visible tail resumes the same native run after an accepted steer. */
@@ -263,7 +267,9 @@ export function TaskChatRunnerTurn({
       item.disposition === "yielded",
   );
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
-  const waitingForContinuation = awaitingContinuation || (yielded && !acceptedWake);
+  const pendingWait = pendingWaitLabel ?? pendingRunWaitLabel(status, execution);
+  const failed = terminalStatusFailed(status) && !pendingWait;
+  const waitingForContinuation = !failed && !personStopped && (awaitingContinuation || (yielded && !acceptedWake));
   const observedFinal = paperclipRunnerFinalResponse(turnItems, {
     runId: runId ?? undefined,
     allowFallback: Boolean(acceptedWake) || (!awaitingContinuation && terminal && allowSummaryFallback),
@@ -380,12 +386,13 @@ export function TaskChatRunnerTurn({
   // Only a successful answer owns its completion footer. Other terminal
   // notices belong after the run's work, even when its saved prose moves.
   const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForContinuation;
-  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={terminalStatusFailed(status) && !personStopped} waiting={waitingForContinuation}
+  const footer = (terminal || pendingWait) && (hasContent || showHeader || failed || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
-    state={answerEndState({ duration, failed: terminalStatusFailed(status), personStopped,
+    state={pendingWait ?? answerEndState({ duration, failed, personStopped,
       waitingLabel: waitingForContinuation ? continuationLabel ?? "" : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
-    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)} notice={footerNotice} retry={footerRetry} /> : null;
+    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
+    notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
   if (final) {
     // Saving changes the answer's identity, not where its prose was authored.
     // Insert before later source work even while no saved answer exists yet.

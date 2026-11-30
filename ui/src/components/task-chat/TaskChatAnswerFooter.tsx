@@ -37,7 +37,7 @@ export function formatAnswerDuration(ms: number | null): string | null {
 export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
   duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
 }) {
-  if (waitingLabel != null) return waitingLabel;
+  if (!failed && !personStopped && waitingLabel != null) return waitingLabel;
   const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
   return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
 }
@@ -64,6 +64,9 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   retry?: ReactNode;
   placedWithAnswer?: boolean;
 }) {
+  // A pending question survives independently; it cannot repaint a failed run.
+  if (failed && waiting) state = answerEndState({ failed, duration });
+  waiting = waiting && !failed;
   const showEndState = useContext(TaskChatAnswerEndStateContext);
   const placeAt = useTaskChatRunItemPlacement(runId, true);
   const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);

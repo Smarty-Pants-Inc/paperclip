@@ -4,7 +4,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
-import { runWaitLabel } from "@/lib/run-wait-label";
+import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, type RunPlacementBoundary, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
@@ -921,7 +921,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !retryRefusedRunIds.has(props.interruption?.observedRunId ?? newestLinkedRun?.runId ?? "");
   const retryFailedRunHandler =
     isTerminalIssueStatus(issueStatus) ||
-    interactions?.some((interaction) => interaction.status === "pending") ||
+    (interactions?.some((interaction) => interaction.status === "pending") &&
+      !(newestLinkedRun?.runtimeMode === "native" && ["failed", "timed_out"].includes(newestLinkedRun.status))) ||
     requiresExecutionReconciliation(props.recoveryAction?.cause) ||
     props.scheduledRetry ||
     linkedRuns?.some((run) => {
@@ -2721,10 +2722,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               entry.kind === "run_result" && entry.disposition === "yielded",
           )) &&
         !sourceAcceptedResponseWake;
-      const sourceWaitLabel = sourceYielded ? runWaitLabel(
+      const sourcePendingWait = pendingRunWaitLabel(source.status, meta?.execution,
+        props.interruption?.observedRunId === source.id ? props.interruption : null);
+      const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
         (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
-      ) ?? "" : null;
+      ) ?? "" : null);
       const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
       const sourceAllowSummaryFallback = !sourceIsPaperclipRunner ||
         (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||
@@ -2790,7 +2793,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (entry.kind === "run_result" && Boolean(entry.summary.trim())),
         ));
       const sourceHasNativeStop =
-        sourceIsPaperclipRunner &&
+        sourceIsPaperclipRunner && !sourcePendingWait &&
         (source.status === "failed" ||
           source.status === "timed_out" ||
           source.status === "cancelled" ||
@@ -2969,7 +2972,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             startedAtMs > 0 && finishedAtMs > 0
               ? Math.max(0, finishedAtMs - startedAtMs)
               : undefined;
-          const failed = source.status !== "succeeded" || isUserStop(source.id);
+          const failed = !sourcePendingWait && (source.status !== "succeeded" || isUserStop(source.id));
           const turnId = isNativePaperclipRunnerRun(source) ? `${source.id}:turn:0` : `${source.id}:turn`;
           turnMergeMetaById.set(turnId, {
             chainId: runChainIdsById.get(source.id)?.[0] ?? source.id,
@@ -3252,7 +3255,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const { segment, parsed } = projected;
         const questionSlot = steeringSlotsByRun.get(source.id)?.[segmentIndex - 1];
         const personStopped = isUserStop(source.id) && segmentIndex === activeSegmentIndex;
-        const failed = segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
+        const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
         const finalResponse = segmentFinalResponses[segmentIndex];
@@ -3304,7 +3307,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
             : parsed,
           status: segmentStreaming ? source.status : failed ? source.status : "succeeded",
-          ...(source.status === "queued" ? { execution: meta?.execution } : {}),
+          execution: meta?.execution,
+          pendingWaitLabel: sourcePendingWait,
           startedAtMs: Number.isFinite(answerStartMs) ? answerStartMs : null,
           finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
           continuedAfterSteering,
@@ -3631,6 +3635,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.status === "pending",
       )),
   );
+  const tailPendingWait = pendingRunWaitLabel(tailRunSource?.status ?? "", tailRunId ? linkedRunMetaById.get(tailRunId)?.execution : null,
+    props.interruption?.observedRunId === tailRunId ? props.interruption : null);
   const tailContinuationLabel = tailRunId ? runWaitLabel(
     acceptedSemanticResult(linkedRunMetaById.get(tailRunId)?.resultJson),
     linkedRunMetaById.get(tailRunId)?.resultJson,
@@ -4009,11 +4015,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       status: isTerminalRunStatus(segment.status) ? segment.status : tailStatus,
       startedAtMs: tailStartedAtMs,
       finishedAtMs: isTerminalRunStatus(segment.status) ? segment.finishedAtMs : tailFinishedAtMs,
-      execution: !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal ? tailExecution : null,
+      execution: pendingRunWaitLabel(segment.status, segment.execution) ? segment.execution
+        : !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal ? tailExecution : null,
       preparationLabel: tailProgressLabel ?? tailPreparationLabel,
       activityUnavailable: tailActivityUnavailable,
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
       continuationLabel: tailContinuationLabel,
+      pendingWaitLabel: tailPendingWait ?? segment.pendingWaitLabel,
     } : segment;
     const retryMarker = item.footerRetryMarker;
     const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
@@ -4966,7 +4974,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       execution={
                                         // While the answer itself streams the reply is Working, whatever the label poll says.
                                         // Once the run's own end is in, the server is saving it: its unleased 'Confirming execution' is not a reconnect.
-                                        !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId
+                                        pendingRunWaitLabel(tailStatus, tailExecution) ||
+                                        (!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId)
                                           ? tailExecution
                                           : null
                                       }
@@ -4990,6 +4999,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       awaitingContinuation={
                                         paperclipRunnerTailAwaitingContinuation
                                       }
+                                      pendingWaitLabel={tailPendingWait}
                                       continuationLabel={tailContinuationLabel}
                                       waitSummary={acceptedSemanticResultSummary(
                                         tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null,
