@@ -1564,6 +1564,29 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   });
 }
 
+function hasLocallySubmittedComment(
+  queryClient: QueryClient,
+  companyId: string,
+  issueId: string,
+  payload: Record<string, unknown>,
+): boolean {
+  const details = readRecord(payload.details);
+  const commentId = readString(details?.commentId)
+    ?? readString(readRecord(payload.notificationDetails)?.commentId);
+  if (!commentId) return false;
+  const acknowledged = queryClient.getQueryData<IssueComment[]>(queryKeys.issues.acknowledgedComments(issueId)) ?? [];
+  return (queryClient.getMutationCache?.().getAll() ?? []).some(({ state }) => {
+    if (state.status !== "pending" && state.status !== "success") return false;
+    const variables = readRecord(state.variables);
+    const input = readRecord(variables?.input) ?? variables;
+    const requestId = readString(input?.clientRequestId);
+    if (!requestId) return false;
+    const comment = readRecord(state.data) ?? acknowledged.find(row => row.clientRequestId === requestId);
+    return comment?.companyId === companyId && comment?.issueId === issueId
+      && comment?.id === commentId && comment?.clientRequestId === requestId;
+  });
+}
+
 function invalidateActivityQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
@@ -1773,6 +1796,15 @@ function invalidateActivityQueries(
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        if (selfCommentActivity && action === "issue.comment_added" && !visibleIssueAgentActivity && !visibleIssueCommentActivity) {
+          // Another browser can be the same user. At the batch flush, only the
+          // browser with the matching pending/settled submission may skip its
+          // active comments read. The POST response can beat that flush.
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.issues.comments(ref), type: "active",
+            predicate: () => !hasLocallySubmittedComment(queryClient, companyId, entityId, payload),
+          });
+        }
         if (action === "issue.comment_added" || action === "issue.conversation_session_started" || visibleConversation) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(ref), ...(visibleConversation ? undefined : invalidationOptions) });
         }
@@ -2653,15 +2685,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      nextSocket.onerror = () => {
-        if (closed || socket !== nextSocket) return;
-        recoveryActive = false;
-        setConnectedScopeKey((current) => current === socketScopeKey ? null : current);
-        // Wait for onclose to drive the reconnect. Self-closing here is what
-        // produces the "closed before connection established" browser noise.
-      };
-
-      nextSocket.onclose = () => {
+      const handleDisconnect = () => {
         if (socket !== nextSocket) return;
         recoveryActive = false;
         socket = null;
@@ -2673,6 +2697,14 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         connectivity.reportSocketStatus("closed");
         startPolling();
         scheduleReconnect();
+      };
+      nextSocket.onclose = handleDisconnect;
+      nextSocket.onerror = () => {
+        if (closed || socket !== nextSocket) return;
+        // An error need not be followed by a peer close. Release the socket
+        // and take the same fallback and reconnect path immediately.
+        closeSocketQuietly(nextSocket, "socket_error");
+        handleDisconnect();
       };
     };
 
