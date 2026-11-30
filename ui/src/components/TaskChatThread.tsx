@@ -4441,22 +4441,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
   const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
     : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
-  // A deferred send keeps its line across the predecessor's terminal gap.
-  // An explicit server hold owns the wait instead; do not promise delivery
-  // over a paused/blocked notice or after a reply that names this question.
-  const deferredStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
-    queuedMessageQueue?.state === "deferred" && !queuedMessageQueue.executionWait &&
-    queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment.id) &&
+  // Another device has no local submission. Only the server's admission for
+  // this person's exact saved message can own the runless line. A comment by
+  // itself is not a promise to start, and a named hold owns its notice instead.
+  const admittedStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
+    currentUserId != null && latestUserComment.authorUserId === currentUserId &&
+    hasAgentAssignee && !startupBlocked && !requestAnswered &&
+    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
+    queuedMessageQueue != null && ["queued", "deferred", "first_turn_pending"].includes(queuedMessageQueue.state ?? "") &&
+    !queuedMessageQueue.executionWait &&
+    (queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment.id) ||
+      queuedMessageQueue.firstTurnCommentIds?.includes(latestUserComment.id)) &&
     !composerPause && issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus) &&
     !comments.some(comment => !comment.deletedAt &&
       nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(latestUserComment.id));
   const visibleRunStatusLine = statusLineDeferred && queuedMessageQueue?.targetRunId === statusLineRun?.id &&
     (composerPause || issueStatus === "blocked" || heldRequestVisible) ? null : runStatusLine;
-  const statusLine = visibleRunStatusLine ?? (deferredStatusPending ? <TaskChatStatusLine
+  const statusLine = visibleRunStatusLine ?? (admittedStatusPending ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={toMs(latestUserComment!.createdAt)}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    state={{ label: "Message on its way", working: true }}
+    state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
   /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={requestStartedAtMs}
