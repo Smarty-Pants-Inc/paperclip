@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { defineConfig } from "../../scripts/ci/vitest-unit-gate.ts";
 
 /** Credential-free unit tests only; the harness itself is run by main.ts. */
 export default defineConfig({

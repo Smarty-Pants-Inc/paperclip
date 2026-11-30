@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "../../scripts/ci/vitest-unit-gate.ts";
 
 export default defineConfig({
   root: import.meta.dirname,
