@@ -4,6 +4,8 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { TaskChatAnswerPlacementProvider, type RunPlacementBoundary, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
@@ -1756,6 +1758,66 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return result;
   }, [comments, commentsById, requestCommentByRun]);
+
+  // A named native ACK is an explicit receipt, not the n-th message guess.
+  // This index is render-only: admission, segmentation and status keep their
+  // existing owners. Tool/result pairs are placed by the call's first time.
+  const runPlacementBoundaries = useMemo<RunPlacementBoundary[]>(() => {
+    const boundaries: RunPlacementBoundary[] = [];
+    for (const [runId, entries] of rawTranscriptByRun) for (const entry of entries) {
+      const event = entry.steeringEvent;
+      if (event?.kind !== "ack" || !event.commentId) continue;
+      const question = commentsById.get(event.commentId);
+      const atMs = Date.parse(entry.ts);
+      if (!question || question.deletedAt || !Number.isFinite(atMs)) continue;
+      boundaries.push({ runId, questionId: question.id, atMs });
+    }
+    return boundaries.sort((a, b) => a.atMs - b.atMs);
+  }, [rawTranscriptByRun, commentsById]);
+
+  const placementItemRuns = useMemo(() => {
+    const result = new Map<string, string>();
+    for (const event of props.creationActivity ?? []) {
+      if (!event.runId) continue;
+      if (event.action === "project.created") result.set(`project-created:${event.entityId}`, event.runId);
+      if (event.action === "company.skill_created") result.set(`skill-created:${event.entityId}`, event.runId);
+    }
+    for (const task of props.createdTasks ?? []) if (task.createdFrom?.run?.id) result.set(`task-created:${task.id}`, task.createdFrom.run.id);
+    for (const comment of comments) {
+      if (comment.authorType !== "system" && comment.presentation?.kind !== "system_notice") continue;
+      const runId = comment.createdByRunId ?? comment.metadata?.sourceRunId;
+      if (runId) result.set(comment.id, runId);
+    }
+    return result;
+  }, [props.creationActivity, props.createdTasks, comments]);
+  const placementRunIdentities = useMemo(() => new Map(runs.map(run => {
+    const meta = linkedRunMetaById.get(run.id);
+    const agent = meta?.agentId ? agentMap?.get(meta.agentId) : undefined;
+    return [run.id, <TaskChatAgentIdentity key={run.id} agentName={meta?.agentName ?? agent?.name ?? "Agent"} agentIcon={agent?.icon} agent={agent} />] as const;
+  })), [runs, linkedRunMetaById, agentMap]);
+
+  // Explicit saved question slots affect drawing only. In particular they do
+  // not alter segment ownership, response selection, clocks or live controls.
+  const savedAnswerPlacements = useMemo<SavedAnswerPlacement[]>(() => {
+    const answers: SavedAnswerPlacement[] = [];
+    for (const comment of comments) {
+      if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      const key = nativeReplyKeysByCommentId.get(comment.id);
+      if (!key?.questionIds.length) continue;
+      const questions = key.questionIds.map(id => commentsById.get(id));
+      // Missing/unknown slots retain the baseline rendering, without guessing
+      // from an ACK, a read cursor or the time the answer was saved.
+      if (questions.some(question => !question || question.deletedAt)) continue;
+      const question = questions.reduce((latest, candidate) =>
+        toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
+        (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
+      const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
+      const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
+      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
+        authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
+    }
+    return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
+  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
@@ -3829,11 +3891,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     } : segment;
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatShimmerScope items={presentation.items}>
-      <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        personStopped={item.summary.personStopped === true} />
       {presentation.items.length > 0 || !presentation.preparationLabel ?
         <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> : null}
+          header={<TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+            personStopped={item.summary.personStopped === true} />}
+          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> :
+        <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+          personStopped={item.summary.personStopped === true} />}
       </TaskChatShimmerScope>
     </div>;
   };
@@ -4559,7 +4623,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     void retryPlan();
   };
 
+  const tailUsesRunner = tailRunSource?.adapterType === "paperclip_runner" || optimisticRunnerStartup || tailBeforeTurn;
+  const tailHeader = <TaskChatRunnerHeader
+    runId={tailRunId}
+    agentName={visibleTailAgentName}
+    agentIcon={visibleTailAgentIcon}
+    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+    status={optimisticRunnerStartup ? "queued" : tailStatus}
+    personStopped={isUserStop(tailRunId ?? "")}
+    working={optimisticRunnerStartup ? requestWorking : undefined}
+    execution={!optimisticRunnerStartup && !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
+    preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : liveRun && tailHasFinalResponse && (liveExecution?.phase === "finishing" || tailEntries.some((entry) => entry.kind === "run_terminal" && entry.runState === "succeeded")) ? "Answer ready · Saving…" : undefined)}
+    startedAtMs={tailStartedAtMs}
+    finishedAtMs={tailFinishedAtMs}
+    continuedAfterSteering={tailContinued}
+    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup && !tailProgressLabel && !tailPreparationLabel && !stoppingReply && !isTerminalRunStatus(tailStatus) ? (
+      <TaskChatLiveRunPill runId={tailRunId} status={tailStatus} execution={!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
+        startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
+    ) : undefined}
+  />;
+
   return (
+    <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={runPlacementBoundaries} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
@@ -4686,29 +4771,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   {tailRunId && tailEntries.length > 0 && cutLogRunIds.has(tailRunId) && !cutLogNoteRunIds.has(tailRunId)
                                     ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
                                   <TaskChatShimmerScope items={tailItems}>
-                                  <TaskChatRunnerHeader
-                                    runId={tailRunId}
-                                    agentName={visibleTailAgentName}
-                                    agentIcon={visibleTailAgentIcon}
-                                    agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
-                                    status={optimisticRunnerStartup ? "queued" : tailStatus}
-                                    personStopped={isUserStop(tailRunId ?? "")}
-                                    working={optimisticRunnerStartup ? requestWorking : undefined}
-                                    execution={!optimisticRunnerStartup && !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
-                                    preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : liveRun && tailHasFinalResponse && (liveExecution?.phase === "finishing" || tailEntries.some((entry) => entry.kind === "run_terminal" && entry.runState === "succeeded")) ? "Answer ready · Saving…" : undefined)}
-                                    startedAtMs={tailStartedAtMs}
-                                    finishedAtMs={tailFinishedAtMs}
-                                    continuedAfterSteering={tailContinued}
-                                    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup && !tailProgressLabel && !tailPreparationLabel && !stoppingReply && !isTerminalRunStatus(tailStatus) ? (
-                                      <TaskChatLiveRunPill runId={tailRunId} status={tailStatus} execution={!tailHasFinalResponse && !tailFinalStreaming && !tailTerminal && liveRun?.id === tailRunId ? tailExecution : null}
-                                        startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
-                                    ) : undefined}
-                                  />
-                                  {tailRunSource?.adapterType === "paperclip_runner" ||
-                                  optimisticRunnerStartup || tailBeforeTurn ? (
+                                  {!tailUsesRunner ? tailHeader : null}
+                                  {tailUsesRunner ? (
                                     <TaskChatRunnerTurn
                                       key={tailSegmentKey}
                                       showHeader={false}
+                                      header={tailHeader}
                                       preparationLabel={tailProgressLabel ?? tailPreparationLabel ?? (optimisticRunnerStartup ? requestLabel : undefined)}
                                       runId={tailRunId}
                                       execution={
@@ -4954,5 +5022,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </McpAppIssueProvider>
     </TaskChatRequestHistoryContext.Provider>
     </TaskChatStatusContext.Provider>
+    </TaskChatAnswerPlacementProvider>
   );
 }

@@ -974,6 +974,7 @@ export function transcriptToTaskChatItems(
             // handling of a delta whose start metadata was missed.
             interstitial: channel !== "final",
             atMs: Number.isFinite(atMs) ? atMs : undefined,
+            authoredAtMs: Date.parse(entry.firstSeenAt ?? entry.ts),
             transcriptIndex: i,
           });
           messageIndex = items.length - 1;
@@ -1012,6 +1013,7 @@ export function transcriptToTaskChatItems(
           const tool: TaskChatToolItem = {
             id: `${runId}:tool:${toolCallId}`,
             kind: "tool",
+            atMs: Date.parse(entry.ts),
             startedAtMs: Date.parse(entry.ts),
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
@@ -1120,6 +1122,7 @@ export function transcriptToTaskChatItems(
           items.push({
             id: `${runId}:diff:${i}`,
             kind: "tool",
+            atMs: Date.parse(entry.ts),
             name: "Edit",
             status: "completed",
             diff: {
