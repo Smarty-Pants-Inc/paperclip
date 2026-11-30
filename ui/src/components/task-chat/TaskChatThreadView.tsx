@@ -24,7 +24,7 @@ import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
-import { TaskChatAnswerFooter, TaskChatAnswerFooterScope, answerEndState } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatAnswerFooterScope, TaskChatAnswerEndStateContext, answerEndState } from "./TaskChatAnswerFooter";
 import { Button } from "@/components/ui/button";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
@@ -403,6 +403,16 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
+  // A failed run may contain several answer segments. The notice's last
+  // turn owns its ending; earlier answers still retain their copy/time actions.
+  const endStateOwners = useMemo(() => {
+    const owners = new Map<string, TaskChatTurnItem>();
+    for (const item of groupedItems) {
+      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+      if (turn?.standaloneHeader) owners.set(turn.id.split(":turn")[0]!, turn);
+    }
+    return new Map([...owners].filter(([, turn]) => turn.summary.failed || turn.footerNotice));
+  }, [groupedItems]);
   const visibleItems = useMemo(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
     // At the receipt, the bubble is already below everything authored before
@@ -433,20 +443,25 @@ export function TaskChatThreadView({
   const history = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
       if (executionNotice?.itemId === item.id) return executionNotice.content;
-      const turn = item.kind === "turn" ? renderTurn?.(item) : undefined;
-      if (turn !== undefined) return turn;
+      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+      const owner = turn ? endStateOwners.get(turn.id.split(":turn")[0]!) : undefined;
+      const withEndStateOwner = (content: ReactNode) => owner
+        ? <TaskChatAnswerEndStateContext.Provider value={owner.id === turn?.id}>{content}</TaskChatAnswerEndStateContext.Provider>
+        : content;
+      const renderedTurn = item.kind === "turn" ? renderTurn?.(item) : undefined;
+      if (renderedTurn !== undefined) return withEndStateOwner(renderedTurn);
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
       const runId = marker?.retryable !== false ? marker?.runId : undefined;
       const runRetry = !onTryAgainNoLiveExecutionPath && onRetryFailedRun && runId
         ? () => onRetryFailedRun(runId)
         : undefined;
-      return renderItem(
+      return withEndStateOwner(renderItem(
         item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions,
         renderQueuedAction, onRuntimeRequestDecision, "classic",
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-      );
+      ));
     };
     const questionGroupEnds = new Map<string, string>();
     const questionByItemId = new Map<string, string | undefined>();
@@ -522,7 +537,7 @@ export function TaskChatThreadView({
       </>
     );
   }, [
-    visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, endStateOwners, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,

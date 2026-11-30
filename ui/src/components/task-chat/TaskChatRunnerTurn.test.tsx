@@ -303,20 +303,27 @@ describe("TaskChatRunnerTurn", () => {
     expect(label.hasAttribute("title")).toBe(false);
   });
 
-  it("moves a failed run's existing notice and Retry into its one footer", () => {
+  it.each(["Run failed", "Run timed out"])("moves %s and Retry into the run's only ending", noticeLabel => {
     const retry = vi.fn();
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} onRetryFailedRun={retry} items={[
+      { id: "run-1:turn:earlier", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [],
+        finalResponse: { id: "first", kind: "message", author: "agent", text: "The first answer." },
+        summary: { durationLabel: "10s", toolCount: 0, added: 0, removed: 0, failed: true } },
+      { id: "steer", kind: "message", author: "human", text: "Use the existing release." },
       { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [], finishedAtMs: 218_000,
         summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0, failed: true } },
-      { id: "run-1:failure", kind: "marker", runId: "run-1", variant: "interrupted", tone: "error", label: "Run failed", detail: "The provider stopped before it could finish.", retryable: true, collapsible: true },
+      { id: "run-1:failure", kind: "marker", runId: "run-1", variant: "interrupted", tone: "error", label: noticeLabel, detail: "The provider stopped before it could finish.", retryable: true, collapsible: true },
     ]} /></ThemeProvider></MemoryRouter>));
-    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
-    const label = footer.querySelector('[data-testid="task-chat-answer-end-state"]')!;
-    expect(label.textContent).toBe("Run failed after 3m 38s");
+    const label = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    const footer = label.closest('[data-testid="task-chat-answer-footer"]')!;
+    expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-run-failed-try-again"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[aria-label="Copy message"]')).toHaveLength(1);
+    expect(label.textContent).toBe(`${noticeLabel} after 3m 38s`);
     expect(label.classList.contains("truncate")).toBe(false);
     expect(label.classList.contains("whitespace-normal")).toBe(true);
     expect(label.parentElement?.hasAttribute("title")).toBe(false);
-    expect(container.textContent?.split("Run failed")).toHaveLength(2);
+    expect(container.textContent?.split(noticeLabel)).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't finish");
     act(() => (label.parentElement as HTMLButtonElement).click());
     expect(footer.querySelector('[data-testid="task-chat-answer-details"]')?.textContent).toContain("The provider stopped before it could finish.");
@@ -369,7 +376,7 @@ describe("TaskChatRunnerTurn", () => {
       ]} />
     </TaskChatAnswerNoticeContext.Provider></ThemeProvider></MemoryRouter>));
     expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent))
-      .toEqual(["Worked for 3m 38s", "Existing failure wording"]);
+      .toEqual(["Existing failure wording"]);
   });
 
   it.each([null, "run-1"].flatMap(runId => [false, true].map(projected => ({ runId, projected }))))(
