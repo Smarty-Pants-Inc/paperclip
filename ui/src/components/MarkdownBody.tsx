@@ -1031,6 +1031,23 @@ function MarkdownBodyImpl({
     return map;
   }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
 
+  // This alphabet is exactly one paragraph: no markdown punctuation, URLs,
+  // paths, HTML, whitespace folding or line breaks. Keep the normal reference
+  // plugins and anchor renderer, including lowercase issue/case identifiers.
+  let literalParagraph: ReactNode;
+  if (!streamWords && /^[A-Za-z0-9]+(?:[ -][a-z0-9]+)*$/.test(children)) {
+    type LiteralNode = { type: string; value?: string; url?: string; children?: LiteralNode[] };
+    const tree: LiteralNode = { type: "root", children: [{ type: "paragraph", children: [{ type: "text", value: children }] }] };
+    if (linkIssueReferences) remarkLinkIssueReferences({ knownPrefixes })(tree);
+    if (linkCaseReferences) remarkLinkCaseReferences({ knownPrefixes })(tree);
+    const Paragraph = components.p ?? "p";
+    const Anchor = components.a ?? "a";
+    const renderLiteral = (node: LiteralNode, index: number): ReactNode => node.type === "link"
+      ? <Anchor key={index} href={safeMarkdownUrlTransform(node.url ?? "")}>{node.children?.map(renderLiteral)}</Anchor>
+      : node.value;
+    literalParagraph = <Paragraph>{tree.children![0]!.children?.map(renderLiteral)}</Paragraph>;
+  }
+
   return (
     <div
       className={cn(
@@ -1042,14 +1059,14 @@ function MarkdownBodyImpl({
       )}
       style={mergeWrapStyle(style)}
     >
-      <Markdown
+      {literalParagraph ?? <Markdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
         components={components}
         urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
       >
         {children}
-      </Markdown>
+      </Markdown>}
     </div>
   );
 }

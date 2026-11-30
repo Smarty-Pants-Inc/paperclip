@@ -36,6 +36,7 @@ import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
 import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -709,7 +710,19 @@ const HELD_BY_RECOVERY_REASONS = new Set([
 // The projection rebuilds plain presentation data when any transcript changes.
 // Keep an unchanged run's element tree (and its local expansion state) intact;
 // placement subscribers still update at that run's own ACK/answer boundaries.
-function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, onRuntimeRequestDecision }: {
+function sameProjection(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every(key =>
+    Object.prototype.hasOwnProperty.call(right, key) && sameProjection(left[key], right[key]));
+}
+
+const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, onRuntimeRequestDecision }: {
   presentation: Omit<ComponentProps<typeof TaskChatRunnerTurn>, "header" | "onRuntimeRequestDecision">;
   agentName: ComponentProps<typeof TaskChatRunnerTurn>["agentName"];
   agentIcon: ComponentProps<typeof TaskChatRunnerTurn>["agentIcon"];
@@ -717,19 +730,16 @@ function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, pers
   personStopped: boolean;
   onRuntimeRequestDecision: ComponentProps<typeof TaskChatRunnerTurn>["onRuntimeRequestDecision"];
 }) {
-  const presentationKey = JSON.stringify(presentation);
-  const agentKey = JSON.stringify(agent);
-  return useMemo(() => <TaskChatShimmerScope items={presentation.items}>
+  return <TaskChatShimmerScope items={presentation.items}>
     {presentation.items.length > 0 || !presentation.preparationLabel
       ? <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={agentName} agentIcon={agentIcon} agent={agent}
           header={<TaskChatRunnerHeader {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
           onRuntimeRequestDecision={onRuntimeRequestDecision} />
       : <TaskChatRunnerHeader {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
-  </TaskChatShimmerScope>,
-  // Both keys describe plain projection data, not React nodes or callbacks.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  [presentationKey, agentName, agentIcon, agentKey, personStopped, onRuntimeRequestDecision]);
-}
+  </TaskChatShimmerScope>;
+}, (previous, next) => previous.agentName === next.agentName && previous.agentIcon === next.agentIcon &&
+  previous.personStopped === next.personStopped && previous.onRuntimeRequestDecision === next.onRuntimeRequestDecision &&
+  sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
