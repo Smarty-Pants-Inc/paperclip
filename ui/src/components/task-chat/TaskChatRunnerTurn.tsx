@@ -20,7 +20,7 @@ import type {
 } from "./task-chat-model";
 import { TaskChatAgentIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatAnswerEndStateContext, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
@@ -189,6 +189,7 @@ export function TaskChatRunnerTurn({
   agent,
   items,
   finalResponse,
+  savedResponses,
   readReceipt,
   status,
   execution,
@@ -217,6 +218,8 @@ export function TaskChatRunnerTurn({
   items: readonly TaskChatItem[];
   /** Thread-owned final; null leaves saved replies in their own bubbles. */
   finalResponse?: TaskChatMessageItem | null;
+  /** Every durable answer owned by this segment, in addition to its final. */
+  savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
   status: string;
   execution?: ExecutionProjection | null;
@@ -312,7 +315,10 @@ export function TaskChatRunnerTurn({
   // Standalone turns retain their replay latch; controlled segments must not
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
-  const timelineItems = paperclipRunnerTimelineItems(turnItems.map((item) =>
+  const savedIds = new Set(savedResponses?.map(reply => reply.id));
+  const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
+    item.kind !== "message" || !savedIds.has(answerFor(item.id)?.answerId ?? item.id),
+  ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
   const currentActivityItems = currentActivityStatusItems(timelineItems);
@@ -381,7 +387,30 @@ export function TaskChatRunnerTurn({
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
     }
   }
-  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
+  // Earlier saved answers remain in this segment when a newer final arrives.
+  // Their native first-authored times choose insertion points independently of
+  // the current final's completion clock or the order of persistence receipts.
+  for (const reply of savedResponses ?? []) {
+    if (reply.id === final?.id) continue;
+    const authoredAtMs = reply.authoredAtMs ?? taskChatAuthoredAt(reply);
+    const laterIndex = authoredAtMs === undefined ? -1 : parts.findIndex(part =>
+      part.authoredAtMs !== undefined && part.authoredAtMs > authoredAtMs);
+    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, {
+      key: reply.id, answerId: reply.id, authoredAtMs,
+      placement: answerFor(reply.id) ? undefined : placeWorkAt(authoredAtMs),
+      content: <div className="w-full" data-testid="task-chat-saved-response">
+        <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
+        <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
+          animateEntry={false} hideAgentIdentity footer={
+            <TaskChatAnswerEndStateContext.Provider value={false}>
+              <TaskChatAnswerFooter runId={runId} placedWithAnswer state=""
+                at={reply.createdAtIso ?? reply.atMs} timestamp={reply.timestamp} copyText={reply.text} />
+            </TaskChatAnswerEndStateContext.Provider>
+          } />
+      </div>,
+    });
+  }
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim()) || Boolean(savedResponses?.length);
   // A terminal status can beat its answer/end receipt. Wall time is only a
   // live clock: using it here invents a longer duration that drops on hydration.
   const endedAtMs = finishedAtMs ?? final?.atMs;
