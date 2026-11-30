@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, environmentLeases, executionWorkspaces, heartbeatRuns, issueApprovals,
+  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -32,8 +32,6 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isPersonOwnedFailureCode } from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
-import { isPersonOwnWakeSql } from "./person-own-wake.js";
-import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -592,53 +590,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let delivery: "recorded" | "caller_owns" | "saved_input" = input.delivery === "caller_owns" ? "caller_owns"
     : savedInput ? "saved_input" : "recorded";
 
-  // A newer failed run supersedes H in the backlog, but H can still block
-  // saved-input admission. Coalesce only stopped, execution-only history into
-  // this continuation, and only for a person's own new act, never a hand-back.
-  const historical: Array<{ hold: typeof issueRecoveryActions.$inferSelect; run: typeof heartbeatRuns.$inferSelect;
-    stopProof: "writer_ended" | "remote_termination_receipt" }> = [];
-  if (delivery === "saved_input" && owned.length) {
-    const [person] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-      gt(agentWakeupRequests.requestedAt, run.finishedAt), isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
-        companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
-        payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }))).limit(1);
-    if (person) {
-      const older = await tx.select({ hold: issueRecoveryActions, run: heartbeatRuns }).from(issueRecoveryActions)
-        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
-          eq(heartbeatRuns.id, sourceRunKey(heldRunIdSql()))))
-        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-          eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-          eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.status, UNFINISHED_STATUSES),
-          sql`${heartbeatRuns.finishedAt} is not null`,
-          or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-          sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))
-        .for("update", { of: issueRecoveryActions });
-      for (const candidate of older) {
-        const { hold, run: source } = candidate;
-        const cancellation = readRunCancellation(source.resultJson);
-        if (!isOwnedReconciliationHold(hold) || isRestoreHold(hold) || hold.evidence.systemRecovery
-          || hold.evidence.executionReconciliation || hold.evidence.explicitUserContinuation || hold.evidence.freshContinuation
-          || hold.evidence.workspaceOwnerRecovery || hold.evidence.workspaceRecovery
-          || !continuationCauseIsSystemOwned(source) || isPersonOwnedFailureCode(source.errorCode)
-          || cancellation && ["user", "agent"].includes(cancellation.initiator.type) || source.resultJson?.operatorInterrupted === true
-          || isAcknowledgedNativeStop(source) || isAcknowledgedNativeReassignmentStop(source)
-          || adapterExecutionControls.has(source.id) || await hasPendingRunCleanup(tx, companyId, source.id)) continue;
-        const leases = await tx.select({ provider: environmentLeases.provider }).from(environmentLeases)
-          .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, source.id)));
-        const remote = source.runnerProfileJson?.remoteWorkspace || source.runnerProfileJson?.nativeWorkspaceSync
-          || leases.some(lease => lease.provider !== "local");
-        // Remote PIDs are never probed on this host; each lease needs its own
-        // bound termination receipt, through the existing cleanup owner.
-        if (remote ? !await remoteExecutionHasReleased(tx, companyId, source.id) : await localWriterState(tx, source) !== "ended") continue;
-        historical.push({ ...candidate, stopProof: remote ? "remote_termination_receipt" : "writer_ended" });
-      }
-    }
-  }
-
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
   const remoteSource = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace).success;
@@ -652,10 +603,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
     : writer === "ended" && !pastBound() && !refused ? "writer_ended" : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
-  if (delivery !== "saved_input") historical.length = 0;
   const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
-  const historicalUnverified = (await Promise.all(historical.map(source => unverifiedActions(tx, source.run)))).flat();
-  const unverified = [...new Set([...await unverifiedActions(tx, run), ...historicalUnverified,
+  const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
@@ -706,10 +655,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
   if (ownerHold) {
     primaryId = ownerHold.id;
-    for (const hold of [...owned, ...historical.map(source => source.hold)]) {
+    for (const hold of owned) {
       const primary = hold.id === ownerHold.id;
-      const predecessor = historical.find(source => source.hold.id === hold.id);
-      const source = predecessor?.run;
       // The earlier no-replay decision stays on the hold as history, and the
       // fallback is recorded beside it as its own attributed system decision.
       const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
@@ -717,12 +664,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
         returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId, nextAction: USER_TEXT,
         resolutionNote: "continued_fresh_from_last_saved",
-        evidence: { ...evidence,
-          executionReconciliation: source ? { ...reconciliation, runId: source.id, providerStopProof: predecessor!.stopProof,
-            outcomeEvidence: `The writer of run ${source.id} ended and cleanup settled. Its execution-only hold joins continuation ${ownerHold.id}; no action outcome was inferred.`,
-            workspaceRepairEvidence: "No historical files are recovered or applied by coalescing this hold." } : reconciliation,
-          freshContinuationSettlement: source ? { ...settlement, decision: "coalesced_into_latest_continuation",
-            sourceRunId: source.id, failureCode: source.errorCode, isolation: "writer_ended" } : settlement,
+        evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
           ...(primary ? { freshContinuation, continuationDelivery }
             : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
@@ -737,17 +679,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
-  // Every coalesced source loses its write/replacement authority too. Clearing
-  // H must not make its old native coordinator eligible for an automatic run.
-  const replacedRunIds = [run.id, ...historical.map(source => source.run.id)];
+  // The replaced run loses its write authority: its agent may still be alive
+  // in an unreachable sandbox, and only the continuation may act on the task.
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
     || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString() })}::jsonb` }).where(and(
-    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, replacedRunIds)));
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
   // The source is never replayed or replaced exactly after this decision.
-  if (coordinator || historical.length) {
+  if (coordinator) {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: "fresh_continuation" })}::jsonb` }).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, replacedRunIds)));
+      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id)));
   }
   // The isolation is a property of the task's next run, whatever path starts
   // it (a system continuation, saved input, a person's Retry, a sweep wake):
