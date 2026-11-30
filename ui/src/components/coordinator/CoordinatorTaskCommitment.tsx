@@ -121,12 +121,13 @@ export function CoordinatorTaskMotion({
 
 /** A server-confirmed task identity. This is also shared by native create_task
  * handoffs, so both creation paths settle into the same card. */
-export function CoordinatorCreatedTaskLink({ task, createdAt }: {
+export function CoordinatorCreatedTaskLink({ task, createdAt, compact = false }: {
+  compact?: boolean;
   createdAt?: Date | string | null;
   task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
     & Partial<Omit<TaskStatusPresentationInput, "id" | "status">>;
 }) {
-  return <Link to={`/issues/${task.identifier ?? task.issueId}`} className="coordinator-created-task coordinator-created-task-compact">
+  return <Link to={`/issues/${task.identifier ?? task.issueId}`} className={`coordinator-created-task${compact ? " coordinator-created-task-compact" : ""}`}>
     {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, id: task.issueId, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
     <span className="min-w-0 flex-1">
       <span className="block truncate text-sm font-medium">{task.title}</span>
@@ -150,7 +151,7 @@ function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteractio
   return <div className="divide-y divide-border">
     {tasks.map(task => {
       const summary = query.data?.find(candidate => candidate.id === task.issueId);
-      return <CoordinatorCreatedTaskLink key={task.issueId} createdAt={interaction.resolvedAt} task={{
+      return <CoordinatorCreatedTaskLink compact key={task.issueId} createdAt={interaction.resolvedAt} task={{
         ...(summary ? taskStatusIconProps(summary) : {}),
         issueId: task.issueId,
         identifier: summary?.identifier ?? task.identifier ?? null,
