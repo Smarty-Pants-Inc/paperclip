@@ -18733,7 +18733,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // state even when no daemon survived. Its launch profile binds the admitted
   // artifact bytes and paths just as a live reattachment does.
   const reattachProviderPack = input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery !== undefined;
-  let retainProviderPack = input.cachedWarmSession === true || reattachProviderPack ||
+  let retainProviderPack = reattachProviderPack ||
     ["opencode", "pi_rpc"].includes(input.execution.provider.kind) && durableBinding !== null &&
     !(continuousPi && !input.restartRecovery && !input.remoteWarmRecovery && !input.ownDiskRecovery && !input.savedCopyRecovery);
   if (requiresRemoteProviderPack && !retainProviderPack) resolveCurrentProviderPackManifest();
@@ -18976,14 +18976,6 @@ async function createRunnerdBackendWithinSessionClaim(
     )
       return;
     selectedRemoteMode = requiredMode;
-    // Cached attachment bypasses admission recording. Restaging here would
-    // change the live runner's pack without updating its receipt or authority.
-    // Nor restage the runner binary under it.
-    // Cold launches still follow the normal selection and staging path below.
-    if (input.cachedWarmSession && retainProviderPack && !artifactStorage && !input.restartRecovery && !input.remoteWarmRecovery) {
-      remotePrepared = true;
-      return;
-    }
     if (input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery) {
       if (input.controllerPersistence?.runnerArtifact && !relaunchesSettledRemoteRunner) {
         remotePrepared = true;
@@ -19004,13 +18996,6 @@ async function createRunnerdBackendWithinSessionClaim(
     await remoteNativeArtifacts?.prepare(requiredMode);
     if (artifactStorage && providerArtifacts) {
       providerPackVerified = true;
-      remotePrepared = true;
-      return;
-    }
-    // Cached attachment bypasses admission recording. Restaging here would
-    // change the live runner's pack without updating its receipt or authority.
-    // Cold launches still follow the normal selection and staging path below.
-    if (input.cachedWarmSession && retainProviderPack) {
       remotePrepared = true;
       return;
     }
