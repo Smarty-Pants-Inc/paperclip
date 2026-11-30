@@ -34,6 +34,7 @@ import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeart
   type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
+import { createFreshSessionStartNotice } from "./fresh-session-start.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeSha256 } from "./canonical.js";
@@ -517,7 +518,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
       ));
     }
-    if (event.eventType === "session.started" && persisted.disposition === "committed") {
+    if (event.eventType === "session.started") {
+      const freshStart = createFreshSessionStartNotice(this.#db, this.#binding);
       try {
         let publication: ActivityPublication | null = null;
         // The receipt has committed. Marker failure must never roll it back or fail the run.
@@ -525,7 +527,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         const [issue] = await tx.select().from(issues).where(and(eq(issues.id, this.#binding.issueId),
           eq(issues.companyId, this.#binding.companyId))).for("no key update");
         const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.#binding.runId));
-        if (issue && run && this.#matchesPersistedBinding(run)
+        freshStart.observe(run);
+        if (freshStart.mayWrite(persisted) && issue && run && this.#matchesPersistedBinding(run)
           && issue.assigneeAgentId === this.#binding.agentId
           && (!issue.conversationAgentId || (issue.conversationAgentId === this.#binding.agentId
             && record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration))) {
@@ -540,6 +543,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
               eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
               sql`${heartbeatRuns.id} <> ${run.id}`,
               issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.conversationSessionGeneration)}` : undefined)).limit(1);
+          await freshStart.write(tx, issue, run, prior, async () => {
           // Keep soft-deleted markers in the dedupe set: deletion is not a retry.
           const [marker] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
             eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
@@ -586,13 +590,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
                 commentId: comment!.id, sourceRunId: run.id, workspaceContinuity },
             })).publication;
           }
+          }, (value) => { publication = value; });
         }
         this.#assertActive(options);
         });
         if (publication) publishActivity(publication);
       } catch (err) {
-        logger.warn({ err, runId: this.#binding.runId, issueId: this.#binding.issueId },
-          "Could not record fresh-session marker; continuing after committed session.started");
+        await freshStart.warn(err);
       }
     }
     const committedAtMs = Date.now();

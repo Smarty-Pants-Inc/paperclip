@@ -1,0 +1,184 @@
+// Ours: name the final fresh selection; never change session/reset eligibility.
+import { and, eq, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
+import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { publishActivity, type ActivityPublication } from "../activity-log.js";
+import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.js";
+import { parseObject } from "../../adapters/utils.js";
+import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
+
+export type FreshSessionReason =
+  | "task_row_missing"
+  | "task_session_empty"
+  | "last_run_missing"
+  | "same_run_last_run"
+  | "non_native_session_id"
+  | "bound_native_session_priority"
+  | "resume_source_unavailable"
+  | "checkpoint_rejected"
+  | "persisted_input_without_checkpoint"
+  | "other";
+
+export interface FreshSessionContinuity {
+  freshWithPriorConversation: true;
+  reason: FreshSessionReason;
+  previousProviderSessionId: string | null;
+  previousNativeSessionId: string | null;
+  /** Filled by either writer under the shared confirmed-start marker lock. */
+  noticeId?: string;
+}
+
+/** Runs after admission, outside the run lock; never changes session selection. */
+export async function describeFreshSessionSelection(db: Db, input: {
+  run: typeof heartbeatRuns.$inferSelect;
+  taskKey: string;
+  adapterType: string;
+  taskResumeSessionId: string | null;
+  previousNativeRunFound: boolean;
+  hasCheckpoint: boolean;
+  persistedInput: boolean;
+  configFreshness?: Record<string, unknown>;
+  /** DB statement time of admission. Later own receipts belong to this selection. */
+  selectionRecordedAt?: string;
+}): Promise<FreshSessionContinuity | null> {
+  const { run } = input;
+  const profile = parseObject(run.runnerProfileJson);
+  const result = parseObject(run.resultJson);
+  const resetRecorded = [input.configFreshness, result.configFreshness].some(value => {
+    const session = parseObject(parseObject(value).session);
+    return session.reset === true || session.credentialIdentityResetRunId === run.id;
+  });
+  if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
+      profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
+  // Bootstrap/harness-ready evidence used by the selector is not proof that
+  // a provider conversation opened. Only an actual own-run session receipt is.
+  const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    sql`${heartbeatRunEvents.eventType} in ('session.started', 'session.resumed', 'session.reconciled')`,
+    input.selectionRecordedAt ? sql`${heartbeatRunEvents.createdAt} <= ${input.selectionRecordedAt}::timestamptz` : undefined,
+  )).limit(1);
+  if (started) return null;
+
+  const [pointer] = await db.select().from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
+    eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey),
+  )).limit(1);
+  // The issue road is served by heartbeat_runs_company_issue_created_idx.
+  // Exclude this just-admitted run: it is not evidence of earlier conversation.
+  const [issueHistory] = isUuidLike(input.taskKey) ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.issueId, input.taskKey), sql`${heartbeatRuns.id} <> ${run.id}`)).limit(1) : [];
+  if (!pointer && !issueHistory) return null;
+  const pointerId = parseObject(pointer?.sessionParamsJson).sessionId;
+  const pointerNativeId = isNativeSessionId(pointerId) ? pointerId
+    : isNativeSessionId(pointer?.sessionDisplayId) ? pointer.sessionDisplayId : null;
+  // A selected/bound native id alone is NOT evidence of a provider conversation.
+  // Look past an emptied/deleted pointer, but never across company/agent/task or
+  // into this run. Already committed provider output is the history witness;
+  // an older queued run can start after a later-created conversation.
+  // Bound before evaluating the five-field coalesce or per-row event subplan.
+  // Issue candidates use company_issue_created; pointer-only candidates use
+  // company_agent_started. Deliberately inspect at most 64 recent candidates.
+  const candidates = issueHistory ? sql`
+    select id, company_id, native_session_id, runner_profile_json, context_snapshot,
+      issue_id, native_issue_id, session_id_after, created_at
+    from ${heartbeatRuns} where company_id = ${run.companyId} and issue_id = ${input.taskKey}
+      and agent_id = ${run.agentId} and id <> ${run.id}
+    order by created_at desc limit 64` : sql`
+    select id, company_id, native_session_id, runner_profile_json, context_snapshot,
+      issue_id, native_issue_id, session_id_after, created_at
+    from ${heartbeatRuns} where company_id = ${run.companyId} and agent_id = ${run.agentId} and id <> ${run.id}
+    order by started_at desc limit 64`;
+  // CASE guarantees cheap row witnesses precede the event read. Recursion
+  // advances only after a miss: a final sort/LIMIT over witnessed candidates
+  // would evaluate the expensive event predicate for all 64 before stopping.
+  const rowWitness = sql`nullif(c.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}', '') is not null
+    or nullif(c.session_id_after, '') is not null`;
+  const witnessedProvider = sql`case when ${rowWitness} then null::text
+    else (select e.payload#>>'{prpEvent,payload,providerSessionId}' from ${heartbeatRunEvents} e
+      where e.company_id = c.company_id and e.run_id = c.id
+        and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+        and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
+      order by e.seq desc limit 1) end`;
+  const priorRows = await db.execute(sql`with recursive candidates as materialized (${candidates}),
+    ordered as materialized (
+      select c.*, row_number() over (order by created_at desc, id desc) as position
+      from candidates c where coalesce(nullif(c.context_snapshot->>'taskKey', ''),
+        nullif(c.context_snapshot->>'taskId', ''), nullif(c.context_snapshot->>'issueId', ''),
+        c.issue_id::text, c.native_issue_id::text) = ${input.taskKey}),
+    walk as (
+      select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
+      from ordered c where position = 1
+      union all
+      select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
+      from walk w join ordered c on c.position = w.position + 1
+      where not w.row_witness and w.provider_id is null)
+    select coalesce(
+      -- A cheap-row winner still needs event-first provider provenance for v4
+      -- compatibility. An event-only winner reuses its eligibility read.
+      case when w.row_witness then
+        (select e.payload#>>'{prpEvent,payload,providerSessionId}' from ${heartbeatRunEvents} e
+          where e.company_id = w.company_id and e.run_id = w.id
+            and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+            and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
+          order by e.seq desc limit 1)
+        else w.provider_id end,
+      nullif(w.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}', '')) as "providerId",
+      native_session_id as "nativeSessionId" from walk w
+      where row_witness or provider_id is not null limit 1`);
+  const prior = priorRows[0] as { providerId: string | null; nativeSessionId: string | null } | undefined;
+  if (!prior && !pointerNativeId) return null;
+
+  let reason: FreshSessionReason = "other";
+  if (input.persistedInput) reason = "persisted_input_without_checkpoint";
+  else if (run.nativeSessionId && run.nativeSessionId !== (input.taskResumeSessionId ?? pointerNativeId ?? prior?.nativeSessionId)) {
+    reason = "bound_native_session_priority";
+  } else if (!input.taskResumeSessionId) {
+    if (!pointer) reason = "task_row_missing";
+    else if (!pointerId) reason = "task_session_empty";
+    else if (!pointer.lastRunId) reason = "last_run_missing";
+    else if (pointer.lastRunId === run.id) reason = "same_run_last_run";
+    else if (!isNativeSessionId(pointerId)) reason = "non_native_session_id";
+  } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
+  else reason = "checkpoint_rejected";
+
+  return { freshWithPriorConversation: true, reason, previousProviderSessionId: prior?.providerId ?? null,
+    previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
+}
+
+/** Detached from admission, but naming and its already-confirmed notice commit
+ * together. Run -> issue matches verifyWarmTransitionRestart and cannot deadlock
+ * with that recovery's run -> coordinator -> issue sequence. The port's checkpoint
+ * publication uses the opposite issue -> run order, so the issue wait is bounded:
+ * contention drops this best-effort name (the dispatch hook warns), never retries.
+ */
+export async function persistFreshSessionSelection(db: Db, input: {
+  companyId: string; agentId: string; issueId: string; runId: string;
+  nativeSessionId: string; continuity: FreshSessionContinuity;
+}): Promise<void> {
+  let publication: ActivityPublication | null = null;
+  const runScope = and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeSessionId, input.nativeSessionId));
+  await db.transaction(async tx => {
+    // NO KEY UPDATE protects the profile while remaining compatible with the
+    // base marker activity's FK KEY SHARE; it need not block that insertion.
+    const [lockedRun] = await tx.select().from(heartbeatRuns).where(runScope).for("no key update");
+    if (!lockedRun || parseObject(lockedRun.runnerProfileJson).sessionContinuity != null) return;
+    await tx.execute(sql`set local lock_timeout = '500ms'`);
+    const [issue] = await tx.select().from(issues).where(and(
+      eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("no key update");
+    const [run] = await tx.update(heartbeatRuns).set({
+      runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
+        '{sessionContinuity}', ${JSON.stringify(input.continuity)}::jsonb)`,
+    }).where(and(runScope, sql`${heartbeatRuns.runnerProfileJson}->'sessionContinuity' is null`)).returning();
+    if (!run || !issue || run.runtimeMode !== "native" || run.nativeIssueId !== issue.id
+      || issue.assigneeAgentId !== run.agentId
+      || (issue.conversationAgentId && (issue.conversationAgentId !== run.agentId
+        || parseObject(run.contextSnapshot).conversationSessionGeneration !== issue.conversationSessionGeneration))) return;
+    const [started] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.agentId, run.agentId),
+      eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "session.started"))).limit(1);
+    if (started) publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: true, upgradeBase: true });
+  });
+  if (publication) publishActivity(publication);
+}
