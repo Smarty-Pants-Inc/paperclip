@@ -144,9 +144,9 @@ describe("Coordinator task creation ordering", () => {
     state.handoffs = [handoff("first"), handoff("second")];
     state.transcripts.set("source-run", [
       { kind: "tool_call", ts: at(1), toolUseId: "create-first", name: "mcp__paperclip__create_task", input: {} },
-      { kind: "tool_result", ts: at(2), toolUseId: "create-first", content: { id: "first" }, isError: false },
+      { kind: "tool_result", ts: at(2), toolUseId: "create-first", content: JSON.stringify({ id: "first" }), isError: false },
       { kind: "tool_call", ts: at(3), toolUseId: "create-second", name: "create_task", input: {} },
-      { kind: "tool_result", ts: at(4), toolUseId: "create-second", content: { id: "second" }, isError: false },
+      { kind: "tool_result", ts: at(4), toolUseId: "create-second", content: JSON.stringify({ id: "second" }), isError: false },
       { kind: "tool_call", ts: at(6), toolUseId: "last", name: "read", input: {} },
       { kind: "tool_result", ts: at(7), toolUseId: "last", content: "Read complete", isError: false },
       { kind: "assistant", channel: "final", text: "Your task is ready.", ts: at(9) },
@@ -369,7 +369,7 @@ describe("Coordinator task creation ordering", () => {
     state.transcripts.set("source-run", [
       { kind: "system", text: "", ts: at(0), steeringEvent: { kind: "input", turnId: "turn" } },
       { kind: "tool_call", ts: at(1), toolUseId: "create", name: "create_task", input: {} },
-      { kind: "tool_result", ts: at(2), toolUseId: "create", content: { id: "task" }, isError: false },
+      { kind: "tool_result", ts: at(2), toolUseId: "create", content: JSON.stringify({ id: "task" }), isError: false },
       { kind: "system", text: "", ts: at(5), steeringEvent: { kind: "ack", turnId: "turn", commentId: "steer" } },
       { kind: "system", text: "", ts: at(5), steeringEvent: { kind: "input", turnId: "turn" } },
       { kind: "tool_call", ts: at(6), toolUseId: "later", name: "read", input: {} },
