@@ -7,9 +7,29 @@ import type { HeartbeatSessionPreparationInput } from "./session-preparation.js"
 type SessionMetadataInput = Parameters<typeof buildEffectiveRunSessionConfigMetadata>[0] & { workspaceConfig: object };
 type SessionFreshness = ReturnType<typeof resolveTaskSessionConfigFreshness>;
 
+function hasSoleSmartyConfigChange(
+  storedVersion: number | undefined, currentVersion: number,
+  freshness: SessionFreshness, wakeSessionResetReason: string | null,
+) {
+  const nonWakeConfigReasons = freshness.reasons.filter(reason => reason !== wakeSessionResetReason);
+  return storedVersion === currentVersion &&
+    nonWakeConfigReasons.length === 1 && freshness.changedCategories.length > 0;
+}
+
+export function hasRequiredSmartyConfigReset(
+  continuableConfigChange: boolean, sessionParams: Record<string, unknown> | null,
+  currentVersion: number, freshness: SessionFreshness, wakeSessionResetReason: string | null,
+) {
+  const storedSessionConfig = readConfigFingerprintFromSessionParams(sessionParams);
+  const keep = continuableConfigChange && hasSoleSmartyConfigChange(
+    storedSessionConfig?.version, currentVersion, freshness, wakeSessionResetReason);
+  return freshness.reasons.some(reason => reason !== wakeSessionResetReason && !keep);
+}
+
 export async function carrySmartyWorkspaceConfig(
   db: Db, input: HeartbeatSessionPreparationInput, continuousPi: boolean,
   sessionConfigFreshness: SessionFreshness, sessionConfigMetadataInput: SessionMetadataInput,
+  currentVersion: number, wakeSessionResetReason: string | null,
 ) {
   const { run, agent } = input;
   const { context, issueRef } = input.task;
@@ -23,9 +43,10 @@ export async function carrySmartyWorkspaceConfig(
   // reset. Every save still uses Paperclip's unchanged current fingerprint.
   if (agent.adapterType === "paperclip_runner" && continuousPi && taskSession &&
       sessionConfigFreshness.reset && sessionConfigFreshness.changedCategories.includes("workspaceConfig")) {
-    const carryEligible = sessionConfigFreshness.changedCategories.length === 1 &&
+    const carryEligible = hasSoleSmartyConfigChange(
+      storedConfig?.version, currentVersion, sessionConfigFreshness, wakeSessionResetReason) &&
       sessionConfigFreshness.reasons.length === 1 &&
-      sessionConfigFreshness.reasons[0]?.startsWith("effective run configuration changed: ") &&
+      sessionConfigFreshness.changedCategories.length === 1 && sessionConfigFreshness.changedCategories[0] === "workspaceConfig" &&
       context.explicitFreshSession !== true && context.conversationReset !== true;
     let cause = "workspaceConfig";
     const storedIdentity = taskSession.sessionParamsJson?.paperclipAiCredentialIdentity;
