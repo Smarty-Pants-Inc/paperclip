@@ -362,7 +362,10 @@ export function TaskChatRunnerTurn({
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
   const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
-  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={Boolean(final)} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
+  // Only a successful answer owns its completion footer. Other terminal
+  // notices belong after the run's work, even when its saved prose moves.
+  const footerWithAnswer = Boolean(final) && status === "succeeded" && !awaitingContinuation;
+  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
     duration={duration}
     state={answerEndState({ duration, failed: terminalStatusFailed(status), personStopped,
       waitingLabel: awaitingContinuation ? waitSummary : null })}
@@ -373,7 +376,7 @@ export function TaskChatRunnerTurn({
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
-      animateEntry={false} hideAgentIdentity footer={footer}
+      animateEntry={false} hideAgentIdentity footer={footerWithAnswer ? footer : undefined}
     />
   </div> });
   if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
@@ -408,7 +411,7 @@ export function TaskChatRunnerTurn({
         identity={<TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} />}
         parts={parts} renderParts={renderParts}
       />
-      {!final ? footer : null}
+      {!footerWithAnswer ? footer : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>

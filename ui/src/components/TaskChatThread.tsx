@@ -3258,8 +3258,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, segmentIndex)
           : segmented ? `${source.id}:turn:${segmentIndex}` : `${source.id}:turn`;
         const answerComplete = finalResponse && !finalStreaming;
-        // The answer owns its end, even while its run remains held or replays.
-        const segmentFinishedMs = (segmented && answerComplete
+        // A successful answer owns its end. A failed/stopped run ends only
+        // after its remaining items, not at an earlier saved answer's clock.
+        const segmentFinishedMs = (segmented && answerComplete && !failed
           ? finalResponse.atMs ?? (!failed && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
           : undefined) ?? (Number.isFinite(segment.endMs)
           ? segment.endMs

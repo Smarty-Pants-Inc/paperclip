@@ -8507,6 +8507,65 @@ describe("native opening placement and segment order", () => {
     }
   });
 
+  it.each(["failed", "timed_out", "cancelled"] as const)("keeps a moved answer separate from the %s run end after later work", async status => {
+    const paint = () => <TaskChatAnswerPlacementProvider answers={[{ answerId: "a1", questionId: "m1", runId,
+      transcriptPrefix: `${runId}:msg:a1:`, atMs: Date.parse(at(8)) }]}>
+      <TaskChatQuestionGroup questionId="m1"><div>First question<TaskChatAnswerSlot /></div></TaskChatQuestionGroup>
+      <TaskChatQuestionGroup questionId="m2"><div>Second question</div>
+        <TaskChatRunnerTurn runId={runId} agentName="Assistant" status={status} startedAtMs={Date.parse(at(0))} finishedAtMs={Date.parse(at(30))}
+          items={[{ kind: "tool", id: "later-tool", name: "Bash", target: "inspect-after-answer", status: "completed", atMs: Date.parse(at(20)) }]}
+          finalResponse={{ kind: "message", id: "a1", author: "agent", channel: "final", text: "Moved saved answer", atMs: Date.parse(at(8)) }} />
+        <TaskChatAnswerSlot />
+      </TaskChatQuestionGroup>
+    </TaskChatAnswerPlacementProvider>;
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      render(paint());
+      await act(async () => {});
+      assertBefore("Moved saved answer", "Second question");
+      const tool = container.querySelector('[data-activity-group]')!;
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
+      expect(tool).not.toBeNull();
+      expect(footer).not.toBeNull();
+      expect(Boolean(tool.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    }
+  });
+
+  // Keep reason: a non-successful run ends after its last work, not beside moved prose.
+  it.each(["failed", "timed_out", "cancelled"] as const)("keeps the %s end notice after tools later than a moved saved answer", async status => {
+    const question = { ...comment("m1", "First question", 0), consumedByRunId: runId };
+    const followup = { ...comment("m2", "Second question", 12), consumedByRunId: runId,
+      steeredIntoRunId: runId, conversationAnchorAt: new Date(at(12)) };
+    const answer = { ...reply("a1", "Saved answer for the first question", 8),
+      clientRequestId: `native-final:${runId}:a1:m1` };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    const entries: TranscriptEntry[] = [
+      { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", channel: "final", text: answer.body, itemId: "a1", ts: at(8), eventSeq: 2, delta: false },
+      { kind: "tool_call", name: "Bash", toolUseId: "later", input: { command: "inspect-after-answer" }, ts: at(10), eventSeq: 3 },
+      { kind: "tool_result", toolUseId: "later", content: "Inspected", isError: false, ts: at(11), eventSeq: 4 },
+      { kind: "run_terminal", runState: status, turnState: status, disposition: "failed", stopReason: null, ts: at(15), eventSeq: 5 },
+    ] as TranscriptEntry[];
+    const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, onRetryFailedRun: async () => {},
+      comments: [question, followup, answer], linkedRuns: [{ ...run, status, finishedAt: at(15),
+        ...({ contextCommentId: "m1" } as object), resultJson: { continuousReplies: { a1: { commentId: "a1", questionCommentIds: ["m1"] } } } }] };
+    for (const source of ["native", "log"]) for (let reload = 0; reload < 2; reload++) {
+      render(<div />);
+      nativeTranscriptState.transcriptByRun.clear();
+      transcriptState.transcriptByRun.clear();
+      (source === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, entries);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+      const tool = container.querySelector('[data-activity-group]');
+      expect(footer).not.toBeNull();
+      expect(tool).not.toBeNull();
+      expect(Boolean(tool!.compareDocumentPosition(footer!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      expect(container.textContent!.split(answer.body)).toHaveLength(2);
+      assertBefore(answer.body, "Second question");
+    }
+  });
+
   it.each(["native", "log"] as const)("uses the named native ACK envelope for progress and a joint final on %s", async source => {
     const questions = [comment("m1", "List files, sleep 20, say DONE-1b", 7), comment("m2", "What is 2+2? Answer as A2.", 12), comment("m3", "What is 3+3? Answer as A3.", 18)]
       .map((question, index) => ({ ...question, consumedByRunId: runId, ...(index ? { steeredIntoRunId: runId } : {}) }));
