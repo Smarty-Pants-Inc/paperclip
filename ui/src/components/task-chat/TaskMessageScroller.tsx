@@ -107,6 +107,16 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     }, idleDelay);
   }, []);
 
+  useLayoutEffect(() => {
+    if (!navigation.initialScrollActive) return;
+    // Scroll events normally arm the idle timer before this frame. Still let
+    // the prearmed thumb expire if layout clamping produced no scroll event.
+    const frame = requestAnimationFrame(() => {
+      if (ref.current?.dataset.scrollActive === "true" && scrollbarIdleTimerRef.current === null) showScrollbarWhileScrolling();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [navigation.initialScrollActive, showScrollbarWhileScrolling]);
+
   const showPill = useCallback(() => {
     setPillPhase("in");
   }, []);
@@ -375,6 +385,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           className,
         )}
         data-testid="task-chat-scroller"
+        data-scroll-active={navigation.initialScrollActive ? "true" : undefined}
       >
         {scrollingHistory ? <>
         {scrollingHistory && (scrollingHistory.hasMore || scrollingHistory.loading || scrollingHistory.error) ? (
