@@ -41,6 +41,10 @@ const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 interface TaskChatThreadViewProps {
   scrollingHistory?: ScrollingHistory;
   items: TaskChatItem[];
+  /** Unacknowledged mid-run sends stay below the run, not inside its group. */
+  pinnedInputIds?: ReadonlySet<string>;
+  inputAcknowledgements?: ReadonlyMap<string, number>;
+  runOutputIds?: ReadonlySet<string>;
   /**
    * Content rendered above the first message INSIDE the scroll viewport (the
    * issue header when hosted by the live thread) — it scrolls away with the
@@ -113,6 +117,7 @@ function renderItem(
   attachments: IssueAttachment[] = [],
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
+  unheard = false,
 ) {
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
@@ -173,6 +178,7 @@ function renderItem(
       const bubble = (
         <TaskChatBubble
           item={item}
+          unheard={unheard}
           // Hydration and live-to-durable reconciliation may move a logical
           // message between parents. Mounting must never replay a fade.
           animateEntry={false}
@@ -324,6 +330,9 @@ export function taskChatItemSpacingClass(
 export function TaskChatThreadView({
   scrollingHistory,
   items,
+  pinnedInputIds,
+  inputAcknowledgements,
+  runOutputIds,
   header,
   onApprovalDecision,
   onRuntimeRequestDecision,
@@ -348,7 +357,22 @@ export function TaskChatThreadView({
   const streamlined = useStreamlinedTaskChatPresentation();
   const answerQuestions = useTaskChatAnswerQuestions();
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
-  const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
+  const groupedItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
+  const visibleItems = useMemo(() => {
+    const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
+    // At the receipt, the bubble is already below everything authored before
+    // it. Freeze it there; later run items can then be placed after it. This
+    // is drawing order only, independent of admission/segment/status state.
+    for (const [id, atMs] of [...(inputAcknowledgements ?? [])].sort((a, b) => a[1] - b[1])) {
+      const index = visible.findIndex(item => item.id === id && item.kind === "message" && item.author === "human");
+      if (index < 0) continue;
+      const [input] = visible.splice(index, 1);
+      const before = visible.findLastIndex(item => runOutputIds?.has(item.id) && (taskChatAuthoredAt(item) ?? Infinity) < atMs);
+      visible.splice(Math.max(index, before + 1), 0, input!);
+    }
+    return visible;
+  }, [groupedItems, pinnedInputIds, inputAcknowledgements, runOutputIds]);
+  const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
       ? [...visibleItems]
@@ -477,6 +501,11 @@ export function TaskChatThreadView({
       {history}
       {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4")}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
+      {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={streamlined ? taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null) : undefined}>
+        <TaskChatQuestionGroup questionId={item.id}>
+          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
+        </TaskChatQuestionGroup>
+      </div>)}
     </div>
   );
 

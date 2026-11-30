@@ -1776,6 +1776,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return boundaries.sort((a, b) => a.atMs - b.atMs);
   }, [rawTranscriptByRun, commentsById]);
 
+  const inputAcknowledgements = useMemo(() => new Map(runPlacementBoundaries.map(boundary => [boundary.questionId, boundary.atMs])), [runPlacementBoundaries]);
+
   const placementItemRuns = useMemo(() => {
     const result = new Map<string, string>();
     for (const event of props.creationActivity ?? []) {
@@ -1791,6 +1793,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return result;
   }, [props.creationActivity, props.createdTasks, comments]);
+  const runOutputIds = useMemo(() => new Set(placementItemRuns.keys()), [placementItemRuns]);
   const placementRunIdentities = useMemo(() => new Map(runs.map(run => {
     const meta = linkedRunMetaById.get(run.id);
     const agent = meta?.agentId ? agentMap?.get(meta.agentId) : undefined;
@@ -1814,7 +1817,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
       const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
       const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
-      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
+      answers.push({ answerId: comment.id, questionId: question.id, runId: key.runId, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
         authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
     }
     return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
@@ -1850,6 +1853,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return inputs;
   }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById]);
+
+  // A send is not a receipt. Keep unread mid-run input below the complete
+  // rendered run (including its live tail and terminal notice). Recompute from
+  // durable provenance on reload; never latch a browser-local delivery guess.
+  const pinnedInputIds = useMemo(() => {
+    const acknowledged = new Set(runPlacementBoundaries.map(boundary => boundary.questionId));
+    // Older saved histories can name an answered question without retaining
+    // delivery events. Preserve those already-owned answer groups (v4); this
+    // is not an invented ACK boundary for splitting any run output.
+    for (const key of nativeReplyKeysByCommentId.values()) for (const id of key.questionIds) acknowledged.add(id);
+    for (const delivery of deliveryPointsByRun.values()) for (const id of delivery.byQuestion.keys()) acknowledged.add(id);
+    const queuedTargets = new Map([
+      ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
+    ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
+    const pinned = new Set<string>();
+    for (const comment of comments) {
+      if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id)) continue;
+      const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id);
+      if (!runId || openingInputsByRun.get(runId)?.questionIds.has(comment.id)) continue;
+      const run = runs.find(run => run.id === runId);
+      if (!run || toMs(comment.createdAt) <= toMs(run.createdAt)) continue;
+      pinned.add(comment.id);
+    }
+    return pinned;
+  }, [comments, runs, runPlacementBoundaries, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, nativeReplyKeysByCommentId]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
@@ -4718,6 +4746,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <TaskChatThreadView
                         items={requestPending ? threadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : threadItems}
                         scrollingHistory={scrollingHistory}
+                        pinnedInputIds={pinnedInputIds}
+                        inputAcknowledgements={inputAcknowledgements}
+                        runOutputIds={runOutputIds}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
                         renderInteraction={renderInteraction}
