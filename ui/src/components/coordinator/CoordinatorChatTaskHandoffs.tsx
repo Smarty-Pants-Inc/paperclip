@@ -56,7 +56,7 @@ export function useLiveChatHandoffIds(scope: string, handoffs: ConversationTaskH
 
 export function CoordinatorChatTaskHandoff({ handoff, animateEntry = false }: { handoff: ConversationTaskHandoff; animateEntry?: boolean }) {
   return <CoordinatorTaskMotion eventId={handoff.id} phase="created" createdAt={handoff.createdAt} animateCreatedEntry={animateEntry}>
-    <CoordinatorCreatedTaskLink task={handoff} createdAt={handoff.createdAt} />
+    <CoordinatorCreatedTaskLink compact task={handoff} createdAt={handoff.createdAt} />
   </CoordinatorTaskMotion>;
 }
 
