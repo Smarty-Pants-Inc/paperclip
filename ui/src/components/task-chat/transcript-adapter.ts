@@ -152,8 +152,11 @@ export function splitTranscriptAtAnchors(
     while (low < high) {
       const middle = (low + high) >>> 1;
       const cursor = anchorCursors?.[middle];
-      const before = cursor !== undefined && entry.eventSeq !== undefined
-        ? entry.eventSeq <= cursor : entryMs < anchors[middle]!;
+      const toolStart = entry.kind === "tool_call" && entry.firstSeenAt ? Date.parse(entry.firstSeenAt) : undefined;
+      const before = toolStart !== undefined && Number.isFinite(toolStart)
+        ? toolStart < anchors[middle]!
+        : cursor !== undefined && entry.eventSeq !== undefined
+          ? entry.eventSeq <= cursor : entryMs < anchors[middle]!;
       if (before) high = middle;
       else low = middle + 1;
     }
@@ -1009,7 +1012,7 @@ export function transcriptToTaskChatItems(
           const tool: TaskChatToolItem = {
             id: `${runId}:tool:${toolCallId}`,
             kind: "tool",
-            atMs: Date.parse(entry.ts),
+            atMs: entry.authoredAtUnknown ? undefined : Date.parse(entry.firstSeenAt ?? entry.ts),
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
             target: summarizeToolInput(entry.input),

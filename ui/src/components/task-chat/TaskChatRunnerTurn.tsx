@@ -238,7 +238,7 @@ export function TaskChatRunnerTurn({
   ) => void | Promise<void>;
 }) {
   const answerFor = useTaskChatAnswerLookup();
-  const placeWorkAt = useTaskChatRunItemPlacement(runId);
+  const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
@@ -343,7 +343,8 @@ export function TaskChatRunnerTurn({
     }
     if (!pieces.length) pieces.push({ items: [], placement: undefined });
     for (const [index, piece] of pieces.entries()) {
-      const fragment = pieces.length === 1 ? row : { ...row, ...piece, id: `${row.id}:receipt:${index}` };
+      // A tool-only fragment must not inherit the phase's earlier prose.
+      const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
       parts.push({ key: fragment.id, answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
     }

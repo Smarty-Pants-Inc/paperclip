@@ -680,6 +680,7 @@ interface NativeToolItemDetails {
   input?: unknown;
   result?: string;
   isError: boolean;
+  startedAt?: string;
 }
 
 function nativeToolItemDetails(
@@ -692,10 +693,15 @@ function nativeToolItemDetails(
   const kind = (text(item.type) ?? "").replaceAll("_", "").toLowerCase();
   if (kind !== "tooluse" && kind !== "toolresult") return null;
   const result = canonicalRunnerToolResult(item);
+  const startedAt = [item.startedAt, item.createdAt].find((value): value is string =>
+    typeof value === "string" && Number.isFinite(Date.parse(value)));
   return {
     kind,
     details: {
       name: text(item.name),
+      // A completed-only record can still carry its call's authored time.
+      // Completion/emission time is not a substitute for a missing start.
+      ...(startedAt ? { startedAt } : {}),
       ...(Object.prototype.hasOwnProperty.call(item, "input")
         ? { input: item.input }
         : {}),
@@ -990,6 +996,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const previous = nativeToolItemsById.get(toolId);
       nativeToolItemsById.set(toolId, {
         name: toolItem.details.name ?? previous?.name ?? null,
+        startedAt: toolItem.details.startedAt ?? previous?.startedAt ?? (event.eventType === "item.started" ? timestamp(event, envelope) : undefined),
         ...(toolItem.details.input !== undefined
           ? { input: toolItem.details.input }
           : previous?.input !== undefined
@@ -1202,6 +1209,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           name: presentation.name,
           input: presentation.input,
           toolUseId: toolId,
+          firstSeenAt: nativeToolItem.startedAt,
+          ...(nativeToolItem.startedAt ? {} : { authoredAtUnknown: true }),
         });
       }
       if (

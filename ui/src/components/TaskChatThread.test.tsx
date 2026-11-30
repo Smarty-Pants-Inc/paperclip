@@ -8135,6 +8135,77 @@ describe("native opening placement and segment order", () => {
     }
   });
 
+  it.each(["running", "failed"])("keeps an unheard mid-run send last, including after %s and reload", async status => {
+    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
+    const steer = { ...comment("m2", "Unheard follow-up", 5), consumedByRunId: runId, steeredIntoRunId: runId };
+    const output = { ...comment("notice", "Run output after the send", 7), authorType: "system" as const, authorUserId: null, createdByRunId: runId };
+    const active = { ...run, id: runId, status, finishedAt: status === "running" ? null : at(10), runModel: null, invocationSource: "issue", triggerDetail: null };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false },
+      ...(status === "failed" ? [{ kind: "run_terminal", runState: status, turnState: status, disposition: "blocked", ts: at(10) } as TranscriptEntry] : []),
+    ]);
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer, output]}
+        activeRun={status === "running" ? active : null} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+      await settleThreadLayout();
+      assertBefore(output.body, steer.body);
+      if (status === "failed") assertBefore("Run failed", steer.body);
+      expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe("unheard");
+    }
+  });
+
+  it("releases the faded send at its explicit ACK without reordering the preceding run notice", async () => {
+    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
+    const steer = { ...comment("m2", "Unheard follow-up", 5), consumedByRunId: runId, steeredIntoRunId: runId };
+    const output = { ...comment("notice", "Run output after the send", 7), authorType: "system" as const, authorUserId: null, createdByRunId: runId };
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, steer, output], activeRun: active,
+      linkedRuns: [{ ...active, ...({ contextCommentId: "m1" } as object) }] };
+    const entries: TranscriptEntry[] = [{ kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false }];
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, entries);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    const before = [...container.querySelectorAll("[data-thread-anchor]")].map(node => node.getAttribute("data-thread-anchor"));
+    nativeTranscriptState.transcriptByRun.set(runId, [...entries, { kind: "system", text: "", ts: at(10), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } }]);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    expect([...container.querySelectorAll("[data-thread-anchor]")].map(node => node.getAttribute("data-thread-anchor"))).toEqual(before);
+    assertBefore(output.body, steer.body);
+    expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.hasAttribute("data-delivery-state")).toBe(false);
+  });
+
+  it.each([false, true])("keeps later prose below a finished saved answer with one plain name (ACK=%s)", async ack => {
+    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
+    const steer = { ...comment("m2", "Follow-up request", 5), consumedByRunId: runId, steeredIntoRunId: runId };
+    const saved = { ...comment("saved", "Finished follow-up answer", 16), authorType: "agent" as const,
+      authorAgentId: "assistant", authorUserId: null, runId, createdByRunId: runId, clientRequestId: `native-final:${runId}:answer:m2` };
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "system", text: "", ts: at(0), steeringEvent: { kind: "input", turnId: "turn" } },
+      ...(ack ? [{ kind: "system", text: "", ts: at(10), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } } as TranscriptEntry] : []),
+      { kind: "tool_call", name: "Bash", toolUseId: "work", input: { command: "after-question-work" }, ts: at(12) },
+      { kind: "tool_result", toolUseId: "work", content: "done", ts: at(13) },
+      { kind: "assistant", channel: "final", text: saved.body, itemId: "answer", ts: at(15), delta: false },
+      { kind: "assistant", channel: "progress", text: "Later work prose", itemId: "later", ts: at(20), delta: false },
+    ]);
+    for (let reload = 0; reload < 2; reload++) {
+      if (reload) render(<div />);
+      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer, saved]}
+        activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+      await settleThreadLayout();
+      assertBefore(saved.body, "Later work prose");
+      const question = container.querySelector("#comment-m2")!;
+      const names = [...container.querySelectorAll('[data-testid="task-chat-agent-identity"]')]
+        .filter(node => question.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(names).toHaveLength(1);
+      expect(container.textContent?.split("Later work prose")).toHaveLength(2);
+    }
+  });
+
   it("keeps the empty-transcript summary duration independent of opening placement", async () => {
     const request = comment("request", "Start the review.", 10);
     const answer = reply("opening", "The review is complete.", 40);
