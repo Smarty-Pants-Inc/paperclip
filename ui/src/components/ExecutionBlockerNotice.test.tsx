@@ -6,6 +6,7 @@ import type { TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { AnchorHTMLAttributes, ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { issuesApi } from "../api/issues";
+import { ProjectAccessNotice } from "./ProjectAccessNotice";
 import { ExecutionBlockerNotice, isExecutionRetryRefused } from "./ExecutionBlockerNotice";
 
 vi.mock("@/lib/router", () => ({
@@ -137,14 +138,26 @@ describe("C31 standalone refusal", () => {
       if (!canRetry) expect(container.textContent).toContain("/new");
     }
   });
-  it("does not treat page access as server authority to Retry a legacy blocker", async () => {
+  it("shows a ready project Retry instruction only beside its enabled action", async () => {
+    for (const canRetry of [false, true]) {
+      await act(async () => root.render(<ProjectAccessNotice ready canManage={false} canRetry={canRetry} onRetry={retry} onManage={() => {}} />));
+      const button = container.querySelector<HTMLButtonElement>("button");
+      expect(container.textContent).toContain("The agent can now access the required project.");
+      expect(container.textContent?.includes("Retry to continue with your saved message.")).toBe(canRetry);
+      expect(Boolean(button && !button.disabled)).toBe(canRetry);
+      if (canRetry) { await act(async () => button!.click()); expect(retry).toHaveBeenCalledOnce(); }
+    }
+  });
+  it("keeps the page-authorized recovery Retry for a legacy blocker", async () => {
     await mount({ presentation: null, conversationMode: false,
       blocker: { cause: "native_workspace_sync_out_retry_exhausted", canRetry: false, workspaceRepairRequired: true,
         nextAction: "Saving files failed. Retry to try again." } as never });
     const button = container.querySelector<HTMLButtonElement>("button");
-    expect(button).toBeNull();
-    expect(container.textContent).toBe("Saving files failed. Retry to try again.");
-    expect(retry).not.toHaveBeenCalled();
+    expect(button?.textContent).toBe("Retry");
+    expect(button?.disabled).toBe(false);
+    expect(container.textContent).toBe("Saving files failed. Retry to try again.Retry");
+    await act(async () => button!.click());
+    expect(retry).toHaveBeenCalledOnce();
   });
   it("keeps a refused explanation visible during optimistic recovery and treats markup as text", async () => {
     await mount({ optimistic: true, presentation: { ...refusal, failure: { ...refusal.failure,
@@ -301,6 +314,16 @@ describe("ordinary task interruption", () => {
     }
   });
   it.each([
+    ["Files are saved; Send a message or press Retry to continue.", "Files are saved; Send a message."],
+    ["Saving files failed. Retry to try again; the agent will not repeat its work.", "Saving files failed. the agent will not repeat its work."],
+    ["Fix the command in the project settings, then retry.", "Fix the command in the project settings."],
+  ])("retains non-Retry facts and next steps for a viewer without Retry: %s", async (nextAction, expected) => {
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, canRetry: false }}
+      observedStatus="failed" blocker={{ ...recoveredBlocker, nextAction }} canRetry={false} onRetry={retry} />));
+    expect(container.textContent).toBe(expected);
+    expect(container.querySelector("button")).toBeNull();
+  });
+  it.each([
     "Inspect the run before sending a new message to request continuation.",
     "Verify the connection, then send a new message to continue.",
     "Do not send a message to continue.", "An agent can send a message to continue.",
@@ -394,8 +417,14 @@ describe("ordinary task interruption", () => {
       // authorized Retry only as a named alternative, never as a requirement.
       const retryTime = !row.optimistic && row.presentation?.nextRetryAt
         ? `Trying again at ${new Date(row.presentation.nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Preparing your reply…";
-      const primary = waiting ? expectedCopy.replace(" Press Retry to continue.", "") : expectedCopy;
-      expect(notice.querySelector(":scope > span")?.textContent).toBe(primary + (waiting ? retryTime + repairRetrySentence.trimStart() : ""));
+      const enabledRetry = retryAllowed && !row.optimistic;
+      const nextAction = !enabledRetry && row.nextAction === "Saved work is ready. Choose Retry when you are ready."
+        ? "Saved work is ready." : row.nextAction;
+      const primary = waiting ? retryTime + nextAction
+        : row.nextAction ? nextAction : row.optimistic ? pausedConversation : expectedCopy;
+      expect(notice.querySelector(":scope > span")?.textContent).toBe(primary + (waiting && enabledRetry ? repairRetrySentence.trimStart() : ""));
+      if (waiting) expect(notice.textContent).not.toContain(pausedConversation);
+      if (!enabledRetry) expect(notice.textContent).not.toMatch(/Press Retry|Choose Retry/);
       if (retryAllowed && !row.optimistic) {
         await act(async () => notice.querySelector<HTMLButtonElement>("button")!.click());
         expect(retry).toHaveBeenCalledOnce();
@@ -405,8 +434,8 @@ describe("ordinary task interruption", () => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: "retry_scheduled", nextRetryAt }}
       observedStatus="failed" blocker={{ ...recoveredBlocker, canContinue: true, canRetry: true }} canRetry onRetry={retry} />));
     const notice = container.querySelector('[role="status"][aria-label="Task status"]')!;
-    expect(notice.querySelector(":scope > span")?.textContent).toBe(recoveredBlocker.nextAction + (nextRetryAt
-      ? `Trying again at ${new Date(nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Preparing your reply…") + repairRetrySentence.trimStart());
+    expect(notice.querySelector(":scope > span")?.textContent).toBe((nextRetryAt
+      ? `Trying again at ${new Date(nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Preparing your reply…") + recoveredBlocker.nextAction + repairRetrySentence.trimStart());
     expect(notice.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
     expect(notice.querySelector("svg")).toBeNull();
     expect(notice.querySelector("button")?.textContent).toBe("Retry");
@@ -438,14 +467,14 @@ describe("ordinary task interruption", () => {
       await act(async () => root.render(<ExecutionBlockerNotice presentation={presentation} observedStatus="cancelled"
         observedErrorCode="cancelled" observedResultJson={observedResultJson} canRetry onRetry={retry}
         blocker={{ runId: "source", workspaceRepairRequired: true, canRetry: false, nextAction: repairMessage } as never} />));
-      const allowed = presentation?.canRetry === true;
-      expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage}${allowed ? `${repairRetrySentence}Retry` : ""}`);
+      const allowed = true; // The page-authorized legacy repair action survives without a presentation.
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage}${repairRetrySentence}Retry`);
       expect(container.querySelector('[role="status"]')?.className).not.toContain("destructive");
       expect(container.textContent).not.toMatch(/failed|Couldn't resume/);
       if (allowed) await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
       else expect(container.querySelector('button')).toBeNull();
     }
-    expect(retry).toHaveBeenCalledTimes(2);
+    expect(retry).toHaveBeenCalledTimes(3);
   });
   it.each(personStops)("shows saved messages held by any execution blocker after Stop (%j)", async observedResultJson => {
     for (const cause of ["legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation", "future_recovery_hold"]) {
@@ -537,9 +566,10 @@ describe("ordinary task interruption", () => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={null} observedStatus="cancelled"
       observedResultJson={personStops[0]} queuedMessageWait={{ reason: "workspace_repair_required", message: repairMessage }}
       canRetry onRetry={retry} />));
-    expect(container.querySelector('[role="status"]')?.textContent).toBe(repairMessage);
-    expect(container.querySelector('button')).toBeNull();
-    expect(retry).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(`${repairMessage}${repairRetrySentence}Retry`);
+    expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
+    expect(retry).toHaveBeenCalledOnce();
   });
   it.each([false, true])("keeps the slow sentence once beside an added raw-blocker repair fact (Retry=%s)", async allowed => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, canRetry: allowed }} takingLonger canRetry onRetry={retry}
@@ -547,8 +577,9 @@ describe("ordinary task interruption", () => {
         nextAction: "Paperclip is recovering saved work before continuing. Your message is saved." }} />));
     expect(container.textContent).toContain("Paperclip is recovering saved work before continuing. Your message is saved.");
     expect(container.textContent?.match(/Taking longer than usual…/g)).toHaveLength(1);
-    expect(container.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(allowed ? 1 : 0);
-    expect(container.textContent?.includes(repairRetrySentence.trim())).toBe(allowed);
+    expect(container.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(1);
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')?.disabled).toBe(false);
+    expect(container.textContent).toContain(repairRetrySentence.trim());
     expect(container.textContent).not.toContain("Press Retry to continue from your saved work.");
   });
   it("keeps the server's projected repair wait above generic conversation recovery after Stop", async () => {
@@ -788,24 +819,46 @@ describe("ordinary task interruption", () => {
       await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state, canRetry: row.canRetry,
         recoveryStep: "saving_previous_files", providerFailure, retryWait }} observedStatus="failed" conversationMode={conversationMode}
         blocker={{ ...recoveredBlocker, ...row, savedMessageCount: 2 }} canRetry onRetry={retry} />));
-      expect(container.textContent).toContain(row.expected);
+      expect(container.textContent).toContain(row.nextAction || "Your 2 messages are saved.");
+      expect(container.querySelector('[role="status"] > span')?.textContent).toMatch(/^Preparing your reply…/);
+      expect(container.textContent).not.toContain(pausedConversation);
       expect(container.textContent).toContain("OpenAI: Provider at capacity.");
       expect(container.textContent).toContain(providerFailure.message);
       expect(container.textContent).toContain(retryWait.message);
       expect(Boolean(container.querySelector('button'))).toBe(row.canRetry);
     }
   });
-  it("uses the stopped branch and one specific Retry instruction for a saved-work failure during startup", async () => {
+  it.each([false, true])("retains saved input and continuation or hold under a generic admission wait (conversation=%s)", async conversationMode => {
+    for (const canContinue of [false, true]) {
+      await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, canRetry: false }}
+        observedStatus="failed" conversationMode={conversationMode} canRetry onRetry={retry}
+        queuedMessageWait={{ reason: "heartbeat.disabled", message: "Waiting for task execution to be enabled. Your message is saved." }}
+        blocker={{ ...recoveredBlocker, nextAction: "", canRetry: false, canContinue, savedMessageCount: 3 }} />));
+      expect(container.querySelector('[role="status"] > span')?.textContent).toMatch(/^Preparing your reply…/);
+      expect(container.textContent).toContain("Your 3 messages are saved.");
+      expect(container.textContent).toContain(canContinue ? "Send a message to continue." : "This task is on hold and can't continue from here yet.");
+      if (canContinue) expect(container.textContent).toContain("Or wait for recovery to finish.");
+      expect(container.textContent).not.toContain(pausedConversation);
+      expect(container.querySelector('button')).toBeNull();
+    }
+  });
+  it("keeps a working headline calm and a failed headline stopped beside saved-work failure facts", async () => {
     const message = "Saving the agent's files failed. Retry to try again; the agent will not repeat its work.";
     for (const state of ["working", "failed"] as const) {
       await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state,
         recoveryStep: "saving_previous_files", retryWait: { reason: "saved_work_recovery_failed", message } }}
         observedStatus="failed" conversationMode blocker={{ ...recoveredBlocker, canRetry: true, nextAction: "", savedMessageCount: 1 }} canRetry onRetry={retry} />));
       const notice = container.querySelector('[role="status"]')!;
-      expect(notice.className).toBe("flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
-      expect(notice.querySelector('.lucide-circle-alert')).not.toBeNull();
+      expect(notice.className).toBe(state === "working"
+        ? "flex items-center gap-3 text-sm text-muted-foreground"
+        : "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
+      expect(Boolean(notice.querySelector('.lucide-circle-alert'))).toBe(state === "failed");
       expect(notice.querySelector('.lucide-loader-circle,[class*="animate-spin"]')).toBeNull();
-      expect(notice.textContent).toContain("This conversation paused after a problem on our side. Your message is saved.");
+      expect(notice.textContent).toContain("Your message is saved.");
+      if (state === "working") {
+        expect(notice.querySelector(':scope > span')?.textContent).toMatch(/^Preparing your reply…/);
+        expect(notice.textContent).not.toContain(pausedConversation);
+      } else expect(notice.textContent).toContain(pausedConversation);
       expect(notice.textContent).toContain(message);
       expect(notice.textContent).not.toContain("Press Retry to continue.");
       expect(notice.querySelectorAll('[data-testid="task-execution-retry"]')).toHaveLength(1);
@@ -819,10 +872,12 @@ describe("ordinary task interruption", () => {
     expect(container.textContent).toContain("Saving the previous files failed.");
     expect(container.querySelector('button')).toBeNull();
   });
-  it("requires server Retry authority even beside an error", async () => {
+  it("keeps the base page-authorized Retry beside an error", async () => {
     await render({ ...failed, responsibility: "user", canRetry: false }, { error: new Error("Retry was refused.") });
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Retry was refused.");
-    expect(container.querySelector('button')).toBeNull();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Retry was refused.Retry");
+    expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
+    expect(retry).toHaveBeenCalledOnce();
   });
   it("does not revive a Retry error after the presentation moves on and back", async () => {
     const error = new Error("Retry was refused.");
