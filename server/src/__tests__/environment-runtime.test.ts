@@ -4564,7 +4564,8 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const previousStateDirectory = process.env.PAPERCLIP_RUNNER_STATE_DIR;
     process.env.PAPERCLIP_RUNNER_STATE_DIR = backupBase;
     try {
-      const normalizedSessionId = "native-replacement-session";
+      const normalizedSessionId = randomUUID();
+      await db.update(heartbeatRuns).set({ nativeSessionId: normalizedSessionId }).where(eq(heartbeatRuns.id, seeded.runId));
       const runnerInstanceId = "native-replacement-runner";
       const sessionScopeId = "native-replacement-session-scope-v2";
       const sessionRoot = path.join(

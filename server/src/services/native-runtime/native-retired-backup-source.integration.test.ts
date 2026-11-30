@@ -2,11 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { logger } from "../../middleware/logger.js";
 import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
 import { environmentService } from "../environments.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
@@ -15,7 +16,8 @@ import { resolveEnvironmentExecutionTarget } from "../environment-execution-targ
 import { heartbeatService } from "../heartbeat.js";
 import { issueRoutes } from "../../routes/issues.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
-import { createRunnerdBackend, nativeControllerMigrationDescriptor, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { buildNativeHarnessBackupManifest, createRunnerdBackend, nativeControllerMigrationDescriptor, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { verifyNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
@@ -359,6 +361,21 @@ describeDb("retired native backup source authority", () => {
     { name: "fingerprint_control", mode: "per_turn", reason: "lease_fingerprint_mismatch", receipt: "stopped", later: false, restores: true },
     { name: "expired_control", mode: "per_turn", reason: "lease_expired", receipt: "stopped", later: false, restores: true },
     { name: "unlisted_control", mode: "per_turn", reason: "pending_cleanup_retry", receipt: "stopped", later: false, restores: false },
+    // Never-OK N3: a lost-box replacement must not rewind a saved conversation.
+    ...(["not_found", "expired", "identity_mismatch"] as const).flatMap(reason => [
+      { name: `road1_${reason}_current`, mode: "warm", reason, receipt: "destroyed", later: false, restores: true },
+      { name: `road1_${reason}_behind`, mode: "warm", reason, receipt: "destroyed", later: true, restores: false },
+    ] as const),
+    { name: "road1_per_turn_current", mode: "per_turn", reason: "not_found", receipt: "destroyed", later: false, restores: true },
+    { name: "road1_previous_current", mode: "warm", reason: "not_found", receipt: "destroyed", later: false, restores: true },
+    { name: "road2_current", mode: "warm", reason: "resume_failed", receipt: "destroyed", later: false, restores: true },
+    { name: "road2_behind", mode: "warm", reason: "resume_failed", receipt: "destroyed", later: true, restores: false },
+    { name: "road2_event_before_retirement", mode: "warm", reason: "resume_failed", receipt: "destroyed", later: false, restores: false },
+    { name: "hq_pi_road1_shorter_save", mode: "warm", reason: "not_found", receipt: "destroyed", later: true, restores: false },
+    { name: "hq_pi_road2_shorter_save", mode: "warm", reason: "resume_failed", receipt: "destroyed", later: true, restores: false },
+    { name: "hq_pi_plain_resume_unchanged", mode: "warm", reason: "resume_ok", receipt: "destroyed", later: true, restores: false },
+    // The pre-destroy proof cannot replace the executor's last pre-copy check.
+    { name: "road1_current_run_event_before_copy", mode: "warm", reason: "not_found", receipt: "destroyed", later: false, restores: false },
   ] as const;
 
   it.each(roadCells)("BUGS-101 real-row road: $name", async cell => {
@@ -375,6 +392,15 @@ describeDb("retired native backup source authority", () => {
     const heartbeat = heartbeatService(db);
     const hold = heartbeat.startTaskDrain({ ttlMs: 120_000 });
     const driverFactory = executionDriver.createNativeRunnerExecutionDriver;
+    const road2 = cell.reason === "resume_failed";
+    const replacementRoad = road2 || ["not_found", "expired", "identity_mismatch"].includes(cell.reason);
+    const lateBeforeCopy = cell.name === "road1_current_run_event_before_copy";
+    const lateDuringAcquire = cell.name === "road2_event_before_retirement";
+    const piShape = cell.name.startsWith("hq_pi_");
+    const piPlainResume = cell.name === "hq_pi_plain_resume_unchanged";
+    const warnings = vi.spyOn(logger, "warn");
+    const rewindReason = piShape ? "runner_harness_backup_session_mismatch" : "runner_harness_backup_rewind_refused";
+    let destroyCalls = 0;
     let checkpoint: executionDriver.NativeRunnerExecutionDriverInput["checkpoint"];
     const capture = vi.spyOn(executionDriver, "createNativeRunnerExecutionDriver").mockImplementation(input => {
       if (input.checkpoint) checkpoint = input.checkpoint;
@@ -403,10 +429,25 @@ describeDb("retired native backup source authority", () => {
         "environmentStopLease", "environmentDestroyLease", "environmentReleaseLease"] }),
         async call(_plugin: string, method: string, input: { providerLeaseId?: string }) {
           if (method === "environmentAcquireLease") {
+            if (box === 1 && lateDuringAcquire) {
+              const [event] = await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: currentRunId, seq: 1,
+                eventType: "provider.event", createdAt: new Date(Date.parse(stamp.completedAt) + 1), payload: { answer: "Newer work while creating the replacement" } })
+                .returning({ id: heartbeatRunEvents.id });
+              laterEventId = event!.id;
+              await writeFile(join(sourceSession, "filesystem/codex-home/conversation.json"), JSON.stringify({ ...conversation,
+                turns: [...conversation.turns, { user: "And the next turn?", assistant: "Newer work while creating the replacement" }] }));
+            }
             const remoteCwd = join(root, `box-${++box}`); await mkdir(remoteCwd, { recursive: true });
             return { providerLeaseId: `box-${box}`, metadata: { remoteCwd, reuseLease: true, provider } };
           }
-          if (method === "environmentResumeLease") throw new Error("expired source must never be resumed");
+          if (method === "environmentResumeLease") {
+            if (piPlainResume) return { providerLeaseId: input.providerLeaseId, metadata: { remoteCwd: join(root, "box-1"), reuseLease: true, provider } };
+            if (road2) throw new Error("controlled provider resume refusal");
+            if (!replacementRoad) throw new Error("expired source must never be resumed");
+            return { providerLeaseId: null, metadata: cell.reason === "identity_mismatch"
+              ? { workspaceSentinel: { result: "mismatch" } } : cell.reason === "not_found" ? { expired: true } : {} };
+          }
+          if (method === "environmentDestroyLease") destroyCalls++;
           return { providerLeaseId: input.providerLeaseId, state: method === "environmentDestroyLease" ? cell.receipt : "stopped" };
         } } as unknown as PluginWorkerManager;
       const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
@@ -416,16 +457,103 @@ describeDb("retired native backup source authority", () => {
       const source = (await acquire(sourceRunId)).lease;
       const completion = await ensureNativeCompletionContract({ db, companyId, actorId: userId,
         issue: { id: issueId, title: "Remember the answered turn", description: "Remember amber-101." } });
-      const execution: NativeExecutionInputV10 = { schema: "paperclip.native-execution-input.v10", provider: { kind: "codex", model: null, approvalPolicy: "never" },
+      const execution: NativeExecutionInputV10 = { schema: "paperclip.native-execution-input.v10",
+        provider: piShape ? { kind: "pi_rpc", model: "fixture/pi", sessionContinuity: "continuous" } : { kind: "codex", model: null, approvalPolicy: "never" },
         executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(), homeMode: "isolated",
         binding: { companyId, agentId, issueId, runId: sourceRunId, executionWorkspaceId: workspaceId },
         task: { identifier: "BUGS-101", title: "Remember the answered turn", description: null, prompt: "Remember amber-101.", workMode: "standard" },
         workspace: { cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-        session: { normalizedSessionId: sessionId, driverKind: "codex_app_server", protocolVersion: 1,
+        session: { normalizedSessionId: sessionId, driverKind: piShape ? "pi_rpc" : "codex_app_server", protocolVersion: 1,
           lifecyclePolicy: cell.mode === "warm" ? { mode: "warm", idleTimeoutMs: 300_000 } : { mode: "per_turn", idleTimeoutMs: null } },
         completionContract: { id: completion.row.id, sha256: completion.row.canonicalSha256,
           schemaVersion: completion.row.schemaVersion, contract: completion.contract },
         credentialBindings: [], interactionResponses: [] };
+      if (piShape) {
+        // SYNTHETIC session-mismatch input, per the corrected STEER: these
+        // are different conversations, not hq evidence of a rewind.
+        const shortId = randomUUID(), longId = randomUUID();
+        const savedAt = "2026-11-29T14:48:00.000Z", boxEnd = "2026-11-29T17:42:00.000Z";
+        const transcript = (id: string, count: number, start: string, end: string) => Array.from({ length: count }, (_, index) => {
+          const timestamp = new Date(Date.parse(start) + (Date.parse(end) - Date.parse(start)) * index / (count - 1)).toISOString();
+          return JSON.stringify(index === 0 ? { type: "session", version: 3, id, timestamp, cwd: "/workspace" }
+            : { type: "message", id: `${id}-${index}`, parentId: index === 1 ? null : `${id}-${index - 1}`, timestamp,
+              message: { role: index % 2 ? "user" : "assistant", content: [{ type: "text", text: `Remembered Pi entry ${index}` }], timestamp: Date.parse(timestamp) } });
+        }).join("\n") + "\n";
+        const shortBytes = transcript(shortId, 26, "2026-11-29T14:45:00.000Z", savedAt);
+        const longBytes = transcript(longId, 188, "2026-11-29T13:27:00.000Z", boxEnd);
+        const sessionRoot = scopedRunnerdStateRoot(execution), backupRoot = join(sessionRoot, "failover-backups/current");
+        const piHome = join("pi-sessions", createHash("sha256").update(sessionId).digest("hex"), "pi-home/agent/sessions");
+        const savedFile = join(backupRoot, "runner", piHome, `${shortId}.jsonl`);
+        const boxFile = join(String(source.metadata!.remoteCwd), ".paperclip-runtime/paperclip-runner/sessions",
+          createHash("sha256").update(sessionId).digest("hex"), "runner", piHome, `${longId}.jsonl`);
+        await mkdir(dirname(savedFile), { recursive: true }); await mkdir(dirname(boxFile), { recursive: true });
+        await writeFile(savedFile, shortBytes); await writeFile(boxFile, longBytes);
+        const saveExecution = { ...execution, session: { ...execution.session, normalizedSessionId: shortId } };
+        const manifest = buildNativeHarnessBackupManifest({ backupRoot, execution: saveExecution, runnerInstanceId,
+          sourceProviderLeaseId: source.providerLeaseId!, providerSessionIdentity: {
+            providerSessionId: shortId, providerBackendSessionId: shortId, providerSessionIdentity: null } });
+        manifest.completedAt = savedAt;
+        const manifestPath = join(backupRoot, "manifest.json"); await writeFile(manifestPath, JSON.stringify(manifest));
+        // Seed persisted input under the real executor's resolved scope. The
+        // production verifier below must authenticate its manifest and bytes.
+        const stamp: NativeHarnessBackupStamp = { schema: "paperclip.native-harness-backup-stamp.v2",
+          normalizedSessionId: shortId, runnerInstanceId, sessionScopeSha256: basename(sessionRoot),
+          sourceProviderLeaseId: source.providerLeaseId!, authorizedProviderLeaseId: source.providerLeaseId!,
+          manifestSha256: `sha256:${createHash("sha256").update(await readFile(manifestPath)).digest("hex")}`, completedAt: savedAt };
+        expect(verifyNativeHarnessBackupStamp(stamp, source.providerLeaseId!)).toBe(true);
+        await db.update(environmentLeases).set({ status: "retained", metadata: { ...source.metadata, nativeHarnessBackup: stamp } })
+          .where(eq(environmentLeases.id, source.id));
+        await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: new Date("2026-11-29T13:27:00.000Z"),
+          startedAt: new Date("2026-11-29T13:27:00.000Z"), finishedAt: new Date(boxEnd), runnerProfileJson: { nativeExecutionInput: execution } })
+          .where(eq(heartbeatRuns.id, sourceRunId));
+        const [event] = await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: sourceRunId, seq: 1,
+          eventType: "provider.event", createdAt: new Date(boxEnd), payload: { piSessionId: longId, entries: 188 } }).returning({ id: heartbeatRunEvents.id });
+        const edited = await route(issueRoutes(db, {} as never, { pluginWorkerManager: worker }), "patch", "/issues/:id", issueId, userId,
+          { title: "Continue the existing 188-entry Pi conversation" });
+        expect(edited.status).toBe(200);
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, issueId, nativeIssueId: issueId,
+          status: "running", runtimeMode: "native", nativeSessionId: sessionId, runnerInstanceId });
+        if (road2) {
+          const snapshotId = randomUUID();
+          await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+            sourceOperationId: randomUUID(), sourceRunId, generation: 1, epoch: 1, status: "committed" });
+          await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1",
+            epoch: 2, snapshotId, source: { kind: "empty" }, writerRunId: currentRunId, dirty: false,
+            location: { environmentId, leaseId: source.id, providerLeaseId: source.providerLeaseId, remoteCwd: String(source.metadata!.remoteCwd) } } } })
+            .where(eq(executionWorkspaces.id, workspaceId));
+        }
+        const acquired = await acquire(currentRunId).then(value => ({ value, error: null }), error => ({ value: null, error }));
+        const savedAfter = await readFile(savedFile, "utf8"), boxAfter = await readFile(boxFile, "utf8");
+        const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, source.id));
+        const refusals = warnings.mock.calls.filter(call => call.some(value => value === rewindReason)).length;
+        const sha = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+        console.log("BUG91_CELL=" + JSON.stringify({ name: cell.name, companyId, issueId, sourceRunId, currentRunId, sessionId,
+          provider: "pi_rpc", synthetic: true, savedNormalizedSessionId: shortId, boxNormalizedSessionId: sessionId,
+          sourceLeaseId: source.id, sourceProviderLeaseId: source.providerLeaseId,
+          targetLeaseId: acquired.value?.lease.id, targetProviderLeaseId: acquired.value?.lease.providerLeaseId,
+          sourceStatus: kept?.status, acquisition: acquired.value?.lease.metadata?.sandboxLeaseAcquisition,
+          stamp, laterEventId: event!.id, savedPiSessionId: shortId, boxPiSessionId: longId,
+          savedEntries: savedAfter.trimEnd().split("\n").length, boxEntries: boxAfter.trimEnd().split("\n").length,
+          savedWindow: ["2026-11-29T14:45:00.000Z", savedAt], boxWindow: ["2026-11-29T13:27:00.000Z", boxEnd],
+          savedSha256: sha(shortBytes), savedAfterSha256: sha(savedAfter), boxSha256: sha(longBytes), boxAfterSha256: sha(boxAfter),
+          code: acquired.error?.code ?? null, namedRefusalLogs: refusals, destroyCalls, boxCount: box, failoverRestore: false,
+          freshConversationAttempts: roadTransport.freshCalls, sameBoxResume: piPlainResume && acquired.value?.lease.providerLeaseId === source.providerLeaseId,
+          routeStatus: edited.status, refusalRecord: warnings.mock.calls.find(call => call.some(value => value === rewindReason))?.[0] }));
+        expect(savedAfter).toBe(shortBytes); expect(boxAfter).toBe(longBytes);
+        expect(savedAfter.trimEnd().split("\n")).toHaveLength(26); expect(boxAfter.trimEnd().split("\n")).toHaveLength(188);
+        expect(shortId).not.toBe(longId); expect(destroyCalls).toBe(0); expect(box).toBe(1); expect(roadTransport.freshCalls).toBe(0);
+        if (piPlainResume) {
+          expect(acquired.error).toBeNull(); expect(acquired.value!.lease.providerLeaseId).toBe(source.providerLeaseId);
+          expect(acquired.value!.lease.metadata!.sandboxLeaseAcquisition).toMatchObject({ outcome: "resumed" }); expect(refusals).toBe(0);
+        } else {
+          expect(acquired.value).toBeNull(); expect(acquired.error).toMatchObject({ code: "native_provider_state_incompatible",
+            message: expect.stringContaining(rewindReason) }); expect(kept!.status).toBe("retained"); expect(refusals).toBe(1);
+          expect(warnings.mock.calls.find(call => call.some(value => value === rewindReason))?.[0]).toMatchObject({
+            backupId: stamp.manifestSha256, backupCompletedAt: savedAt, guardVerdict: "refused",
+            refusalReason: "source_session_mismatch", laterEventId: null });
+        }
+        return;
+      }
       const digest = `sha256:${"a".repeat(64)}`;
       const artifacts = Object.fromEntries(Object.entries({ grokLauncher: "dist/providers/grok/launcher.cjs", nodeCommand: "node_modules/node/bin/node",
         productionLock: "pnpm-lock.yaml", opencodeCommand: "node_modules/.bin/opencode", opencodeExecutable: "node_modules/opencode-ai/bin/opencode.exe",
@@ -504,10 +632,18 @@ describeDb("retired native backup source authority", () => {
       expect(saved!.metadata!.nativeHarnessBackup).toMatchObject({ sourceProviderLeaseId: source.providerLeaseId });
       const backupRoot = join(scopedRunnerdStateRoot(execution), "failover-backups/current");
       expect(JSON.parse(await readFile(join(backupRoot, "codex-home/conversation.json"), "utf8"))).toEqual(conversation);
+      if (cell.name === "road1_previous_current") {
+        // The selected backup is previous, not the current directory or the
+        // lease stamp alone. Provenance must identify the copy actually used.
+        await cp(backupRoot, join(dirname(backupRoot), "previous"), { recursive: true });
+        await writeFile(join(backupRoot, "manifest.json"), JSON.stringify({ schema: "unusable-current" }));
+      }
+      let laterEventId: number | null = null;
       if (cell.later) {
         // A real later durable row makes the saved copy older than the box.
-        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: sourceRunId, seq: 2, eventType: "provider.event",
-          createdAt: new Date(Date.parse(stamp.completedAt) + 1), payload: { answer: "A later warm answer after the save." } });
+        const [event] = await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: sourceRunId, seq: 2, eventType: "provider.event",
+          createdAt: new Date(Date.parse(stamp.completedAt) + 1), payload: { answer: "A later warm answer after the save." } }).returning({ id: heartbeatRunEvents.id });
+        laterEventId = event!.id;
         await writeFile(join(sourceSession, "filesystem/codex-home/conversation.json"), JSON.stringify({ ...conversation,
           turns: [...conversation.turns, { user: "And the next turn?", assistant: "A later warm answer after the save." }] }));
       }
@@ -540,14 +676,14 @@ describeDb("retired native backup source authority", () => {
       const terminalStatus = cell.reason === "issue_terminal_cancelled" ? "cancelled" : "done";
       if (cell.reason.startsWith("issue_terminal_")) {
         expect((await route(router, "patch", "/issues/:id", issueId, userId, { status: terminalStatus })).status).toBe(200);
-      } else {
+      } else if (!replacementRoad) {
         await runtime.destroyReusableSandboxLeases({ companyId, issueId, failureReason: cell.reason });
       }
       // The status route's post-write side effects are asynchronous; wait for
       // its real terminal-cleanup writer, not a hand-made expired source row.
-      await vi.waitFor(async () => expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, source.id)))[0]!.status).toBe("expired"));
+      if (!replacementRoad) await vi.waitFor(async () => expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, source.id)))[0]!.status).toBe("expired"));
       const [retired] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, source.id));
-      expect(retired).toMatchObject({ status: "expired", failureReason: cell.reason,
+      if (!replacementRoad) expect(retired).toMatchObject({ status: "expired", failureReason: cell.reason,
         metadata: { remoteExecutionTermination: { state: cell.receipt }, nativeHarnessBackup: { manifestSha256: stamp.manifestSha256 } } });
       const comment = await route(router, "post", "/issues/:id/comments", issueId, userId, { body: "Continue, using the answer you saved.", reopen: true, resume: true });
       expect(comment.status).toBe(201);
@@ -562,9 +698,59 @@ describeDb("retired native backup source authority", () => {
       await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, issueId, nativeIssueId: issueId, status: "running",
         runtimeMode: "native", nativeSessionId: sessionId, runnerInstanceId,
         completionContractId: completion.row.id, completionContractSha256: completion.row.canonicalSha256 });
-      const target = (await acquire(currentRunId)).lease;
+      if (road2) {
+        // Road 2 requires the real clean remote-workspace authority and its
+        // committed snapshot; a resume exception alone is never authority.
+        const snapshotId = randomUUID();
+        await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+          sourceOperationId: randomUUID(), sourceRunId, generation: 1, epoch: 1, status: "committed" });
+        await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: {
+          schema: "paperclip.remote-workspace.v1", epoch: 2, snapshotId, source: { kind: "empty" },
+          writerRunId: currentRunId, dirty: false, location: { environmentId, leaseId: source.id,
+            providerLeaseId: source.providerLeaseId, remoteCwd: String(source.metadata!.remoteCwd) },
+        } } }).where(eq(executionWorkspaces.id, workspaceId));
+      }
+      const acquired = await acquire(currentRunId).then(value => ({ value, error: null }), error => ({ value: null, error }));
+      if (replacementRoad && (cell.later || lateDuringAcquire)) {
+        const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, source.id));
+        const backupAfter = await readFile(join(backupRoot, "codex-home/conversation.json"), "utf8");
+        const boxAfter = JSON.parse(await readFile(join(sourceSession, "filesystem/codex-home/conversation.json"), "utf8"));
+        const refusals = warnings.mock.calls.filter(call => call.some(value => value === rewindReason)).length;
+        console.log("BUG91_CELL=" + JSON.stringify({ name: cell.name, companyId, issueId, sourceRunId, currentRunId,
+          sourceLeaseId: source.id, sourceProviderLeaseId: source.providerLeaseId, sessionId, stamp,
+          failure: String(acquired.error), code: acquired.error?.code ?? null, namedRefusalLogs: refusals,
+          destroyCalls, boxCount: box, sourceStatus: kept?.status, backup: JSON.parse(backupAfter), box: boxAfter, lateDuringAcquire,
+          laterEventId, refusalRecord: warnings.mock.calls.find(call => call.some(value => value === rewindReason))?.[0] }));
+        expect(acquired.error).toMatchObject({ code: "native_provider_state_incompatible", message: expect.stringContaining(rewindReason) });
+        expect(acquired.value).toBeNull();
+        expect(destroyCalls).toBe(0);
+        expect(box).toBe(lateDuringAcquire ? 2 : 1);
+        expect(kept).toMatchObject({ status: "retained", metadata: { nativeHarnessBackup: stamp } });
+        expect(kept!.metadata).not.toHaveProperty("remoteExecutionTermination");
+        expect(JSON.parse(backupAfter)).toEqual(conversation);
+        expect(boxAfter.turns).toHaveLength(2);
+        expect(refusals).toBe(1);
+        expect(warnings.mock.calls.find(call => call.some(value => value === rewindReason))?.[0]).toMatchObject({
+          backupId: stamp.manifestSha256, backupCompletedAt: stamp.completedAt, guardVerdict: "refused", laterEventId });
+        expect(roadTransport.freshCalls).toBe(0);
+        return;
+      }
+      expect(acquired.error).toBeNull();
+      const target = acquired.value!.lease;
       expect(target.providerLeaseId).not.toBe(source.providerLeaseId);
-      expect(target.metadata!.sandboxLeaseAcquisition).toMatchObject({ outcome: "created" });
+      expect(target.metadata!.sandboxLeaseAcquisition).toMatchObject({ outcome: replacementRoad ? "replacement" : "created" });
+      if (replacementRoad) {
+        expect(target.metadata!.sandboxLeaseAcquisition).toMatchObject({ reason: cell.reason });
+        expect(destroyCalls).toBe(road2 ? 0 : 1);
+        if (road2) expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, source.id)))[0])
+          .toMatchObject({ status: "pending_cleanup", failureReason: "resume_failed" });
+      }
+      if (lateBeforeCopy) {
+        const [event] = await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: currentRunId,
+          seq: 1, eventType: "provider.event", createdAt: new Date(Date.parse(stamp.completedAt) + 1), payload: { answer: "Newer work before copying" } })
+          .returning({ id: heartbeatRunEvents.id });
+        laterEventId = event!.id;
+      }
       const current = { ...execution, binding: { ...execution.binding, runId: currentRunId } };
       const { backend } = await prepare(target, current);
       let restored: unknown = null, resumedTurns = 0;
@@ -609,15 +795,17 @@ describeDb("retired native backup source authority", () => {
       }
       const failure = roadTransport.restoreFailure;
       const continuityArchives = await readdir(join(scopedRunnerdStateRoot(execution), "continuity-breaks")).catch(() => [] as string[]);
-      console.log("BUG101_CELL=" + JSON.stringify({ name: cell.name, continuityArchives: continuityArchives.length,
+      console.log((replacementRoad ? "BUG91_CELL=" : "BUG101_CELL=") + JSON.stringify({ name: cell.name, continuityArchives: continuityArchives.length,
+        destroyCalls, boxCount: box, lateBeforeCopy, laterEventId,
+        failoverRecords: spans.filter(span => span.name === "harness_state.failover_restore"),
         companyId, issueId, sourceRunId, currentRunId,
         sourceLeaseId: source.id, targetLeaseId: target.id, sourceProviderLeaseId: source.providerLeaseId, targetProviderLeaseId: target.providerLeaseId,
         sessionId, lifecycle: cell.mode, reason: retired!.failureReason, receipt: cell.receipt, stamp,
         laterProviderWork: cell.later, failure, runtimeFailure: runtimeFailure === null ? null : String(runtimeFailure),
         runtimeFailureCode: (runtimeFailure as { code?: string } | null)?.code ?? null,
         freshConversationAttempts: roadTransport.freshCalls, resumedTurns,
-        namedRefusalLogs: runLogs.filter(line => line.includes("runner_harness_backup_restore_refused")).length,
-        restored, failoverRestore: spans.some(span => span.name === "harness_state.failover_restore") }));
+        namedRefusalLogs: runLogs.filter(line => line.includes(lateBeforeCopy ? rewindReason : "runner_harness_backup_restore_refused")).length,
+        restored, failoverRestore: spans.some(span => span.name === "harness_state.failover_restore" && span.attributes?.guardVerdict !== "refused") }));
       if (cell.restores) {
         expect(failure).toBeNull();
         expect(runtimeFailure).toBeNull();
@@ -627,18 +815,27 @@ describeDb("retired native backup source authority", () => {
         expect(continuityArchives).toHaveLength(0);
         expect(spans.some(span => span.name === "provider.session.archive_before_replacement")).toBe(false);
         expect(spans.some(span => span.name === "harness_state.failover_restore")).toBe(true);
+        expect(spans.find(span => span.name === "harness_state.failover_restore")?.attributes).toMatchObject({
+          backupId: stamp.manifestSha256, backupCompletedAt: stamp.completedAt,
+          ...(replacementRoad ? { guardVerdict: "passed" } : {}),
+        });
       } else {
-        expect(failure).toContain("runner_harness_state_mismatch: backup_without_reusable_lease");
-        expect(String(runtimeFailure)).toContain("runner_harness_backup_restore_refused");
+        expect(failure).toContain(lateBeforeCopy ? rewindReason : "runner_harness_state_mismatch: backup_without_reusable_lease");
+        expect(String(runtimeFailure)).toContain(lateBeforeCopy ? rewindReason : "runner_harness_backup_restore_refused");
         expect((runtimeFailure as { code?: string }).code).toBe("native_provider_state_incompatible");
         expect(roadTransport.freshCalls).toBe(0);
-        expect(runLogs.filter(line => line.includes("runner_harness_backup_restore_refused"))).toHaveLength(1);
-        expect(spans.some(span => span.name === "harness_state.failover_restore")).toBe(false);
+        expect(runLogs.filter(line => line.includes(lateBeforeCopy ? rewindReason : "runner_harness_backup_restore_refused"))).toHaveLength(1);
+        expect(spans.some(span => span.name === "harness_state.failover_restore" && span.attributes?.guardVerdict !== "refused")).toBe(false);
+        if (lateBeforeCopy) expect(spans.filter(span => span.name === "harness_state.failover_restore")).toEqual([
+          expect.objectContaining({ outcome: "failed", attributes: expect.objectContaining({ backupId: stamp.manifestSha256,
+            backupCompletedAt: stamp.completedAt, guardVerdict: "refused", laterEventId, bytesTransferred: 0 }) }),
+        ]);
         expect(JSON.parse(await readFile(join(backupRoot, "codex-home/conversation.json"), "utf8"))).toEqual(conversation);
       }
       expect(heartbeat.getTaskDrainStatus().ownerId).toBe(hold.ownerId);
     } finally {
       capture.mockRestore();
+      warnings.mockRestore();
       heartbeat.stopTaskDrain();
       await heartbeat.drainActiveRunExecutions();
       vi.unstubAllEnvs();

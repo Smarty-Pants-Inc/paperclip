@@ -8481,6 +8481,7 @@ function leaseDb(
                 : [];
       const query = {
         then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+        innerJoin: () => query,
         leftJoin: () => query,
         where: () => query,
         orderBy: () => query,

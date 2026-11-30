@@ -107,8 +107,8 @@ describeEmbeddedPostgres("reusable sandbox resume failure replacement", () => {
       strategyType: "project_primary", name: "Task workspace", status: "active", providerType: "cloud_sandbox",
       cwd: `/workspaces/${executionWorkspaceId}` });
     await db.insert(heartbeatRuns).values([
-      { id: previousRunId, companyId, agentId, invocationSource: "assignment", status: "running" },
-      { id: runId, companyId, agentId, invocationSource: "assignment", status: "running" },
+      { id: previousRunId, companyId, agentId, nativeSessionId: previousRunId, invocationSource: "assignment", status: "running" },
+      { id: runId, companyId, agentId, nativeSessionId: previousRunId, invocationSource: "assignment", status: "running" },
     ]);
     const environment: Environment = { id: environmentId, name: "Paperclip Sandbox", description: null, driver: "sandbox",
       status: "active", config: providerConfig, envVars: {}, metadata: null, createdAt: new Date(), updatedAt: new Date() };
@@ -133,7 +133,8 @@ describeEmbeddedPostgres("reusable sandbox resume failure replacement", () => {
       remoteWorkspaceId: executionWorkspaceId,
       ...(shape.backupStamp === false ? {} : { nativeHarnessBackup: {
         schema: "paperclip.native-harness-backup-stamp.v2", sourceProviderLeaseId: providerLeaseId,
-        authorizedProviderLeaseId: providerLeaseId,
+        authorizedProviderLeaseId: providerLeaseId, normalizedSessionId: previousRunId, runnerInstanceId: "saved-runner",
+        sessionScopeSha256: "a".repeat(64), manifestSha256: `sha256:${"b".repeat(64)}`, completedAt: new Date().toISOString(),
       } }),
     }))!;
     await db.update(environmentLeases).set({ status: shape.leaseStatus ?? "retained" }).where(eq(environmentLeases.id, lease.id));

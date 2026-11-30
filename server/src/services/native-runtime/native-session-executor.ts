@@ -16,7 +16,7 @@ import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js"
 import { nativePostResultFailureCategory, type NativePostResultFailureCategory } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
-import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
+import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, createNativeHarnessBackupRestoreGuard, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
@@ -18824,6 +18824,7 @@ async function createRunnerdBackendWithinSessionClaim(
     });
   };
 
+  const guardHarnessBackupRestore = createNativeHarnessBackupRestoreGuard(input);
   const restoreVerifiedHarnessBackup = async () => {
     if (!remoteTarget || !remoteCommandRunner) {
       throw new Error("runner_harness_backup_unavailable");
@@ -18834,6 +18835,8 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: input.runnerInstanceId,
     });
     if (!backup) throw new Error("runner_harness_backup_unavailable");
+    const backupProvenance = await guardHarnessBackupRestore(backup,
+      remoteTarget.transport === "sandbox" && sandboxLeaseAcquisition?.outcome === "replacement");
     const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
       controllerState: runnerControlPlane?.store.state });
     if (cursorConflict) throw new Error(cursorConflict);
@@ -18865,6 +18868,7 @@ async function createRunnerdBackendWithinSessionClaim(
           lifecycleMode: input.execution.session.lifecyclePolicy.mode,
           stateSource: "verified_failover_backup",
           bytesTransferred: backup.bytes,
+          ...backupProvenance,
         },
       },
     );
@@ -20325,7 +20329,7 @@ async function createRunnerdBackendWithinSessionClaim(
       // Smarty: automatic recovery cannot archive a refused backup and
       // replace its conversation. Explicit replacement keeps its stock road.
       if (previous.providerRecoveryPolicy && remoteTarget?.transport === "sandbox" && remoteTarget.reusableLeaseConfigured === true && !remoteHarnessStatePrepared
-        && ["created", "resumed"].includes(sandboxLeaseAcquisition?.outcome ?? "")
+        && ["created", "resumed", "replacement"].includes(sandboxLeaseAcquisition?.outcome ?? "")
         && harnessBackupCandidates(root).some(candidate => existsSync(resolve(candidate, "manifest.json")))) {
         try {
           if (!prepareExternalRunnerState) throw new Error("restore_not_prepared");
@@ -20338,7 +20342,8 @@ async function createRunnerdBackendWithinSessionClaim(
           const managed = wrapManagedSession(restored.session);
           await recordAdmittedProviderPack(managed, previous.identity, Boolean(adoptedProcess));
           return managed;
-        } catch {
+        } catch (error) {
+          if (error instanceof NativeProviderStateIncompatibleError) throw error;
           const reason = "runner_harness_backup_restore_refused";
           if (input.onLog) {
             try { await input.onLog("stderr", `[paperclip-runner] ${reason}: saved conversation kept; replacement refused\n`); } catch {}

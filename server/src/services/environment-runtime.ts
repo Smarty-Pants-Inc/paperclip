@@ -87,6 +87,7 @@ import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { assertNativeReplacementBackupCurrent } from "./native-runtime/native-retired-backup-source.js";
 import {
   collectEnvironmentSecretRefs,
   parseEnvironmentDriverConfig,
@@ -2023,6 +2024,9 @@ function createSandboxEnvironmentDriver(
             }
             replacementReason = "resume_failed";
           }
+          if (!providerLease && replacementReason === "resume_failed" && replacementPlan === "retire" && input.adapterType === "paperclip_runner")
+            await assertNativeReplacementBackupCurrent(db, { companyId: reusableLease.companyId, runId: input.heartbeatRunId,
+              sourceRunId: reusableLease.heartbeatRunId, stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId });
           if (!providerLease && replacementReason !== "resume_failed") {
             if (
               input.adapterType === "paperclip_runner" &&
@@ -2033,6 +2037,9 @@ function createSandboxEnvironmentDriver(
                 reusableLease.providerLeaseId,
               );
             }
+            if (input.adapterType === "paperclip_runner") await assertNativeReplacementBackupCurrent(db, {
+              companyId: reusableLease.companyId, runId: input.heartbeatRunId,
+              sourceRunId: reusableLease.heartbeatRunId, stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId });
             // The verified, lease-bound backup authorizes destructive
             // replacement. Keep the existing sandbox intact when validation
             // fails so the only recoverable provider state is not lost.
@@ -2196,6 +2203,9 @@ function createSandboxEnvironmentDriver(
               replacementLeaseId: recordedLease.id,
             });
           } else {
+            if (input.adapterType === "paperclip_runner") await assertNativeReplacementBackupCurrent(db, {
+              companyId: reusableLease.companyId, runId: input.heartbeatRunId,
+              sourceRunId: reusableLease.heartbeatRunId, stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId! });
             await retireReplacedReusableSandboxLease({
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
             });
