@@ -61,6 +61,7 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
+import { hasLocalCommentSend } from "../lib/local-comment-send";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -1573,18 +1574,7 @@ function hasLocallySubmittedComment(
   const details = readRecord(payload.details);
   const commentId = readString(details?.commentId)
     ?? readString(readRecord(payload.notificationDetails)?.commentId);
-  if (!commentId) return false;
-  const acknowledged = queryClient.getQueryData<IssueComment[]>(queryKeys.issues.acknowledgedComments(issueId)) ?? [];
-  return (queryClient.getMutationCache?.().getAll() ?? []).some(({ state }) => {
-    if (state.status !== "pending" && state.status !== "success") return false;
-    const variables = readRecord(state.variables);
-    const input = readRecord(variables?.input) ?? variables;
-    const requestId = readString(input?.clientRequestId);
-    if (!requestId) return false;
-    const comment = readRecord(state.data) ?? acknowledged.find(row => row.clientRequestId === requestId);
-    return comment?.companyId === companyId && comment?.issueId === issueId
-      && comment?.id === commentId && comment?.clientRequestId === requestId;
-  });
+  return Boolean(commentId && hasLocalCommentSend(queryClient, companyId, issueId, commentId));
 }
 
 function invalidateActivityQueries(

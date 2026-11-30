@@ -107,6 +107,8 @@ export interface TaskChatQueuedMessagesProps {
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
   attemptedAutoSteerKeys?: Set<string>;
+  /** The thread's browser-local send receipts; never restricts manual controls. */
+  autoSteerCommentIds?: ReadonlySet<string>;
 }
 
 function SortableQueuedMessage({
@@ -335,6 +337,7 @@ function TaskChatQueuedMessageQueue({
   editingCommentId = null,
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
+  autoSteerCommentIds,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
   const holdOwner = useId();
@@ -415,15 +418,16 @@ function TaskChatQueuedMessageQueue({
     const deadlines = new Map<string, number>();
     if (autoSteerDelayMs === null || queue.executionWait) return deadlines;
     for (const entry of autoSteerEntries) {
-      if (queuedMessageAutoSteerEligible({ queue, entry, cancelledIds: cancelledAutoSteer,
-        attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
+      if (queuedMessageAutoSteerEligible({ queue, entry,
+        holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? true,
+        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
         deadlines.set(entry.comment.id, queuedMessageAutoSteerDeadline(entry, firstEligibleAt.current.get(key)!, autoSteerDelayMs));
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, autoSteerCommentIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());
@@ -448,6 +452,7 @@ function TaskChatQueuedMessageQueue({
       const deadline = autoSteerDeadlines.get(entry.comment.id);
       // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
+        && (autoSteerCommentIds?.has(entry.comment.id) ?? true)
         && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
