@@ -4151,7 +4151,10 @@ describe("IssueDetail", () => {
         idempotencyKey: expect.any(String), observedRunId: "previous-run",
       }));
     }
-    expect(container.textContent).not.toContain("Preparing your reply");
+    if (reason === "remote_cleanup") {
+      expect(container.textContent).toContain("Preparing your reply…");
+      expect(container.textContent).not.toContain("This conversation paused after a problem on our side.");
+    } else expect(container.textContent).not.toContain("Preparing your reply");
   });
 
   it("wires the owed-message Retry to the guarded task endpoint rather than resource settlement", async () => {

@@ -181,7 +181,7 @@ function hasDecisiveStartupFact(presentation?: TaskInterruptionPresentation | nu
 /** Legacy projections can describe a wait without a workspace status. This is
  * presentation only: neither prose nor tone grants a continuation capability. */
 function isWaitingCopy(text: string) {
-  return /\bwaiting\b|\bis recovering\b|\bautomatically\b|\bis finishing\b|\bis still shutting down\b/i.test(text)
+  return /\bwaiting\b|\brecovering\b|\bautomatically\b|\bis finishing\b|\bis still shutting down\b|\bsaved until\b/i.test(text)
     && !/\bfailed\b|\brefused\b|\bdenied\b|couldn[’']t|could not|can[’']t/i.test(text);
 }
 
@@ -268,9 +268,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     || presentation?.responsibility === "system" && (presentation.state === "working" && Boolean(presentation.recoveryStep)
       || presentation.state === "retry_scheduled" && Boolean(presentation.nextRetryAt)));
   const repairRecovering = workspaceRepairRequired && (repairStatus === "queued" || repairStatus === "recovering"
-    || !repairStatus && (isWaitingCopy(repairText)
-      || presentation?.responsibility === "system" && (presentation.state === "working" && Boolean(presentation.recoveryStep)
-        || presentation.state === "retry_scheduled" && Boolean(presentation.nextRetryAt))));
+    || presentation?.state === "working" || presentation?.state === "retry_scheduled"
+    || !repairStatus && isWaitingCopy(repairText));
   const personStopped = isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode });
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
   // Stop is not a failure, but it does not resolve any hold on saved messages.
@@ -341,39 +340,48 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       ? `${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}` : undefined,
       !presentation.retryWait && queuedMessageWait && ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied", "remote_cleanup", "process_identity_missing"].includes(queuedMessageWait.reason)
         ? queuedMessageWait.message : undefined].filter(Boolean).join(" ");
-    const decisive = Boolean(specificReason || presentation.canRetry || blocker?.canRetry || blocker?.nextAction?.trim());
+    // A new admission wait does not erase the failed attempt's saved-input,
+    // continuation or hold facts even when it supplies no failure detail.
+    const decisive = Boolean(specificReason || presentation.state === "failed" || presentation.canRetry || blocker?.canRetry || blocker?.nextAction?.trim());
     const scheduled = presentation.state === "retry_scheduled" || Boolean(presentation.nextRetryAt);
     // The current recovery projection outranks the failed attempt. A named
     // admission wait does not become a stop merely because Retry is permitted.
     const stoppedRecovery = ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied"]
       .includes(presentation.retryWait?.reason ?? queuedMessageWait?.reason ?? "");
-    const recovering = scheduled || !stoppedRecovery && (presentation.state === "working"
-      || blocker?.workspaceRecovery?.status === "queued" || blocker?.workspaceRecovery?.status === "recovering"
+    const recovering = scheduled || presentation.state === "working" || !stoppedRecovery && (
+      blocker?.workspaceRecovery?.status === "queued" || blocker?.workspaceRecovery?.status === "recovering"
+      || isWaitingCopy(presentation.retryWait?.message ?? queuedMessageWait?.message ?? "")
       || isWaitingCopy(specificReason) || optimistic && !decisive);
     const retryRequired = recoveryRetryAllowed && (!recovering || decisive);
     const personActionRequired = !recovering;
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
     const calmText = retryTime ? `Trying again at ${retryTime}` : "Preparing your reply…";
-    if (recovering && !decisive && heldVisible && !retryTime) return null;
+    const wasWaiting = optimistic || presentation.state !== "failed" || Boolean(presentation.nextRetryAt)
+      || blocker?.workspaceRecovery?.status === "queued" || blocker?.workspaceRecovery?.status === "recovering";
+    if (recovering && wasWaiting && !decisive && heldVisible && !retryTime) return null;
     const retryEnabled = retryRequired && !(optimistic && !takingLonger);
     const failureText = retryInstructionText(typeof recoveryFailure === "string" ? recoveryFailure
       : `This conversation paused after a problem on our side.${savedPersonInput}${newSession ? " Send /new to start a fresh session, then send your message again." : ""}`, retryEnabled);
     // The specific server instruction owns Retry; retain all other base facts.
+    const stateCopy = recovering
+      ? retryInstructionText(blocker?.nextAction?.trim() || (wasWaiting ? savedPersonInput.trim()
+        : statusSentences(failureText).filter(sentence => sentence !== "This conversation paused after a problem on our side.").join(" ")), retryEnabled)
+      : failureText;
     const failureCopy = recovering || hasRetryInstruction(specificReason)
-      ? statusSentences(failureText).filter(sentence => sentence !== "Press Retry to continue.").join(" ") : failureText;
+      ? statusSentences(stateCopy).filter(sentence => sentence !== "Press Retry to continue.").join(" ") : stateCopy;
     const reasonCopy = unshownStatusText(retryInstructionText([...new Set(statusSentences(specificReason))].join(" "), retryEnabled), failureCopy);
     // Preserve server facts and /new wording. If the newly revealed reason
     // offers a different route, explicitly name it as an alternative.
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
-    const shownCopy = recovering && !decisive ? calmText : failureCopy;
-    const countdown = recovering && decisive && (retryTime || !isWaitingCopy(specificReason)) ? calmText : "";
+    const shownCopy = recovering ? calmText : failureCopy;
+    const countdown = recovering && decisive ? unshownStatusText(failureCopy, calmText) : "";
     const alternative = /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
         : recovering && decisive && (hasOtherContinuation(failureCopy) || hasRetryInstruction(`${failureCopy} ${addedReason}`))
           ? "Or wait for recovery to finish." : "";
-    const primaryContent = recovering && !decisive ? calmText
-      : recovering || failureCopy !== (typeof recoveryFailure === "string" ? recoveryFailure : failureText) ? failureCopy : recoveryFailure;
+    const primaryContent = recovering ? calmText
+      : failureCopy !== (typeof recoveryFailure === "string" ? recoveryFailure : failureText) ? failureCopy : recoveryFailure;
     return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(personActionRequired && "pt-4", className)}>
       <div role="status" aria-label="Task status" className={personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
@@ -394,18 +402,21 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   if (error && !optimistic && !takingLonger) return statusCopy(describeError(error).body, <div role="alert" className={cn("flex items-center justify-between gap-2 text-sm text-destructive", className)}><span>{describeError(error).body}</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
   if (takingLonger) return statusCopy(`Taking longer than usual…${canRetry ? ` ${retryAlternative}` : ""}`, <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…{canRetry ? ` ${retryAlternative}` : ""}</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>);
   const visibleRepairText = retryInstructionText(repairText, canRetry);
+  const repairRetryTime = formatTaskChatTimestamp(presentation?.nextRetryAt);
+  const repairHeadline = repairRecovering && !isWaitingCopy(repairText)
+    ? repairRetryTime ? `Trying again at ${repairRetryTime}` : "Preparing your reply…" : "";
   const repairInstruction = repairRecovering
-    ? canRetry ? ` ${retryAlternative}` : ""
+    ? canRetry ? ` ${retryAlternative}` : hasOtherContinuation(visibleRepairText) ? " Or wait for recovery to finish." : ""
     : canRetry && !hasRetryInstruction(repairText)
       ? hasOtherContinuation(repairText) ? ` ${retryAlternative}` : " Press Retry to continue from your saved work." : "";
-  if (workspaceRepairRequired) return statusCopy(`${visibleRepairText}${repairInstruction}`,
+  if (workspaceRepairRequired) return statusCopy([repairHeadline, `${visibleRepairText}${repairInstruction}`].filter(Boolean).join(" "),
     <div className={cn(!repairRecovering && "pt-4", className)}>
       <div role="status" aria-label="Task status"
         className={cn("flex items-center gap-3 text-sm", repairRecovering
           ? "text-muted-foreground" : "rounded-lg bg-destructive/10 p-4 text-foreground")}>
         {repairRecovering ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}</span>
+        <span className="min-w-0 flex-1">{repairHeadline ? <span className="block">{repairHeadline}</span> : null}{visibleRepairText}{repairInstruction}</span>
         {canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
