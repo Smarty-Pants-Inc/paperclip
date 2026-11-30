@@ -197,7 +197,7 @@ function cutLogNote(runId: string): TaskChatMarkerItem {
 
 function toMs(value: Date | string | null | undefined): number {
   if (!value) return 0;
-  const ms = new Date(value).getTime();
+  const ms = typeof value === "string" ? Date.parse(value) : value.getTime();
   return Number.isNaN(ms) ? 0 : ms;
 }
 
@@ -1406,18 +1406,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     const previousByComment = new Map<string, string>();
+    const humanCommentIds = new Set(comments.filter(comment => comment.authorUserId && !comment.authorAgentId).map(comment => comment.id));
     for (const run of [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))) {
       const commentId = requestCommentByRun.get(run.id);
-      if (!commentId || !comments.some(comment => comment.id === commentId && comment.authorUserId && !comment.authorAgentId)) continue;
+      if (!commentId || !humanCommentIds.has(commentId)) continue;
       if (previousByComment.has(commentId) && !explicitRetries.has(run.id)) predecessors.set(run.id, previousByComment.get(commentId));
       previousByComment.set(commentId, run.id);
     }
     // A failed continuous run may have taken this request by Steer, not at admission.
+    const failedSteeringRuns = linkedRuns?.filter(candidate =>
+      ["failed", "timed_out", "interrupted"].includes(candidate.status) && candidate.resultJson?.queuedSteeringAcknowledgements);
     for (const run of runs) {
       const request = requestCommentByRun.get(run.id);
-      const previous = request && linkedRuns?.findLast(candidate => candidate.runId !== run.id &&
-        toMs(candidate.createdAt) < toMs(run.createdAt) && ["failed", "timed_out", "interrupted"].includes(candidate.status) &&
-        Object.prototype.hasOwnProperty.call(candidate.resultJson?.queuedSteeringAcknowledgements ?? {}, request));
+      const previous = request && failedSteeringRuns?.findLast(candidate => candidate.runId !== run.id &&
+        Object.prototype.hasOwnProperty.call(candidate.resultJson!.queuedSteeringAcknowledgements, request) &&
+        toMs(candidate.createdAt) < toMs(run.createdAt));
       if (previous && !predecessors.get(run.id)) predecessors.set(run.id, previous.runId);
     }
     // A post-card wake can name the same request as the completed run. That
@@ -4657,6 +4660,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
   const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader);
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader;
+  // Fetched histories may still be mounting placement portals. Restore/follow
+  // once, in the reveal commit's layout effects, before that commit can paint.
+  // Detached comment lists retain their immediate content-follow lifecycle.
+  const scrollLayoutReady = historyRevealed || (!issueId && (!historyPending || historyWaitExpired));
   useLayoutEffect(() => {
     if (historyRevealed) {
       drawnByRunRef.current = transcriptByRun;
@@ -4784,7 +4791,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
-      <TaskChatScrollReady.Provider value={(historyRevealed || !historyPending || historyWaitExpired) && !scrollTargetPending}>
+      <TaskChatScrollReady.Provider value={scrollLayoutReady && !scrollTargetPending}>
         <TaskChatPresentationProvider
           mode={streamlinedUiEnabled ? "streamlined" : "production"}
         >
