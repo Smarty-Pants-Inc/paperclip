@@ -129,6 +129,24 @@ describe("useWakeIntent", () => {
     expect(api.post).not.toHaveBeenCalled();
   });
 
+  it.each(["missing", "disabled"])("stops a %s route for this task across typing and remounts until reload", async (failure) => {
+    if (failure === "missing") vi.mocked(api.post).mockRejectedValue(new ApiError("Not found", 404, {}));
+    else vi.mocked(api.post).mockResolvedValue({ outcome: "disabled" });
+    paint();
+    await act(async () => {});
+    noteTyping();
+    vi.advanceTimersByTime(60_000);
+    noteTyping();
+    act(() => root.unmount());
+    root = createRoot(container);
+    paint();
+    await act(async () => {});
+    noteTyping();
+    expect(api.post).toHaveBeenCalledExactlyOnceWith(`/issues/${issueId}/wake-intent`, { reason: "open" });
+    paint(`${issueId}-other`);
+    expect(api.post).toHaveBeenCalledTimes(2);
+  });
+
   it.each([404, 405, 501, 500, "offline", "sync"])("swallows %s errors without surfacing them", async (failure) => {
     const error = typeof failure === "number" ? new ApiError("Unavailable", failure, {}) : new Error("Offline");
     if (failure === "sync") vi.mocked(api.post).mockImplementation(() => { throw error; });
