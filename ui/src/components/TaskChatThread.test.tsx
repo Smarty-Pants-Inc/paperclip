@@ -7957,7 +7957,7 @@ describe("TaskChatThread live transcript", () => {
 describe("TaskChatThread open-run follow-up status", () => {
   it.each([{ restart: false, heard: false }, { restart: true, heard: false },
     { restart: false, heard: true }, { restart: true, heard: true }])(
-    "shows the follow-up from send through answer end without turn events ($restart, $heard)", async ({ restart, heard }) => {
+    "shows Message on its way until the follow-up is heard or new output arrives ($restart, $heard)", async ({ restart, heard }) => {
     const run = nativeRunningRun();
     const at = (s: number) => new Date(Date.parse(run.createdAt) + s * 1_000);
     const person = (id: string, s: number) => ({ id, companyId: "company", issueId: "issue", authorType: "user" as const,
@@ -7986,12 +7986,12 @@ describe("TaskChatThread open-run follow-up status", () => {
     render(<TaskChatThread {...props} onAdd={onAdd} />);
     await act(async () => editorCallbacks.change("Next request."));
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
-    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Starting");
+    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Message on its way");
     const comments = [...props.comments, { ...person("m2", 10), clientRequestId: onAdd.mock.calls[0]?.[4] }];
     render(<TaskChatThread {...props} comments={comments} />);
     await settleThreadLayout();
     const label = () => container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent ?? "";
-    expect(label()).toBe("Starting");
+    expect(label()).toBe("Message on its way");
     // The same provider turn remains open across the server's take-back.
     // An ACK queues the steer; the later userMessage is its heard receipt.
     const receipt = heard ? nativeRunEventsToTranscript([{
@@ -8002,17 +8002,17 @@ describe("TaskChatThread open-run follow-up status", () => {
         payload: { kind: "steering_acknowledgement", status: "acknowledged" } } },
     } as unknown as HeartbeatRunEvent]) : [];
     const prefix = [...(heard ? [{ kind: "system", text: "", ts: at(0).toISOString(),
-      steeringEvent: { kind: "input", turnId: "retained-turn" } }] : []), ...(restart ? [] : [first]), ...receipt];
+      steeringEvent: { kind: "input", turnId: "retained-turn", inputId: "retained-turn:input:opening" } }] : []), ...(restart ? [] : [first]), ...receipt];
     if (heard) {
       nativeTranscriptState.transcriptByRun.set(run.id, prefix);
       render(<TaskChatThread {...props} comments={comments} />);
       await settleThreadLayout();
-      expect(label()).toBe("Starting");
+      expect(label()).toBe("Message on its way");
       prefix.push(...nativeRunEventsToTranscript([{
         id: 238, seq: 238, runId: run.id, eventType: "item.completed", createdAt: at(18),
         payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1,
           runId: run.id, eventType: "item.completed", turnId: "retained-turn",
-          itemId: "retained-turn:input:1", emittedAt: at(18).toISOString(),
+          itemId: "retained-turn:input:m2", emittedAt: at(18).toISOString(),
           payload: { kind: "userMessage", content: [] } } },
       } as unknown as HeartbeatRunEvent]));
       nativeTranscriptState.transcriptByRun.set(run.id, [...prefix]);
