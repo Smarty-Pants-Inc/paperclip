@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -383,7 +383,7 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
+          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
           .from(heartbeatRuns)
           .where(
             and(
@@ -444,29 +444,76 @@ export async function buildExecutionContinuation(input: {
   // Both the native delta and the read set need the same delivery witness,
   // even when the caller does not request read-state budget metadata.
   let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
-  if (!accepted && previousRun && input.nativeSessionId && input.nativeProviderSessionId && savingSessionId === input.nativeSessionId) {
-    // A refused preparation neither delivers its snapshot nor erases earlier
-    // delivery. Recover the last accepted snapshot even if saved reads have
-    // already collapsed. Bind the provider at that run's FIRST acceptance,
-    // not at a later replacement, and never look beyond the predecessor.
-    const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
-      .from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
-        sql`coalesce(${heartbeatRuns.nativeSessionId}::text, ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId') = ${input.nativeSessionId}`,
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-        lte(heartbeatRuns.createdAt, previousRun.createdAt),
-        input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
-        sql`(select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
-          from ${heartbeatRunEvents} generation
-          where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
-            and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-            and generation.seq <= (select first_accepted.seq from ${heartbeatRunEvents} first_accepted
-              where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
-                and first_accepted.event_type in ('turn.accepted', 'turn.started')
-              order by first_accepted.seq limit 1)
-          order by generation.seq desc limit 1) = ${input.nativeProviderSessionId}`,
-      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+  if (!accepted && previousRun && input.nativeSessionId && input.nativeProviderSessionId) {
+    // A refusal neither delivers its snapshot nor erases earlier delivery.
+    // Walk only this task/agent's refusals, stopping at any conversation or
+    // provider boundary. A session-less refusal's state is a boundary hint,
+    // never delivery authority. Inspect each session-bearing run, not just
+    // older accepted runs filtered by the requested identity.
+    let cursor: typeof previousRun | null = previousRun;
+    let successor: typeof previousRun | null = null;
+    while (cursor) {
+      const envelope = object(cursor.context?.executionContinuation);
+      const coverage = object(envelope.coverage);
+      const saved = object(cursor.context?.nativeContinuationReadState);
+      const savedCheckpoint = object(object(cursor.profile).sessionCheckpoint);
+      const sessionId = cursor.nativeSessionId ?? string(savedCheckpoint.sessionId);
+      if ((sessionId && sessionId !== input.nativeSessionId)
+        || (string(savedCheckpoint.sessionId) && savedCheckpoint.sessionId !== input.nativeSessionId)) break;
+      const [acceptance] = await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, cursor.id),
+        inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.started"]),
+      )).orderBy(asc(heartbeatRunEvents.seq)).limit(1);
+      // Prefer the run's own structured identity at FIRST acceptance. Warm
+      // attachment/reuse need not emit session.*; diagnostic text is not proof.
+      const [generation] = await db.select({ eventType: heartbeatRunEvents.eventType,
+        nativeSessionId: sql<string | null>`coalesce(${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId', ${heartbeatRunEvents.payload}->>'normalizedSessionId')`,
+        providerSessionId: sql<string | null>`coalesce(${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'providerSessionId',
+          ${heartbeatRunEvents.payload}->>'providerSessionId')` }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, cursor.id),
+        or(inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled"]),
+          and(inArray(heartbeatRunEvents.eventType, ["run.attached", "run.startup.reuse"]),
+            sql`(coalesce(${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'providerSessionId', ${heartbeatRunEvents.payload}->>'providerSessionId') is not null
+              or coalesce(${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId', ${heartbeatRunEvents.payload}->>'normalizedSessionId') <> ${input.nativeSessionId})`,
+            or(eq(heartbeatRunEvents.eventType, "run.attached"),
+              sql`coalesce(${heartbeatRunEvents.payload}->'prpEvent'->'payload', ${heartbeatRunEvents.payload})->>'layer' = 'provider_session'
+                and coalesce(${heartbeatRunEvents.payload}->'prpEvent'->'payload', ${heartbeatRunEvents.payload})->>'state' = 'reused'`))),
+        acceptance ? sql`${heartbeatRunEvents.seq} <= ${acceptance.seq}` : undefined,
+      )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+      const providerId = string(generation?.providerSessionId);
+      if (generation && (providerId !== input.nativeProviderSessionId
+        || (["run.attached", "run.startup.reuse"].includes(generation.eventType) && generation.nativeSessionId !== input.nativeSessionId))) break;
+      if (acceptance) {
+        const successorState = object(successor?.context?.nativeContinuationReadState);
+        const successorDelta = object(object(successor?.context?.executionContinuation).resumeDelta);
+        // The server's next preparation names the snapshot it read. Only that
+        // direct successor can witness a legacy attachment: both identities
+        // must also match the ACCEPTED envelope. Never trust the refused run's
+        // own newly computed generation or its readCommentIds as delivery.
+        const successorWitness = successorDelta.baseRunId === cursor.id
+          && coverage.nativeSessionId === input.nativeSessionId && coverage.providerSessionId === input.nativeProviderSessionId
+          && successorState.nativeSessionId === coverage.nativeSessionId && successorState.providerSessionId === coverage.providerSessionId;
+        if (sessionId === input.nativeSessionId && (providerId === input.nativeProviderSessionId || successorWitness)) readEnvelope = envelope;
+        break;
+      }
+      if ((string(savedCheckpoint.providerSessionId) && savedCheckpoint.providerSessionId !== input.nativeProviderSessionId)
+        || (string(saved.providerSessionId) && saved.providerSessionId !== input.nativeProviderSessionId)
+        || (string(saved.nativeSessionId) && saved.nativeSessionId !== input.nativeSessionId)) break;
+      if (cursor.status !== "failed" || !["adapter_failed", "native_turn_prompt_exceeds_command_bound"].includes(cursor.errorCode ?? "")) break;
+      if (!sessionId && (Object.keys(savedCheckpoint).length > 0
+        || saved.nativeSessionId !== input.nativeSessionId || saved.providerSessionId !== input.nativeProviderSessionId)) break;
+      successor = cursor;
+      const [earlier] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+        context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
+        .from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+          sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select cutoff.created_at, cutoff.id from ${heartbeatRuns} cutoff
+            where cutoff.company_id = ${companyId} and cutoff.id = ${cursor.id}::uuid)`,
+          input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
+        )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      cursor = earlier ?? null;
+    }
   }
   const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
   const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
