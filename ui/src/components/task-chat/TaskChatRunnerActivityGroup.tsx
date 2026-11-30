@@ -1,4 +1,4 @@
-import { TaskChatPlacedAnswer } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatPlacedAnswer, taskChatAuthoredAt } from "./TaskChatAnswerPlacement";
 import { useId, useState, type ReactNode } from "react";
 import { completedActivitySummary } from "./completed-activity-summary";
 import {
@@ -656,7 +656,7 @@ function FoldedActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <TaskChatPlacedAnswer itemId={item.interstitial.id}><div
+        <TaskChatPlacedAnswer itemId={item.interstitial.id} atMs={taskChatAuthoredAt(item.interstitial)}><div
           className="min-w-0 px-1 text-sm text-foreground/90"
           data-testid="task-chat-phase-interstitial"
           data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
@@ -666,6 +666,7 @@ function FoldedActivityGroup({
           </MarkdownBody>
         </div></TaskChatPlacedAnswer>
       ) : null}
+      <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />
       {latest ? (
         <div className="min-w-0">
           <button

@@ -1,5 +1,5 @@
 import { groupImageResources } from "./image-resources";
-import { TaskChatPlacedGroup, useTaskChatAnswerLookup, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, useTaskChatAnswerLookup, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -230,7 +230,7 @@ export function TaskChatRunnerTurn({
   continuedAfterSteering?: boolean;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
-  /** The page's already-computed shared header travels with group content. */
+  /** The page's already-computed shared header stays at its base location. */
   header?: ReactNode;
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
@@ -238,6 +238,7 @@ export function TaskChatRunnerTurn({
   ) => void | Promise<void>;
 }) {
   const answerFor = useTaskChatAnswerLookup();
+  const placeWorkAt = useTaskChatRunItemPlacement(runId);
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
@@ -308,6 +309,7 @@ export function TaskChatRunnerTurn({
     data-timeline-row-id={row.id}
     data-thread-anchor={row.id}
   >
+    <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
     {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
@@ -316,26 +318,38 @@ export function TaskChatRunnerTurn({
       : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
   </div>;
   const finalId = final ? readReceipt?.id ?? final.id : undefined;
-  const ownsSavedAnswer = Boolean((finalId && answerFor(finalId)) || timelineRows.some(row =>
-    row.kind === "activity_phase" && row.interstitial && answerFor(row.interstitial.id)));
   const parts: AnswerGroupPart[] = [];
-  if (mcpStartupFailures.length || activityUnavailable) parts.push({ key: "health", stay: true, content: <>
+  if (mcpStartupFailures.length || activityUnavailable) parts.push({ key: "health", content: <>
     <TaskChatRunHealthBanner failures={mcpStartupFailures} />
     {activityUnavailable ? <div className="px-1 py-1 text-xs text-muted-foreground" role="status" data-testid="task-chat-activity-unavailable">
       Live runner activity is temporarily unavailable. Retrying…
     </div> : null}
   </> });
   for (const row of timelineRows) {
-    // An activity phase starts with prose and holds the work AFTER that prose.
-    // A saved answer takes preceding phases, never the following phase's work.
-    if (row.kind === "activity_phase" && row.interstitial && ownsSavedAnswer) {
-      const answer = row.interstitial.channel === "final" || Boolean(answerFor(row.interstitial.id));
-      parts.push({ key: row.interstitial.id, answerId: answer ? row.interstitial.id : undefined, stay: !answer, timeline: true,
-        content: renderRow({ ...row, items: [] }) });
-      if (row.items.length) parts.push({ key: row.id, timeline: true, content: renderRow({ ...row, interstitial: undefined }) });
-    } else parts.push({ key: row.id, stay: row.kind !== "activity_phase", timeline: true, content: renderRow(row) });
+    if (row.kind !== "activity_phase") {
+      parts.push({ key: row.id, placement: placeWorkAt(taskChatAuthoredAt(row)), timeline: true, content: renderRow(row) });
+      continue;
+    }
+    // Split a phase only at an explicit receipt boundary. Each activity item
+    // stays whole, including a tool's result and all of its later updates.
+    const pieces: { interstitial?: TaskChatMessageItem; items: typeof row.items; placement?: AnswerGroupPart["placement"] }[] = [];
+    if (row.interstitial) pieces.push({ interstitial: row.interstitial, items: [],
+      placement: answerFor(row.interstitial.id) ? undefined : placeWorkAt(taskChatAuthoredAt(row.interstitial)) });
+    for (const activity of row.items) {
+      const placement = placeWorkAt(taskChatAuthoredAt(activity));
+      const previous = pieces.at(-1);
+      if (previous && previous.placement?.questionId === placement?.questionId) previous.items.push(activity);
+      else pieces.push({ items: [activity], placement });
+    }
+    if (!pieces.length) pieces.push({ items: [], placement: undefined });
+    for (const [index, piece] of pieces.entries()) {
+      const fragment = pieces.length === 1 ? row : { ...row, ...piece, id: `${row.id}:receipt:${index}` };
+      const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
+      parts.push({ key: fragment.id, answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment) });
+    }
   }
-  if (final) parts.push({ key: finalId!, answerId: finalId, content: <div className="w-full" data-testid="task-chat-final-response">
+  if (final) parts.push({ key: finalId!, answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(taskChatAuthoredAt(final)), content: <div className="w-full" data-testid="task-chat-final-response">
+    <TaskChatAnswerSlot atMs={taskChatAuthoredAt(final) ?? -Infinity} />
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
@@ -343,7 +357,7 @@ export function TaskChatRunnerTurn({
     />
   </div> });
   if ((!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
-    parts.push({ key: "current-activity", stay: true, content: <>
+    parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
       <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel} />
     </> });

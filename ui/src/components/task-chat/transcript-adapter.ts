@@ -914,6 +914,7 @@ export function transcriptToTaskChatItems(
             // Each visible burst needs its own stable key, not the shared ID.
             id: `${runId}:think:${entry.itemId ?? "anonymous"}:${entry.eventSeq ?? i}`,
             kind: "thinking",
+            atMs: Date.parse(entry.ts),
             lines: entry.text ? entry.text.split("\n") : [],
             streaming: running && entry.lifecycle !== "completed",
             // Settled history folds its thinking behind the header (v7);
@@ -969,6 +970,7 @@ export function transcriptToTaskChatItems(
             // handling of a delta whose start metadata was missed.
             interstitial: channel !== "final",
             atMs: Number.isFinite(atMs) ? atMs : undefined,
+            authoredAtMs: Date.parse(entry.firstSeenAt ?? entry.ts),
             transcriptIndex: i,
           });
           messageIndex = items.length - 1;
@@ -1007,6 +1009,7 @@ export function transcriptToTaskChatItems(
           const tool: TaskChatToolItem = {
             id: `${runId}:tool:${toolCallId}`,
             kind: "tool",
+            atMs: Date.parse(entry.ts),
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
             target: summarizeToolInput(entry.input),
@@ -1113,6 +1116,7 @@ export function transcriptToTaskChatItems(
           items.push({
             id: `${runId}:diff:${i}`,
             kind: "tool",
+            atMs: Date.parse(entry.ts),
             name: "Edit",
             status: "completed",
             diff: {
