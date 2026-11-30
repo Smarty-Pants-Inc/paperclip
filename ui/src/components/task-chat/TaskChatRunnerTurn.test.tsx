@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { MemoryRouter } from "@/lib/router";
 import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
+import { runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatSessionLogContext } from "./TaskChatSessionLog";
 import { TaskChatThreadView } from "./TaskChatThreadView";
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext } from "./TaskChatAnswerFooter";
@@ -100,7 +101,8 @@ describe("TaskChatRunnerTurn", () => {
     const items: TaskChatItem[] = [{ id: "tool", kind: "tool", name: "Bash", target: "git status", status: "completed" }];
     const paint = (status: string, waiting = false) => act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} items={items}
-        startedAtMs={0} finishedAtMs={4_320_000} awaitingContinuation={waiting} waitSummary={waiting ? waitSummary : null} />
+        startedAtMs={0} finishedAtMs={4_320_000} awaitingContinuation={waiting}
+        continuationLabel={waiting ? "Waiting for your answer." : null} waitSummary={waiting ? waitSummary : null} />
     </ThemeProvider></MemoryRouter>));
     paint("succeeded");
     expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 1h 12m");
@@ -116,10 +118,12 @@ describe("TaskChatRunnerTurn", () => {
     expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
   });
 
-  it("uses a transcript-only yield as waiting authority without a saved summary", () => {
+  // Keep reason: a transcript yield alone cannot identify who owes a response.
+  it("does not name a person from a transcript-only yield without an addressee", () => {
     render([{ id: "yield", kind: "protocol", surface: "run_result", disposition: "yielded", summary: "Choose a region.",
       objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [] }], "succeeded");
-    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Waiting for your answer.");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("");
+    expect(container.textContent).not.toContain("Waiting for your answer.");
     expect(container.textContent).not.toContain("Worked for");
   });
 
@@ -201,7 +205,7 @@ describe("TaskChatRunnerTurn", () => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
         startedAtMs={0} finishedAtMs={218_000} items={[]}
-        awaitingContinuation={waiting} waitSummary={waiting ? label : null} />
+        awaitingContinuation={waiting} continuationLabel={waiting ? "Waiting for your answer." : null} waitSummary={waiting ? label : null} />
     </ThemeProvider></MemoryRouter>));
     const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
     const left = footer.querySelector('[data-testid="task-chat-answer-footer-line"]')!.firstElementChild!;
@@ -210,6 +214,18 @@ describe("TaskChatRunnerTurn", () => {
     expect(left.querySelector("svg.lucide-circle-alert") !== null).toBe(alert);
     expect(left.querySelector("button")).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-answer-details"]')).toBeNull();
+  });
+
+  // Keep reason: continuation kinds identify timers, tasks and agents, not a person.
+  it.each([
+    ["monitor", "Waiting for the scheduled check."],
+    ["same_agent", "Waiting to continue."],
+    ["retry", "Waiting to retry."],
+    ["delegated_issue", "Waiting for the delegated task."],
+    ["case_handoff", "Waiting for the handoff."],
+    ["response_wake", null],
+  ])("labels only the named continuation kind %s", (kind, expected) => {
+    expect(runWaitLabel({ continuation: { kind } }, {}, [], "run-1")).toBe(expected);
   });
 
   // Keep reason: failure disclosures must expand below their unchanged status line.
@@ -305,7 +321,7 @@ describe("TaskChatRunnerTurn", () => {
       : [turn];
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} items={items} /></ThemeProvider></MemoryRouter>));
     const label = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
-    expect(label.textContent).toBe("Waiting for your answer.");
+    expect(label.textContent).toBe(turn.waitingLabel);
     expect(label.classList.contains("truncate")).toBe(false);
     expect(label.classList.contains("whitespace-normal")).toBe(true);
     expect(label.hasAttribute("title")).toBe(false);

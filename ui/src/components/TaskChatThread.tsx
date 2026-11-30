@@ -4,6 +4,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, type RunPlacementBoundary, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
@@ -2720,6 +2721,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               entry.kind === "run_result" && entry.disposition === "yielded",
           )) &&
         !sourceAcceptedResponseWake;
+      const sourceWaitLabel = sourceYielded ? runWaitLabel(
+        acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
+        (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
+      ) ?? "" : null;
       const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
       const sourceAllowSummaryFallback = !sourceIsPaperclipRunner ||
         (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||
@@ -2989,7 +2994,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : undefined,
               standaloneHeader: true,
               finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
-              waitingLabel: sourceYielded ? "Waiting for your answer." : null,
+              waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
               finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
@@ -3305,6 +3310,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           continuedAfterSteering,
           allowSummaryFallback: sourceAllowSummaryFallback,
           awaitingContinuation: sourceYielded,
+          continuationLabel: sourceWaitLabel,
           waitSummary: acceptedSummary,
         });
         turnMergeMetaById.set(turnId, {
@@ -3332,7 +3338,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
             finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
-            waitingLabel: sourceYielded ? "Waiting for your answer." : null,
+            waitingLabel: sourceWaitLabel,
             continuedAfterSteering,
             animateFold: liveSeenRef.current.has(source.id),
             items: children,
@@ -3625,6 +3631,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.status === "pending",
       )),
   );
+  const tailContinuationLabel = tailRunId ? runWaitLabel(
+    acceptedSemanticResult(linkedRunMetaById.get(tailRunId)?.resultJson),
+    linkedRunMetaById.get(tailRunId)?.resultJson,
+    (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), tailRunId, currentUserId,
+  ) : null;
   const tailChainIds = tailRunId ? (runChainIdsById.get(tailRunId) ?? [tailRunId]) : [];
   const tailAllEntries = tailChainIds.filter(id => !coveredAttemptIds.has(id)).flatMap((id) => transcriptByRun.get(id) ?? []);
   const tailActivityUnavailable = Boolean(
@@ -4002,6 +4013,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       preparationLabel: tailProgressLabel ?? tailPreparationLabel,
       activityUnavailable: tailActivityUnavailable,
       awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
+      continuationLabel: tailContinuationLabel,
     } : segment;
     const retryMarker = item.footerRetryMarker;
     const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
@@ -4978,6 +4990,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       awaitingContinuation={
                                         paperclipRunnerTailAwaitingContinuation
                                       }
+                                      continuationLabel={tailContinuationLabel}
                                       waitSummary={acceptedSemanticResultSummary(
                                         tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null,
                                       )}

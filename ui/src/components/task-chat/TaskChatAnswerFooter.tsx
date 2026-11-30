@@ -37,7 +37,7 @@ export function formatAnswerDuration(ms: number | null): string | null {
 export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
   duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
 }) {
-  if (waitingLabel) return "Waiting for your answer.";
+  if (waitingLabel != null) return waitingLabel;
   const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
   return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
 }
@@ -79,7 +79,7 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   const marker = notice?.kind === "marker" ? notice : undefined;
   const humanized = message ? humanizeSystemNotice({ body: message.text, presentation: message.presentation }) : undefined;
   const noticeLabel = marker?.label ?? humanized?.title;
-  const label = useProviderLimitMessage(waiting ? "Waiting for your answer." : noticeLabel && failed && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
+  const label = useProviderLimitMessage(waiting ? state : noticeLabel && failed && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
   const detail = useProviderLimitMessage(marker?.detail ?? message?.text ?? "", open);
   const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);

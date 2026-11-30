@@ -197,6 +197,7 @@ export function TaskChatRunnerTurn({
   activityUnavailable = false,
   allowSummaryFallback = true,
   awaitingContinuation = false,
+  continuationLabel = null,
   waitSummary = null,
   continuedAfterSteering = false,
   personStopped = false,
@@ -229,6 +230,8 @@ export function TaskChatRunnerTurn({
    * Prose the agent wrote for the user stays visible.
    */
   awaitingContinuation?: boolean;
+  /** Read-side reason/addressee evidence; a yield alone never names a person. */
+  continuationLabel?: string | null;
   /** The accepted yielded result's wait summary, when known. */
   waitSummary?: string | null;
   /** The visible tail resumes the same native run after an accepted steer. */
@@ -260,7 +263,7 @@ export function TaskChatRunnerTurn({
       item.disposition === "yielded",
   );
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
-  const waitingForPerson = awaitingContinuation || (yielded && !acceptedWake);
+  const waitingForContinuation = awaitingContinuation || (yielded && !acceptedWake);
   const observedFinal = paperclipRunnerFinalResponse(turnItems, {
     runId: runId ?? undefined,
     allowFallback: Boolean(acceptedWake) || (!awaitingContinuation && terminal && allowSummaryFallback),
@@ -376,11 +379,11 @@ export function TaskChatRunnerTurn({
   const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
   // Only a successful answer owns its completion footer. Other terminal
   // notices belong after the run's work, even when its saved prose moves.
-  const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForPerson;
-  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={terminalStatusFailed(status) && !personStopped} waiting={waitingForPerson}
+  const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForContinuation;
+  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={terminalStatusFailed(status) && !personStopped} waiting={waitingForContinuation}
     duration={duration}
     state={answerEndState({ duration, failed: terminalStatusFailed(status), personStopped,
-      waitingLabel: waitingForPerson ? "Waiting for your answer." : null })}
+      waitingLabel: waitingForContinuation ? continuationLabel ?? "" : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)} notice={footerNotice} retry={footerRetry} /> : null;
   if (final) {
