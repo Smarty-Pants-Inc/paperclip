@@ -471,11 +471,16 @@ export function TaskChatThreadView({
     const questionGroupEnds = new Map<string, string>();
     const questionByItemId = new Map<string, string | undefined>();
     let questionId: string | undefined;
+    const isSessionBoundary = (item: TaskChatItem | undefined) => item?.kind === "marker" && item.variant === "session_start";
     visibleItems.forEach((item, index) => {
+      // A new session is outside the preceding question's answer destination.
+      // Close that group before the marker, including while its first input
+      // has not arrived. Never let an old answer portal below the divider.
+      if (isSessionBoundary(item)) questionId = undefined;
       if (item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id))) questionId = item.id;
       questionByItemId.set(item.id, questionId);
       const next = visibleItems[index + 1];
-      if (questionId && (!next || (next.kind === "message" && (next.author === "human" || answerQuestions?.has(next.id))))) {
+      if (questionId && (!next || isSessionBoundary(next) || (next.kind === "message" && (next.author === "human" || answerQuestions?.has(next.id))))) {
         questionGroupEnds.set(item.id, questionId);
       }
     });

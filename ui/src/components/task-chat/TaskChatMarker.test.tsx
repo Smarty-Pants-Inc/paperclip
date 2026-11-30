@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +8,8 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatThreadView } from "./TaskChatThreadView";
 import { TaskChatPresentationProvider } from "./presentation-mode";
+import { TaskChatAnswerPlacementProvider } from "./TaskChatAnswerPlacement";
+import type { TaskChatItem } from "./task-chat-model";
 
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => (
@@ -110,6 +113,46 @@ describe("TaskChatMarker", () => {
     flushSync(() => button.click());
     await Promise.resolve();
     expect(retry).toHaveBeenCalledExactlyOnceWith("latest");
+  });
+
+  it.each(["production", "streamlined"] as const)("keeps saved answers before session boundaries through updates and remounts in %s mode", (mode) => {
+    const old: TaskChatItem[] = [
+      { id: "old-question", kind: "message", author: "human", text: "Old question" },
+      { id: "old-answer", kind: "message", author: "agent", text: "Old answer", createdAtIso: "2026-09-01T09:30:00Z" },
+    ];
+    const reset: TaskChatItem = { id: "reset-one", kind: "marker", variant: "session_start", label: "New session", createdAtIso: "2026-09-01T12:00:00Z" };
+    const next: TaskChatItem[] = [
+      { id: "new-question", kind: "message", author: "human", text: "New question" },
+      { id: "new-answer", kind: "message", author: "agent", text: "New answer", createdAtIso: "2026-09-01T12:00:15Z" },
+    ];
+    const render = (items: TaskChatItem[]) => act(() => root!.render(
+      <ThemeProvider><TaskChatPresentationProvider mode={mode}>
+        <TaskChatAnswerPlacementProvider answers={[
+          { answerId: "old-answer", questionId: "old-question", transcriptPrefix: "old:" },
+          { answerId: "new-answer", questionId: "new-question", transcriptPrefix: "new:" },
+        ]}>
+          <TaskChatThreadView scroll={false} items={items} />
+        </TaskChatAnswerPlacementProvider>
+      </TaskChatPresentationProvider></ThemeProvider>,
+    ));
+    const states: { items: TaskChatItem[]; order: string[] }[] = [
+      { items: [...old, reset], order: ["Old question", "Old answer", "New session"] },
+      { items: [...old, reset, ...next], order: ["Old question", "Old answer", "New session", "New question", "New answer"] },
+      { items: [...old, reset, ...next, { ...reset, id: "reset-two", createdAtIso: "2026-09-01T12:01:00Z" }],
+        order: ["Old question", "Old answer", "New session", "New question", "New answer", "New session"] },
+      { items: [...old, reset, ...next, { ...reset, id: "reset-two", createdAtIso: "2026-09-01T12:01:00Z" },
+          { id: "third-question", kind: "message", author: "human", text: "Third question" }],
+        order: ["Old question", "Old answer", "New session", "New question", "New answer", "New session", "Third question"] },
+    ];
+    for (const { items, order } of states) {
+      render(items);
+      const drawn = () => container.textContent?.match(/Old question|Old answer|New session|New question|New answer|Third question/g);
+      expect(drawn()).toEqual(order);
+      act(() => root!.unmount());
+      root = createRoot(container);
+      render(items);
+      expect(drawn()).toEqual(order);
+    }
   });
 
   it("renders a failed run as a timestamped disclosure without divider rules", () => {
