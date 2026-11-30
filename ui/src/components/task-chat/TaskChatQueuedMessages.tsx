@@ -46,7 +46,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-import { isRequestHeld, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
+import { isRequestHeld, retryInstructionText, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
 
 type QueueAction = "steer" | "interrupt" | "discard" | null;
 
@@ -605,7 +605,7 @@ function TaskChatQueuedMessageQueue({
   // Explain a server hold once for the whole strip, including receipt-backed waits.
   const held = isRequestHeld(queue);
   const heldSource = useMemo(() => [...new Set(statusSentences(queue.executionWait?.message ?? ""))].join(" "), [queue.executionWait?.message]);
-  const unshownHeldText = useMemo(() => unshownStatusText(heldSource, `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
+  const unshownHeldText = useMemo(() => unshownStatusText(retryInstructionText(heldSource, false), `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
   // A failed-delivery row already owns the hold; don't echo it in the strip.
   const statusMessage = failedEntries.length ? null : held ? unshownHeldText
     : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
