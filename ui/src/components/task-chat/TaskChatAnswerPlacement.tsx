@@ -5,6 +5,7 @@ import type { TaskChatItem } from "./task-chat-model";
 export interface SavedAnswerPlacement {
   answerId: string;
   questionId: string;
+  runId?: string;
   transcriptPrefix: string;
   /** Fallback until the authored transcript block is available. */
   atMs?: number;
@@ -125,6 +126,12 @@ function answerFor(context: PlacementContext | null, itemId: string) {
 function authoredAt(context: PlacementContext, answer: SavedAnswerPlacement) {
   return answer.authoredAtMs ?? [...context.sources.values()].find(source => source.answerId === answer.answerId)?.atMs ?? answer.atMs ?? -Infinity;
 }
+function firstIdentity(context: PlacementContext | null, answer: SavedAnswerPlacement | undefined) {
+  if (!context || !answer?.runId) return true;
+  const first = context.byQuestion.get(answer.questionId)?.filter(candidate => candidate.runId === answer.runId)
+    .sort((a, b) => authoredAt(context, a) - authoredAt(context, b) || a.answerId.localeCompare(b.answerId))[0];
+  return !first || first.answerId === answer.answerId;
+}
 function positionFor(context: PlacementContext, answer: SavedAnswerPlacement) {
   const authored = authoredAt(context, answer);
   const positions = [...context.positions.entries()].filter(([, position]) => position.questionId === answer.questionId && position.atMs > authored &&
@@ -168,6 +175,11 @@ export function useTaskChatAnswerLookup() {
   return (itemId: string) => answerFor(context, itemId);
 }
 
+export function useTaskChatAnswerIdentity(itemId: string) {
+  const context = useContext(Context);
+  return firstIdentity(context, answerFor(context, itemId));
+}
+
 export function useTaskChatAnswerTarget(itemId: string) {
   const context = useContext(Context);
   const questionId = useContext(Question);
@@ -183,7 +195,7 @@ export interface AnswerGroupPart {
   timeline?: boolean;
   /** A phase with work retains that work even when its prose is placed. */
   retained?: boolean;
-  placement?: { questionId: string; atMs: number };
+  placement?: { questionId: string; atMs: number; runId?: string };
 }
 
 /** Only answer text portals. Headers, work, clocks and all other nodes stay. */
@@ -237,24 +249,31 @@ export function TaskChatRetainedContent({ present = true, children }: { present?
 }
 
 /** Explicit ACKs can move later-authored work forward, never backward. */
-export function useTaskChatRunItemPlacement(runId?: string | null) {
+export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinishedAnswers = false) {
   const context = useContext(Context);
   const questionId = useContext(Question);
   return (atMs: number | undefined) => {
     if (!context || !runId || atMs === undefined || !Number.isFinite(atMs)) return undefined;
     const boundary = context.boundaries.filter(boundary => boundary.runId === runId && boundary.atMs < atMs).at(-1);
-    if (!boundary || boundary.questionId === questionId) return undefined;
+    // A finished saved answer is a chronological floor, not an inferred ACK.
+    // Preserve its known owner: later prose must not leap above that answer
+    // merely because an old saved stream omitted all delivery events.
+    const previousAnswer = boundary || !preserveFinishedAnswers ? undefined : [...context.byId.values()]
+      .filter(answer => answer.runId === runId && authoredAt(context, answer) < atMs)
+      .sort((a, b) => authoredAt(context, b) - authoredAt(context, a))[0];
+    const destination = boundary ?? previousAnswer;
+    if (!destination || destination.questionId === questionId) return undefined;
     const end = (id: string) => [...context.positions.values()].find(position => position.questionId === id && position.atMs === Infinity && !position.owner)?.node;
     const from = questionId ? end(questionId) : undefined;
-    const to = end(boundary.questionId);
+    const to = end(destination.questionId);
     // A deferred/unloaded question is not a drawing destination. Until its
     // actual group mounts, keep the complete base part (and its header).
     if (!to || (from && !(from.compareDocumentPosition(to) & 4))) return undefined;
-    return { questionId: boundary.questionId, atMs };
+    return { questionId: destination.questionId, atMs, runId };
   };
 }
 
-function TaskChatPlacedRunItem({ itemId, placement, children }: { itemId: string; placement: { questionId: string; atMs: number }; children: ReactNode }) {
+function TaskChatPlacedRunItem({ itemId, placement, children }: { itemId: string; placement: { questionId: string; atMs: number; runId?: string }; children: ReactNode }) {
   const context = useContext(Context);
   const identity = useContext(Identity);
   const id = useId();
@@ -262,9 +281,9 @@ function TaskChatPlacedRunItem({ itemId, placement, children }: { itemId: string
   useLayoutEffect(() => {
     context?.registerRunItem(key, { answerId: key, transcriptPrefix: "", ...placement });
     return () => context?.registerRunItem(key, null);
-  }, [context?.registerRunItem, key, placement.questionId, placement.atMs]);
+  }, [context?.registerRunItem, key, placement.questionId, placement.atMs, placement.runId]);
   const target = context?.targets.get(key);
-  return target ? createPortal(<RetainedContent.Provider value={null}><PlacementOwner.Provider value={key}><TaskChatQuestionGroup questionId={placement.questionId}>{identity}{children}</TaskChatQuestionGroup></PlacementOwner.Provider></RetainedContent.Provider>, target, key) : children;
+  return target ? createPortal(<RetainedContent.Provider value={null}><PlacementOwner.Provider value={key}><TaskChatQuestionGroup questionId={placement.questionId}>{firstIdentity(context, { answerId: key, transcriptPrefix: "", ...placement }) ? identity : null}{children}</TaskChatQuestionGroup></PlacementOwner.Provider></RetainedContent.Provider>, target, key) : children;
 }
 
 /** Run-provenanced notices and creation cards use the same receipt boundary. */
@@ -301,5 +320,5 @@ export function TaskChatPlacedAnswer({ itemId, atMs, identity, children }: { ite
     return () => context?.registerSource(id, null);
   }, [context?.registerSource, id, answer?.answerId, atMs]);
   const target = useTaskChatAnswerTarget(itemId);
-  return target ? createPortal(<>{identity ?? inheritedIdentity}{children}</>, target, itemId) : children;
+  return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}{children}</>, target, itemId) : children;
 }

@@ -1,4 +1,4 @@
-import { TaskChatPlacedAnswer, TaskChatRetainedContent, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
+import { TaskChatPlacedAnswer, TaskChatRetainedContent, useTaskChatAnswerIdentity, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { Link } from "@/lib/router";
@@ -75,6 +75,8 @@ interface TaskChatBubbleProps {
    */
   actions?: ReactNode;
   attachments?: IssueAttachment[];
+  /** Saved mid-run input without a delivery receipt. Does not change custody. */
+  unheard?: boolean;
 }
 
 function initialsForName(name: string) {
@@ -160,10 +162,12 @@ function TaskChatBubbleContent({
   hideAgentIdentity = false,
   actions,
   attachments = [],
+  unheard = false,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
 }: TaskChatBubbleProps) {
   const target = useTaskChatAnswerTarget(item.id);
+  const showAnswerIdentity = useTaskChatAnswerIdentity(item.id);
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
   const coordinator = useCoordinatorPresentation();
@@ -265,7 +269,7 @@ function TaskChatBubbleContent({
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
       ) : null}
-      {!isHuman && item.authorName && !hideAgentIdentity && !target ? (
+      {!isHuman && item.authorName && !hideAgentIdentity && !target && showAnswerIdentity ? (
         <TaskChatAgentIdentity
           agentName={item.authorName}
           agentIcon={item.agentIcon}
@@ -283,10 +287,15 @@ function TaskChatBubbleContent({
           data-testid={
             isHuman ? "task-chat-human-bubble" : "task-chat-agent-bubble"
           }
+          data-delivery-state={isOwnMessage && unheard ? "unheard" : undefined}
+          aria-description={isOwnMessage && unheard ? "Recorded; not yet heard by the agent." : undefined}
           className={cn(
             "break-words py-2 text-sm",
             isOwnMessage
-              ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
+              ? cn("max-w-(--pct-85) rounded-2xl rounded-br-sm px-3.5",
+                // Reuse the queued strip's subdued surface, not text opacity.
+                // An inset ring changes no geometry at acknowledgement.
+                unheard ? "bg-card/95 text-foreground ring-1 ring-inset ring-border/55" : "bg-(--liveness-blue) text-white")
               : "w-full bg-transparent px-1 text-foreground",
           )}
         >
@@ -297,7 +306,7 @@ function TaskChatBubbleContent({
             // `paperclip-markdown-on-accent` flips prose tokens to currentColor
             // (== inherited white) in both themes; dark mode was already correct
             // only because `prose-invert` happened to lighten the text.
-            className={isOwnMessage ? "paperclip-markdown-on-accent" : undefined}
+            className={isOwnMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
             softBreaks
             linkIssueReferences
             onImageClick={openImage}

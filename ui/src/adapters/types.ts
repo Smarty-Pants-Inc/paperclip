@@ -12,6 +12,8 @@ export interface TranscriptContentVersion {
 export type TranscriptEntry = SharedTranscriptEntry & {
   completedAt?: string;
   firstSeenAt?: string;
+  /** A completed-only tool record supplied no durable call/start timestamp. */
+  authoredAtUnknown?: boolean;
   providerEventId?: string;
   contentVersion?: TranscriptContentVersion;
   eventSeq?: number;
