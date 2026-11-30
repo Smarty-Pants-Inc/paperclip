@@ -3300,7 +3300,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       items: prependIssueBrief(
         attachSettledTurns(
           coalesceSettledTurns(
-            coordinatorEnabled ? orderTaskCreationItems(out.filter(item => !embeddedHandoffIds.has(item.id)), sourceRunByItemId) : out,
+            coordinatorEnabled
+              ? orderTaskCreationItems(out.filter(item => !embeddedHandoffIds.has(item.id)), sourceRunByItemId)
+              : out.filter(item => !embeddedHandoffIds.has(item.id)),
             turnMergeMetaById,
           ),
           turnMergeMetaById,
@@ -3449,7 +3451,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const item of items) {
       if (item.kind === "turn" && !runnerSegmentsById.has(item.id) && (runChainIdsById.get(tailRunId) ?? [tailRunId])
         .some((id) => item.id.startsWith(`${id}:turn`) && !(id === liveRun?.id && isNativePaperclipRunnerRun(liveRun) && item.id.startsWith(`${id}:turn:`)))) continue;
-      if (coordinatorEnabled && item.kind === "task_handoff" && item.handoff.sourceRunId === tailRunId) continue;
+      if (item.kind === "task_handoff" && item.handoff.sourceRunId === tailRunId) continue;
       (coordinatorEnabled && taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
     return [body, tail];
