@@ -1083,7 +1083,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           itemId && !inputItemIds.has(itemId)) {
         inputItemIds.add(itemId);
         append({ kind: "system", text: "", ts, steeringEvent: {
-          kind: "input", turnId: text(envelope.turnId),
+          kind: "input", turnId: text(envelope.turnId), inputId: itemId,
         } });
       }
       continue;
