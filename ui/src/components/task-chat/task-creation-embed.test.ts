@@ -15,6 +15,14 @@ describe("task creation boundaries", () => {
       [tool("one", '{"id":"first"}'), tool("two", '{"id":"second"}'), tool("three", "", "read")],
     ], [card("second"), card("first")]))).toEqual([["one", "card-first", "two", "card-second", "three"]]);
   });
+  it("orders newest-first cards before matching creation ordinals without result identities", () => {
+    const older = card("older");
+    const newer = card("newer");
+    newer.handoff.createdAt = "2026-10-26T12:00:01Z";
+    expect(ids(embedTaskHandoffsAtCreateBoundaries([
+      [tool("one", "Created task"), tool("two", "Created task")],
+    ], [newer, older]))).toEqual([["one", "card-older", "two", "card-newer"]]);
+  });
   it("matches provider results and normalized prefixed names", () => {
     const activity: TaskChatItem = { id: "provider", kind: "protocol", surface: "provider_activity",
       family: "tool_execution", eventType: "tool.execution.completed", status: "completed", title: "Create",
