@@ -28,6 +28,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { carrySmartyWorkspaceConfig } from "./smarty-workspace-carry.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -73,6 +74,7 @@ export interface HeartbeatSessionPreparationInput {
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
     reusableExistingExecutionWorkspace: WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"];
+    requestedShouldReuseExisting?: boolean;
   };
   environment: Pick<WorkspaceInput["environment"], "environmentResolution" | "selectedEnvironmentId" | "selectedEnvironmentForConfig">;
   getLatestAgentConfigRevision: RunState["getLatestAgentConfigRevision"];
@@ -237,6 +239,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const continuableConfigChange = continuousPi && sessionConfigFreshness.changedCategories.length > 0 &&
     sessionConfigFreshness.changedCategories.every(category =>
       ["instructions", "environment", "envBindings", "secrets", "runtimeSkills"].includes(category));
+  const workspaceConfigCarry = await carrySmartyWorkspaceConfig(
+    db, input, continuousPi, sessionConfigFreshness, sessionConfigMetadataInput);
   let warmRecoveryResetRequired = false;
   let warmRecoveryRetainSessionId: string | null = null;
   let warmRecoveryReplacementSessionId: string | null = null;
@@ -430,7 +434,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, taskSessionForRun,
+  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, workspaceConfigCarry, resetTaskSession, sessionResetReason, taskSessionForRun,
     taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, warmRecoveryRetainSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
@@ -566,6 +570,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       credentialIdentityResetRunId: prepared.credentialIdentityResetRunId,
       resetReasons: sessionConfigFreshness.reasons,
       changedCategories: sessionConfigFreshness.changedCategories,
+      ...(prepared.workspaceConfigCarry ? { workspaceConfigCarry: prepared.workspaceConfigCarry } : {}),
       taskSessionAvailable: taskSession != null,
       taskSessionReused: taskSessionForRun != null,
       storedFingerprintPresent: Boolean(
