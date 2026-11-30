@@ -27,6 +27,16 @@ export async function drainContinuousPersonMessages(db: Db, scope: { companyId: 
   try { await work; } finally { if (drains.get(key) === work) drains.delete(key); }
 }
 
+/** A person's message posted while this issue's continuous Pi run is live: the same drain at once, not at the next
+ * final. Paperclip's composer offers this by hand (Steer, heartbeat-internals.md :278-282); every guard stays in the
+ * drain (owner, generation, Stop, /new, FIFO head, wake reason, the board's live probe and the durable ACK). A run that
+ * cannot take it keeps the durable wake: it is delivered at the next drain point or as the next run. */
+export async function drainPersonCommentAtPost(db: Db, scope: { companyId: string; issueId: string; agentId: string }) {
+  const [row] = await db.select({ runId: issues.executionRunId }).from(issues)
+    .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId)));
+  if (row?.runId) await drainContinuousPersonMessages(db, { ...scope, runId: row.runId }, { beforeFirstReply: true });
+}
+
 async function drain(db: Db, scope: { companyId: string; issueId: string; runId: string; agentId: string },
   options: { beforeFirstReply?: boolean }) {
   await reconcileContinuousSessionInput(db, scope);

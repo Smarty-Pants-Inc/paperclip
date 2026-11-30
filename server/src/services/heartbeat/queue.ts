@@ -5212,7 +5212,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
               try {
                 const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
-                await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId });
+                // An agent's comment steers here; a person's goes through the continuous drain (same ACK road).
+                if (!await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId }))
+                  await (await import("../native-runtime/native-continuous-drain.js")).drainPersonCommentAtPost(db, { companyId: agent.companyId, issueId: issueId!, agentId });
               } catch (err) {
                 // Closing/Stop/configuration and delivery races retain the exact
                 // durable wake, just as a failed page steer does.
