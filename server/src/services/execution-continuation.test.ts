@@ -340,6 +340,109 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         expect((await row.readNext(sessionId, providerSessionId)).readCommentIds).toEqual([]);
       }
     });
+    // Keep reason: BUGS-20 / SMA-2139: an attached turn followed by a stopped-box failure and session-less refusals.
+    // catch: https://github.com/Smarty-Pants-Inc/paperclip/blob/986a042ff8624ce9fc746585d293f952d71563db/server/src/services/execution-continuation.ts#L447-L468
+    it.each(["successor", "attached", "startup-reuse", "different-provider", "session-predecessor", "older-restore", "self-computed", "conversation-barrier", "conflicting-own", "foreign-normalized", "unknown-generation"] as const)("BUGS-20 attached refusal chain: %s", async scenario => {
+      const taskId = randomUUID(), sessionId = randomUUID(), acceptedRunId = randomUUID();
+      const providerSessionId = "sma2139-provider", acceptedProviderId = scenario === "different-provider" ? "another-provider" : providerSessionId;
+      const at = (day: number) => new Date(`2026-02-${String(day).padStart(2, "0")}T00:00:00Z`);
+      await db.insert(issues).values({ id: taskId, companyId, title: "Continue SMA-2139", status: "in_progress", assigneeAgentId: agentId });
+      const history = Array.from({ length: 44 }, (_, index) => ({ id: randomUUID(), companyId, issueId: taskId,
+        authorType: "agent" as const, authorAgentId: agentId, body: `Accepted work ${index}: ` + "h".repeat(8500), createdAt: at(1), updatedAt: at(1) }));
+      const originId = history[0]!.id, latestId = randomUUID();
+      await db.insert(issueComments).values(history);
+      const delivered = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, context: {}, summary: null, exposeLowTrustRaw: false });
+      Object.assign(delivered.coverage, { nativeSessionId: sessionId, providerSessionId: acceptedProviderId,
+        omitted: delivered.messages.slice(0, 34).map(message => ({ id: message.id, updatedAt: message.updatedAt })) });
+      delivered.messages = delivered.messages.slice(34);
+      await db.insert(heartbeatRuns).values({ id: acceptedRunId, companyId, agentId, nativeSessionId: sessionId,
+        status: "succeeded", createdAt: at(2), startedAt: at(2), finishedAt: at(2), contextSnapshot: { issueId: taskId, executionContinuation: delivered } });
+      const ownProvider = ["attached", "startup-reuse", "conflicting-own"].includes(scenario);
+      await db.insert(heartbeatRunEvents).values([
+        { companyId, agentId, runId: acceptedRunId, seq: 1, eventType: scenario === "startup-reuse" ? "run.startup.reuse" : "run.attached",
+          payload: { prpEvent: { normalizedSessionId: scenario === "foreign-normalized" ? randomUUID() : sessionId,
+            payload: { ...(ownProvider ? { providerSessionId: scenario === "conflicting-own" ? "conflicting-provider" : acceptedProviderId } : {}),
+              ...(scenario === "startup-reuse" ? { layer: "provider_session", state: "reused" } : {}) } } } },
+        { companyId, agentId, runId: acceptedRunId, seq: 2, eventType: "turn.accepted" },
+      ]);
+      if (scenario === "unknown-generation") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: acceptedRunId,
+        seq: 0, eventType: "session.started", payload: { prpEvent: { payload: {} } } });
+      await db.insert(issueComments).values({ id: latestId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board",
+        body: "Continue the saved work", createdAt: at(3), updatedAt: at(3) });
+      const adapterRunId = randomUUID();
+      let adapterState: NativeContinuationReadState | undefined;
+      const adapterEnvelope = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: adapterRunId,
+        previousContextRunId: acceptedRunId, nativeSessionId: sessionId, nativeProviderSessionId: acceptedProviderId,
+        context: {}, summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { adapterState = state; } });
+      await db.insert(heartbeatRuns).values({ id: adapterRunId, companyId, agentId, nativeSessionId: sessionId,
+        status: "failed", errorCode: "adapter_failed", createdAt: at(4), startedAt: at(4), finishedAt: at(4),
+        contextSnapshot: { issueId: taskId, executionContinuation: adapterEnvelope, nativeContinuationReadState: adapterState } });
+      // No turn event: the stopped box never reached the Runner. A self-computed
+      // state's delta names another refused run, not the accepted source.
+      if (scenario === "self-computed") {
+        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: taskId, executionContinuation: { ...adapterEnvelope,
+          resumeDelta: { baseRunId: randomUUID(), messages: [] } }, nativeContinuationReadState: adapterState } }).where(eq(heartbeatRuns.id, adapterRunId));
+      }
+      let previousRunId = adapterRunId;
+      for (const day of [5, 6]) {
+        const id = randomUUID();
+        await db.insert(heartbeatRuns).values({ id, companyId, agentId,
+          nativeSessionId: scenario === "session-predecessor" ? sessionId : null,
+          status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", createdAt: at(day), startedAt: at(day), finishedAt: at(day),
+          contextSnapshot: { issueId: taskId, executionContinuation: { ...adapterEnvelope, resumeDelta: { baseRunId: previousRunId, messages: [] } },
+            nativeContinuationReadState: { nativeSessionId: sessionId, providerSessionId, readCommentIds: [], lastRunAt: at(day).toISOString() } } });
+        previousRunId = id;
+      }
+      // An accepted attachment after restoring an older provider save carries
+      // only that generation's three revisions, not the newer 44-read set.
+      if (scenario === "older-restore" || scenario === "conversation-barrier") {
+        const id = randomUUID();
+        const restored = { ...delivered, messages: adapterEnvelope.messages.filter(message => history.slice(0, 3).some(row => row.id === message.id)),
+          coverage: { ...delivered.coverage, nativeSessionId: sessionId, providerSessionId: "older-restored-provider", omitted: [] } };
+        await db.insert(heartbeatRuns).values({ id, companyId, agentId,
+          nativeSessionId: scenario === "conversation-barrier" ? randomUUID() : sessionId,
+          runnerProfileJson: { sessionCheckpoint: { sessionId, providerSessionId: "older-restored-provider" } },
+          status: scenario === "older-restore" ? "succeeded" : "failed", createdAt: at(7), startedAt: at(7), finishedAt: at(7),
+          contextSnapshot: { issueId: taskId, executionContinuation: restored } });
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: id, seq: 0, eventType: "run.attached",
+          payload: { prpEvent: { normalizedSessionId: sessionId, payload: { providerSessionId: "older-restored-provider" } } } });
+        if (scenario === "older-restore") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: id, seq: 1, eventType: "turn.accepted" });
+        previousRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: previousRunId, companyId, agentId, status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound",
+          createdAt: at(8), startedAt: at(8), finishedAt: at(8), contextSnapshot: { issueId: taskId,
+            executionContinuation: { ...adapterEnvelope, resumeDelta: { baseRunId: id, messages: [] } },
+            nativeContinuationReadState: { nativeSessionId: sessionId, providerSessionId: scenario === "older-restore" ? "older-restored-provider" : providerSessionId,
+              lastRunAt: at(7).toISOString(), readCommentIds: history.map(row => row.id) } } });
+      }
+      const nextRunId = randomUUID();
+      let state: NativeContinuationReadState | undefined;
+      const continuation = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: nextRunId, previousContextRunId: previousRunId,
+        nativeSessionId: sessionId, nativeProviderSessionId: scenario === "older-restore" ? "older-restored-provider" : providerSessionId,
+        context: { commentIds: [originId, latestId] }, summary: null, exposeLowTrustRaw: false, onNativeReadState: value => { state = value; } });
+      const recover = ["successor", "attached", "startup-reuse", "session-predecessor"].includes(scenario);
+      const expectedRead = recover ? history.length : scenario === "older-restore" ? 3 : 0;
+      console.log("BUG20_CHAIN_ROW " + JSON.stringify({ scenario, taskId, acceptedRunId, adapterRunId, previousRunId, nextRunId,
+        total: continuation.messages.length, read: state?.readCommentIds.length, delta: continuation.resumeDelta?.messages.length, expectedRead }));
+      expect(state?.readCommentIds.length).toBe(expectedRead);
+      const expectedDelta = recover ? [originId, latestId] : scenario === "older-restore" ? [originId, ...history.slice(3).map(row => row.id), latestId] : [...history.map(row => row.id), latestId];
+      expect((continuation.resumeDelta?.messages ?? continuation.messages).map(message => message.id).sort()).toEqual(expectedDelta.sort());
+      let budgeted: typeof continuation | undefined;
+      const prepare = () => buildNativeExecutionInput({ companyId, runId: nextRunId, agentId, provider: "pi_rpc", normalizedSessionId: sessionId,
+        resumedSession: true, continuationProviderSessionId: providerSessionId,
+        issue: { id: taskId, identifier: null, title: "Continue SMA-2139", description: null, workMode: "standard" }, taskPrompt: "Continue",
+        wakePayload: { executionContinuation: continuation }, boundCommandBytes: true, continuationReadState: state,
+        onContinuationBudgeted: value => { budgeted = value; }, workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } } });
+      if (recover) {
+        const execution = prepare();
+        const bytes = commandEnvelopeBytes(buildNativeModelEnvelope(execution));
+        expect(bytes).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
+        expect(budgeted?.messages.length).toBeLessThan(continuation.messages.length);
+        expect(budgeted?.messages.map(message => message.id)).toEqual(expect.arrayContaining([originId, latestId]));
+        console.log("BUG20_CHAIN_BUDGET " + JSON.stringify({ scenario, retained: budgeted?.messages.length, total: continuation.messages.length, bytes, bound: NATIVE_TURN_KNOWN_MAX_BYTES }));
+      } else expect(prepare).toThrow("native_turn_prompt_exceeds_command_bound");
+    });
     it("C31 saves the read event's generation, not a later replacement's generation", async () => {
       const taskId = randomUUID(), nativeSessionId = randomUUID(), readerRunId = randomUUID(), commentId = randomUUID();
       const at = new Date("2026-01-01T00:00:00Z");
