@@ -804,6 +804,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   } = props;
   // Agent Chat renders this same thread for its current conversation task.
   const { noteTyping } = useWakeIntent(issueId, {
+    agentId: conversationMode ? issueAssigneeAgentId : null,
     enabled: wakeIntentAllowed && showComposer && !composerDisabledReason && Boolean(conversationMode || issueAssigneeAgentId),
   });
   // A reply's question can be on an unfetched history page. Fetch that exact

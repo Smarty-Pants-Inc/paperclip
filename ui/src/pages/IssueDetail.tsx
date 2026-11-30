@@ -9053,7 +9053,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  wakeIntentAllowed={!issue.conversationAgentId || issue.conversationUserId === (currentUserId ?? "local-board")}
+                  wakeIntentAllowed={Boolean(conversation && !conversation.issue) || !issue.conversationAgentId || issue.conversationUserId === (currentUserId ?? "local-board")}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
