@@ -29,11 +29,10 @@ export function resolveSessionContinuity(provider: unknown, setting: unknown) {
   return setting === "continuous" || setting === "paperclip" ? setting : provider === "pi_rpc" ? "continuous" : "paperclip";
 }
 
-/** Keep continuous Pi turns open unless the task configuration explicitly overrides the hold. */
-export function withPiOpenTurnDefault(provider: unknown, setting: unknown, environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (provider !== "pi_rpc" || resolveSessionContinuity(provider, setting) !== "continuous" ||
-      environment.PAPERCLIP_PI_OPEN_TURN_MS !== undefined) return environment;
-  return { ...environment, PAPERCLIP_PI_OPEN_TURN_MS: "600000" };
+/** A Pi answer ends its turn; saved-conversation continuity does not keep the run open. */
+export function withPiOpenTurnDefault(provider: unknown, _setting: unknown, environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (provider !== "pi_rpc" || environment.PAPERCLIP_PI_OPEN_TURN_MS === "0") return environment;
+  return { ...environment, PAPERCLIP_PI_OPEN_TURN_MS: "0" };
 }
 
 /** The page-only marker a fresh native session writes (paperclip-control-plane-port.ts). */
