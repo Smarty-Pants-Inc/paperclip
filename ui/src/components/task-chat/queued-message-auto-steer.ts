@@ -27,13 +27,14 @@ export function queuedMessageAutoSteerKey(entry: IssueQueuedCommentEntry): strin
 }
 
 /**
- * Only the author's own plain follow-up, while the runner can take same-turn
- * input. Everything else keeps the ordinary queue (Steer and Interrupt stay
- * explicit).
+ * Only a plain follow-up held by this browser, while the runner can take
+ * same-turn input. Author permissions alone do not confer send ownership.
+ * Everything else keeps the ordinary queue and its explicit controls.
  */
 export function queuedMessageAutoSteerEligible(input: {
   queue: IssueQueuedCommentQueue;
   entry: IssueQueuedCommentEntry;
+  holdsSend: boolean;
   cancelledIds: ReadonlySet<string>;
   attemptedKeys: ReadonlySet<string>;
   editingCommentId: string | null;
@@ -43,6 +44,7 @@ export function queuedMessageAutoSteerEligible(input: {
     && Boolean(queue.queueId && queue.targetRunId)
     && queue.protocol === "paperclip_runner_v1"
     && entry.canEdit
+    && input.holdsSend
     && entry.source?.kind !== "interaction"
     && !entry.source?.requiresFreshSession
     && !entry.comment.id.startsWith("optimistic-")
