@@ -2734,7 +2734,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
         (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
-      ) ?? "" : null);
+      ) : null);
       const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
       const sourceAllowSummaryFallback = !sourceIsPaperclipRunner ||
         (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||

@@ -137,9 +137,9 @@ describe("TaskChatRunnerTurn", () => {
   it("does not name a person from a transcript-only yield without an addressee", () => {
     render([{ id: "yield", kind: "protocol", surface: "run_result", disposition: "yielded", summary: "Choose a region.",
       objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [] }], "succeeded");
-    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 2s");
     expect(container.textContent).not.toContain("Waiting for your answer.");
-    expect(container.textContent).not.toContain("Worked for");
+    expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(1);
   });
 
   it.each([false, true])("wraps the complete compact failure with Retry at phone width (recovery=%s)", recovery => {

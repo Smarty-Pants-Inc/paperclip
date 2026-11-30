@@ -389,7 +389,7 @@ export function TaskChatRunnerTurn({
   const footer = (terminal || pendingWait) && (hasContent || showHeader || failed || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? answerEndState({ duration, failed, personStopped,
-      waitingLabel: waitingForContinuation ? continuationLabel ?? "" : null })}
+      waitingLabel: waitingForContinuation ? continuationLabel : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
