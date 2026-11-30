@@ -382,7 +382,11 @@ export function TaskChatRunnerTurn({
     }
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
-  const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
+  // A terminal status can beat its answer/end receipt. Wall time is only a
+  // live clock: using it here invents a longer duration that drops on hydration.
+  const endedAtMs = finishedAtMs ?? final?.atMs;
+  const duration = formatCompactDuration(startedAtMs == null || (terminal && endedAtMs == null)
+    ? null : (endedAtMs ?? Date.now()) - startedAtMs);
   // Only a successful answer owns its completion footer. Other terminal
   // notices belong after the run's work, even when its saved prose moves.
   const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForContinuation;
