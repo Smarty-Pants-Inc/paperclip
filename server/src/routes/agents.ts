@@ -1,3 +1,4 @@
+import { smartyChatOpenAgentRoutes } from "./smarty-chat-open.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -8260,6 +8261,7 @@ export function agentRoutes(
     res.json(await issueRunPresence.activeRun(issue));
   });
 
+  router.use(smartyChatOpenAgentRoutes(db, { assertAgentReadAllowed }));
   return router;
 }
 import { listRunIdentityContexts } from "../services/run-identity.js";

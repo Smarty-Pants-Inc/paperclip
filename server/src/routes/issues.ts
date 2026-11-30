@@ -1,3 +1,4 @@
+import { smartyChatOpenIssueRoutes } from "./smarty-chat-open.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -20989,5 +20990,6 @@ export function issueRoutes(
     res.json({ ok: true });
   });
 
+  router.use(smartyChatOpenIssueRoutes(db, { assertIssueReadAllowed, readChatBootstrapPayload }));
   return router;
 }
