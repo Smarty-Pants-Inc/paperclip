@@ -53,6 +53,7 @@ import { companySkillService } from "../services/company-skills.js";
 import * as companySkillsModule from "../services/company-skills.js";
 import * as sessionMetadata from "../services/heartbeat/workspaces.js";
 import { previousSessionMetadata } from "./helpers/previous-session-fingerprint.js";
+import { EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION } from "../services/effective-run-config-fingerprints.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -3650,7 +3651,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   });
 
   it.each([false, true])("pre-filter environment fingerprint preserves unchanged inputs, not unknown changes (%s)", async changed => {
-    const f = await seed(), cwd = await mkdtemp(join(tmpdir(), "pi-env-fingerprint-compat-"));
+    const { f, service, cleanup } = await seedFreshnessCell(), cwd = await mkdtemp(join(tmpdir(), "pi-env-fingerprint-compat-"));
     const mode = vi.spyOn(nativeRuntimeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({
       kind: "legacy", reason: "persisted_legacy_selection", resolverVersion: nativeRuntimeMode.NATIVE_RUNTIME_PROFILE_RESOLVER_VERSION });
     registerServerAdapter({ ...getServerAdapter(adapterType), type: "paperclip_runner" });
@@ -3660,14 +3661,17 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       const currentFilter = sessionFingerprintInputs.paperclipRunnerSessionAdapterConfig;
       const oldFilter = vi.spyOn(sessionFingerprintInputs, "paperclipRunnerSessionAdapterConfig")
         .mockImplementation(config => currentFilter(config, true, true));
-      try { await execute(f); } finally { oldFilter.mockRestore(); }
+      try { await execute(f, {}, "succeeded", service); } finally { oldFilter.mockRestore(); }
       if (changed) await db.update(agents).set({ adapterConfig: { ...adapterConfig, fixtureOption: "changed" } }).where(eq(agents.id, f.agentId));
-      const next = await execute(f);
+      const next = await execute(f, {}, "succeeded", service);
       expect(next.input.runtime.sessionId).toBe(changed ? null : "saved-session");
       expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: {
         reset: changed, taskSessionAvailable: true, taskSessionReused: !changed,
       } } });
-    } finally { mode.mockRestore(); unregisterServerAdapter("paperclip_runner"); await rm(cwd, { recursive: true, force: true }); }
+    } finally {
+      mode.mockRestore(); unregisterServerAdapter("paperclip_runner");
+      try { await cleanup(); } finally { await rm(cwd, { recursive: true, force: true }); }
+    }
   });
 
   it.each([
@@ -3677,7 +3681,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     { provider: "codex", sessionContinuity: "continuous", changed: true, oldShape: false, adapterChanged: false, retain: false },
     { provider: "pi_rpc", sessionContinuity: "continuous", changed: true, oldShape: false, adapterChanged: true, retain: false },
   ])("skill version continuation: $provider/$sessionContinuity changed=$changed old shape=$oldShape adapter changed=$adapterChanged retains=$retain", async ({ provider, sessionContinuity, changed, oldShape, adapterChanged, retain }) => {
-    const f = await seed(), sessionId = randomUUID(), cwd = await mkdtemp(join(tmpdir(), "pi-skill-continuation-"));
+    const { f, service, cleanup } = await seedFreshnessCell(), sessionId = randomUUID(), cwd = await mkdtemp(join(tmpdir(), "pi-skill-continuation-"));
     const mode = vi.spyOn(nativeRuntimeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({
       kind: "legacy", reason: "persisted_legacy_selection", resolverVersion: nativeRuntimeMode.NATIVE_RUNTIME_PROFILE_RESOLVER_VERSION });
     registerServerAdapter({ ...getServerAdapter(adapterType), type: "paperclip_runner" });
@@ -3695,12 +3699,12 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
           ...(config.paperclipConnectorSkillDigest !== undefined ? { paperclipConnectorSkillDigest: config.paperclipConnectorSkillDigest } : {}),
         })) : undefined;
       let first: Awaited<ReturnType<typeof execute>>;
-      try { first = await execute(f); } finally { oldFilter?.mockRestore(); }
+      try { first = await execute(f, {}, "succeeded", service); } finally { oldFilter?.mockRestore(); }
       const [saved] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
       expect(first.input.config.paperclipRuntimeSkills).toEqual([expect.objectContaining({ key: skill.key, versionId: skill.currentVersionId })]);
       if (changed) await skills.updateFile(f.companyId, skill.id, "SKILL.md", "# Shared skill\nUpdated version.\n");
       if (adapterChanged) await db.update(agents).set({ adapterConfig: { ...adapterConfig, provider: "codex" } }).where(eq(agents.id, f.agentId));
-      const next = await execute(f);
+      const next = await execute(f, {}, "succeeded", service);
       const delivered = next.input.config.paperclipRuntimeSkills as Array<{ key: string; versionId: string }>;
       expect(delivered).toEqual([expect.objectContaining({ key: skill.key, versionId: expect.any(String) })]);
       expect(delivered[0]!.versionId === skill.currentVersionId).toBe(!changed);
@@ -3715,8 +3719,60 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
         expect(retained.id).toBe(saved.id);
         expect(next.input.runtime.sessionParams).toMatchObject({ sessionId, adapterState: "preserved" });
       }
-    } finally { mode.mockRestore(); unregisterServerAdapter("paperclip_runner"); await rm(cwd, { recursive: true, force: true }); }
+    } finally {
+      mode.mockRestore(); unregisterServerAdapter("paperclip_runner");
+      try { await cleanup(); } finally { await rm(cwd, { recursive: true, force: true }); }
+    }
   });
+
+  // Each cell owns its selection and installed provider. Earlier race tests may
+  // leave an instance default pointing at their now-unavailable sandbox fixture.
+  async function seedFreshnessCell(runtimeConfig: Record<string, unknown> = {}) {
+    const f = await seed(runtimeConfig), pluginId = randomUUID(), provider = `freshness-${pluginId}`;
+    await db.insert(plugins).values({
+      id: pluginId, pluginKey: provider, packageName: "test-freshness-sandbox", version: "1.0.0",
+      apiVersion: 1, status: "ready", categories: ["automation"],
+      manifestJson: {
+        id: provider, apiVersion: 1, version: "1.0.0", displayName: "Freshness sandbox",
+        description: "Cell-local sandbox transport", author: "Test", categories: ["automation"],
+        capabilities: ["environment.drivers.register"], entrypoints: { worker: "./worker.js" },
+        environmentDrivers: [{ driverKey: provider, kind: "sandbox_provider", displayName: "Freshness sandbox",
+          configSchema: { type: "object" } }],
+      },
+    });
+    const [environment] = await db.insert(environments).values({ name: `Freshness ${pluginId}`,
+      driver: "sandbox", status: "active", config: { provider, reuseLease: false } }).returning();
+    await db.update(agents).set({ defaultEnvironmentId: environment.id }).where(eq(agents.id, f.agentId));
+    const workers = {
+      isRunning: (id: string) => id === pluginId,
+      getWorker: (id: string) => id === pluginId ? { supportedMethods: [
+        "environmentAcquireLease", "environmentReleaseLease", "environmentDestroyLease",
+      ] } : undefined,
+      call: async (id: string, method: string) => {
+        if (id !== pluginId) throw new Error(`Unexpected freshness provider: ${id}`);
+        if (method === "environmentAcquireLease") return {
+          providerLeaseId: `freshness://${randomUUID()}`, metadata: { provider, remoteCwd: "/workspace" },
+        };
+        if (method === "environmentReleaseLease" || method === "environmentDestroyLease") return {};
+        throw new Error(`Unexpected freshness sandbox method: ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    // The synthetic adapter runs on the host: substitute sandbox realization
+    // transport only, not selection, provider acquisition or session preparation.
+    const createOrchestrator = environmentOrchestrator.environmentRunOrchestrator;
+    const transport = vi.spyOn(environmentOrchestrator, "environmentRunOrchestrator").mockImplementation((...args) => ({
+      ...createOrchestrator(...args),
+      realizeForRun: async input => ({ lease: input.lease, persistedExecutionWorkspace: input.persistedExecutionWorkspace,
+        workspaceRealization: {}, executionTarget: null, remoteExecution: null }),
+    }));
+    let service: ReturnType<typeof heartbeatService>;
+    try { service = heartbeatService(db, { pluginWorkerManager: workers }); } finally { transport.mockRestore(); }
+    return { f, service, cleanup: async () => {
+      await service.drainActiveRunExecutions();
+      await db.update(environments).set({ status: "archived" }).where(eq(environments.id, environment.id));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    } };
+  }
 
   it.each([
     { category: "instructions", retain: true },
@@ -3744,14 +3800,14 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   ].flatMap(config => [false, true].flatMap(reworded => [false, true].map(secondReason => ({ ...row, ...config, reworded, secondReason,
     retain: row.retain && config.provider === "pi_rpc" && config.sessionContinuity === "continuous" && !secondReason })))))
   )("freshness $provider/$sessionContinuity $category (workspace changed=$workspaceChanged, reworded=$reworded, secondReason=$secondReason) retains session: $retain", async ({ category, retain, workspaceChanged, provider, sessionContinuity, lifecycleMode, reworded, secondReason }) => {
-    const f = await seed(), sessionId = randomUUID();
+    const { f, service, cleanup } = await seedFreshnessCell(), sessionId = randomUUID();
     let restoreWording = () => {};
     const cwd = workspaceChanged ? await mkdtemp(join(tmpdir(), "workspace-freshness-")) : undefined;
     const mode = workspaceChanged ? vi.spyOn(nativeRuntimeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({ kind: "legacy", reason: "persisted_legacy_selection", resolverVersion: nativeRuntimeMode.NATIVE_RUNTIME_PROFILE_RESOLVER_VERSION }) : undefined;
     if (workspaceChanged) registerServerAdapter({ ...getServerAdapter(adapterType), type: "paperclip_runner" });
     try {
       await db.update(agents).set({ ...(workspaceChanged ? { adapterType: "paperclip_runner" } : {}), adapterConfig: { provider, sessionContinuity, lifecycleMode, model: "fixture/model", fixtureSessionId: sessionId, ...(cwd ? { cwd } : {}) } }).where(eq(agents.id, f.agentId));
-      await execute(f);
+      await execute(f, {}, "succeeded", service);
       const [saved] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
       const params = structuredClone(saved.sessionParamsJson!);
       params.__paperclipConfigFingerprint = "old-config";
@@ -3770,7 +3826,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
         });
         restoreWording = () => wording.mockRestore();
       }
-      const next = await execute(f, { workspaceSelectionChanged: workspaceChanged === true });
+      const next = await execute(f, { workspaceSelectionChanged: workspaceChanged === true }, "succeeded", service);
       const freshness = next.finished.resultJson?.configFreshness as { session: Record<string, unknown> };
       process.stdout.write(`REASONCODE_CELL ${JSON.stringify({ provider, sessionContinuity, lifecycleMode, category, workspaceChanged: workspaceChanged === true, reworded, secondReason,
         reused: next.input.runtime.sessionId === sessionId, params: next.input.runtime.sessionParams ? { ...next.input.runtime.sessionParams, sessionId: "SAVED" } : null,
@@ -3782,40 +3838,88 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       restoreWording();
       mode?.mockRestore();
       if (workspaceChanged) unregisterServerAdapter("paperclip_runner");
-      if (cwd) await rm(cwd, { recursive: true, force: true });
+      try { await cleanup(); } finally { if (cwd) await rm(cwd, { recursive: true, force: true }); }
+    }
+  });
+
+  it("structure: only current version plus one non-wake reason and changed categories keeps the session", async () => {
+    for (const { secondReason, differentVersion, retain } of [
+      { secondReason: false, differentVersion: false, retain: true },
+      { secondReason: true, differentVersion: false, retain: false },
+      { secondReason: false, differentVersion: true, retain: false },
+    ]) {
+      const { f, service, cleanup } = await seedFreshnessCell(), sessionId = randomUUID();
+      let wording: ReturnType<typeof vi.spyOn> | undefined;
+      try {
+        await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous",
+          model: "fixture/model", fixtureSessionId: sessionId } }).where(eq(agents.id, f.agentId));
+        await execute(f, {}, "succeeded", service);
+        const [saved] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+        const params = { ...saved.sessionParamsJson,
+          __paperclipConfigFingerprintVersion: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION + (differentVersion ? 1 : 0),
+        };
+        await db.update(agentTaskSessions).set({ sessionParamsJson: params }).where(eq(agentTaskSessions.id, saved.id));
+        const resolve = sessionMetadata.resolveTaskSessionConfigFreshness;
+        wording = vi.spyOn(sessionMetadata, "resolveTaskSessionConfigFreshness").mockImplementation(input => {
+          const result = resolve(input);
+          // Hold the diagnostics and category constant: only the reason count or
+          // stored version changes, independently of the stock reason wording.
+          return { ...result, reset: true, changedCategories: ["instructions"], reasons: [
+            "synthetic_non_wake_reason", ...(secondReason ? ["synthetic_second_config_reset"] : []),
+          ] };
+        });
+        const next = await execute(f, {}, "succeeded", service);
+        expect(next.input.runtime.sessionId).toBe(retain ? sessionId : null);
+        expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: {
+          reset: !retain, taskSessionReused: retain, changedCategories: ["instructions"],
+          resetReasons: ["synthetic_non_wake_reason", ...(secondReason ? ["synthetic_second_config_reset"] : [])],
+        } } });
+        process.stdout.write(`STRUCTURE_CELL ${JSON.stringify({ secondReason, differentVersion,
+          storedVersion: params.__paperclipConfigFingerprintVersion, currentVersion: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION,
+          reused: next.input.runtime.sessionId === sessionId })}\n`);
+      } finally {
+        wording?.mockRestore();
+        await cleanup();
+      }
     }
   });
 
   it("starts fresh when effective model configuration changes and persists the reason", async () => {
-    const f = await seed();
-    await execute(f);
-    await db.update(agents).set({ adapterConfig: { model: "model-b" } }).where(eq(agents.id, f.agentId));
-    const next = await execute(f);
-    expect(next.input.runtime.sessionId).toBeNull();
-    expect(next.input.runtime.sessionParams).toBeNull();
-    expect(next.finished.sessionIdBefore).toBeNull();
-    expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: true, taskSessionAvailable: true, taskSessionReused: false } } });
+    const { f, service, cleanup } = await seedFreshnessCell();
+    try {
+      await execute(f, {}, "succeeded", service);
+      await db.update(agents).set({ adapterConfig: { model: "model-b" } }).where(eq(agents.id, f.agentId));
+      const next = await execute(f, {}, "succeeded", service);
+      expect(next.input.runtime.sessionId).toBeNull();
+      expect(next.input.runtime.sessionParams).toBeNull();
+      expect(next.finished.sessionIdBefore).toBeNull();
+      expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: true, taskSessionAvailable: true, taskSessionReused: false } } });
+    } finally { await cleanup(); }
   });
 
   it("refreshes tools with a fresh session when the selected adapter cannot refresh on resume", async () => {
-    const f = await seed();
-    await execute(f);
-    const next = await execute(f, { refreshTools: true });
-    expect(next.input.context.forceFreshSession).toBe(true);
-    expect(next.input.runtime.sessionId).toBeNull();
-    expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { resetReasons: ["forceFreshSession was requested"] } } });
+    const { f, service, cleanup } = await seedFreshnessCell();
+    try {
+      await execute(f, {}, "succeeded", service);
+      const next = await execute(f, { refreshTools: true }, "succeeded", service);
+      expect(next.input.context.forceFreshSession).toBe(true);
+      expect(next.input.runtime.sessionId).toBeNull();
+      expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { resetReasons: ["forceFreshSession was requested"] } } });
+    } finally { await cleanup(); }
   });
 
   it("rotates a session at the configured run threshold and supplies a handoff", async () => {
-    const f = await seed({ sessionCompaction: { enabled: true, maxSessionRuns: 1 } });
-    await execute(f);
-    await execute(f);
-    const next = await execute(f);
-    expect(next.input.runtime.sessionId).toBeNull();
-    expect(next.input.runtime.sessionParams).toBeNull();
-    expect(next.input.context.paperclipPreviousSessionId).toBe("saved-session");
-    expect(next.input.context.paperclipSessionRotationReason).toBe("session exceeded 1 runs");
-    expect(next.input.context.paperclipSessionHandoffMarkdown).toEqual(expect.any(String));
-    expect(next.finished.sessionIdBefore).toBeNull();
+    const { f, service, cleanup } = await seedFreshnessCell({ sessionCompaction: { enabled: true, maxSessionRuns: 1 } });
+    try {
+      await execute(f, {}, "succeeded", service);
+      await execute(f, {}, "succeeded", service);
+      const next = await execute(f, {}, "succeeded", service);
+      expect(next.input.runtime.sessionId).toBeNull();
+      expect(next.input.runtime.sessionParams).toBeNull();
+      expect(next.input.context.paperclipPreviousSessionId).toBe("saved-session");
+      expect(next.input.context.paperclipSessionRotationReason).toBe("session exceeded 1 runs");
+      expect(next.input.context.paperclipSessionHandoffMarkdown).toEqual(expect.any(String));
+      expect(next.finished.sessionIdBefore).toBeNull();
+    } finally { await cleanup(); }
   });
 });
