@@ -1,5 +1,6 @@
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
+import { AgentChatOpenProvider } from "./lib/agent-chat-open-provider";
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
@@ -902,7 +903,9 @@ export function App() {
     <>
       <ConnectionStatusBanner />
       <PageLoadTracker routes={routeTree} />
-      <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      <AgentChatOpenProvider>
+        <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      </AgentChatOpenProvider>
       <OnboardingWizardVariant />
     </>
   );

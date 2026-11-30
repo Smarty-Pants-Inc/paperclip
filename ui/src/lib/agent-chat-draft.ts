@@ -1,7 +1,7 @@
 import type { Agent, Issue, IssueWorkMode } from "@paperclipai/shared";
 /** Ephemeral view model; never persisted until first send or upload. */
 export function agentChatDraft(
-  agent: Agent,
+  agent: Pick<Agent, "id" | "companyId" | "name">,
   workMode: IssueWorkMode = "standard",
 ): Issue {
   return {

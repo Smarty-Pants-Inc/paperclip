@@ -31,6 +31,7 @@ import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
+import type { ChatOpenAgent } from "@/lib/agent-chat-open";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused } from "../components/ExecutionBlockerNotice";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
@@ -3334,7 +3335,7 @@ export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasks
 
 /** One controller and surface for both task URLs and agent conversations. */
 export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"]; conversation?: {
-  agent: Agent; issue: Issue | null; ensureIssue: () => Promise<Issue>;
+  agent: ChatOpenAgent & Partial<Agent>; issue: Issue | null; ensureIssue: () => Promise<Issue>;
   onReady?: () => void;
 } }) {
   const { issueId: routeIssueId, companyPrefix } = useParams<{ issueId: string; companyPrefix: string }>();
@@ -5290,7 +5291,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             (conversation?.agent ?? agentMap.get(issue.conversationAgentId))?.adapterType,
             runSettings,
             false,
-            (conversation?.agent ?? agentMap.get(issue.conversationAgentId))?.adapterConfig,
+            (agentMap.get(issue.conversationAgentId) ?? conversation?.agent)?.adapterConfig,
           ),
         });
         assertCurrentAccount();

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
@@ -9,6 +9,7 @@ import { useDialogActions } from "@/context/DialogContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import { queryKeys } from "@/lib/queryKeys";
+import { AgentChatOpenContext } from "@/lib/agent-chat-open";
 import { Link, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { TaskDetailSurface } from "./IssueDetail";
@@ -21,6 +22,7 @@ export function AgentChat() {
   const { selectedCompanyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
   const client = useQueryClient();
+  const opened = useContext(AgentChatOpenContext);
   const agents = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
@@ -39,10 +41,10 @@ export function AgentChat() {
   const historyAgent = useQuery({
     queryKey: queryKeys.agents.detail(agentRef),
     queryFn: () => agentsApi.get(agentRef, selectedCompanyId!),
-    enabled: enabled && !!selectedCompanyId && (agentsView.kind === "ready" || agentsView.kind === "stale")
+    enabled: !opened && enabled && !!selectedCompanyId && (agentsView.kind === "ready" || agentsView.kind === "stale")
       && !rosterAgent && isUuidLike(agentRef),
   });
-  const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
+  const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined) ?? opened?.agent;
   const { setNewIssueAssigneeAgentId } = useDialogActions();
   useEffect(() => {
     setNewIssueAssigneeAgentId(enabled ? agent?.id : undefined);
@@ -60,7 +62,7 @@ export function AgentChat() {
       const state = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
       return state?.isInvalidated ? 0 : state?.dataUpdatedAt;
     },
-    enabled: enabled && !!agent && session.isFetched,
+    enabled: !opened && enabled && !!agent && session.isFetched,
   });
   const sessionView = useQueryView(session);
   const historyView = useQueryView(historyAgent);
@@ -111,9 +113,9 @@ export function AgentChat() {
   }, [agent, selectedCompanyId, chat.data, client, userId]);
   // An outage before anything loaded keeps the quiet loading copy; loaded
   // data renders through it.
-  const reconnecting = agentsView.kind === "reconnecting" || sessionView.kind === "reconnecting"
-    || chatView.kind === "reconnecting" || (!rosterAgent && historyView.kind === "reconnecting");
-  if (!loaded || agents.isPending || session.isPending || historyAgent.isFetching && !agent || reconnecting)
+  const reconnecting = sessionView.kind === "reconnecting" || chatView.kind === "reconnecting"
+    || (!opened && (agentsView.kind === "reconnecting" || (!rosterAgent && historyView.kind === "reconnecting")));
+  if (!loaded || (!opened && agents.isPending) || session.isPending || historyAgent.isFetching && !agent || reconnecting)
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
     );
@@ -125,7 +127,7 @@ export function AgentChat() {
         {" "}Your workspace preference does not change Chat availability. Existing history remains available through task links.
       </p>
     );
-  const failed = [agentsView, chatView, ...(rosterAgent ? [] : [historyView])].find((view) => view.kind === "error");
+  const failed = [chatView, ...(opened ? [] : [agentsView, ...(rosterAgent ? [] : [historyView])])].find((view) => view.kind === "error");
   if (failed)
     return (
       <QueryErrorState
