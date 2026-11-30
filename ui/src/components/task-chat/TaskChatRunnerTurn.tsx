@@ -25,6 +25,7 @@ import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
+import { CoordinatorChatTaskHandoff } from "../coordinator/CoordinatorChatTaskHandoffs";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
 import {
@@ -45,6 +46,7 @@ function currentActivityStatusItems(
     if (
       item.kind === "message" ||
       item.kind === "plan_document" ||
+      item.kind === "task_handoff" ||
       (item.kind === "protocol" &&
         (item.surface === "runtime_request" ||
           item.surface === "run_result" ||
@@ -311,6 +313,7 @@ export function TaskChatRunnerTurn({
     {row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
+      : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
       : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
@@ -333,7 +336,7 @@ export function TaskChatRunnerTurn({
       parts.push({ key: row.interstitial.id, answerId: answer ? row.interstitial.id : undefined, stay: !answer, timeline: true,
         content: renderRow({ ...row, items: [] }) });
       if (row.items.length) parts.push({ key: row.id, timeline: true, content: renderRow({ ...row, interstitial: undefined }) });
-    } else parts.push({ key: row.id, stay: row.kind !== "activity_phase", timeline: true, content: renderRow(row) });
+    } else parts.push({ key: row.id, stay: row.kind !== "activity_phase" && row.kind !== "task_handoff", timeline: true, content: renderRow(row) });
   }
   if (final) parts.push({ key: finalId!, answerId: finalId, content: <div className="w-full" data-testid="task-chat-final-response">
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
