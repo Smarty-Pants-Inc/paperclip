@@ -1573,7 +1573,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         steeringDeliveryPoints(drawn).byQuestion.size > 0 || containsPickerContent(nativeTranscript, drawn);
       const ownsReadLayout = hasReadLayout && !nativeTranscriptErrorsByRun.has(run.id);
       if (canReturnToNative && nativeTranscript.length > 0 && (ownsReadLayout || !logTranscript.length || freshness > 0 ||
-        (freshness === 0 && containsTranscriptWords(nativeTranscript, logTranscript) &&
+        (freshness === 0 && (containsTranscriptWords(nativeTranscript, logTranscript) ||
+          // A bounded log can serialize the same tool result differently. At
+          // the same content watermark, complete native history keeps its
+          // chronology instead of replacing it with an already-covered tail.
+          (truncatedRunIds.has(run.id) && terminalHydratedRunIds.has(run.id) &&
+            !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript))) &&
           (!nativeTranscriptErrorsByRun.has(run.id) || !containsTranscriptWords(logTranscript, nativeTranscript))))) {
         next.set(run.id, nativeTranscript);
       }
@@ -1586,6 +1591,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeTranscriptErrorsByRun,
     hydratedNativeRunIds,
     hydratedLogRunIds,
+    terminalHydratedRunIds,
+    truncatedRunIds,
     historyWaitExpired,
     nativeEventsAreInitiallyHydrating,
     logsAreInitiallyHydrating,
