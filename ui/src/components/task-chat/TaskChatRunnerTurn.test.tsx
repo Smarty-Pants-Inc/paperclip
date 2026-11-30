@@ -96,23 +96,31 @@ describe("TaskChatRunnerTurn", () => {
     expect(footer?.querySelector("time")?.getAttribute("dateTime")).toBe("2026-11-28T10:03:38.000Z");
   });
 
-  it("gives tool-only and waiting-on-person answers a footer, but not a live run", () => {
+  it.each([null, "Waiting for your approval."])("gives waiting-on-person answers a neutral ending with summary %s", waitSummary => {
     const items: TaskChatItem[] = [{ id: "tool", kind: "tool", name: "Bash", target: "git status", status: "completed" }];
     const paint = (status: string, waiting = false) => act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} items={items}
-        startedAtMs={0} finishedAtMs={4_320_000} awaitingContinuation={waiting} waitSummary={waiting ? "Waiting for your approval." : null} />
+        startedAtMs={0} finishedAtMs={4_320_000} awaitingContinuation={waiting} waitSummary={waiting ? waitSummary : null} />
     </ThemeProvider></MemoryRouter>));
     paint("succeeded");
     expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 1h 12m");
     expect(container.querySelector('[aria-label="Copy message"]')).toBeNull();
     paint("succeeded", true);
     const waiting = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
-    expect(waiting.textContent).toBe("Waiting for your approval.");
+    expect(waiting.textContent).toBe("Waiting for your answer.");
+    expect(waiting.closest(".text-destructive")).toBeNull();
     expect(waiting.classList.contains("truncate")).toBe(false);
     expect(waiting.classList.contains("whitespace-normal")).toBe(true);
     expect(waiting.hasAttribute("title")).toBe(false);
     paint("running");
     expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
+  });
+
+  it("uses a transcript-only yield as waiting authority without a saved summary", () => {
+    render([{ id: "yield", kind: "protocol", surface: "run_result", disposition: "yielded", summary: "Choose a region.",
+      objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [] }], "succeeded");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Waiting for your answer.");
+    expect(container.textContent).not.toContain("Worked for");
   });
 
   it.each([false, true])("wraps the complete compact failure with Retry at phone width (recovery=%s)", recovery => {
@@ -188,7 +196,7 @@ describe("TaskChatRunnerTurn", () => {
     { status: "failed", personStopped: false, waiting: false, label: "Couldn't finish after 3m 38s", alert: true },
     { status: "cancelled", personStopped: true, waiting: false, label: "Stopped after 3m 38s", alert: false },
     { status: "succeeded", personStopped: false, waiting: false, label: "Worked for 3m 38s", alert: false },
-    { status: "failed", personStopped: false, waiting: true, label: "Waiting for your approval.", alert: false },
+    { status: "failed", personStopped: false, waiting: true, label: "Waiting for your answer.", alert: false },
   ])("keeps a bare $status footer's tone independent of Retry (waiting=$waiting)", ({ status, personStopped, waiting, label, alert }) => {
     act(() => root.render(<MemoryRouter><ThemeProvider>
       <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
@@ -297,7 +305,7 @@ describe("TaskChatRunnerTurn", () => {
       : [turn];
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} items={items} /></ThemeProvider></MemoryRouter>));
     const label = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
-    expect(label.textContent).toBe(turn.waitingLabel);
+    expect(label.textContent).toBe("Waiting for your answer.");
     expect(label.classList.contains("truncate")).toBe(false);
     expect(label.classList.contains("whitespace-normal")).toBe(true);
     expect(label.hasAttribute("title")).toBe(false);

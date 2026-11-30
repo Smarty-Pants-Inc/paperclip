@@ -37,7 +37,7 @@ export function formatAnswerDuration(ms: number | null): string | null {
 export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
   duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
 }) {
-  if (waitingLabel) return waitingLabel;
+  if (waitingLabel) return "Waiting for your answer.";
   const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
   return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
 }
@@ -72,20 +72,20 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   const placement = placeAt(recordedAtMs) ?? (answerQuestions && questionId
     ? { questionId, atMs: recordedAtMs ?? Number.MAX_SAFE_INTEGER, runId: runId ?? undefined } : undefined);
   const ownedNotice = useContext(TaskChatAnswerNoticeContext);
-  const override = failed && ownedNotice && ownedNotice.runId === runId ? ownedNotice.content : undefined;
+  const override = failed && !waiting && ownedNotice && ownedNotice.runId === runId ? ownedNotice.content : undefined;
   const [open, setOpen] = useState(false);
   const detailsId = useId();
   const message = notice?.kind === "message" ? notice : undefined;
   const marker = notice?.kind === "marker" ? notice : undefined;
   const humanized = message ? humanizeSystemNotice({ body: message.text, presentation: message.presentation }) : undefined;
   const noticeLabel = marker?.label ?? humanized?.title;
-  const label = useProviderLimitMessage(noticeLabel && failed && !waiting && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
+  const label = useProviderLimitMessage(waiting ? "Waiting for your answer." : noticeLabel && failed && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
   const detail = useProviderLimitMessage(marker?.detail ?? message?.text ?? "", open);
   const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
   const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
   const wrap = failed || waiting;
-  const errorTone = marker?.tone === "error" || humanized?.tone === "danger" || failed && !waiting;
+  const errorTone = !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed);
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
   const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer">

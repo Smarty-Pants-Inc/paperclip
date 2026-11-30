@@ -260,6 +260,7 @@ export function TaskChatRunnerTurn({
       item.disposition === "yielded",
   );
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
+  const waitingForPerson = awaitingContinuation || (yielded && !acceptedWake);
   const observedFinal = paperclipRunnerFinalResponse(turnItems, {
     runId: runId ?? undefined,
     allowFallback: Boolean(acceptedWake) || (!awaitingContinuation && terminal && allowSummaryFallback),
@@ -375,11 +376,11 @@ export function TaskChatRunnerTurn({
   const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
   // Only a successful answer owns its completion footer. Other terminal
   // notices belong after the run's work, even when its saved prose moves.
-  const footerWithAnswer = Boolean(final) && status === "succeeded" && !awaitingContinuation;
-  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
+  const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForPerson;
+  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={terminalStatusFailed(status) && !personStopped} waiting={waitingForPerson}
     duration={duration}
     state={answerEndState({ duration, failed: terminalStatusFailed(status), personStopped,
-      waitingLabel: awaitingContinuation ? waitSummary : null })}
+      waitingLabel: waitingForPerson ? "Waiting for your answer." : null })}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)} notice={footerNotice} retry={footerRetry} /> : null;
   if (final) {

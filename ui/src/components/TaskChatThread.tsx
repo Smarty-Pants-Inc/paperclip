@@ -2989,7 +2989,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : undefined,
               standaloneHeader: true,
               finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
-              waitingLabel: sourceYielded ? acceptedSummary : null,
+              waitingLabel: sourceYielded ? "Waiting for your answer." : null,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
               finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
@@ -3332,7 +3332,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               : undefined,
             standaloneHeader: sourceIsPaperclipRunner,
             finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
-            waitingLabel: sourceYielded ? acceptedSummary : null,
+            waitingLabel: sourceYielded ? "Waiting for your answer." : null,
             continuedAfterSteering,
             animateFold: liveSeenRef.current.has(source.id),
             items: children,
