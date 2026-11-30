@@ -123,10 +123,12 @@ describe("useWakeIntent", () => {
     expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
   });
 
-  it("does not send typing when disabled", () => {
+  it("does not send typing when disabled, and opens when owner access is enabled", () => {
     paint(issueId, false);
     noteTyping();
     expect(api.post).not.toHaveBeenCalled();
+    paint(issueId, true);
+    expect(api.post).toHaveBeenCalledExactlyOnceWith(`/issues/${issueId}/wake-intent`, { reason: "open" });
   });
 
   it.each(["missing", "disabled"])("stops a %s route for this task across typing and remounts until reload", async (failure) => {

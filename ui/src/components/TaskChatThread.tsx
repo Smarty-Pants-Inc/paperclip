@@ -802,7 +802,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
-  // Agent Chat renders this same thread for its current conversation task.
   const { noteTyping } = useWakeIntent(issueId, {
     agentId: conversationMode ? issueAssigneeAgentId : null,
     enabled: wakeIntentAllowed && showComposer && !composerDisabledReason && Boolean(conversationMode || issueAssigneeAgentId),

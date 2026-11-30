@@ -291,22 +291,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
   return params;
 }
 
-// A missing or disabled speculative route stays off for this task until reload,
-// including when its thread unmounts and opens again.
-const unavailableWakeIntents = new Set<string>();
-
 export const issuesApi = {
-  /** Speculative warm-up only: a missing route or failed request must never affect chat. */
-  wakeIntent: async (issueId: string, reason: "open" | "typing"): Promise<void> => {
-    if (unavailableWakeIntents.has(issueId)) return;
-    try {
-      const result = await api.post<{ outcome?: string } | undefined>(`/issues/${issueId}/wake-intent`, { reason });
-      if (result?.outcome === "disabled") unavailableWakeIntents.add(issueId);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) unavailableWakeIntents.add(issueId);
-      console.debug("Wake intent unavailable", error);
-    }
-  },
   listChatHandoffs: (id: string, filters: { view?: "tray"; cursor?: string | null; limit?: number } = {}, options?: RequestOptions) => {
     const params = new URLSearchParams({ limit: String(filters.limit ?? 100) });
     if (filters.view) params.set("view", filters.view);

@@ -115,7 +115,6 @@ export interface TaskChatComposerTakeover {
 
 interface TaskChatComposerProps {
   composerRef?: Ref<IssueChatComposerHandle>;
-  /** User input only; the page owns speculative wake throttling. */
   onNoteTyping?: () => void;
   onAdd?: (
     body: string,

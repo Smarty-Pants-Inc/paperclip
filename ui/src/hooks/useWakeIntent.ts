@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useRef } from "react";
-import { issuesApi } from "@/api/issues";
 import { api, ApiError } from "@/api/client";
 
 const TYPING_INTERVAL_MS = 60_000;
 // Shared by every composer for a target, including across unmounts.
 const lastTypingSent = new Map<string, number>();
 const unavailableAgents = new Set<string>();
+// A missing or disabled speculative route stays off for this task until reload,
+// including when its thread unmounts and opens again.
+const unavailableWakeIntents = new Set<string>();
+
+/** Speculative warm-up only: a missing route or failed request must never affect chat. */
+async function wakeIssue(issueId: string, reason: "open" | "typing"): Promise<void> {
+  if (unavailableWakeIntents.has(issueId)) return;
+  try {
+    const result = await api.post<{ outcome?: string } | undefined>(`/issues/${issueId}/wake-intent`, { reason });
+    if (result?.outcome === "disabled") unavailableWakeIntents.add(issueId);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) unavailableWakeIntents.add(issueId);
+    console.debug("Wake intent unavailable", error);
+  }
+}
 
 async function wakeAgent(agentId: string, reason: "open" | "typing") {
   if (unavailableAgents.has(agentId)) return;
@@ -28,7 +42,7 @@ export function useWakeIntent(issueId: string | null | undefined, { enabled, age
   const target = issueId ? `issues/${issueId}` : agentId ? `agents/${agentId}` : null;
   const openedTarget = useRef<string | null>(null);
   const wake = useCallback((reason: "open" | "typing") => {
-    if (issueId) void issuesApi.wakeIntent(issueId, reason);
+    if (issueId) void wakeIssue(issueId, reason);
     else if (agentId) void wakeAgent(agentId, reason);
   }, [issueId, agentId]);
   useEffect(() => {
