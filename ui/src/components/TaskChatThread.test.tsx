@@ -15,7 +15,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
-import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot, TaskChatQuestionGroup } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot, TaskChatPlacedGroup, TaskChatQuestionGroup } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { IssueChatThread } from "./IssueChatThread";
 import type {
@@ -8290,6 +8290,28 @@ describe("continuous heartbeat two-answer chronology", () => {
       }
     });
   }
+});
+
+describe("unmounted answer destinations", () => {
+  it("keeps run work visible exactly once when its destination never mounts", async () => {
+    render(
+      <TaskChatAnswerPlacementProvider answers={[]}>
+        <TaskChatQuestionGroup questionId="opening">
+          <TaskChatPlacedGroup
+            header={null}
+            identity={null}
+            parts={[{
+              key: "stranded-work",
+              content: <span>Work without a mounted destination</span>,
+              placement: { questionId: "not-mounted", atMs: 42, runId: "run" },
+            }]}
+          />
+        </TaskChatQuestionGroup>
+      </TaskChatAnswerPlacementProvider>,
+    );
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(container.textContent?.split("Work without a mounted destination")).toHaveLength(2);
+  });
 });
 
 describe("compact history reads across consecutive turns", () => {
