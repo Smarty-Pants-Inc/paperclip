@@ -69,7 +69,7 @@ export function useRunnerSubmission({
         new Date(run.createdAt).getTime() >= acknowledgedAt)
     )) : [];
   const settled = Boolean(submission && (
-    runId || startupBlocked ||
+    (runId && (!submission.runIds.has(runId) || Boolean(savedComment))) || startupBlocked ||
     (isTerminalIssueStatus(issueStatus) && submission.reopeningStatus !== issueStatus) ||
     (submission.agentId !== agentId && submission.previousAgentId !== agentId) ||
     (submission.issueId && submission.issueId !== issueId) ||
@@ -110,11 +110,11 @@ export function useRunnerSubmission({
       interruptionIntentId: interruption?.intentId ?? null,
       reopeningStatus: reopen && isTerminalIssueStatus(issueStatus) ? issueStatus! : null,
       attemptId: ++nextAttemptId.current, takingLonger: false, startedAtMs: Date.now(),
-      runIds: new Set(linkedRuns.map(run => run.runId)),
+      runIds: new Set([...linkedRuns.map(run => run.runId), ...(runId ? [runId] : [])]),
     } : null;
     setSubmission(next);
     return next?.attemptId ?? null;
-  }, [agentId, agent, blocked, issueId, issueStatus, interruptionKey, interruption?.intentId, linkedRuns]);
+  }, [agentId, agent, blocked, issueId, issueStatus, interruptionKey, interruption?.intentId, linkedRuns, runId]);
 
   const reject = useCallback((attempt: number | null, error: unknown) => {
     setSubmission(current => {

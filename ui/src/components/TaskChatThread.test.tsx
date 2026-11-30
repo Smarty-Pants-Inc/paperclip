@@ -7954,6 +7954,86 @@ describe("TaskChatThread live transcript", () => {
 
 // Keep reason: status remains readable without granting Stop, and a finished
 // answer owns its end state even while its underlying run remains open.
+describe("TaskChatThread open-run follow-up status", () => {
+  it.each([{ restart: false, heard: false }, { restart: true, heard: false },
+    { restart: false, heard: true }, { restart: true, heard: true }])(
+    "shows the follow-up from send through answer end without turn events ($restart, $heard)", async ({ restart, heard }) => {
+    const run = nativeRunningRun();
+    const at = (s: number) => new Date(Date.parse(run.createdAt) + s * 1_000);
+    const person = (id: string, s: number) => ({ id, companyId: "company", issueId: "issue", authorType: "user" as const,
+      authorUserId: "board", authorAgentId: null, body: id, presentation: null, metadata: null,
+      createdAt: at(s), updatedAt: at(s), ...(id === "m1" ? { consumedByRunId: run.id } : { steeredIntoRunId: run.id }) });
+    const first = { kind: "assistant", channel: "final", text: "First answer.", ts: at(5).toISOString(), itemId: "a1", delta: false };
+    const saved = { ...person("saved-a1", 6), authorType: "agent" as const, authorAgentId: "agent", authorUserId: null,
+      body: "First answer.", createdByRunId: run.id, clientRequestId: `native-final:${run.id}:a1:m1` };
+    const props = { issueId: "issue", companyId: "company", conversationMode: true, issueStatus: "in_progress",
+      currentUserId: "board", issueAssigneeAgentId: "agent", onAdd: async () => {}, onCancelRun: async () => {},
+      activeRun: run, linkedRuns: [{ ...run, runId: run.id }], comments: [person("m1", 0), saved] };
+    nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+    nativeTranscriptState.transcriptByRun.set(run.id, [first]);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    if (restart) {
+      render(<TaskChatThread {...props} activeRun={null} />);
+      nativeTranscriptState.transcriptByRun.set(run.id, []);
+      render(<TaskChatThread {...props} activeRun={{ ...run }} />);
+      await settleThreadLayout();
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    }
+    vi.spyOn(Date, "now").mockReturnValue(+at(10));
+    const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>().mockResolvedValue(undefined);
+    render(<TaskChatThread {...props} onAdd={onAdd} />);
+    await act(async () => editorCallbacks.change("Next request."));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
+    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Starting");
+    const comments = [...props.comments, { ...person("m2", 10), clientRequestId: onAdd.mock.calls[0]?.[4] }];
+    render(<TaskChatThread {...props} comments={comments} />);
+    await settleThreadLayout();
+    const label = () => container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent ?? "";
+    expect(label()).toBe("Starting");
+    // The same provider turn remains open across the server's take-back.
+    // An ACK queues the steer; the later userMessage is its heard receipt.
+    const receipt = heard ? nativeRunEventsToTranscript([{
+      id: 237, seq: 237, runId: run.id, eventType: "item.completed", createdAt: at(10.465),
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1,
+        runId: run.id, eventType: "item.completed", turnId: "retained-turn",
+        itemId: "retained-turn:steer:m2", emittedAt: at(10.465).toISOString(),
+        payload: { kind: "steering_acknowledgement", status: "acknowledged" } } },
+    } as unknown as HeartbeatRunEvent]) : [];
+    const prefix = [...(heard ? [{ kind: "system", text: "", ts: at(0).toISOString(),
+      steeringEvent: { kind: "input", turnId: "retained-turn" } }] : []), ...(restart ? [] : [first]), ...receipt];
+    if (heard) {
+      nativeTranscriptState.transcriptByRun.set(run.id, prefix);
+      render(<TaskChatThread {...props} comments={comments} />);
+      await settleThreadLayout();
+      expect(label()).toBe("Starting");
+      prefix.push(...nativeRunEventsToTranscript([{
+        id: 238, seq: 238, runId: run.id, eventType: "item.completed", createdAt: at(18),
+        payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1,
+          runId: run.id, eventType: "item.completed", turnId: "retained-turn",
+          itemId: "retained-turn:input:1", emittedAt: at(18).toISOString(),
+          payload: { kind: "userMessage", content: [] } } },
+      } as unknown as HeartbeatRunEvent]));
+      nativeTranscriptState.transcriptByRun.set(run.id, [...prefix]);
+      render(<TaskChatThread {...props} comments={comments} />);
+      await settleThreadLayout();
+      expect(label()).toBe("Working");
+    }
+    const writing = { kind: "assistant", channel: "final", text: "Second answer.", ts: at(30).toISOString(), delta: true };
+    nativeTranscriptState.transcriptByRun.set(run.id, [...prefix, writing]);
+    render(<TaskChatThread {...props} comments={comments} />);
+    await settleThreadLayout();
+    expect(label()).toBe("Writing the answer");
+    nativeTranscriptState.transcriptByRun.set(run.id, [...prefix, { ...writing, delta: false, ts: at(43).toISOString() }]);
+    render(<TaskChatThread {...props} comments={comments} />);
+    await settleThreadLayout();
+    expect(label()).toBe("");
+    render(<TaskChatThread {...props} comments={comments} activeRun={{ ...run }} />);
+    expect(label()).toBe("");
+  });
+});
+
 describe("TaskChatThread status surface ownership", () => {
   const run = { runModel: null, id: "status-run", status: "running", runtimeMode: "native" as const,
     invocationSource: "issue", triggerDetail: null, startedAt: "2026-11-25T10:00:00Z", finishedAt: null,

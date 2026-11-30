@@ -3927,26 +3927,61 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailFinishedAtMs = (tailStatus === "succeeded" && tailHasFinalResponse ? tailFinalRef.current.item?.atMs : undefined)
     ?? tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : tailFinalRef.current.item?.atMs ?? null);
+  const latestUserComment = useMemo(() => comments
+    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
+    .reduce<(typeof comments)[number] | null>((latest, comment) =>
+      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
   // an answered turn must never light the working line.
-  const statusLineRun = liveRun && !tailEnded && !tailHasFinalResponse &&
+  const statusLineRun = liveRun && !tailEnded &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
-  const statusLineTurn = useMemo(() => statusLineRun
-    ? taskChatTurnStart(statusLineRun, comments, requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? [])
-    : { startedAtMs: null, newTurn: false }, [statusLineRun, comments, requestCommentByRun, transcriptByRun]);
+  const statusLineTurn = useMemo(() => runnerSubmissionPending && statusLineRun
+    ? { startedAtMs: submissionStartedAtMs, newTurn: true }
+    : statusLineRun
+      ? taskChatTurnStart(statusLineRun, comments, requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? [])
+      : { startedAtMs: null, newTurn: false }, [statusLineRun, comments, requestCommentByRun, transcriptByRun, runnerSubmissionPending, submissionStartedAtMs]);
   const statusLineStartedAt = statusLineTurn.startedAtMs;
-  // Activity of the CURRENT turn only: a new send after an answer reads 'Starting'.
+  // Use placement's actual heard record, without creating a segment or treating
+  // send time as a receipt. While that receipt is missing, newly authored output
+  // can still describe live work; an earlier answer cannot own this send's line.
+  const statusLineFollowup = statusLineRun && latestUserComment &&
+    !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id)
+    ? latestUserComment : null;
+  const statusLineHeard = statusLineFollowup
+    ? deliveryPointsByRun.get(statusLineRun!.id)?.byQuestion.get(statusLineFollowup.id) : undefined;
+  const statusLineInputAt = runnerSubmissionPending ? submissionStartedAtMs
+    : statusLineFollowup ? statusLineHeard?.atMs ?? toMs(statusLineFollowup.createdAt)
+    : statusLineTurn.newTurn ? statusLineStartedAt : null;
+  const statusLineEntries = useMemo(() => statusLineRun
+    ? (transcriptByRun.get(statusLineRun.id) ?? []).filter(entry => statusLineInputAt == null ||
+      toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts) >= statusLineInputAt)
+    : [], [statusLineRun, transcriptByRun, statusLineInputAt]);
   const statusLineItems = useMemo(() => statusLineRun
-    ? transcriptToTaskChatItems((transcriptByRun.get(statusLineRun.id) ?? []).filter((entry) =>
-        !statusLineTurn.newTurn || statusLineStartedAt == null || new Date(entry.ts).getTime() >= statusLineStartedAt), {
-        runId: statusLineRun.id, running: true,
-      })
-    : [], [statusLineRun, transcriptByRun, statusLineTurn, statusLineStartedAt]);
-  const statusLineFreshTurn = statusLineTurn.newTurn && statusLineItems.length === 0;
-  const runStatusLine = statusLineRun ? <TaskChatStatusLine
+    ? transcriptToTaskChatItems(statusLineEntries, { runId: statusLineRun.id, running: true })
+    : [], [statusLineRun, statusLineEntries]);
+  // This is status ownership, not a heard receipt or a placement boundary.
+  // An open run can answer several sends without emitting any turn events.
+  // Its previous segment's final must not hide a later send or light up again
+  // after that send's own answer has finished.
+  const statusLineKey = `${statusLineRun?.id}:${statusLineFollowup?.id ?? statusLineStartedAt}`;
+  const statusLineFinalRef = useRef<string | null>(null);
+  const statusLineAnswerEnded = statusLineEntries.some(entry =>
+    entry.kind === "assistant" && entry.channel === "final" && !entry.delta) ||
+    (!runnerSubmissionPending && latestUserComment != null && comments.some(comment => {
+      if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") return false;
+      const key = nativeReplyKeysByCommentId.get(comment.id);
+      return key != null && key.runId === statusLineRun?.id && key.questionIds.includes(latestUserComment.id);
+    }));
+  if (statusLineAnswerEnded) statusLineFinalRef.current = statusLineKey;
+  const statusLineFinished = statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn
+    ? statusLineFinalRef.current === statusLineKey
+    : tailHasFinalResponse || statusLineFinalRef.current === statusLineKey;
+  const statusLineFreshTurn = !statusLineHeard &&
+    (statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn) && statusLineItems.length === 0;
+  const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
     startedAtMs={statusLineStartedAt}
@@ -4127,10 +4162,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? Boolean(input.interaction.dismissedAt) || dismissedInputIds.has(input.interaction.id) || dismissedInputIds.has(input.key)
       : dismissedInputIds.has(input.key), [dismissedInputIds]);
   const [dismissError, setDismissError] = useState<string | null>(null);
-  const latestUserComment = useMemo(() => comments
-    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
-    .reduce<(typeof comments)[number] | null>((latest, comment) =>
-      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
   const currentPendingInputs = useMemo(() => pendingComposerInputs.filter(input =>
     !isInputDismissed(input) && !(input.kind === "durable"
       && latestUserComment && toMs(input.interaction.createdAt) < toMs(latestUserComment.createdAt))),
