@@ -96,7 +96,7 @@ describe.skipIf(!support.supported)("sandbox that holds files from an abandoned 
       strategyType: "project_primary", name: "Task workspace", status: "active", providerType: "cloud_sandbox",
       cwd: `/workspaces/${executionWorkspaceId}`, sourceIssueId: issueId });
     await db.insert(heartbeatRuns).values([
-      { id: abandonedRunId, companyId, agentId, issueId, invocationSource: "assignment", status: "running" },
+      { id: abandonedRunId, companyId, agentId, issueId, nativeSessionId: abandonedRunId, invocationSource: "assignment", status: "running" },
       { id: runId, companyId, agentId, issueId, invocationSource: "assignment", status: "running" },
     ]);
     const environment: Environment = { id: environmentId, name: "Paperclip Sandbox", description: null, driver: "sandbox",
@@ -111,7 +111,11 @@ describe.skipIf(!support.supported)("sandbox that holds files from an abandoned 
     } as unknown as PluginWorkerManager });
     const created = await priming.acquireRunLease({ companyId, environment, issueId, agentId, adapterType: "paperclip_runner",
       heartbeatRunId: abandonedRunId, persistedExecutionWorkspace: { id: executionWorkspaceId, mode: "isolated_workspace" } });
-    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, created.lease.id));
+    await db.update(environmentLeases).set({ status: "retained", metadata: { ...created.lease.metadata, nativeHarnessBackup: {
+      schema: "paperclip.native-harness-backup-stamp.v2", sourceProviderLeaseId: providerLeaseId,
+      authorizedProviderLeaseId: providerLeaseId, normalizedSessionId: abandonedRunId, runnerInstanceId: "saved-runner",
+      sessionScopeSha256: "a".repeat(64), manifestSha256: `sha256:${"b".repeat(64)}`, completedAt: new Date().toISOString(),
+    } } }).where(eq(environmentLeases.id, created.lease.id));
     await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, abandonedRunId));
     const snapshotId = randomUUID();
     await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId,
