@@ -3950,8 +3950,32 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusLineFollowup = statusLineRun && latestUserComment &&
     !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id)
     ? latestUserComment : null;
-  const statusLineHeard = statusLineFollowup
+  // Status may use a legacy ACK as delivery, but never as a placement read.
+  // Input-aware streams must identify this question's own session input.
+  const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
+  const statusLineDeferred = statusLineFollowup && (
+    statusLineFollowup.queueState === "queued" || queuedMessageQueue?.entries.some(entry =>
+      entry.comment.id === statusLineFollowup.id));
+  // Legacy streams without delivery events retain their output-based clock,
+  // but an explicitly deferred input cannot borrow the predecessor's output.
+  const statusLineLegacyOutput = statusLineFollowup && !statusLineDeferred &&
+    !statusLineTranscript.some(entry => entry.steeringEvent?.kind === "input" || entry.steeringEvent?.kind === "ack")
+    ? statusLineTranscript.find(entry => ["assistant", "thinking", "tool_call", "tool_result"].includes(entry.kind) &&
+      toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts) >= toMs(statusLineFollowup.createdAt))
+    : undefined;
+  const statusLineRead = statusLineFollowup
     ? deliveryPointsByRun.get(statusLineRun!.id)?.byQuestion.get(statusLineFollowup.id) : undefined;
+  const statusLineHeard = statusLineFollowup
+    ? statusLineRead ??
+      (!deliveryPointsByRun.get(statusLineRun!.id)?.hasInputs
+        ? (() => {
+          const ack = statusLineTranscript.find(entry => entry.steeringEvent?.kind === "ack" &&
+            entry.steeringEvent.commentId === statusLineFollowup.id);
+          return ack ? { atMs: toMs(ack.ts), afterEventSeq: ack.eventSeq } : undefined;
+        })() : undefined) ?? (statusLineLegacyOutput ? {
+          atMs: toMs("firstSeenAt" in statusLineLegacyOutput ? statusLineLegacyOutput.firstSeenAt ?? statusLineLegacyOutput.ts : statusLineLegacyOutput.ts),
+        } : undefined)
+    : undefined;
   const statusLineInputAt = runnerSubmissionPending ? submissionStartedAtMs
     : statusLineFollowup ? statusLineHeard?.atMs ?? toMs(statusLineFollowup.createdAt)
     : statusLineTurn.newTurn ? statusLineStartedAt : null;
@@ -3969,7 +3993,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusLineKey = `${statusLineRun?.id}:${statusLineFollowup?.id ?? statusLineStartedAt}`;
   const statusLineFinalRef = useRef<string | null>(null);
   const statusLineAnswerEnded = statusLineEntries.some(entry =>
-    entry.kind === "assistant" && entry.channel === "final" && !entry.delta) ||
+    entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
+    (statusLineFollowup || runnerSubmissionPending ? statusLineHeard != null &&
+      toMs(entry.firstSeenAt ?? entry.ts) >= statusLineHeard.atMs : true)) ||
     (!runnerSubmissionPending && latestUserComment != null && comments.some(comment => {
       if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") return false;
       const key = nativeReplyKeysByCommentId.get(comment.id);
@@ -3979,8 +4005,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusLineFinished = statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn
     ? statusLineFinalRef.current === statusLineKey
     : tailHasFinalResponse || statusLineFinalRef.current === statusLineKey;
-  const statusLineFreshTurn = !statusLineHeard &&
-    (statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn) && statusLineItems.length === 0;
+  const statusLineFreshTurn = Boolean(statusLineDeferred && !statusLineHeard) ||
+    (!statusLineRead && (statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn) && statusLineItems.length === 0);
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
@@ -4348,7 +4374,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
   const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
     : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
-  const statusLine = runStatusLine ?? (runlessRequestPending ? <TaskChatStatusLine
+  // A deferred send keeps its line across the predecessor's terminal gap.
+  // An explicit server hold owns the wait instead; do not promise delivery
+  // over a paused/blocked notice or after a reply that names this question.
+  const deferredStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
+    queuedMessageQueue?.state === "deferred" && !queuedMessageQueue.executionWait &&
+    queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment.id) &&
+    !composerPause && issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus) &&
+    !comments.some(comment => !comment.deletedAt &&
+      nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(latestUserComment.id));
+  const visibleRunStatusLine = statusLineDeferred && queuedMessageQueue?.targetRunId === statusLineRun?.id &&
+    (composerPause || issueStatus === "blocked" || heldRequestVisible) ? null : runStatusLine;
+  const statusLine = visibleRunStatusLine ?? (deferredStatusPending ? <TaskChatStatusLine
+    clockKey={`send:${latestUserComment!.id}`}
+    startedAtMs={toMs(latestUserComment!.createdAt)}
+    agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
+    state={{ label: "Message on its way", working: true }}
+  /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={requestStartedAtMs}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
