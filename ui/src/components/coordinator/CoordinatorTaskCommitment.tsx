@@ -124,18 +124,21 @@ export function CoordinatorTaskMotion({
 export function CoordinatorCreatedTaskLink({ task, createdAt, compact = false }: {
   compact?: boolean;
   createdAt?: Date | string | null;
-  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
+  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; deleted?: boolean }
     & Partial<Omit<TaskStatusPresentationInput, "id" | "status">>;
 }) {
-  return <Link to={`/issues/${task.identifier ?? task.issueId}`} className={`coordinator-created-task${compact ? " coordinator-created-task-compact" : ""}`}>
-    {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, id: task.issueId, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
+  const className = `coordinator-created-task${compact ? " coordinator-created-task-compact" : ""}`;
+  const content = <>
+    {task.status && !task.deleted ? <StatusIcon {...taskStatusIconProps({ ...task, id: task.issueId, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
     <span className="min-w-0 flex-1">
       <span className="block truncate text-sm font-medium">{task.title}</span>
-      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · Created</span>
+      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · {task.deleted ? "Deleted" : "Created"}</span>
     </span>
     {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
-    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-  </Link>;
+    <ArrowUpRight className={`size-4 shrink-0 text-muted-foreground${task.deleted ? " invisible" : ""}`} aria-hidden="true" />
+  </>;
+  return task.deleted ? <div className={className}>{content}</div>
+    : <Link to={`/issues/${task.identifier ?? task.issueId}`} className={className}>{content}</Link>;
 }
 
 function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteraction }) {
