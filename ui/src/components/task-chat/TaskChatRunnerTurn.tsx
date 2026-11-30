@@ -362,7 +362,7 @@ export function TaskChatRunnerTurn({
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim());
   const duration = formatCompactDuration(startedAtMs == null ? null : (finishedAtMs ?? final?.atMs ?? Date.now()) - startedAtMs);
-  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
+  const footer = terminal && (hasContent || showHeader || terminalStatusFailed(status) || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={Boolean(final)} failed={terminalStatusFailed(status) && !personStopped} waiting={awaitingContinuation}
     duration={duration}
     state={answerEndState({ duration, failed: terminalStatusFailed(status), personStopped,
       waitingLabel: awaitingContinuation ? waitSummary : null })}
