@@ -8343,8 +8343,9 @@ describe("native opening placement and segment order", () => {
     expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
     assertBefore("Question 2", "Second answer");
     assertBefore("Second answer", "Question 3");
-    // The emptied answered group has no header; the live command keeps its own.
-    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    // The command keeps its identity, not a second live status on the name row.
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
     expect(container.textContent).toContain("inspect-third");
   });
 
@@ -8435,7 +8436,9 @@ describe("native opening placement and segment order", () => {
     expect(slot.textContent).toContain("Moved answer text");
     expect(slot.textContent).not.toContain("report.pdf");
     expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
-    expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 30s");
+    assertBefore("Moved answer text", "Worked for 30s");
     assertBefore("Second question", "report.pdf");
   });
 
@@ -8455,7 +8458,9 @@ describe("native opening placement and segment order", () => {
       await settleThreadLayout();
       assertBefore(answer.body, status === "failed" ? "Run failed" : "Run timed out");
       expect(container.querySelector('[data-saved-answer-slot="a1"]')?.textContent ?? "").not.toContain(answer.body);
-      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+      expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+      expect([...container.querySelectorAll('[data-testid="task-chat-answer-footer"]')]
+        .some(footer => footer.textContent?.includes(status === "failed" ? "Run failed" : "Run timed out"))).toBe(true);
     }
   });
 
@@ -8499,7 +8504,8 @@ describe("native opening placement and segment order", () => {
       assertBefore(questions[1]!.body, progress);
       assertBefore(progress, questions[2]!.body);
       assertBefore(questions[2]!.body, final.body);
-      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+      expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
     }
   });
 
@@ -8527,7 +8533,8 @@ describe("native opening placement and segment order", () => {
       assertBefore(steer.body, "Thinking after acknowledgement");
       assertBefore(steer.body, "Progress after acknowledgement");
       expect(container.querySelectorAll('[data-activity-item-id$="tool:long"]')).toHaveLength(1);
-      expect(container.querySelectorAll('[data-testid="task-chat-turn-status-header"]')).toHaveLength(1);
+      expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).not.toBeNull();
     }
   });
 
