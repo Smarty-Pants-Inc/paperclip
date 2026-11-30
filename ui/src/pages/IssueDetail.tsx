@@ -2759,15 +2759,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             initialHistoryPending={!!issueId && (
               initialHistoryPending ||
               commentsInitialLoading ||
-              // These responses add rows or change the composer takeover.
-              // Coordinate the first reveal so each response does not move a
-              // conversation the reader has already started looking at.
-              initialMetadataPending ||
-              activityPending ||
-              linkedRunsPending ||
-              (conversationMode && observedRunIds.length > 0 && commentRuns.isPending) ||
-              inputFacts.isLoading ||
-              !runtimeSelectionKnown)
+              !runtimeSelectionKnown ||
+              (!conversationMode && (
+                initialMetadataPending ||
+                activityPending ||
+                linkedRunsPending ||
+                inputFacts.isLoading
+              )))
             }
             initialHistoryError={
               initialHistoryError ||

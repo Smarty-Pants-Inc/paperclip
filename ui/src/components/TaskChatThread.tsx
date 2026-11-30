@@ -4535,7 +4535,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (taskHandoffs.enabled && taskHandoffs.isPending)
   ));
   const savedHistoryPending = initialHistoryPending || planLoading || chatMetadataPending;
-  const historyPending = savedHistoryPending || transcriptHistoryPending;
+  const historyPending = conversationMode ? initialHistoryPending : savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
   }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
