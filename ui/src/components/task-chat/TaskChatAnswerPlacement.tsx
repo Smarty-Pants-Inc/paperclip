@@ -53,14 +53,23 @@ const noSubscription = () => () => {};
 function usePlacementContext(keys: (context: PlacementContext) => readonly unknown[], enabled = true) {
   const sharedStore = useContext(Context);
   const store = enabled ? sharedStore : null;
-  const cache = useRef<{ keys: readonly unknown[]; value: PlacementContext } | undefined>(undefined);
+  const cache = useRef<{
+    source: PlacementContext;
+    select: typeof keys;
+    keys: readonly unknown[];
+    value: PlacementContext;
+  } | undefined>(undefined);
   const snapshot = () => {
     if (!store) return null;
-    const next = keys(store.value);
     const previous = cache.current;
-    if (previous && previous.keys.length === next.length && next.every((value, i) => Object.is(value, previous.keys[i]))) return previous.value;
-    cache.current = { keys: next, value: store.value };
-    return store.value;
+    // React may check a snapshot repeatedly without a publication. Select once
+    // for that store value, but reselect when this row's input/selector changes.
+    if (previous?.source === store.value && previous.select === keys) return previous.value;
+    const next = keys(store.value);
+    const value = previous && previous.keys.length === next.length && next.every((value, i) => Object.is(value, previous.keys[i]))
+      ? previous.value : store.value;
+    cache.current = { source: store.value, select: keys, keys: next, value };
+    return value;
   };
   return useSyncExternalStore(store?.subscribe ?? noSubscription, snapshot, snapshot);
 }

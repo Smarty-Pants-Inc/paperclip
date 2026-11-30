@@ -92,7 +92,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const showScrollbarWhileScrolling = useCallback(() => {
     const el = ref.current;
     if (!el) return;
-    el.dataset.scrollActive = "true";
+    if (el.dataset.scrollActive !== "true") el.dataset.scrollActive = "true";
     if (scrollbarIdleTimerRef.current !== null) {
       window.clearTimeout(scrollbarIdleTimerRef.current);
     }
@@ -168,6 +168,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   }, [navigation.key, navigation.hash, navigation.ready]);
 
   const reconcileContent = useCallback(() => {
+    if (!navigation.ready) return;
     const el = ref.current;
     if (!el || el.clientHeight === 0) return;
     // Clicking latest is an explicit follow intent. If content or the composer
@@ -188,10 +189,10 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     rememberAnchor(false);
     previousScrollTop.current = el.scrollTop;
     previousScrollHeight.current = el.scrollHeight;
-  }, [rememberAnchor, scrollToBottom, hidePill]);
+  }, [rememberAnchor, scrollToBottom, hidePill, navigation.ready]);
 
   const handleScroll = useCallback(() => {
-    if (!ref.current?.clientHeight) return;
+    if (!navigation.ready || !ref.current?.clientHeight) return;
     const top = ref.current.scrollTop;
     const moved = top !== previousScrollTop.current;
     const scrollingUp = top < previousScrollTop.current;
@@ -239,6 +240,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     showScrollbarWhileScrolling,
     requestEarlierHistory,
     reconcileContent,
+    navigation.ready,
   ]);
 
   const handleJumpToLatest = useCallback(() => {
@@ -290,6 +292,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   }, []);
 
   useLayoutEffect(() => {
+    if (!navigation.ready) return;
     const el = ref.current;
     if (!el) return;
     clientHeightRef.current = el.clientHeight;
@@ -304,10 +307,11 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     // grows. Observe the content box too, before the browser paints it.
     for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
-  }, [followViewportResize, hidePill, reconcileContent]);
+  }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
   useLayoutEffect(() => {
+    if (!navigation.ready) return;
     const el = ref.current;
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
