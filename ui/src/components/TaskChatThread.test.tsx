@@ -8219,6 +8219,49 @@ describe("native opening placement and segment order", () => {
     expect(container.textContent!.split(answer.body)).toHaveLength(2);
   });
 
+  // Keep reason: a named saved answer must retain its completed footer through save/reload.
+  it.each(["native", "log"] as const)("keeps the completed footer with an attributed saved answer on %s", async source => {
+    const request = { ...comment("m1", "Create the launch tasks.", 0), consumedByRunId: runId };
+    const followup = { ...comment("m2", "Also verify the release notes.", 8), consumedByRunId: runId,
+      steeredIntoRunId: runId, conversationAnchorAt: new Date(at(8)) };
+    const answer = { ...reply("answer", "The launch tasks are ready.", 18),
+      clientRequestId: `native-final:${runId}:answer:m2` };
+    const entries: TranscriptEntry[] = [
+      { kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "tool_call", name: "Bash", toolUseId: "create", input: { command: "create-launch-tasks" }, ts: at(4), eventSeq: 2 },
+      { kind: "tool_result", toolUseId: "create", content: "Created.", isError: false, ts: at(5), eventSeq: 3 },
+    ];
+    const props: ComponentProps<typeof TaskChatThread> = { issueId: "issue", currentUserId: "viewer", conversationMode: true,
+      onAdd: async () => {}, comments: [request, followup], linkedRuns: [{ ...run, status: "running", finishedAt: null,
+        ...({ contextCommentId: "m1" } as object) }] };
+    const paint = async () => {
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      (source === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, [...entries]);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+    };
+    await paint();
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
+    entries.push({ kind: "assistant", channel: "final", text: answer.body, itemId: "answer", ts: at(18), eventSeq: 4, delta: false });
+    props.comments = [request, followup, answer];
+    props.linkedRuns = [{ ...run, finishedAt: at(20), ...({ contextCommentId: "m1" } as object) }];
+    for (const reload of [false, true]) {
+      if (reload) render(<div />);
+      await paint();
+      const slot = container.querySelector('[data-saved-answer-slot="answer"]')!;
+      const prose = slot.querySelector('[data-testid="task-chat-agent-bubble"]')!;
+      const footer = slot.querySelector('[data-testid="task-chat-answer-footer"]');
+      expect(prose.textContent).toBe(answer.body);
+      expect(footer?.textContent).toContain("Worked for 18s");
+      expect(prose.compareDocumentPosition(footer!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(container.querySelectorAll('[data-testid="task-chat-answer-footer"]')).toHaveLength(1);
+      expect(slot.querySelector('[data-activity-group]')).toBeNull();
+      expect(container.querySelector('[data-activity-group]')).not.toBeNull();
+      assertBefore(followup.body, answer.body);
+      assertBefore(answer.body, "Worked for 18s");
+    }
+  });
+
   // Saved native-final keys own answer placement, not work/status projection.
   // The same persisted fixtures are exercised through both transcript sources.
   describe("saved replies while the native run stays open", () => {
