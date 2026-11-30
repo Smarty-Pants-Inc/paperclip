@@ -28,7 +28,7 @@ describe("TaskChatRunnerTurn task rows", () => {
       await act(() => root.render(<QueryClientProvider client={client}><ThemeProvider>
           <TaskChatRunnerTurn runId="run" agentName="Assistant" status="succeeded" startedAtMs={null}
             items={[call("one"), card("first"), call("two"), card("second"), call("three")]}
-            finalResponse={{ id: "answer", kind: "message", role: "agent", text: "The tasks are ready.", channel: "final" }} />
+            finalResponse={{ id: "answer", kind: "message", author: "agent", text: "The tasks are ready.", channel: "final" }} />
       </ThemeProvider></QueryClientProvider>));
       const rows = [...host.querySelectorAll('[data-testid="task-chat-turn-timeline-row"]')];
       expect(rows.map(row => row.getAttribute("data-timeline-row-id")?.split(":")[0]))
