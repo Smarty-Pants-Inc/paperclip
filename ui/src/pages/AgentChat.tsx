@@ -38,13 +38,15 @@ export function AgentChat() {
   const rosterAgent = agents.data?.find(
     (item) => item.id === agentRef || agentRouteRef(item) === agentRef,
   );
+  const historyAgentRef = opened?.agent.id ?? agentRef;
   const historyAgent = useQuery({
-    queryKey: queryKeys.agents.detail(agentRef),
-    queryFn: () => agentsApi.get(agentRef, selectedCompanyId!),
-    enabled: !opened && enabled && !!selectedCompanyId && (agentsView.kind === "ready" || agentsView.kind === "stale")
-      && !rosterAgent && isUuidLike(agentRef),
+    queryKey: queryKeys.agents.detail(historyAgentRef),
+    queryFn: () => agentsApi.get(historyAgentRef, selectedCompanyId!),
+    // The opening projection has identity, not the authorized run configuration.
+    enabled: enabled && !!selectedCompanyId && (!!opened || agentsView.kind === "ready" || agentsView.kind === "stale")
+      && !rosterAgent && isUuidLike(historyAgentRef),
   });
-  const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined) ?? opened?.agent;
+  const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
   const { setNewIssueAssigneeAgentId } = useDialogActions();
   useEffect(() => {
     setNewIssueAssigneeAgentId(enabled ? agent?.id : undefined);
@@ -62,7 +64,7 @@ export function AgentChat() {
       const state = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
       return state?.isInvalidated ? 0 : state?.dataUpdatedAt;
     },
-    enabled: !opened && enabled && !!agent && session.isFetched,
+    enabled: enabled && !!agent && session.isFetched,
   });
   const sessionView = useQueryView(session);
   const historyView = useQueryView(historyAgent);
@@ -127,7 +129,7 @@ export function AgentChat() {
         {" "}Your workspace preference does not change Chat availability. Existing history remains available through task links.
       </p>
     );
-  const failed = [chatView, ...(opened ? [] : [agentsView, ...(rosterAgent ? [] : [historyView])])].find((view) => view.kind === "error");
+  const failed = [chatView, ...(opened ? [] : [agentsView]), ...(rosterAgent ? [] : [historyView])].find((view) => view.kind === "error");
   if (failed)
     return (
       <QueryErrorState
