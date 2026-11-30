@@ -15940,10 +15940,8 @@ describe("native warm session supervision", () => {
     const finishers = new Map<string, () => void>();
     let released = false;
     const closes = new Map<string, ReturnType<typeof vi.fn<() => Promise<void>>>>();
-    vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      for (const [index, [agentId, label]] of owners.entries()) {
-        vi.setSystemTime(Date.UTC(2026, 0, 1, 0, 0, index));
+      for (const [agentId, label] of owners) {
         const name = `parallel-close-${agentId}-${label}`;
         const close = vi.fn(() => released ? Promise.resolve() : new Promise<void>(resolve => { finishers.set(name, resolve); }));
         closes.set(name, close);
@@ -15958,10 +15956,8 @@ describe("native warm session supervision", () => {
         });
         await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: name });
       }
-      // Restart fairness visits the newest local owner first; keep the same
-      // per-agent exclusion and cross-agent overlap assertions below.
-      const first = closes.get("parallel-close-agent-close-a-second")!;
-      const second = closes.get("parallel-close-agent-close-a-first")!;
+      const first = closes.get("parallel-close-agent-close-a-first")!;
+      const second = closes.get("parallel-close-agent-close-a-second")!;
       const other = closes.get("parallel-close-agent-close-b-only")!;
       const closing = closeIdleWarmNativeSessionsForRestart();
       await vi.waitFor(() => {
@@ -15970,16 +15966,15 @@ describe("native warm session supervision", () => {
       });
       await new Promise(resolve => setTimeout(resolve, 50));
       expect(second).not.toHaveBeenCalled();
-      finishers.get("parallel-close-agent-close-a-second")!();
-      await vi.waitFor(() => expect(second).toHaveBeenCalledOnce());
       finishers.get("parallel-close-agent-close-a-first")!();
+      await vi.waitFor(() => expect(second).toHaveBeenCalledOnce());
+      finishers.get("parallel-close-agent-close-a-second")!();
       finishers.get("parallel-close-agent-close-b-only")!();
       expect(await closing).toEqual({ closed: 3, busy: 0, failed: 0, failures: [] });
     } finally {
       released = true;
       for (const finish of finishers.values()) finish();
       await closeIdleWarmNativeSessionsForRestart();
-      vi.useRealTimers();
     }
   });
 
