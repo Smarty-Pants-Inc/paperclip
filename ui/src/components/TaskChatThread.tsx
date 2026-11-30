@@ -206,14 +206,12 @@ function toMs(value: Date | string | null | undefined): number {
 
 // Normalize a source before its first paint, including a reload. Once loaded,
 // the selected source owns text and authored placement, not the previous paint.
-function canonicalTranscript(entries: TranscriptEntry[], preserveReadPositions = true): TranscriptEntry[] {
+function canonicalTranscript(entries: TranscriptEntry[], preserveEventOrder = true): TranscriptEntry[] {
   const key = (entry: TranscriptEntry): string | undefined => {
     if ((entry.kind === "assistant" || entry.kind === "thinking") && entry.itemId) {
-      // Native inline bursts can straddle a read or tool. Folding them by item
-      // alone would erase those boundaries. Word coverage ignores that layout.
-      const cursor = preserveReadPositions && entry.eventSeq !== undefined &&
-        (entry.kind === "thinking" || entry.channel !== "final") ? `:${entry.eventSeq}` : "";
-      return `${entry.kind}:${entry.itemId}${cursor}`;
+      // A later burst updates this authored item; its receipt must not split
+      // the prose or reasoning around another item's later updates.
+      return `${entry.kind}:${entry.itemId}`;
     }
     if ((entry.kind === "tool_call" || entry.kind === "tool_result") && entry.toolUseId) return `${entry.kind}:${entry.toolUseId}`;
     if (entry.kind === "runtime_request") return `${entry.kind}:${entry.requestId}`;
@@ -249,7 +247,8 @@ function canonicalTranscript(entries: TranscriptEntry[], preserveReadPositions =
     }
     let next = first ? { ...entry, ts: first.ts } : entry;
     if ((entry.kind === "assistant" || entry.kind === "thinking") && first?.kind === entry.kind) {
-      next = { ...next, text: entry.delta ? first.text + entry.text : entry.text || first.text,
+      next = { ...next, eventSeq: first.eventSeq, firstSeenAt: first.firstSeenAt ?? first.ts,
+        text: entry.delta ? first.text + entry.text : entry.text || first.text,
         channel: entry.channel === "unknown" ? first.channel : entry.channel,
         ...(entry.kind === "thinking" && first.kind === "thinking" && first.lifecycle === "completed" ? { lifecycle: "completed" as const } : {}),
       } as TranscriptEntry;
@@ -259,7 +258,7 @@ function canonicalTranscript(entries: TranscriptEntry[], preserveReadPositions =
     result.set(id, next);
   }
   return [...result.values()].sort((a, b) =>
-    preserveReadPositions && a.eventSeq !== undefined && b.eventSeq !== undefined
+    preserveEventOrder && a.eventSeq !== undefined && b.eventSeq !== undefined
       ? a.eventSeq - b.eventSeq : toMs(a.ts) - toMs(b.ts));
 }
 
