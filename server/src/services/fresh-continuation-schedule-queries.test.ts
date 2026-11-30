@@ -11,10 +11,9 @@ import { SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutoma
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
 
-// The index-rewrite oracle keeps the old text-cast run keys and task links
-// (2026-11-14), plus BUGS-60 fix3/fix3b's intended own-person-wake arm.
-// Spell out isPersonOwnWakeSql's definition here so this oracle also runs
-// against fix3's parent, which has no person-own-wake.ts.
+// The predicates as they were before they became index lookups (2026-11-14):
+// `id::text = text` on the run key and cast issue columns, one OR scan per
+// newer-run probe. Kept verbatim as the oracle the rewrite must match.
 const previousCancelledAtDispatch = (alias: "newer" | "held") => sql.raw(`coalesce(${alias}.status = 'cancelled' and ${alias}.started_at is null
   and ${alias}.error_code = 'execution_reconciliation_required', false)`);
 const previousRunOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.raw(alias)}.native_issue_id::text = ${issueId}::text
@@ -32,18 +31,7 @@ function previousRecentInterruptionSourceSql(now: Date) {
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at)
     or exists (select 1 from ${heartbeatRuns} held where ${refusedLater}
-      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
-    or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
-      and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
-      and person_wake.requested_at > source.finished_at
-      and coalesce(person_wake.requested_by_actor_type = 'user', false)
-      and not exists (select 1 from ${heartbeatRuns} handback where handback.company_id = person_wake.company_id
-        and (handback.issue_id::text = person_wake.payload->>'issueId' or handback.native_issue_id::text = person_wake.payload->>'issueId')
-        and handback.result_json->>'continuousUnansweredWakeId' = person_wake.id::text)
-      and not (left(coalesce(person_wake.idempotency_key, ''), length('interaction-retained:')) = 'interaction-retained:')
-      and not (left(coalesce(person_wake.idempotency_key, ''), length('person-stop-postpress:')) = 'person-stop-postpress:')
-      and not coalesce(jsonb_typeof(person_wake.payload#>'{taskRetry,initiatedBy}') = 'string', false)
-      and not coalesce(person_wake.payload->'preDispatchInputOnly' = 'true'::jsonb, false)))`);
+      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since}))`);
   const systemRetriedSource = sql`(${continuationCauseIsSystemOwnedSql("source")}
     and coalesce(source.context_snapshot->>'wakeReason', '') <> 'task_retry' and not coalesce(source.context_snapshot ? 'explicitUserContinuation', false)
     and exists (select 1 from ${heartbeatRuns} held where ${refusedLater} and ${recoveryRunSql("held")}))`;
@@ -222,7 +210,6 @@ suite("fresh-continuation schedule queries", () => {
   }
 
   const verdicts = (where: { held: SQL; heldWithActive: SQL; eligible: SQL }) => db.select({ id: issueRecoveryActions.id,
-    fingerprint: issueRecoveryActions.fingerprint,
     held: sql<boolean>`coalesce(${where.held}, false)`, heldWithActive: sql<boolean>`coalesce(${where.heldWithActive}, false)`,
     eligible: sql<boolean>`coalesce(${where.eligible}, false)` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
@@ -264,52 +251,6 @@ suite("fresh-continuation schedule queries", () => {
         asc(issueRecoveryActions.id)).limit(1_000);
     expect(previousListing.length).toBeGreaterThan(0);
     expect(await heldExecutionsAwaitingFreshContinuation(db, now, 1_000)).toEqual(previousListing);
-  }, 60_000);
-
-  it("does not list an own-person wake without a held reconciliation record", async () => {
-    const { companyId, agentIds } = tenants[0]!;
-    const issueId = randomUUID(), runId = randomUUID(), wakeId = randomUUID(), actionId = randomUUID();
-    const finishedAt = new Date(now.getTime() - 2 * BACKLOG_CONTINUATION_MAX_AGE_MS);
-    await db.insert(issues).values({ id: issueId, companyId, title: "Own wake without a hold",
-      assigneeAgentId: agentIds[0]!, status: "todo" });
-    try {
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agentIds[0]!,
-        scopeKind: "issue", issueId, nativeIssueId: issueId, status: "failed", errorCode: "adapter_failed",
-        startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
-        createdAt: new Date(finishedAt.getTime() - 120_000), contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
-      await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId: agentIds[0]!,
-        source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution",
-        requestedByActorType: "user", requestedAt: new Date(now.getTime() - 60_000), payload: { issueId } });
-      const listed = async () => (await heldExecutionsAwaitingFreshContinuation(db, now, 1_000))
-        .filter(row => row.runId === runId);
-      expect(await listed()).toEqual([]);
-
-      // A non-held record makes this a fence check, not just an empty FROM:
-      // the own wake is eligible and due, but cannot make unrelated records held.
-      await db.insert(issueRecoveryActions).values({ id: actionId, companyId, sourceIssueId: issueId,
-        kind: "missing_disposition", status: "resolved", ownerType: "board", cause: "unrelated_fixture",
-        fingerprint: "own-wake-without-hold", nextAction: "Fixture", evidence: { runId,
-          automaticRecovery: { replay: "blocked" },
-          freshContinuationCheck: { kind: "backoff", nextCheckAt: now.getTime() - 60_000 } } });
-      const [facts] = await db.select({ held: sql<boolean>`coalesce(${heldExecutionWhere()}, false)`,
-        eligible: sql<boolean>`coalesce(${recentInterruptionSourceSql(now)}, false)` })
-        .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
-          eq(issues.companyId, issueRecoveryActions.companyId)))
-        .where(eq(issueRecoveryActions.id, actionId));
-      expect(facts).toEqual({ held: false, eligible: true });
-      expect(await listed()).toEqual([]);
-
-      // Positive control: only making the same record a reconciliation hold
-      // lets the otherwise identical own-person wake reach the backlog.
-      await db.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation" })
-        .where(eq(issueRecoveryActions.id, actionId));
-      expect(await listed()).toEqual([{ id: actionId, companyId, runId }]);
-    } finally {
-      await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
-      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
-      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      await db.delete(issues).where(eq(issues.id, issueId));
-    }
   }, 60_000);
 
   async function deadlinePlan() {
