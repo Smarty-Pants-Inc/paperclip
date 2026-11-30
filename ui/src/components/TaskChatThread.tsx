@@ -186,6 +186,7 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
 const COMPACT_RUN_LOG_READ_LIMIT_BYTES = 32_000;
@@ -2583,10 +2584,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       for (const id of currentIds) creationHistory.current.observed.add(id);
     }
+    // History owns identity and placement; current server reads only decorate it.
+    const currentTasks = new Map(taskHandoffs.handoffs.map(task => [task.issueId, taskStatusIconProps({ ...task, id: task.issueId })]));
+    for (const task of props.createdTasks ?? []) currentTasks.set(task.id, taskStatusIconProps(task));
     return standaloneChatHandoffs([...records.values()], interactions ?? [])
       .filter(handoff => toMs(handoff.createdAt) >= conversationWindowStart)
-      .map(handoff => ({ id: handoff.id, kind: "task_handoff" as const, handoff, animateEntry: liveHandoffIds.has(handoff.id) }));
-  }, [creationScope, conversationMode, logTranscriptByRun, transcriptByRun, props.creationActivity,
+      .map(handoff => ({ id: handoff.id, kind: "task_handoff" as const,
+        handoff: { ...handoff, currentTask: currentTasks.get(handoff.issueId) ?? null },
+        animateEntry: liveHandoffIds.has(handoff.id) }));
+  }, [creationScope, conversationMode, logTranscriptByRun, transcriptByRun, props.creationActivity, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
   const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
     const embeddedHandoffIds = new Set<string>();

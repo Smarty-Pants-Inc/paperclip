@@ -9,7 +9,7 @@ import { Link } from "@/lib/router";
 import { StatusIcon } from "@/components/StatusIcon";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { taskStatusIconProps, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
+import { resolveTaskStatusPresentation, taskStatusIconProps, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 
 // Presentation-only memory. It contains no task text or authority, and prevents
 // revisiting a conversation from replaying its task-creation celebration.
@@ -124,15 +124,20 @@ export function CoordinatorTaskMotion({
 export function CoordinatorCreatedTaskLink({ task, createdAt, compact = false }: {
   compact?: boolean;
   createdAt?: Date | string | null;
-  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; deleted?: boolean }
+  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; deleted?: boolean; currentTask?: TaskStatusPresentationInput | null }
     & Partial<Omit<TaskStatusPresentationInput, "id" | "status">>;
 }) {
   const className = `coordinator-created-task${compact ? " coordinator-created-task-compact" : ""}`;
+  // Null explicitly marks history without a current server read. Direct callers
+  // (handoffs and summary batches) already supply current task state themselves.
+  const currentTask = task.currentTask === null ? null : task.currentTask
+    ?? (task.status ? { ...task, id: task.issueId, status: task.status } : null);
+  const stateLabel = currentTask ? resolveTaskStatusPresentation(currentTask).label : "Created";
   const content = <>
-    {task.status && !task.deleted ? <StatusIcon {...taskStatusIconProps({ ...task, id: task.issueId, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
+    {currentTask && !task.deleted ? <StatusIcon {...taskStatusIconProps(currentTask)} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
     <span className="min-w-0 flex-1">
       <span className="block truncate text-sm font-medium">{task.title}</span>
-      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · {task.deleted ? "Deleted" : "Created"}</span>
+      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · {task.deleted ? "Deleted" : stateLabel}</span>
     </span>
     {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
     <ArrowUpRight className={`size-4 shrink-0 text-muted-foreground${task.deleted ? " invisible" : ""}`} aria-hidden="true" />
