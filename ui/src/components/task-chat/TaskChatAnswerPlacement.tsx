@@ -260,6 +260,13 @@ function positionFor(context: PlacementContext, answer: SavedAnswerPlacement) {
   return context.positionByAnswer.get(answer.answerId);
 }
 
+function needsAnswerPlacement(context: PlacementContext, answer: SavedAnswerPlacement, questionId?: string) {
+  // The source already owns its group's end, including retained attachments.
+  // Only an intervening authored item needs a same-question prose portal.
+  return answer.questionId !== questionId || (answer.chronological &&
+    context.positions.get(positionFor(context, answer) ?? "")?.atMs !== Infinity);
+}
+
 /** A boundary before retained content, or (without atMs) the end of a question. */
 export function TaskChatAnswerSlot({ questionId: explicitQuestion, atMs = Infinity }: { questionId?: string; atMs?: number }) {
   const inheritedQuestion = useContext(Question);
@@ -299,10 +306,11 @@ export function useTaskChatAnswerTarget(itemId: string, enabled = true) {
   const questionId = useContext(Question);
   const context = usePlacementContext(context => {
     const answer = answerFor(context, itemId);
-    return [questionId, answer?.questionId, answer?.chronological, answer ? context.targets.get(answer.answerId) : undefined];
+    return [questionId, answer?.questionId, answer ? needsAnswerPlacement(context, answer, questionId) : false,
+      answer ? context.targets.get(answer.answerId) : undefined];
   }, enabled);
   const answer = answerFor(context, itemId);
-  if (!context || !answer || (answer.questionId === questionId && !answer.chronological)) return undefined;
+  if (!context || !answer || !needsAnswerPlacement(context, answer, questionId)) return undefined;
   return context.targets.get(answer.answerId);
 }
 
@@ -326,7 +334,7 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
   const questionId = useContext(Question);
   const context = usePlacementContext(context => [context.ready, ...parts.flatMap(part => {
     const answer = part.answerId ? answerFor(context, part.answerId) : undefined;
-    return [answer?.questionId, answer?.chronological, answer ? context.positionByAnswer.get(answer.answerId) : undefined,
+    return [answer?.questionId, answer ? needsAnswerPlacement(context, answer, questionId) : false, answer ? context.positionByAnswer.get(answer.answerId) : undefined,
       ...(part.placement ? (context.byQuestion.get(part.placement.questionId) ?? []).filter(answer => answer.transcriptPrefix).flatMap(answer => [answer.answerId, authoredAt(context, answer)]) : [])];
   })]);
   const [retainedContent, setRetainedContent] = useState<ReadonlySet<string>>(() => new Set());
@@ -338,7 +346,7 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
   }), []);
   const moves = (part: AnswerGroupPart) => {
     const answer = part.answerId ? answerFor(context, part.answerId) : undefined;
-    return !!(context && answer && (answer.questionId !== questionId || answer.chronological) && context.positions.has(positionFor(context, answer) ?? ""));
+    return !!(context && answer && needsAnswerPlacement(context, answer, questionId) && context.positions.has(positionFor(context, answer) ?? ""));
   };
   const empty = !retainedContent.size && parts.length > 0 && parts.every(part => part.placement || (!part.retained && moves(part)));
   const blocks: AnswerGroupPart[][] = [];
@@ -390,11 +398,16 @@ export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinis
     if (!context || !runId || atMs === undefined || !Number.isFinite(atMs)) return undefined;
     const boundary = context.boundariesByRun.get(runId)?.findLast(boundary => boundary.atMs < atMs);
     // A finished saved answer is a chronological floor, not an inferred ACK.
-    // Preserve its known owner: later prose must not leap above that answer
-    // merely because an old saved stream omitted all delivery events.
-    const previousAnswer = boundary || !preserveFinishedAnswers ? undefined : context.answersByRun.get(runId)
+    // An older receipt must not pull subsequent work above that answer's
+    // known question while a newer receipt is still missing.
+    const previousAnswer = !preserveFinishedAnswers ? undefined : context.answersByRun.get(runId)
       ?.findLast(answer => authoredAt(context, answer) < atMs);
-    const destination = boundary ?? previousAnswer;
+    const end = (id: string) => context.endByQuestion.get(id);
+    const answerFollowsBoundary = previousAnswer && boundary && (questionOrder
+      ? (questionOrder.get(previousAnswer.questionId) ?? -Infinity) > (questionOrder.get(boundary.questionId) ?? -Infinity)
+      : Boolean(end(boundary.questionId) && end(previousAnswer.questionId) &&
+        (end(boundary.questionId)!.compareDocumentPosition(end(previousAnswer.questionId)!) & 4)));
+    const destination = answerFollowsBoundary ? previousAnswer : boundary ?? previousAnswer;
     if (!destination || destination.questionId === questionId) return undefined;
     if (questionOrder) {
       const to = questionOrder.get(destination.questionId);
@@ -402,7 +415,6 @@ export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinis
       return to !== undefined && (from === undefined || from < to)
         ? { questionId: destination.questionId, atMs, runId } : undefined;
     }
-    const end = (id: string) => context.endByQuestion.get(id);
     const from = questionId ? end(questionId) : undefined;
     const to = end(destination.questionId);
     // A deferred/unloaded question is not a drawing destination. Until its
@@ -473,7 +485,8 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
   const questionId = useContext(Question);
   const context = usePlacementContext(context => {
     const answer = answerFor(context, itemId);
-    return [context.registerSource, answer?.answerId, answer?.chronological, context.ready, answer ? context.positionByAnswer.get(answer.answerId) : undefined, firstIdentity(context, answer)];
+    return [context.registerSource, answer?.answerId, answer ? needsAnswerPlacement(context, answer, questionId) : false,
+      context.ready, answer ? context.positionByAnswer.get(answer.answerId) : undefined, firstIdentity(context, answer)];
   });
   const answer = answerFor(context, itemId);
   const id = useId();
@@ -485,7 +498,7 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
   const target = useTaskChatAnswerTarget(itemId);
   // Discover the destination in layout before parsing/drawing the same saved
   // prose twice. Missing/unmounted questions still keep their source fallback.
-  if (!target && context && answer && (answer.questionId !== questionId || answer.chronological) &&
+  if (!target && context && answer && needsAnswerPlacement(context, answer, questionId) &&
       (!context.ready || context.positionByAnswer.has(answer.answerId))) return null;
   return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}{children}</>, target, itemId) : children;
 }

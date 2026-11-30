@@ -8706,6 +8706,66 @@ describe("native opening placement and segment order", () => {
     expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.hasAttribute("data-delivery-state")).toBe(false);
   });
 
+  it.each(["native", "log"] as const)("keeps authored prose order before and after a late receipt on %s", async source => {
+    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
+    const steer = { ...comment("m2", "Follow-up request", 5), consumedByRunId: runId, steeredIntoRunId: runId };
+    const saved = { ...reply("saved", "First authored answer", 16), clientRequestId: `native-final:${runId}:answer:m1` };
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    const entries: TranscriptEntry[] = [
+      { kind: "system", text: "", ts: at(0), steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "assistant", channel: "final", text: saved.body, itemId: "answer", firstSeenAt: at(15), ts: at(16), delta: false },
+      { kind: "assistant", channel: "progress", text: "Subsequent commentary", itemId: "later", ts: at(20), delta: false },
+    ];
+    const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, steer, saved], activeRun: active,
+      linkedRuns: [{ ...active, ...({ contextCommentId: "m1" } as object) }] };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    const transcript = source === "native" ? nativeTranscriptState : transcriptState;
+    for (const heard of [false, true]) {
+      transcript.transcriptByRun.set(runId, heard ? [...entries, {
+        kind: "system", text: "", ts: at(10), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" },
+      }] : entries);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      assertBefore(saved.body, "Subsequent commentary");
+      assertBefore(heard ? steer.body : "Subsequent commentary", heard ? saved.body : steer.body);
+      expect(container.textContent?.split(saved.body)).toHaveLength(2);
+      expect(container.textContent?.split("Subsequent commentary")).toHaveLength(2);
+    }
+    render(<div />);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    assertBefore(steer.body, saved.body);
+    assertBefore(saved.body, "Subsequent commentary");
+  });
+
+  it.each(["native", "log"] as const)("keeps an older receipt below the saved answer's authored floor on %s", async source => {
+    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
+    const second = { ...comment("m2", "Second request", 5), consumedByRunId: runId, steeredIntoRunId: runId };
+    const third = { ...comment("m3", "Third request", 7), consumedByRunId: runId, steeredIntoRunId: runId };
+    const saved = { ...reply("saved", "Joint authored answer", 16), clientRequestId: `native-final:${runId}:answer:m2,m3` };
+    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
+    const entries: TranscriptEntry[] = [
+      { kind: "system", text: "", ts: at(0), steeringEvent: { kind: "input", turnId: "turn" } },
+      { kind: "system", text: "", ts: at(6), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } },
+      { kind: "assistant", channel: "final", text: saved.body, itemId: "answer", firstSeenAt: at(15), ts: at(16), delta: false },
+      { kind: "assistant", channel: "progress", text: "Later joint commentary", itemId: "later", ts: at(20), delta: false },
+    ];
+    const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, second, third, saved], activeRun: active,
+      linkedRuns: [{ ...active, ...({ contextCommentId: "m1" } as object) }] };
+    nativeTranscriptState.hydratedRunIds = new Set([runId]);
+    const transcript = source === "native" ? nativeTranscriptState : transcriptState;
+    for (const heard of [false, true]) {
+      transcript.transcriptByRun.set(runId, heard ? [...entries, {
+        kind: "system", text: "", ts: at(10), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m3" },
+      }] : entries);
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      assertBefore(saved.body, "Later joint commentary");
+      expect(container.textContent?.split(saved.body)).toHaveLength(2);
+      expect(container.textContent?.split("Later joint commentary")).toHaveLength(2);
+    }
+  });
+
   it.each([false, true])("keeps later prose below a finished saved answer with one plain name (ACK=%s)", async ack => {
     const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
     const steer = { ...comment("m2", "Follow-up request", 5), consumedByRunId: runId, steeredIntoRunId: runId };

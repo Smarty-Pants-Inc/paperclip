@@ -1863,10 +1863,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
       const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
       // Saved attribution identifies the answer, not its drawing position.
-      // Once a later input is heard, all subsequently authored output stays
-      // below it, including an answer that names an earlier question. Resolve
-      // from the same durable read record on first save and on reload.
-      let chronological = false;
+      // Keep the run's own output in authored order even before a later
+      // input's receipt arrives. Hearing that input changes its interleaving,
+      // not the relative order of already-drawn answers and work.
+      const chronological = authoredAtMs !== undefined && Number.isFinite(authoredAtMs);
       if (authoredAtMs !== undefined && Number.isFinite(authoredAtMs)) {
         let heardAtMs = -Infinity;
         for (const boundary of runPlacementBoundaries) {
@@ -1874,11 +1874,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const heardQuestion = commentsById.get(boundary.questionId);
           // The named native steering acknowledgement is the run's taken
           // record. A separate user-message event is not required to hear it.
-          if (heardQuestion && !heardQuestion.deletedAt && (chronological || toMs(heardQuestion.createdAt) >= toMs(question.createdAt)) &&
+          if (heardQuestion && !heardQuestion.deletedAt && (heardAtMs !== -Infinity || toMs(heardQuestion.createdAt) >= toMs(question.createdAt)) &&
               boundary.atMs <= authoredAtMs && boundary.atMs > heardAtMs) {
             question = heardQuestion;
             heardAtMs = boundary.atMs;
-            chronological = true;
           }
         }
       }
