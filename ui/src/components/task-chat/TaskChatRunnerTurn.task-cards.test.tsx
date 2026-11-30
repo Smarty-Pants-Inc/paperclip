@@ -31,7 +31,7 @@ describe("TaskChatRunnerTurn task rows", () => {
           <TaskChatAnswerSlot questionId="question" />
           <TaskChatRunnerTurn runId="run" agentName="Assistant" status="succeeded" startedAtMs={null}
             items={[call("one"), card("first"), call("two"), card("second"), call("three")]}
-            finalResponse={{ id: "answer", kind: "message", role: "agent", text: "The tasks are ready.", channel: "final" }} />
+            finalResponse={{ id: "answer", kind: "message", author: "agent", text: "The tasks are ready.", channel: "final" }} />
         </TaskChatAnswerPlacementProvider>
       </ThemeProvider></QueryClientProvider>));
       const rows = [...host.querySelectorAll('[data-testid="task-chat-turn-timeline-row"]')];
