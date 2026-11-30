@@ -8497,7 +8497,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : undefined;
 
   return (
-    <TaskChatStatusProvider key={issue.id} canRetry={issue.interruption?.canRetry === true || issue.executionBlocker?.canRetry === true}>
+    <TaskChatStatusProvider taskId={issue.id} draftTaskId={draftIssue?.id} canRetry={issue.interruption?.canRetry === true || issue.executionBlocker?.canRetry === true}>
     <FileViewerProvider issueId={conversation && !conversation.issue ? "" : issue.id} enabled={fileViewerEnabled}>
       <AgentChatReadProvider issueId={issue.conversationAgentId && issue.conversationUserId === (currentUserId ?? "local-board") && (!conversation || conversation.issue) ? issue.id : undefined} companyId={issue.companyId} userId={currentUserId}>
       <TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>

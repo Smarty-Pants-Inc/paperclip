@@ -855,14 +855,22 @@ it("defers initial history for a saved conversation with its own draft key", () 
   expect(container.querySelector('[data-testid="task-chat-composer-dock"]')?.hasAttribute("inert")).toBe(true);
 });
 
-it.each([true, false])("keeps an upload attached when a conversation draft becomes a saved task (mobile=%s)", async (mobile) => {
+it.each([true, false].flatMap(mobile => [false, true].map(firstMessage => ({ mobile, firstMessage }))))("keeps an upload attached when a conversation draft becomes a saved task (mobile=$mobile, firstMessage=$firstMessage)", async ({ mobile, firstMessage }) => {
   sidebarState.isMobile = mobile;
-  const onAdd = vi.fn().mockResolvedValue(undefined);
+  let acknowledge!: () => void;
+  const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => firstMessage
+    ? new Promise<void>(resolve => { acknowledge = resolve; }) : Promise.resolve());
   let resolveUpload!: (receipt: { id: string; contentPath: string; originalFilename: string }) => void;
   const onAttachImage = vi.fn().mockReturnValue(new Promise(resolve => { resolveUpload = resolve; }));
-  const props = { comments: [], onAdd, onAttachImage, conversationMode: true, draftKey: "agent-chat:company:agent" };
+  const props = { comments: [], onAdd, onAttachImage, conversationMode: true, draftKey: "agent-chat:company:agent",
+    issueAssigneeAgentId: "agent", agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]) };
   render(<TaskChatThread {...props} issueId="" />);
   await settleThreadLayout();
+  if (firstMessage) {
+    await act(async () => { editorCallbacks.change("Please check these notes."); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
+    expect(container.textContent).toContain("Starting");
+  }
   const composer = container.querySelector('[data-testid="mock-editor"]');
   const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
   const file = new File(["notes"], "chat-notes.txt", { type: "text/plain" });
@@ -874,13 +882,19 @@ it.each([true, false])("keeps an upload attached when a conversation draft becom
   render(<TaskChatThread {...props} issueId="persisted-chat" initialHistoryPending />);
   expect(container.querySelector('[data-testid="mock-editor"]')).toBe(composer);
   expect(container.querySelector('[data-testid="task-chat-composer-attachments"]')?.textContent).toContain("chat-notes.txt");
-  expect(onAdd).not.toHaveBeenCalled();
+  if (firstMessage) expect(container.textContent).toContain("Starting");
+  else expect(onAdd).not.toHaveBeenCalled();
   const id = "9af8228f-0be7-45ae-a104-6fbe0af6f1d3";
   await act(async () => { resolveUpload({ id, contentPath: `/api/attachments/${id}/content`, originalFilename: file.name }); });
   render(<TaskChatThread {...props} issueId="persisted-chat" initialHistoryPending={false} />);
   await settleThreadLayout();
   const chip = container.querySelector('[data-testid="task-chat-composer-attachments"] [data-slot="attachment"]');
   expect(chip?.getAttribute("data-state")).toBe("done");
+  if (firstMessage) {
+    await act(async () => { acknowledge(); });
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    return;
+  }
   const send = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!;
   expect(send.disabled).toBe(false);
   await act(async () => { send.click(); });
