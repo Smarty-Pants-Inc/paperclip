@@ -526,8 +526,10 @@ describe("ordinary task interruption", () => {
           : "Your 2 messages are saved. This task is on hold after the Stop and can't continue from here yet.");
         expect(notice?.textContent).not.toMatch(/send.*new message|Preparing your reply/);
         expect(notice?.getAttribute("role")).toBe("status");
-        expect(notice?.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
-        expect(notice?.querySelector("svg")?.classList.contains("lucide-circle-pause")).toBe(true);
+        expect(notice?.className).toBe(allowed
+          ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
+          : "flex items-center gap-3 text-sm text-muted-foreground");
+        expect(notice?.querySelector("svg")?.classList.contains(allowed ? "lucide-circle-alert" : "lucide-circle-pause")).toBe(true);
         expect(notice?.querySelector("svg")?.getAttribute("class")).not.toMatch(/animate|spin/);
         expect(Boolean(notice?.querySelector("button"))).toBe(allowed);
       }
@@ -541,7 +543,8 @@ describe("ordinary task interruption", () => {
         blocker={{ recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "legacy_execution_requires_reconciliation",
           nextAction: "Send a new message.", savedMessageCount: 1, canRetry: blockerCanRetry, canContinue: false }} />));
       expect(container.textContent).toBe("Your 1 message is saved. This task is on hold after the Stop and can't continue from here yet.");
-      expect(container.querySelector('[role="status"]')?.className).toBe("flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
+      expect(container.querySelector('[role="status"]')?.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
+      expect(container.querySelector('.lucide-circle-pause')).not.toBeNull();
       expect(container.querySelector('button')).toBeNull();
     }
   });
@@ -559,15 +562,14 @@ describe("ordinary task interruption", () => {
       blocker={{ recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "native_continuation_requires_reconciliation",
         nextAction: "Continue from saved work.", savedMessageCount: 2, canRetry: false, canContinue: false }} />));
     const notice = container.querySelector('[role="status"][aria-label="Task status"]')!;
-    expect(notice.className).toBe(state === "working" ? waitingClass
-      : "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground");
-    expect(notice.querySelector("svg")?.classList.contains(state === "working" ? "lucide-circle-pause" : "lucide-circle-alert")).toBe(true);
+    expect(notice.className).toBe(waitingClass);
+    expect(notice.querySelector("svg")?.classList.contains("lucide-circle-pause")).toBe(true);
     expect(notice.querySelector("svg")?.getAttribute("class")).not.toMatch(/animate|spin/);
     expect(notice.querySelector("svg")?.style.animation).toBe("");
     expect(notice.querySelector("animate, animateTransform, animateMotion")).toBeNull();
     expect(notice.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
     expect(container.querySelector('button')).toBeNull();
-    expect(Boolean(container.querySelector('[class*="bg-destructive"]'))).toBe(state === "failed");
+    expect(container.querySelector('[class*="bg-destructive"]')).toBeNull();
     expect(notice.textContent).toBe("Your 2 messages are saved. This task is on hold after the Stop and can't continue from here yet.");
     expect(retry).not.toHaveBeenCalled();
   });
@@ -580,17 +582,22 @@ describe("ordinary task interruption", () => {
     expect(retry).toHaveBeenCalledOnce();
   });
   it("keeps an accepted held-message Retry disabled and reports a rejected Retry inline", async () => {
-    const props = { presentation: { ...failed, state: "working" as const }, observedResultJson: personStops[0], canRetry: true, onRetry: retry,
-      blocker: { recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "legacy_execution_requires_reconciliation",
-        nextAction: "Continue from saved work.", savedMessageCount: 2, canRetry: true } };
-    await act(async () => root.render(<ExecutionBlockerNotice {...props} optimistic />));
-    expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(true);
-    expect(container.querySelector('button')?.textContent).toBe("Retrying…");
-    await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
-    expect(retry).not.toHaveBeenCalled();
-    await act(async () => root.render(<ExecutionBlockerNotice {...props} error={new Error("Retry was not accepted.")} />));
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Retry was not accepted.");
-    expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(false);
+    for (const state of ["working", "failed"] as const) {
+      const props = { presentation: { ...failed, state }, observedResultJson: personStops[0], canRetry: true, onRetry: retry,
+        blocker: { recoveryActionId: "hold", runId: "source", agentId: "agent", cause: "legacy_execution_requires_reconciliation",
+          nextAction: "Continue from saved work.", savedMessageCount: 2, canRetry: true } };
+      await act(async () => root.render(<ExecutionBlockerNotice {...props} optimistic />));
+      expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(true);
+      expect(container.querySelector('button')?.textContent).toBe("Retrying…");
+      expect(container.querySelector('[role="status"]')?.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
+      expect(container.querySelector('.lucide-circle-pause')).not.toBeNull();
+      await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
+      expect(retry).not.toHaveBeenCalled();
+      await act(async () => root.render(<ExecutionBlockerNotice {...props} error={new Error("Retry was not accepted.")} />));
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("Retry was not accepted.");
+      expect(container.querySelector<HTMLButtonElement>('button')?.disabled).toBe(false);
+      expect(container.querySelector('.lucide-circle-alert')).not.toBeNull();
+    }
   });
   it.each(personStops)("keeps a plain person's Stop silent with nothing held (%j)", async observedResultJson => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={failed} observedStatus="cancelled"

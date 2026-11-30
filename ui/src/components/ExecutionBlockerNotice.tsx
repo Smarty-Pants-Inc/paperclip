@@ -304,14 +304,15 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     // Do not turn a recovery hold into a promise of automatic progress, or echo
     // advice to send another message while the person's messages are held.
     const retryAllowed = canRetry && blocker?.canRetry === true && presentation?.canRetry !== false;
-    const heldWaiting = isWaitingStatus(presentation, blocker, queuedMessageWait, blocker?.nextAction ?? "");
+    // Stop is not a failure. Use the stop look only while this viewer has an enabled Retry here.
+    const heldRetryEnabled = retryAllowed && !optimistic;
     const stoppedCopy = `Your ${heldMessageCount} ${heldMessageCount === 1 ? "message is" : "messages are"} saved. ${retryAllowed
       ? optimistic ? "" : "Press Retry to continue from your saved work." : "This task is on hold after the Stop and can't continue from here yet."}`;
-    return statusCopy(stoppedCopy, <div className={cn(!heldWaiting && "pt-4", className)}>
-      <div role="status" aria-label="Task status" className={!heldWaiting
+    return statusCopy(stoppedCopy, <div className={cn(heldRetryEnabled && "pt-4", className)}>
+      <div role="status" aria-label="Task status" className={heldRetryEnabled
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
-        {!heldWaiting ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+        {heldRetryEnabled ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : <PauseCircle className="size-4 shrink-0" aria-hidden="true" />}
         <span className="min-w-0 flex-1">{stoppedCopy}
           {error && !optimistic && !takingLonger && <span role="alert" className="mt-1 block text-destructive">{describeError(error).body}</span>}
