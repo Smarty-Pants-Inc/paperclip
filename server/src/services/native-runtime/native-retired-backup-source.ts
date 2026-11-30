@@ -69,7 +69,10 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   const lease = tips[0]!;
   if (!retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id))) return false;
   const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
-  const obsoleteStopped = lease.status === "expired" && ["lease_fingerprint_mismatch", "lease_expired"].includes(lease.failureReason ?? "")
+  const terminalStopped = ["issue_terminal_done", "issue_terminal_cancelled"].includes(lease.failureReason ?? "");
+  // Terminal retirement permits only stopped sources, never destroyed ones.
+  if (terminalStopped && termination?.state !== "stopped") return false;
+  const obsoleteStopped = lease.status === "expired" && (terminalStopped || ["lease_fingerprint_mismatch", "lease_expired"].includes(lease.failureReason ?? ""))
     && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
     && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
