@@ -1,4 +1,6 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { describeFreshSessionSelection } from "./session-continuity.js";
+import { deriveTaskKey } from "./run-preparation.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -124,6 +126,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    configFreshness?: Record<string, unknown>;
     /** An automatic fresh attempt already spent this incident's one replacement. */
     warmRecoveryRetainSessionId?: string | null;
     isFailedChatRunRetry: boolean;
@@ -1084,6 +1087,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
+      const sessionContinuity = await describeFreshSessionSelection(tx as unknown as Db, {
+        run: lockedRun, taskKey: deriveTaskKey(context, null) ?? issueRef.id,
+        adapterType: agent.adapterType, taskResumeSessionId,
+        previousNativeRunFound: previousNativeRun !== null,
+        hasCheckpoint: nativeResumeCheckpoint !== null || lockedProfile.sessionCheckpoint != null,
+        persistedInput: persistedNativeExecutionInput !== null,
+        configFreshness: input.session.configFreshness,
+      });
       await measureRunPhase("runtime_selection.run_write", () => tx
         .update(heartbeatRuns)
         .set({
@@ -1105,6 +1116,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           runnerProfileJson: {
             ...nativeRuntimeResolution.profile,
             ...lockedProfile,
+            ...(sessionContinuity ? { sessionContinuity } : {}),
             ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
             ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
             nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
