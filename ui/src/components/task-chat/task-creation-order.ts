@@ -7,7 +7,8 @@ export function embedTaskHandoffsAtCreateBoundaries(
   segments: readonly (readonly TaskChatItem[])[],
   cards: readonly HandoffItem[],
 ): TaskChatItem[][] {
-  const unique = [...new Map(cards.map(card => [card.handoff.issueId, card])).values()];
+  const unique = [...new Map(cards.map(card => [card.handoff.issueId, card])).values()]
+    .sort((a, b) => Date.parse(a.handoff.createdAt) - Date.parse(b.handoff.createdAt));
   const cardIds = new Set(unique.map(card => card.id));
   const clean = segments.map(items => items.filter(item => !cardIds.has(item.id)));
   const positions = clean.flatMap((items, segment) => items.map((item, index) => {
