@@ -4,7 +4,8 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
-import { TaskChatAnswerPlacementProvider, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAnswerPlacementProvider, type RunPlacementBoundary, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
@@ -1760,6 +1761,43 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return result;
   }, [comments, commentsById, requestCommentByRun]);
 
+  // A named native ACK is an explicit receipt, not the n-th message guess.
+  // This index is render-only: admission, segmentation and status keep their
+  // existing owners. Tool/result pairs are placed by the call's first time.
+  const runPlacementBoundaries = useMemo<RunPlacementBoundary[]>(() => {
+    const boundaries: RunPlacementBoundary[] = [];
+    for (const [runId, entries] of rawTranscriptByRun) for (const entry of entries) {
+      const event = entry.steeringEvent;
+      if (event?.kind !== "ack" || !event.commentId) continue;
+      const question = commentsById.get(event.commentId);
+      const atMs = Date.parse(entry.ts);
+      if (!question || question.deletedAt || !Number.isFinite(atMs)) continue;
+      boundaries.push({ runId, questionId: question.id, atMs });
+    }
+    return boundaries.sort((a, b) => a.atMs - b.atMs);
+  }, [rawTranscriptByRun, commentsById]);
+
+  const placementItemRuns = useMemo(() => {
+    const result = new Map<string, string>();
+    for (const event of props.creationActivity ?? []) {
+      if (!event.runId) continue;
+      if (event.action === "project.created") result.set(`project-created:${event.entityId}`, event.runId);
+      if (event.action === "company.skill_created") result.set(`skill-created:${event.entityId}`, event.runId);
+    }
+    for (const task of props.createdTasks ?? []) if (task.createdFrom?.run?.id) result.set(`task-created:${task.id}`, task.createdFrom.run.id);
+    for (const comment of comments) {
+      if (comment.authorType !== "system" && comment.presentation?.kind !== "system_notice") continue;
+      const runId = comment.createdByRunId ?? comment.metadata?.sourceRunId;
+      if (runId) result.set(comment.id, runId);
+    }
+    return result;
+  }, [props.creationActivity, props.createdTasks, comments]);
+  const placementRunIdentities = useMemo(() => new Map(runs.map(run => {
+    const meta = linkedRunMetaById.get(run.id);
+    const agent = meta?.agentId ? agentMap?.get(meta.agentId) : undefined;
+    return [run.id, <TaskChatAgentIdentity key={run.id} agentName={meta?.agentName ?? agent?.name ?? "Agent"} agentIcon={agent?.icon} agent={agent} />] as const;
+  })), [runs, linkedRunMetaById, agentMap]);
+
   // Explicit saved question slots affect drawing only. In particular they do
   // not alter segment ownership, response selection, clocks or live controls.
   const savedAnswerPlacements = useMemo<SavedAnswerPlacement[]>(() => {
@@ -1775,10 +1813,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const question = questions.reduce((latest, candidate) =>
         toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
         (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
-      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:` });
+      const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
+      const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
+      answers.push({ answerId: comment.id, questionId: question.id, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
+        authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
     }
     return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
-  }, [comments, commentsById, nativeReplyKeysByCommentId]);
+  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
@@ -4590,7 +4631,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   />;
 
   return (
-    <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements}>
+    <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={runPlacementBoundaries} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <ChatTaskTrayMembershipContext.Provider value={publishTrayMembership}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>

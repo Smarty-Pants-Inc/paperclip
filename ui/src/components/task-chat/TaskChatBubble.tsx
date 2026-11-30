@@ -1,5 +1,4 @@
-import { createPortal } from "react-dom";
-import { TaskChatPlacedGroupContent, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
+import { TaskChatPlacedAnswer, TaskChatRetainedContent, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { Link } from "@/lib/router";
@@ -150,13 +149,6 @@ function uniqueAttachmentRefs(refs: AttachmentRef[]): AttachmentRef[] {
 
 export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
-  const target = useTaskChatAnswerTarget(props.item.id);
-  if (target) return createPortal(<TaskChatPlacedGroupContent>
-    {email ? <>
-      {props.beforeTurn ? <div className="w-full pb-1">{props.beforeTurn}</div> : null}
-      {email}
-    </> : <TaskChatBubbleContent {...props} />}
-  </TaskChatPlacedGroupContent>, target, props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
 }
 function TaskChatBubbleContent({
@@ -171,6 +163,7 @@ function TaskChatBubbleContent({
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
 }: TaskChatBubbleProps) {
+  const target = useTaskChatAnswerTarget(item.id);
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
   const coordinator = useCoordinatorPresentation();
@@ -262,6 +255,7 @@ function TaskChatBubbleContent({
         isOwnMessage ? "items-end" : "items-start",
       )}
     >
+      <TaskChatRetainedContent present={Boolean(imageRefs.length || attachmentRefs.length || item.verificationCaveats?.length || item.chatMessage)} />
       {beforeTurn ? <div className="w-full pb-1">{beforeTurn}</div> : null}
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
@@ -271,7 +265,7 @@ function TaskChatBubbleContent({
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
       ) : null}
-      {!isHuman && item.authorName && !hideAgentIdentity ? (
+      {!isHuman && item.authorName && !hideAgentIdentity && !target ? (
         <TaskChatAgentIdentity
           agentName={item.authorName}
           agentIcon={item.agentIcon}
@@ -279,6 +273,8 @@ function TaskChatBubbleContent({
         />
       ) : null}
       {bodyText.length > 0 ? (
+        <TaskChatPlacedAnswer itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
+          identity={item.authorName ? <TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /> : undefined}>
         <div
           data-conversation-text={isHuman ? (isOwnMessage ? "human" : "progress") : item.channel === "progress" ? "progress" : "final"}
           // Stable hook so the TaskChatLab bubble-treatment explorations
@@ -309,6 +305,7 @@ function TaskChatBubbleContent({
             {bodyText}
           </MarkdownBody>
         </div>
+        </TaskChatPlacedAnswer>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div

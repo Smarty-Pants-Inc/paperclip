@@ -1,4 +1,4 @@
-import { TaskChatAnswerSlot, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, taskChatAuthoredAt, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -380,9 +380,11 @@ export function TaskChatThreadView({
       );
     };
     const questionGroupEnds = new Map<string, string>();
+    const questionByItemId = new Map<string, string | undefined>();
     let questionId: string | undefined;
     visibleItems.forEach((item, index) => {
       if (item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id))) questionId = item.id;
+      questionByItemId.set(item.id, questionId);
       const next = visibleItems[index + 1];
       if (questionId && (!next || (next.kind === "message" && (next.author === "human" || answerQuestions?.has(next.id))))) {
         questionGroupEnds.set(item.id, questionId);
@@ -417,8 +419,11 @@ export function TaskChatThreadView({
                   item.kind === "message" ? item.author : item.kind
                 }
               >
-                {content}
-                {answerSlot(item)}
+                <TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
+                  {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
+                  <TaskChatChronologicalItem item={item}>{content}</TaskChatChronologicalItem>
+                  {answerSlot(item)}
+                </TaskChatQuestionGroup>
               </div>
             ))
           : visibleItems.map((item, index) => (
@@ -438,8 +443,11 @@ export function TaskChatThreadView({
                     "-mt-3",
                 )}
               >
-                {renderVisibleItem(item)}
-                {answerSlot(item)}
+                <TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
+                  {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
+                  <TaskChatChronologicalItem item={item}>{renderVisibleItem(item)}</TaskChatChronologicalItem>
+                  {answerSlot(item)}
+                </TaskChatQuestionGroup>
               </div>
             ))}
       </>
@@ -467,7 +475,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4")}>{tail}</div> : null}
+      {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4")}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
     </div>
   );
