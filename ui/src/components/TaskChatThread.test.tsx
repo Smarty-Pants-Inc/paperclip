@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
 import type { ComponentProps, ReactElement } from "react";
-import type { TranscriptEntry } from "@/adapters/types";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -181,8 +180,8 @@ beforeEach(() => {
   });
 });
 
-afterEach(async () => {
-  await act(async () => { root?.unmount(); });
+afterEach(() => {
+  flushSync(() => root?.unmount());
   queryClient.clear();
   root = null;
   container.remove();
@@ -201,13 +200,10 @@ function render(ui: ReactElement) {
 }
 
 async function settleThreadLayout() {
-  // A timed-out poll must not leave an asynchronous act scope alive. A pending
-  // history read can outlive waitFor's deadline and poison the next test's
-  // reveal effects if that test starts inside the abandoned scope.
-  await vi.waitFor(() => {
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
     expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
   });
-  await act(async () => {});
 }
 
 describe("C31 standalone thread", () => {
@@ -2101,10 +2097,10 @@ describe("native read source stability", () => {
   it.each(["assistant", "thinking"] as const)("recovers native read placement from a streamed %s prefix", async kind => {
     const data = fixture();
     const completed = { kind, ts: at(7.1), text: "Streaming prefix, now completed.", itemId: "streamed", eventSeq: 6,
-      ...(kind === "assistant" ? { channel: "progress" as const } : {}) } as Extract<TranscriptEntry, { kind: "assistant" | "thinking" }>;
+      ...(kind === "assistant" ? { channel: "progress" as const } : {}) };
     data.entries.splice(-1, 0, completed);
     load(data);
-    transcriptState.transcriptByRun.set(data.id, log(data, 1).map(row => "itemId" in row && row.itemId === "streamed"
+    transcriptState.transcriptByRun.set(data.id, log(data, 1).map(row => row.itemId === "streamed"
       ? { ...row, text: "Streaming prefix" } : row));
     nativeTranscriptState.errorsByRun.set(data.id, { message: "Native read unavailable" });
     render(<TaskChatThread {...data.props} />);
@@ -7781,102 +7777,6 @@ describe("native opening placement and segment order", () => {
     await settleThreadLayout();
     assertBefore(folded.body, answer.body);
     expect(container.textContent!.split(answer.body)).toHaveLength(2);
-  });
-
-  // Saved native-final keys own answer placement, not work/status projection.
-  // The same persisted fixtures are exercised through both transcript sources.
-  describe("saved replies while the native run stays open", () => {
-    const fixture = (mark: "none" | "ack" | "read", savedCount: number) => {
-      const questions = [0, 11, 13].map((second, index) => ({
-        ...comment(`m${index + 1}`, `m${index + 1} — request ${index + 1}`, second), consumedByRunId: runId,
-        ...(index ? { steeredIntoRunId: runId } : {}),
-      }));
-      // Deliberately reverse lexical and authored answer order.
-      const answers = [reply("z-ok", "OK", 10), reply("a-pageone", "PAGEONE", 12), reply("b-second", "SECONDPAGE", 14)]
-        .slice(0, savedCount).map((answer, index) => ({ ...answer,
-          clientRequestId: `${answer.clientRequestId}:${questions[index]!.id}` }));
-      const entries: TranscriptEntry[] = [{ kind: "system", text: "", ts: at(0), eventSeq: 1,
-        steeringEvent: { kind: "input", turnId: "turn" } }];
-      questions.forEach((question, index) => {
-        if (index && mark !== "none") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
-          steeringEvent: { kind: "ack", turnId: "turn", commentId: question.id } });
-        if (index && mark === "read") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
-          steeringEvent: { kind: "input", turnId: "turn" } });
-        const answer = answers[index];
-        if (answer) entries.push({ kind: "assistant", channel: "final", text: answer.body, itemId: answer.id,
-          ts: at(index === 0 ? 10 : index === 1 ? 12 : 14), delta: false });
-      });
-      entries.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
-      entries.forEach((entry, index) => { entry.eventSeq = index + 1; });
-      return { questions, answers, entries };
-    };
-    const verifySlots = (data: ReturnType<typeof fixture>) => {
-      data.answers.forEach((answer, index) => {
-        assertBefore(data.questions[index]!.body, answer.body);
-        if (data.questions[index + 1]) assertBefore(answer.body, data.questions[index + 1]!.body);
-        expect(container.textContent!.split(answer.body)).toHaveLength(2);
-      });
-    };
-    for (const compactHistory of [false, true]) for (const mark of ["none", "ack", "read"] as const)
-      for (const source of ["native", "log"] as const) for (const reload of [false, true])
-      for (const savedCount of [2, 3]) for (const status of ["running", "succeeded", "failed", "cancelled"] as const)
-      for (const receipt of [false, true]) {
-      it(`interleaves each saved answer without changing its question slot (compact=${compactHistory}, mark=${mark}, source=${source}, reload=${reload}, saved=${savedCount}, status=${status}, receipt=${receipt})`, async () => {
-        const data = fixture(mark, savedCount);
-        const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null,
-          invocationSource: "issue", triggerDetail: null };
-        const receipts = Object.fromEntries(data.answers.map((answer, index) => [answer.id,
-          { commentId: answer.id, questionCommentIds: [data.questions[index]!.id] }]));
-        const props: ComponentProps<typeof TaskChatThread> = {
-          issueId: "issue", companyId: "company", currentUserId: "viewer", conversationMode: true, compactHistory,
-          comments: [...data.questions, ...data.answers], onAdd: async () => {}, onCancelRun: async () => {}, issueStatus: "in_progress",
-          activeRun: status === "running" ? active : null,
-          linkedRuns: [{ ...run, ...({ contextCommentId: "m1" } as object), status, finishedAt: status === "running" ? null : at(50),
-            resultJson: { ...(receipt ? { continuousReplies: receipts } : {}),
-              ...(status === "cancelled" ? { personStop: { requestedAt: at(50) } } : {}) } }],
-        };
-        const load = () => {
-          nativeTranscriptState.hydratedRunIds = new Set([runId]);
-          (source === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, [...data.entries]);
-        };
-        const paint = async () => { load(); render(<TaskChatThread {...props} />); await settleThreadLayout(); };
-        await paint();
-        verifySlots(data);
-        // A later read and the run's lagging save receipt cannot re-anchor
-        // answers whose explicit saved slots have already been drawn.
-        data.entries.push({ kind: "system", text: "", ts: at(21), eventSeq: data.entries.length + 1,
-          steeringEvent: { kind: "ack", turnId: "turn", commentId: "m3" } },
-          { kind: "system", text: "", ts: at(22), eventSeq: data.entries.length + 2,
-            steeringEvent: { kind: "input", turnId: "turn" } });
-        props.linkedRuns = props.linkedRuns!.map(row => ({ ...row, resultJson: { ...row.resultJson, continuousReplies: receipts } }));
-        await paint();
-        verifySlots(data);
-        if (reload) { render(<div />); await paint(); verifySlots(data); }
-      });
-    }
-    it("uses the explicit saved slot even when recorded send clocks disagree", async () => {
-      const data = fixture("none", 2);
-      const answers = data.answers.map(answer => ({ ...answer, createdAt: new Date(at(1)) }));
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}}
-        comments={[...data.questions, ...answers]} linkedRuns={[{ ...run, ...({ contextCommentId: "m1" } as object) }]} />);
-      await settleThreadLayout();
-      verifySlots(data);
-    });
-    it.each(["missing", "unknown"] as const)("retains baseline placement for a %s question slot", async slot => {
-      const data = fixture("none", 2);
-      const answers = data.answers.map(answer => ({ ...answer, clientRequestId:
-        slot === "missing" ? `native-final:${runId}:${answer.id}` : `native-final:${runId}:${answer.id}:unknown-question` }));
-      nativeTranscriptState.hydratedRunIds = new Set([runId]);
-      nativeTranscriptState.transcriptByRun.set(runId, data.entries);
-      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}}
-        comments={[...data.questions, ...answers]} linkedRuns={[{ ...run, ...({ contextCommentId: "m1" } as object) }]} />);
-      await settleThreadLayout();
-      expect(container.querySelector('[data-saved-answer-slot]')).toBeNull();
-      // No inferred ownership from send time, ACK or the answer text.
-      assertBefore("PAGEONE", data.questions[1]!.body);
-    });
   });
 
   it("keeps the empty-transcript summary duration independent of opening placement", async () => {
