@@ -1693,12 +1693,8 @@ export function paperclipRunnerTimelineItems(
   const activityIds = new Set(
     paperclipRunnerActivityItems(parsed).map((item) => item.id),
   );
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   // Keep textless reasoning at settle, but not empty receipts for prose already present.
-  return parsed.filter(
-=======
   return markRetriedTools(parsed.filter(
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     (item) =>
       (item.kind === "thinking"
         ? item.lines.some(line => line.trim()) || !activityIds.has(item.id)

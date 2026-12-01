@@ -249,13 +249,10 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
   const enableFirstTaskPlanProposal =
     experimentalQuery.data?.enableFirstTaskPlanProposal === true;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   const enableQueuedMessageSteerCountdown =
     experimentalQuery.data?.enableQueuedMessageSteerCountdown === true;
-=======
   const enableCloudTrialInference =
     experimentalQuery.data?.enableCloudTrialInference === true;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const enableSmokeLab = experimentalQuery.data?.enableSmokeLab === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));

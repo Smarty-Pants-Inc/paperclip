@@ -397,14 +397,11 @@ export function taskChatItemSpacingClass(
 export function TaskChatThreadView({
   scrollingHistory,
   items,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   pinnedInputIds,
   inputAcknowledgements,
   runOutputIds,
-=======
   onboardingWelcomeAnimation,
   historyVisible = true,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   header,
   onApprovalDecision,
   onRuntimeRequestDecision,
@@ -510,15 +507,11 @@ export function TaskChatThreadView({
       const runRetry = !onTryAgainNoLiveExecutionPath && onRetryFailedRun && runId
         ? () => onRetryFailedRun(runId)
         : undefined;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-      return withEndStateOwner(renderItem(
-=======
       if (item.kind === "message" && onboardingWelcomeAnimation?.phase === "welcome"
         && item.id === onboardingWelcomeAnimation.commentId) {
-        return <TypewrittenWelcome item={item} historyVisible={historyVisible} onComplete={onboardingWelcomeAnimation.onComplete} />;
+        return withEndStateOwner(<TypewrittenWelcome item={item} historyVisible={historyVisible} onComplete={onboardingWelcomeAnimation.onComplete} />);
       }
-      return renderItem(
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+      return withEndStateOwner(renderItem(
         item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions,
         renderQueuedAction, onRuntimeRequestDecision, "classic",
         runRetry ?? onTryAgainNoLiveExecutionPath,
@@ -605,13 +598,9 @@ export function TaskChatThreadView({
       </>
     );
   }, [
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     visibleItems, endStateOwners, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice,
-=======
-    visibleItems, retryMarkers, streamlined, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+    onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
   ]);

@@ -6,14 +6,9 @@ import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { Fragment, useRef, type ReactNode } from "react";
-import type { ExecutionProjection } from "@paperclipai/shared";
-=======
-import { useRef, type ReactNode } from "react";
 import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { useTaskChatStatusLine } from "./TaskChatStatusLine";
 import { taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
@@ -138,17 +133,11 @@ function RunnerCurrentActivityTail({ status, waitingLabel, startupLabel }: {
   startupLabel?: string | null;
 }) {
   const shimmer = useTaskChatShimmer("working");
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   const dockRunId = useTaskChatSessionRun();
+  const heldStartupLabel = useHeldLabel(waitingLabel ? null : startupLabel ?? null);
   if (dockRunId !== undefined || isTerminalRunStatus(status)) return null;
   return <div className="mt-2 flex min-h-8 min-w-0 items-center gap-2 px-1 py-1 text-xs text-muted-foreground" data-testid="task-chat-current-activity" data-turn-position="tail">
-    <span className={cn(!waitingLabel && shimmer && "shimmer-text shimmer-text-muted")} aria-live="polite" data-testid="task-chat-current-activity-label">{waitingLabel ?? "Working"}</span>
-=======
-  const heldStartupLabel = useHeldLabel(waitingLabel ? null : startupLabel ?? null);
-  if (isTerminalRunStatus(status)) return null;
-  return <div className="mt-2 flex min-h-8 min-w-0 items-center gap-2 px-1 py-1 text-xs text-muted-foreground" data-testid="task-chat-current-activity" data-turn-position="tail">
     <span className={cn(!waitingLabel && shimmer && "shimmer-text shimmer-text-muted")} aria-live="polite" data-testid="task-chat-current-activity-label">{waitingLabel ?? heldStartupLabel ?? "Thinking"}</span>
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   </div>;
 }
 
@@ -183,14 +172,15 @@ function runnerWaitingLabel({ runId, status, execution, preparationLabel }: Runn
   if (status === "stopping") return "Stopping…";
   if (isTerminalRunStatus(status)) return null;
   if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) return execution.label;
-  if (preparationLabel) return preparationLabel === "Starting…" && waitingToStart ? WAITING_TO_START_LABEL : preparationLabel;
-  if (execution && execution.phase !== "working") return execution.label;
-  return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : status === "queued" ? "Starting…" : null;
+  if (!runId && preparationLabel) return ["Starting…", RUN_STARTUP_STAGE_LABELS.getting_ready].includes(preparationLabel)
+    ? waitingToStart ? WAITING_TO_START_LABEL : RUN_STARTUP_STAGE_LABELS.getting_ready
+    : preparationLabel;
+  return waitingToStart ? WAITING_TO_START_LABEL : null;
 }
 
 /** A run's queued turn with no named hold, past the startup grace period. */
 function useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs }: RunnerHeaderProps) {
-  return useWaitingToStart(preparationLabel === "Starting…" || (!preparationLabel && status === "queued" && !!runId && !execution?.cause), startedAtMs);
+  return useWaitingToStart((!runId && ["Starting…", RUN_STARTUP_STAGE_LABELS.getting_ready].includes(preparationLabel ?? "")) || (status === "queued" && !!runId && !execution?.cause), startedAtMs);
 }
 
 function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "status" | "execution">) {
@@ -253,7 +243,7 @@ export function TaskChatRunnerTurn({
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
   status: string;
   execution?: ExecutionProjection | null;
-  /** Receipt-backed progress, or neutral feedback while Send/Retry has no run yet. */
+  /** Neutral feedback while Send/Retry admission has no run yet. */
   preparationLabel?: string;
   /** The claimed run's current startup step, until its agent turn starts. */
   startupStage?: RunStartupStage | null;
@@ -478,7 +468,8 @@ export function TaskChatRunnerTurn({
   if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
-      <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel} />
+      <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
+        startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} />
     </> });
 
   const renderParts = (parts: readonly AnswerGroupPart[]) => {
@@ -500,7 +491,6 @@ export function TaskChatRunnerTurn({
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}
     >
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       <TaskChatPlacedGroup
         header={hasContent || dockRunId === undefined ? header ?? (showHeader ? <TaskChatRunnerHeader hasContent={hasContent} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
           status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
@@ -512,76 +502,5 @@ export function TaskChatRunnerTurn({
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>
-=======
-      {showHeader ? <TaskChatRunnerHeader runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
-        status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
-        finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null}
-      <TaskChatRunHealthBanner failures={mcpStartupFailures} />
-      {activityUnavailable ? (
-        <div
-          className="px-1 py-1 text-xs text-muted-foreground"
-          role="status"
-          data-testid="task-chat-activity-unavailable"
-        >
-          Live runner activity is temporarily unavailable. Retrying…
-        </div>
-      ) : null}
-      {timelineRows.length > 0 ? (
-        <div
-          className="flex min-w-0 flex-col gap-2 py-1"
-          data-testid="task-chat-turn-timeline"
-        >
-          {timelineRows.map((row) => (
-            <div
-              className="min-w-0"
-              key={`${runId ?? "run"}:${row.id}`}
-              data-testid="task-chat-turn-timeline-row"
-              data-timeline-row-id={row.id}
-              data-thread-anchor={row.id}
-            >
-              {row.kind === "activity_phase" ? (
-                <TaskChatRunnerActivityGroup item={row} />
-              ) : row.kind === "plan_document" ? (
-                <TaskChatPlanPreviewCard
-                  source={{ kind: "saved", document: row.document }}
-                  testId={
-                    row.placement === "fallback"
-                      ? "task-chat-plan-preview-fallback"
-                      : "task-chat-plan-preview"
-                  }
-                />
-              ) : row.kind === "marker" ? (
-                <TaskChatMarker item={row} />
-              ) : row.kind === "subagent_group" ? (
-                <TaskChatSubagentTree subagents={row.subagents} />
-              ) : row.kind === "protocol" ? (
-                <TaskChatProtocolCard
-                  item={row}
-                  onRuntimeRequestDecision={onRuntimeRequestDecision}
-                />
-              ) : null}
-            </div>
-          ))}
-        </div>
-      ) : null}
-      <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
-      {final ? (
-        <div
-          className="w-full"
-          data-testid="task-chat-final-response"
-        >
-          <TaskChatBubble
-            item={{ ...final, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
-            animateEntry={false}
-            hideAgentIdentity={!continuedAfterSteering}
-            actions={<TaskChatBubbleActions copyText={final.text} />}
-          />
-        </div>
-      ) : null}
-      {!final && currentActivityItems.length === 0 && !(status === "queued" && runId && (waitingLabel || agentQueueWaitFor({ status, execution })))
-        ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
-          startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
-    </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   );
 }

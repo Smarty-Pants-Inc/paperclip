@@ -4,12 +4,8 @@ import { ChevronRight, Loader2, ShieldQuestion, OctagonX, Ban, Scissors } from "
 import type { TaskChatStatusItem } from "./task-chat-model";
 import { statusLabelIcon, toolTaxonomy } from "./tool-taxonomy";
 import { isGenericStatusLabel, whimsyWord } from "./status-whimsy";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-import { parseCssTimeMs } from "./motion-tokens";
-import { useTaskChatSessionRun } from "./TaskChatSessionLog";
-=======
 import { motionTokenMs } from "./motion-tokens";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 function elapsedLabel(ms?: number): string | null {
   if (ms == null) return null;

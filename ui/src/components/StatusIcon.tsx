@@ -101,16 +101,12 @@ export function StatusIcon({ onChange, className, glyphContainerClassName, showL
               setOpen(false);
             }}
           >
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-            <StatusIcon status={s} lifecycle size="lg" />
-=======
-            {/* The current row is the task's state: draw it exactly like the trigger. */}
             <StatusIcon
-              {...(s === status ? presentation : { status: s })}
+              status={s}
+              lifecycle
               size="lg"
               className={s === "in_progress" && s !== status ? "motion-safe:animate-none" : undefined}
             />
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
             {taskStatusLabel(s)}
           </Button>
         ))}

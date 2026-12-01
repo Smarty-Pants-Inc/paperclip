@@ -17,12 +17,10 @@ interface PaperclipRunnerParserState {
   structuredFinalItemIds: Set<string>;
   runtimeRequests: Map<string, Extract<TranscriptEntry, { kind: "runtime_request" }>>;
   previousPiRuntimeFailure: string | null;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   firstSeenAtByItem: Map<string, string>;
-=======
   bridgeCalls: BridgeCallPairing;
   /** The latest row of each Paperclip tool call in flight, for a bridge call that joins it. */
-  paperclipExecutions: Map<string, { ts: string; eventType: string; summary: string; payload: JsonRecord }>;
+  paperclipExecutions: Map<string, { ts: string; providerEventId: string; eventType: string; summary: string; payload: JsonRecord }>;
 }
 
 /**
@@ -40,9 +38,8 @@ function pairedBridgeEntries(event: JsonRecord, item: JsonRecord, phase: "starte
   // The same summary the settled row shows for these arguments ("u1.txt", a search query).
   const subject = phase === "started" ? summarizeToolInput(item.input ?? item.arguments) : undefined;
   if (!row || !subject) return [];
-  return [{ kind: "provider_activity", ts: row.ts, family: "tool_execution", eventType: row.eventType, status: "running",
+  return [{ kind: "provider_activity", ts: row.ts, providerEventId: row.providerEventId, family: "tool_execution", eventType: row.eventType, status: "running",
     title: "Tool execution", summary: row.summary, payload: { ...row.payload, subject } }];
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 }
 
 type RunnerItemChannel = "progress" | "final" | "summary" | "detail" | "unknown";
@@ -799,19 +796,16 @@ function parsePrpEvent(
     const summary = family === "model_identity"
       ? text(payload.summary, text(payload.effectiveModel, text(payload.requestedModel, text(payload.provider, eventType))))
       : text(payload.summary, text(payload.name, text(payload.query, eventType)));
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    return [{ kind: "provider_activity", ts, providerEventId: canonicalRunnerEventId(event, ts), family, eventType, status, title, summary, payload }];
-=======
+    const providerEventId = canonicalRunnerEventId(event, ts);
     if (family === "tool_execution") {
       state.bridgeCalls.execution(eventType, payload);
       const executionId = text(payload.executionId);
       if (executionId && payload.namespace === "paperclip") {
-        if (status === "running") state.paperclipExecutions.set(executionId, { ts, eventType, summary, payload });
+        if (status === "running") state.paperclipExecutions.set(executionId, { ts, providerEventId, eventType, summary, payload });
         else state.paperclipExecutions.delete(executionId);
       }
     }
-    return [{ kind: "provider_activity", ts, family, eventType, status, title, summary, payload }];
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+    return [{ kind: "provider_activity", ts, providerEventId, family, eventType, status, title, summary, payload }];
   }
   if (eventType === "workspace.change.updated" || eventType === "workspace.diff.recorded") {
     return [workspaceChangeEntry(payload, ts)];
@@ -885,12 +879,9 @@ function createParserState(): PaperclipRunnerParserState {
     structuredFinalItemIds: new Set(),
     runtimeRequests: new Map(),
     previousPiRuntimeFailure: null,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     firstSeenAtByItem: new Map(),
-=======
     bridgeCalls: createBridgeCallPairing(),
     paperclipExecutions: new Map(),
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   };
 }
 
