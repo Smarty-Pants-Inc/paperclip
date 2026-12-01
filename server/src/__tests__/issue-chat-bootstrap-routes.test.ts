@@ -10,12 +10,9 @@ import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
-=======
 import { recordAntigravitySwarmRequest } from "../services/antigravity-swarm.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("task chat bootstrap", () => {
@@ -278,7 +275,6 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(res.body.items[0].recentComments).not.toHaveProperty("oldestCommentId");
   });
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   // A session descriptor is a launch selection, not a provider response report.
   // Exercise the real HTTP builders, not a mock of the projection or current agent config.
   it("projects null before selection and the saved launch model after agent configuration changes", async () => {
@@ -347,7 +343,8 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       runnerProfileJson: { nativeExecutionInput: { provider: { model: "new-run-launch" } } },
     }).where(eq(heartbeatRuns.id, nextRunId));
     expect(await readModels()).toEqual(Array(4).fill({ name: "new-run-launch", source: "launch" }));
-=======
+  });
+
   it("marks a recorded /swarm request on every path that returns comments to the thread", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Swarm marker");
     const server = app(f.actor);
@@ -369,7 +366,6 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       const batch = await request(server).get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
       expect(marks(batch.body.items[0].recentComments.comments), "batch chat-bootstrap").toEqual([requested]);
     }
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   });
 
   it("follows request order with mixed UUIDs and identifiers, and reads a task named twice once per ref", async () => {

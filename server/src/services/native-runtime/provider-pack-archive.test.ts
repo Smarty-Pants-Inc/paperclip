@@ -554,7 +554,6 @@ it.skipIf(!tar || !hasZstd).each([
   await expect(fs.lstat(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 // Smarty seam: e1e16dd3's rename is reverted to Paperclip's delete; its never-OK target fence stays.
 it("refuses an unsafe pack target before any command, and a failed delete stops the upload", async () => {
   const { root, pack } = await fixture();
@@ -586,7 +585,6 @@ it("refuses an unsafe pack target before any command, and a failed delete stops 
     expect(verifyUploaded).not.toHaveBeenCalled();
   }
 });
-=======
 it("produces byte-identical layered archives and receipts across serial and parallel compression", async () => {
   const fixedTime = new Date("2026-01-01T00:00:00.000Z");
   const makeDeterministicPack = async (prefix: string) => {
@@ -899,4 +897,3 @@ it("narrows native execution providers safely and fails open when manifest is ab
   expect(requiredProviderAssetNames({ kind: "acpx", agent: "cursor" })).toEqual(["cursor"]);
   expect(requiredProviderAssetNames({ kind: "acpx", agent: "future-provider" })).toBeNull();
 });
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5

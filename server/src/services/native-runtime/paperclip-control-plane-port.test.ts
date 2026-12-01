@@ -1,14 +1,11 @@
 import { issueService } from "../issues.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "../heartbeat/session-preparation.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { getAdapterSessionCodec } from "../heartbeat/run-state.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../heartbeat/workspaces.js";
 import * as issueCommentWrites from "../issue-comment-writes.js";
-=======
 import { DELETED_TEXT } from "../tool-access/connections/content-cleaning.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { plugins } from "@paperclipai/db";
 import { readTaskPanelActivations } from "../plugin-task-panels.js";

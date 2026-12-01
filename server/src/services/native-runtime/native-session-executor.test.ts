@@ -39,12 +39,8 @@ import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { configuredEnvironment, configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-=======
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { beginRunStartupStages, finishRunStartupStages, getRunStartupStage } from "../run-startup-stage.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
@@ -375,7 +371,6 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
   const original = await importOriginal<
     typeof import("../../vendor/paperclip-runner/index.js")
   >();
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   // Partial session doubles still obey the required snapshot contract. Keep
   // their identity and explicit snapshot spies; production backends return
   // HarnessNativeSession for both open and recover.
@@ -387,13 +382,11 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
     }
     return session;
   };
-=======
   // Antigravity's release state is stubbed per test (qualified by default, pending for historical checks).
   const antigravityPending = { ...original.QUALIFIED_ACPX_PROFILES.antigravity, qualificationStatus: "pending" as const };
   const profiles = { ...original.QUALIFIED_ACPX_PROFILES };
   Object.defineProperty(profiles, "antigravity", { enumerable: true,
     get: () => antigravityPack.released ? original.QUALIFIED_ACPX_PROFILES.antigravity : antigravityPending });
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   return {
     ...original,
     QUALIFIED_ACPX_PROFILES: profiles,
@@ -3051,7 +3044,6 @@ describe("remote provider pack manifest", () => {
     return JSON.stringify(value);
   };
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   const restoreArtifactFixture = async (input: { targetRoot: string; receipt: { manifest: { payload: { artifacts: object } } } }) => {
     await mkdir(input.targetRoot, { recursive: true });
     for (const name of Object.keys(input.receipt.manifest.payload.artifacts)) {
@@ -3059,10 +3051,7 @@ describe("remote provider pack manifest", () => {
     }
   };
 
-  it.each(["opencode", "opencode-new-durable", "opencode-new-durable-reset", "opencode-new-durable-inspect-reset", "opencode-new-durable-provider-reset", "opencode-new-durable-store-failed", "opencode-new-durable-publish-failed", "opencode-new-durable-slow-capture", "opencode-new-durable-ready", "opencode-continuation", "opencode-continuation-missing", "opencode-continuation-no-receipt", "opencode-continuation-replacement", "opencode-continuation-cold", "opencode-continuation-legacy-durable", "opencode-continuation-prior-receipt", "opencode-dirty", "opencode-diagnostics", "opencode-diagnostics-stale", "cursor", "claude-x64", "claude-arm64"] as const)("uses the bundled Linux image authority for remote %s without controller overrides", async provider => {
-=======
   it.each(["opencode", "opencode-new-durable", "opencode-new-durable-reset", "opencode-new-durable-inspect-reset", "opencode-new-durable-provider-reset", "opencode-new-durable-store-failed", "opencode-new-durable-publish-failed", "opencode-new-durable-slow-capture", "opencode-new-durable-ready", "opencode-continuation", "opencode-continuation-missing", "opencode-continuation-no-receipt", "opencode-continuation-replacement", "opencode-continuation-cold", "opencode-continuation-legacy-durable", "opencode-continuation-prior-receipt", "opencode-continuation-prior-receipt-replacement", "opencode-dirty", "opencode-diagnostics", "opencode-diagnostics-stale", "cursor", "claude-x64", "claude-arm64"] as const)("uses the bundled Linux image authority for remote %s without controller overrides", async provider => {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     const firstDurable = provider.startsWith("opencode-new-durable");
     // A sandbox connection drops once while the settled state is read out.
     let checkpointReadResets = provider === "opencode-new-durable-reset" ? 1 : 0;
@@ -3632,7 +3621,6 @@ describe("remote provider pack manifest", () => {
     }
   });
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   it("admits a pack that declares only pi_rpc and refuses other harnesses' leftovers in it (Smarty seam)", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-pi-only-pack-"));
     try {
@@ -3679,8 +3667,6 @@ describe("remote provider pack manifest", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it("validates cold provider-pack staging and release-bound asset identities", async () => {
-=======
   describe("remote provider pack reattach and relaunch after deploy or restart", () => {
     function buildPackManifest(revision: string, overrides?: { proxyChar?: string; contractChar?: string; nodeChar?: string }) {
       const digest = "sha256:" + (overrides?.contractChar ?? "a").repeat(64);
@@ -4211,7 +4197,6 @@ describe("remote provider pack manifest", () => {
   });
 
   it("accepts a fully digested pack and rejects artifact tampering", async () => {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     const root = await mkdtemp(join(tmpdir(), "paperclip-provider-pack-"));
     await mkdir(join(root, "dist", "cli"), { recursive: true });
     await mkdir(join(root, "node_modules", "node", "bin"), { recursive: true });

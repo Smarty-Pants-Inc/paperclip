@@ -1,10 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { eq } from "drizzle-orm";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { documents, documentRevisions, issueDocuments, issuePlanDecompositions, issueThreadInteractions } from "@paperclipai/db";
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -219,7 +216,6 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     };
   }
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   async function privacyRun(f: Awaited<ReturnType<typeof seedFixture>>, person: boolean, userId = f.ownerId): Promise<Express.Request["actor"]> {
     const [comment] = person ? await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.openIssue.id, authorUserId: userId, body: "Please make this work private" }).returning() : [];
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgent.id, issueId: f.openIssue.id, status: "running", contextSnapshot: { issueId: f.openIssue.id } }).returning();
@@ -324,7 +320,8 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     expect((await request(app).post(`/api/companies/${f.companyId}/issues`).send({ title: "Open default" }).expect(201)).body.visibility).toBe("open");
     expect((await request(app).post(`/api/companies/${f.companyId}/issues`).send({ title: "Inherited", parentId: f.openIssue.id }).expect(201)).body.visibility).toBe("private");
     expect((await request(app).post(`/api/issues/${f.openIssue.id}/children`).send({ title: "Inherited child", status: "backlog" }).expect(201)).body.visibility).toBe("private");
-=======
+  });
+
   it("protects personal dashboard conversations from break-glass and title writes by teammates", async () => {
     const fixture = await seedFixture();
     const issueId = fixture.privateIssueId;
@@ -348,7 +345,6 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     const renamed = await request(owner).put(`/api/issues/${issueId}/title`).send({ title: "My dashboard" }).expect(200);
     expect(renamed.body.title).toBe("My dashboard");
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.break_glass_read"))).toEqual([]);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   });
 
   it("requires explicit owner/admin break-glass and records both audit evidence and an owner-visible notice", async () => {

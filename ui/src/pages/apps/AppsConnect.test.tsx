@@ -1,81 +1,59 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+import { act, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { CONNECTABLE_APP_DEFINITIONS, GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getAppStoreDefinition, pluginAppDefinition, pluginAppSlug, setPluginAppDefinitions } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, type RequestOptions } from "@/api/client";
+import { aiConnectionsApi } from "@/api/ai-connections";
+import { queryKeys } from "@/lib/queryKeys";
+import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
+import { rememberSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
 import { AppsConnect } from "./AppsConnect";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
-const mocks = vi.hoisted(() => ({
-  navigate: vi.fn(),
-  searchParams: new URLSearchParams(),
-  params: {} as { appKey?: string },
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "board-user", settled: true, failed: false }), resolveAccountUserId: async () => "board-user" }));
+
+const hostedLoginMocks = vi.hoisted(() => ({
+  health: vi.fn(),
+  environments: vi.fn(),
+  capabilities: vi.fn(),
+  authSignal: vi.fn(),
+  connections: vi.fn(),
 }));
 
-vi.mock("@/lib/router", () => ({
-  useNavigate: () => mocks.navigate,
-  useParams: () => mocks.params,
-  useSearchParams: () => [mocks.searchParams, vi.fn()] as const,
-}));
-
-vi.mock("@/context/CompanyContext", () => ({
-  useCompany: () => ({ selectedCompanyId: "company-1" }),
-}));
-
-vi.mock("@/api/ai-connections", () => ({
-  aiConnectionsApi: {
-    list: vi.fn().mockResolvedValue({ connections: [], canManageConnections: true }),
-    loginSetup: vi.fn(),
-    startLocalLogin: vi.fn().mockResolvedValue({
-      attemptId: "attempt-1",
-      authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=antigravity-state",
-    }),
-    checkLocalLogin: vi.fn().mockResolvedValue({
-      status: "sign_in_required",
-      authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=antigravity-state",
-    }),
-    cancelLocalLogin: vi.fn().mockResolvedValue({ ok: true }),
-  },
-}));
-
-vi.mock("@/api/agents", () => ({
-  agentsApi: {
-    list: vi.fn().mockResolvedValue([]),
-    getAdapterAuthSignal: vi.fn().mockResolvedValue({ status: "missing" }),
-  },
-}));
+vi.mock("@/api/ai-connections", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/api/ai-connections")>();
+  return {
+    ...original,
+    aiConnectionsApi: {
+      ...original.aiConnectionsApi,
+      list: hostedLoginMocks.connections,
+      loginSetup: vi.fn(),
+      startLocalLogin: vi.fn().mockResolvedValue({
+        attemptId: "attempt-1",
+        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=antigravity-state",
+      }),
+      checkLocalLogin: vi.fn().mockResolvedValue({
+        status: "sign_in_required",
+        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=antigravity-state",
+      }),
+      cancelLocalLogin: vi.fn().mockResolvedValue({ ok: true }),
+    },
+  };
+});
 
 vi.mock("@/api/environments", () => ({
   environmentsApi: {
-    list: vi.fn().mockResolvedValue([]),
-    capabilities: vi.fn().mockResolvedValue({ environments: {} }),
-  },
-}));
-
-vi.mock("@/api/instanceSettings", () => ({
-  instanceSettingsApi: {
-    get: vi.fn().mockResolvedValue({}),
-    getExperimental: vi.fn().mockResolvedValue({}),
-    getGeneral: vi.fn().mockResolvedValue({ executionMode: "standard" }),
+    list: hostedLoginMocks.environments,
+    capabilities: hostedLoginMocks.capabilities,
   },
 }));
 
 vi.mock("@/api/health", () => ({
-  healthApi: {
-    get: vi.fn().mockResolvedValue({
-      status: "ok",
-      deploymentMode: "authenticated",
-      deploymentExposure: "public",
-      localAiLoginSupported: false,
-      hostedGoogleAiLoginSupported: true,
-    }),
-  },
-}));
-
-vi.mock("@/api/tools", () => ({
-  toolsApi: {
-    listGallery: vi.fn().mockResolvedValue({ apps: [] }),
-    listConnections: vi.fn().mockResolvedValue({ connections: [] }),
-  },
+  healthApi: { get: hostedLoginMocks.health },
 }));
 
 vi.mock("@/components/new-agent/useSavedProviderKeys", () => ({
@@ -87,7 +65,128 @@ vi.mock("@/components/new-agent/useSavedProviderKeys", () => ({
   }),
 }));
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
+const intentSetupMock = vi.hoisted(() => vi.fn());
+const intentPhaseMock = vi.hoisted(() => vi.fn().mockResolvedValue({}));
+vi.mock("@/api/connection-intents", () => ({ connectionIntentsApi: { setupOptions: intentSetupMock, setPhase: intentPhaseMock } }));
+
+const listGalleryMock = vi.hoisted(() => vi.fn());
+const experimentalMock = vi.hoisted(() => vi.fn());
+vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: {
+  getExperimental: experimentalMock,
+  get: async () => ({ defaultEnvironmentId: "local-env" }),
+  getGeneral: async () => ({}),
+} }));
+const listApplicationsMock = vi.hoisted(() => vi.fn());
+const listConnectionsMock = vi.hoisted(() => vi.fn());
+const listConnectionGrantsMock = vi.hoisted(() => vi.fn());
+const getConnectionMock = vi.hoisted(() => vi.fn());
+const getConnectionInstallsMock = vi.hoisted(() => vi.fn());
+const connectAppMock = vi.hoisted(() => vi.fn());
+const startOAuthMock = vi.hoisted(() => vi.fn());
+const finishAppMock = vi.hoisted(() => vi.fn());
+const getAwsSetupMock = vi.hoisted(() => vi.fn());
+const putConnectionInstallsMock = vi.hoisted(() => vi.fn());
+const getCloudConnectorEnrollmentMock = vi.hoisted(() => vi.fn());
+const startCloudConnectorEnrollmentMock = vi.hoisted(() => vi.fn());
+const listAgentsMock = vi.hoisted(() => vi.fn());
+const mockNavigate = vi.hoisted(() => vi.fn());
+const openAggregatorTaskMock = vi.hoisted(() => vi.fn());
+vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: openAggregatorTaskMock }) }));
+const navigateTopLevelMock = vi.hoisted(() => vi.fn());
+const popupAssignMock = vi.hoisted(() => vi.fn());
+const mockSearch = vi.hoisted(() => ({ value: "" }));
+const mockParams = vi.hoisted(() => ({ appKey: undefined as string | undefined }));
+const mockCompany = vi.hoisted(() => ({
+  value: {
+    selectedCompanyId: "company-1" as string | undefined,
+    selectedCompany: { id: "company-1", name: "Paperclip" } as { id: string; name: string } | null,
+  },
+}));
+
+const ZAPIER = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "zapier")!;
+const GITHUB = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "github")!;
+const GITHUB_COPILOT = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "github-copilot")!;
+const GITHUB_MANAGED = {
+  ...GITHUB,
+  ownershipAvailability: {
+    ...GITHUB.ownershipAvailability,
+    platform_shared: true,
+  },
+};
+const NOTION = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "notion")!;
+const ASANA = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "asana")!;
+const ASANA_MANAGED = {
+  ...ASANA,
+  ownershipAvailability: { ...ASANA.ownershipAvailability, platform_shared: true },
+};
+const BOX = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "box")!;
+const POSTHOG = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "posthog")!;
+const NEON = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "neon")!;
+const SUPERAGENT = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "superagent")!;
+const GAUGE = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "gauge")!;
+const CIRCLEBACK = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "circleback")!;
+const DITTO = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "ditto")!;
+const BRAINTRUST = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "braintrust")!;
+const POSTMAN = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "postman")!;
+const SHOPIFY = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "shopify")!;
+const GOOGLE_SHEETS = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "google-sheets")!;
+const GOOGLE_CALENDAR = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "google-calendar")!;
+const GOOGLE_DRIVE = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "google-drive")!;
+const GMAIL = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "gmail")!;
+const PAGERDUTY = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "pagerduty")!;
+const AWS = CONNECTABLE_APP_DEFINITIONS.find((app) => app.slug === "aws")!;
+
+vi.mock("@/api/tools", () => ({
+  toolsApi: {
+    syncAggregatorApps: vi.fn().mockResolvedValue({ apps: [], sync: { status: "idle" }, discovery: { availability: "available" } }),
+    listGallery: (companyId: string) => listGalleryMock(companyId),
+    listApplications: (companyId: string, options?: RequestOptions) => options ? listApplicationsMock(companyId, options) : listApplicationsMock(companyId),
+    listConnections: (companyId: string, options?: RequestOptions) => options ? listConnectionsMock(companyId, options) : listConnectionsMock(companyId),
+    listConnectionGrants: (connectionId: string) => listConnectionGrantsMock(connectionId),
+    getConnection: (id: string) => getConnectionMock(id),
+    getConnectionInstalls: (id: string) => getConnectionInstallsMock(id),
+    connectApp: (companyId: string, input: unknown) => connectAppMock(companyId, input),
+    getAwsSetup: (connectionId: string, accessLevel?: string) => getAwsSetupMock(connectionId, accessLevel),
+    startOAuth: (connectionId: string, input?: unknown) => startOAuthMock(connectionId, input),
+    finishApp: (companyId: string, connectionId: string, input: unknown) =>
+      finishAppMock(companyId, connectionId, input),
+    putConnectionInstalls: (connectionId: string, installs: unknown) =>
+      putConnectionInstallsMock(connectionId, installs),
+    getCloudConnectorEnrollment: () => getCloudConnectorEnrollmentMock(),
+    startCloudConnectorEnrollment: (companyId: string, label?: string, returnTo?: string) =>
+      startCloudConnectorEnrollmentMock(companyId, label, returnTo),
+  },
+}));
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: (companyId: string) => listAgentsMock(companyId),
+    getAdapterAuthSignal: hostedLoginMocks.authSignal,
+  },
+}));
+
+vi.mock("@/lib/browserNavigation", () => ({
+  navigateTopLevel: (target: string) => navigateTopLevelMock(target),
+}));
+
+vi.mock("@/lib/router", () => ({
+  useNavigate: () => mockNavigate,
+  useParams: () => mockParams,
+  useSearchParams: () => [new URLSearchParams(mockSearch.value), vi.fn()],
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => mockCompany.value,
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("@/context/ToastContext", () => ({
+  useToast: () => ({ pushToast: vi.fn() }),
+}));
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -312,6 +411,7 @@ function customerOwnedApp(app: typeof GMAIL) {
     ownershipAvailability: { platform_shared: false, customer: true, dcr: true },
   };
 }
+
 
 describe("AppsConnect — Connect with a link (M4 frame)", () => {
   let container: HTMLDivElement;
@@ -4641,18 +4741,37 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
       configValues: { allowedSpreadsheetIds: ["sheet_123", "sheet_456"] },
     });
   });
-=======
+});
+
+
+describe("AppsConnect Antigravity routing and branding", () => {
 let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.params = {};
-  mocks.searchParams = new URLSearchParams();
+  hostedLoginMocks.health.mockResolvedValue({
+    status: "ok",
+    deploymentMode: "authenticated",
+    deploymentExposure: "public",
+    localAiLoginSupported: false,
+    hostedGoogleAiLoginSupported: true,
+  });
+  hostedLoginMocks.environments.mockResolvedValue([]);
+  hostedLoginMocks.capabilities.mockResolvedValue({ environments: {} });
+  hostedLoginMocks.authSignal.mockResolvedValue({ status: "missing" });
+  hostedLoginMocks.connections.mockResolvedValue({ connections: [], canManageConnections: true });
+  experimentalMock.mockResolvedValue({});
+  mockSearch.value = "";
+  listConnectionsMock.mockResolvedValue({ connections: [], canManageConnections: true });
+  listGalleryMock.mockResolvedValue({ apps: [] });
+  listAgentsMock.mockResolvedValue([]);
+  mockCompany.value = { selectedCompanyId: "company-1", selectedCompany: { id: "company-1", name: "Paperclip" } };
+  mockParams.appKey = undefined;
+  mockSearch.value = new URLSearchParams().toString();
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 });
 
 afterEach(() => {
@@ -4671,12 +4790,12 @@ function renderAppsConnect() {
   });
 }
 
-describe("AppsConnect Antigravity routing and branding", () => {
+
   it.each(["google", "google-ai"])("redirects legacy source=%s links to source=antigravity while preserving query params", async (legacySource) => {
-    mocks.searchParams = new URLSearchParams({ source: legacySource, reconnect: "conn-123" });
+    mockSearch.value = new URLSearchParams({ source: legacySource, reconnect: "conn-123" }).toString();
     renderAppsConnect();
     await vi.waitFor(() => {
-      expect(mocks.navigate).toHaveBeenCalledWith(
+      expect(mockNavigate).toHaveBeenCalledWith(
         "/apps/connect?source=antigravity&reconnect=conn-123",
         { replace: true },
       );
@@ -4684,7 +4803,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("renders Connect Antigravity with the Antigravity logo and hosted sign-in prompt for source=antigravity", async () => {
-    mocks.searchParams = new URLSearchParams({ source: "antigravity" });
+    mockSearch.value = new URLSearchParams({ source: "antigravity" }).toString();
     renderAppsConnect();
 
     await vi.waitFor(() => {

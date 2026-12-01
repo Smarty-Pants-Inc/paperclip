@@ -15,12 +15,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot, TaskChatPlacedGroup, TaskChatQuestionGroup } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
-=======
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import type {
@@ -39,12 +36,9 @@ import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { HeartbeatRun } from "@paperclipai/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { chatHistoryReadEvents, compactChatHistoryReadEvents, continuousChatHistoryReadEvents, historyReadAt, historyReadRunA,
   historyReadRunB, omitHistoryReads } from "../../../server/src/__tests__/fixtures/chat-history-reads";
-=======
 import { ApiError } from "@/api/api-error";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
@@ -221,7 +215,6 @@ async function settleThreadLayout() {
   await act(async () => {});
 }
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 describe("C31 standalone thread", () => {
   beforeEach(() => {
     nativeTranscriptState.hydratedRunIds = new Set(["refused"]);
@@ -479,7 +472,8 @@ describe("C31 standalone thread", () => {
     expect(container.textContent).toContain("Start a new session before sending again.");
     expect(onAdd).not.toHaveBeenCalled();
   });
-=======
+});
+
 it("opens the agent's chat from a task and settings from the direct chat", () => {
   const agent = { id: "agent-id", name: "Mira Vale", urlKey: "mira-vale-2" } as Agent;
   const identity = <TaskChatAgentIdentity agentName={agent.name} agent={agent} />;
@@ -493,7 +487,6 @@ it("opens the agent's chat from a task and settings from the direct chat", () =>
 
   render(identity);
   expect(link()).toBe("/agents/agent-id/overview");
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 });
 
 describe.each(["legacy", "native"] as const)("historical %s system status", (runtimeMode) => {
