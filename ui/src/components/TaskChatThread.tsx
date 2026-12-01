@@ -2158,6 +2158,15 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       if (heardOpening) continue;
       const run = runId ? runsById.get(runId) : undefined;
       const opening = run && openingInputsByRun.get(run.id)?.questionIds.has(comment.id);
+      // A terminal input-aware run proves this mid-run send was never heard.
+      // Keep it after that run's output until a later run supplies its read.
+      if (run && !opening && isTerminalRunStatus(run.status) &&
+          deliveryPointsByRun.get(run.id)?.protocol === "INPUT_AWARE" && toMs(comment.createdAt) > toMs(run.createdAt)) {
+        pinned.add(comment.id);
+        unheard.add(comment.id);
+        olderUnheard = true;
+        continue;
+      }
       const sentWhileLive = runs.some(previous => {
         const meta = linkedRunMetaById.get(previous.id);
         return previous.id !== runId &&
@@ -2808,7 +2817,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
         animateEntry: liveHandoffIds.has(handoff.id) }));
   }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
-  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
+  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds, sourceRunByItemId } = useMemo(() => {
     const embeddedHandoffIds = new Set<string>();
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
@@ -3797,6 +3806,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       emptyStoppedRunIds,
       runnerSegmentsById,
       cutLogNoteRunIds,
+      sourceRunByItemId,
     };
   }, [
     orderedEntries,
@@ -3851,6 +3861,21 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     currentUserId,
     userLabelMap,
   ]);
+
+  const runOutputRuns = useMemo(() => {
+    const result = new Map(placementItemRuns);
+    // A carried input's send clock precedes its next run. Include that run's
+    // authored turns when choosing the floor below its pre-read output.
+    const carriedReadRuns = new Set(heardPoints.filter(point => {
+      const comment = commentsById.get(point.questionId);
+      const run = runs.find(candidate => candidate.id === point.runId);
+      return comment && run && toMs(comment.createdAt) < toMs(run.createdAt) &&
+        deliveryPointsByRun.get(run.id)?.protocol === "INPUT_AWARE";
+    }).map(point => point.runId));
+    for (const [id, runId] of sourceRunByItemId)
+      if (carriedReadRuns.has(runId)) result.set(id, runId);
+    return result;
+  }, [placementItemRuns, sourceRunByItemId, heardPoints, commentsById, runs, deliveryPointsByRun]);
 
   // Hand off once the settled turn or its reply comment is in the thread; a
   // stopped run that yields neither is released by the backstop timeout so the
@@ -5409,7 +5434,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
                         pinnedInputIds={pinnedInputIds}
                         unheardInputIds={unheardInputIds}
                         inputHeardPoints={inputHeardPoints}
-                        runOutputRuns={placementItemRuns}
+                        runOutputRuns={runOutputRuns}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
                         renderInteraction={renderInteraction}

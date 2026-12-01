@@ -8794,20 +8794,67 @@ describe("native opening placement and segment order", () => {
     const steer = { ...comment("m2", "Unheard follow-up", 5), consumedByRunId: runId, steeredIntoRunId: runId };
     const output = { ...comment("notice", "Run output after the send", 7), authorType: "system" as const, authorUserId: null, createdByRunId: runId };
     const active = { ...run, id: runId, status, finishedAt: status === "running" ? null : at(10), runModel: null, invocationSource: "issue", triggerDetail: null };
-    nativeTranscriptState.hydratedRunIds = new Set([runId]);
-    nativeTranscriptState.transcriptByRun.set(runId, [
-      { kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false },
-      ...(status === "failed" ? [{ kind: "run_terminal", runState: status, turnState: status, disposition: "blocked", ts: at(10) } as TranscriptEntry] : []),
-    ]);
-    for (let reload = 0; reload < 2; reload++) {
-      if (reload) render(<div />);
-      render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer, output]}
-        activeRun={status === "running" ? active : null} linkedRuns={[{ ...active,
-          ...oldDriverSteeringFacts({}), ...({ contextCommentId: "m1" } as object) }]} />);
-      await settleThreadLayout();
-      assertBefore(status === "running" ? output.body : steer.body, status === "running" ? steer.body : output.body);
-      if (status === "failed") assertBefore(steer.body, "Run failed");
-      expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe(status === "running" ? "unheard" : null);
+    for (const inputAware of [false, true]) {
+      render(<div />);
+      nativeTranscriptState.hydratedRunIds = new Set([runId]);
+      const entries: TranscriptEntry[] = [
+        ...(inputAware ? [{ kind: "system", text: "", ts: at(0), eventSeq: 1, steeringEvent: { kind: "input", turnId: "turn" } } as TranscriptEntry] : []),
+        { kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), eventSeq: 2, delta: false },
+        ...(status === "failed" ? [{ kind: "run_terminal", runState: status, turnState: status, disposition: "blocked", ts: at(10), eventSeq: 3 } as TranscriptEntry] : []),
+      ];
+      nativeTranscriptState.transcriptByRun.set(runId, entries);
+      const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, steer, output],
+        activeRun: status === "running" ? active : null, linkedRuns: [{ ...active,
+          ...oldDriverSteeringFacts({}), ...({ contextCommentId: "m1" } as object) }] };
+      for (let reload = 0; reload < 2; reload++) {
+        if (reload) render(<div />);
+        render(<TaskChatThread {...props} />);
+        await settleThreadLayout();
+        const pending = status === "running" || inputAware;
+        assertBefore(pending ? output.body : steer.body, pending ? steer.body : output.body);
+        if (status === "failed") assertBefore(inputAware ? "Run failed" : steer.body, inputAware ? steer.body : "Run failed");
+        expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe(pending ? "unheard" : null);
+      }
+      if (inputAware && status === "failed") {
+        const nextId = "next-turn";
+        const next = { ...active, id: nextId, runId: nextId, status: "running", createdAt: at(12), startedAt: at(12), finishedAt: null,
+          contextCommentId: "m2", firstTurnCommentIds: ["m2"] };
+        const taken = { ...steer, consumedByRunId: nextId, steeredIntoRunId: undefined };
+        const heardEntries: TranscriptEntry[] = [
+          { kind: "system", text: "", ts: at(12), eventSeq: 1, steeringEvent: { kind: "input", turnId: "next", inputId: "next:input:opening" } },
+          { kind: "assistant", channel: "progress", text: "Next run work after hearing", itemId: "after", ts: at(16), eventSeq: 2, delta: false },
+        ];
+        nativeTranscriptState.hydratedRunIds = new Set([runId, nextId]);
+        nativeTranscriptState.transcriptByRun.set(nextId, heardEntries);
+        for (let repeat = 0; repeat < 3; repeat++) {
+          if (repeat === 2) render(<div />);
+          render(<TaskChatThread {...props} comments={[first, taken, output]} activeRun={next} linkedRuns={[...props.linkedRuns, next]} />);
+          await settleThreadLayout();
+          assertBefore("Still working", steer.body);
+          assertBefore(steer.body, "Next run work after hearing");
+          expect(container.querySelectorAll('#comment-m2 [data-testid="task-chat-human-bubble"]')).toHaveLength(1);
+          expect(container.querySelector('#comment-m2 [data-delivery-state="unheard"]')).toBeNull();
+        }
+        const other = { ...comment("m3", "A different opening request", 11), consumedByRunId: nextId };
+        const late = { ...next, contextCommentId: "m3", firstTurnCommentIds: ["m3"] };
+        nativeTranscriptState.transcriptByRun.set(nextId, [
+          heardEntries[0]!,
+          { kind: "assistant", channel: "progress", text: "Next run work before hearing", itemId: "before", ts: at(13), eventSeq: 2, delta: false },
+          { kind: "system", text: "", ts: at(14), eventSeq: 3, steeringEvent: { kind: "ack", turnId: "next", commentId: "m2" } },
+          { kind: "system", text: "", ts: at(15), eventSeq: 4, steeringEvent: { kind: "input", turnId: "next", inputId: "next:input:m2" } },
+          { ...heardEntries[1]!, eventSeq: 5 },
+        ]);
+        for (let repeat = 0; repeat < 3; repeat++) {
+          if (repeat !== 1) render(<div />);
+          render(<TaskChatThread {...props} comments={[first, taken, output, other]} activeRun={late} linkedRuns={[...props.linkedRuns, late]} />);
+          await settleThreadLayout();
+          assertBefore("Still working", steer.body);
+          assertBefore("Next run work before hearing", steer.body);
+          assertBefore(steer.body, "Next run work after hearing");
+          expect(container.querySelectorAll('#comment-m2 [data-testid="task-chat-human-bubble"]')).toHaveLength(1);
+          expect(container.querySelector('#comment-m2 [data-delivery-state="unheard"]')).toBeNull();
+        }
+      }
     }
   });
 
