@@ -184,6 +184,7 @@ export interface NewestChatInput {
   runId?: string;
   runStatus?: string;
   withdrawn?: boolean;
+  returnedToComposer?: boolean;
   runStartedAtMs?: number | null;
   heardPoint?: { atMs: number; afterEventSeq?: number; identity?: string };
 }
@@ -212,7 +213,7 @@ export function newestMessageStatus(input: NewestChatInput | null, facts: {
   const terminal = ["failed", "timed_out"].includes(facts.status ?? "") ||
     (!facts.stopping && ["cancelled", "interrupted"].includes(facts.status ?? ""));
   const threadOwnsEnding = terminal && Boolean(facts.runId && facts.terminalNoticeRunIds?.has(facts.runId));
-  const result = { visible: !threadOwnsEnding && Boolean((input && !facts.sealed) || facts.selfStarted), sealed: facts.sealed,
+  const result = { visible: !threadOwnsEnding && Boolean((input && !facts.sealed && !input.returnedToComposer) || facts.selfStarted), sealed: facts.sealed,
     agentId: facts.selfStarted ? facts.agentId : input?.agentId, runId: facts.runId, clockKey: facts.clockKey,
     startedAtMs: facts.startedAtMs };
   let state: TaskChatLineState;
