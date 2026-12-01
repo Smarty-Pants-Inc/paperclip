@@ -1389,6 +1389,19 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       queryKey: queryKeys.issues.comments("issue-1"),
       refetchType: "inactive",
     });
+    // A continuous run can save an answer without a terminal status event.
+    // Its reply receipts must catch up without relying on the foreground poll.
+    expect(invalidations).toContainEqual({ queryKey: queryKeys.issues.runs("issue-1") });
+    expect(invalidations).toContainEqual({ queryKey: queryKeys.issues.runs("PAP-759") });
+    for (const actorType of ["agent", "user"]) {
+      invalidations.length = 0;
+      __liveUpdatesTestUtils.invalidateActivityQueries(queryClient as never, "company-1", {
+        entityType: "issue", entityId: "issue-1", action: "issue.comment_added", actorType,
+        actorId: "agent-1", notificationDetails: { commentId: "comment-1" },
+      }, { userId: null, agentId: null }, { pathname: "/PAP/issues/PAP-759", isForegrounded: false });
+      expect(invalidations.some(input => JSON.stringify(input) === JSON.stringify({ queryKey: queryKeys.issues.runs("issue-1") })))
+        .toBe(actorType === "agent");
+    }
   });
 
   it("refetches visible comments when an authenticated event omits hydration details", () => {
