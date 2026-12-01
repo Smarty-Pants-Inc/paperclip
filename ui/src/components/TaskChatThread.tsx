@@ -255,6 +255,9 @@ function canonicalTranscript(entries: TranscriptEntry[], preserveEventOrder = tr
       // An empty start has not painted a position. Keep the whole item at
       // its first visible text, then retain that position for later updates.
       const position = first.text.trim() ? first : entry;
+      // Equal timestamps retain Map order: take the first visible event's
+      // slot too, not the empty placeholder's earlier insertion slot.
+      if (!first.text.trim() && entry.text.trim()) result.delete(id);
       next = { ...next, ts: position.ts, eventSeq: position.eventSeq, firstSeenAt: position.firstSeenAt ?? position.ts,
         text: entry.delta ? first.text + entry.text : entry.text || first.text,
         channel: entry.channel === "unknown" ? first.channel : entry.channel,
