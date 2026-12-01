@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "policy": "Always run never-OK guard test files added or changed by this fork since the fork base, plus issue-linked recorded faults. Guards tied only to fork-changed source run affected or nightly.",
+  "policy": "Always run never-OK guard test files added or changed by this fork since the fork base, audited guards owned or modified by this fork, plus issue-linked recorded faults. Other guards tied only to fork-changed source run affected or nightly.",
   "source": "ut-fork.tsv; existing paths only; union of default and hq evidence, deduplicated by path",
   "source_sha256": "7fd0beb2265364f452f976b077e3af0f424299f028a26254eb5e8f3b525b509d",
   "files": [
@@ -87,6 +87,307 @@
       }
     },
     {
+      "path": "packages/adapter-utils/src/server-utils.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: redacts inline secrets from resolved command metadata (L249)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: redacts inline secrets from resolved command metadata (L240)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: redacts inline secrets from resolved command metadata (L249)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/server-utils.ts",
+            "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/adapters/claude-local/src/server/execute.remote.test.ts",
+      "classes": [
+        "credential",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: does not resume saved Claude sessions for remote SSH execution without a matching remote identity (L234)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: keeps managed SSH Claude conversations and scrubs credentials (follow-up fails=%s) (L180)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: does not resume saved Claude sessions for remote SSH execution without a matching remote identity (L234)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/adapter-utils/src/server-utils.ts",
+            "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/backends/harness-driver-backend.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: retains Codex accounting and startup state through a serialized native checkpoint (L196)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: retains Codex accounting and startup state through a serialized native checkpoint (L196)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: retains Codex accounting and startup state through a serialized native checkpoint (L196)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/backends/harness-driver-backend.ts",
+            "commit": "245ba8454f9fd132ef8f8af2394637a55c409b47",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/harness-driver.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-session-backend.ts",
+            "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/protocol/replay-contract.ts",
+            "commit": "9251ad355069c4da1a8ee726b0df2339b4db0553",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/configured-environment.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: does not accept an ambient projection in the provider or shell policy (L110)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: does not accept an ambient projection in the provider or shell policy (L97)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: does not accept an ambient projection in the provider or shell policy (L110)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts",
+            "commit": "4ac6a7de01cccb398e685cacaa3b0988a379c1a5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/drivers/codex/app-server-transport.ts",
+            "commit": "38dd9522cce25a8478dd9f07b6124cbab4b20c84",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/live/runnerd-codex-transport.ts",
+            "commit": "8eeb6c9938702d27b55fff6488a95e8580263435",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/contracts/native-execution.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: accepts a closed AWS AgentCore Harness snapshot and rejects drift or unsafe limits (L360)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: accepts a closed AWS AgentCore Harness snapshot and rejects drift or unsafe limits (L360)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: accepts a closed AWS AgentCore Harness snapshot and rejects drift or unsafe limits (L360)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/backends/runtime-context.ts",
+            "commit": "33e0ccd65d573c0c266d78d0305f1f91d688dca1",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-execution.ts",
+            "commit": "8f9b4f8a3ec42734c7e85dbbc6db976ce0e19666",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/runtime-context.ts",
+            "commit": "33e0ccd65d573c0c266d78d0305f1f91d688dca1",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: recognizes a complete unclaimed bootstrap through cold checkpoint restoration (L109)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: recognizes a complete unclaimed bootstrap through cold checkpoint restoration (L111)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: recognizes a complete unclaimed bootstrap through cold checkpoint restoration (L109)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-session-backend.ts",
+            "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts",
+            "commit": "4ac6a7de01cccb398e685cacaa3b0988a379c1a5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/live/runnerd-codex-transport.ts",
+            "commit": "8eeb6c9938702d27b55fff6488a95e8580263435",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/protocol/replay-contract.ts",
+            "commit": "9251ad355069c4da1a8ee726b0df2339b4db0553",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/drivers/acpx/runtime-host.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: shares a preconfigured Claude home across sessions without staging or scrubbing credentials (L380)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: shares a preconfigured Claude home across sessions without staging or scrubbing credentials (L377)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: shares a preconfigured Claude home across sessions without staging or scrubbing credentials (L380)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/contracts/runtime-context.ts",
+            "commit": "33e0ccd65d573c0c266d78d0305f1f91d688dca1",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.context-control.test.ts",
       "classes": [
         "credential"
@@ -142,6 +443,40 @@
         "base": "1b1861c29d13427bac196932c19cb683c930e205",
         "commit": "23874cfa3f0d08afe33d0b48f928db0791cd4f04",
         "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.events.test.ts"
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.recovery.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: re-arms the continuation when recovery finds the checkpointed continuation turn lost (L125)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: re-arms the continuation when recovery finds the checkpointed continuation turn lost (L125)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: re-arms the continuation when recovery finds the checkpointed continuation turn lost (L125)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-session-backend.ts",
+            "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
       }
     },
     {
@@ -314,6 +649,46 @@
       }
     },
     {
+      "path": "server/src/__tests__/adapter-registry.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: sanitizes unexpected Copilot metadata failures (L460)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: sanitizes unexpected Copilot metadata failures (L404)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: sanitizes unexpected Copilot metadata failures (L460)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/adapters/registry.ts",
+            "commit": "254eb2957b0d37ab3804210e3e3c7cf969fd8378",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/setup-readiness.ts",
+            "commit": "67cbd53c34c903ec3c1678aef451f64772861925",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "server/src/__tests__/agent-adapter-validation-routes.test.ts",
       "classes": [
         "client-or-principal-data",
@@ -341,6 +716,75 @@
         "base": "1b1861c29d13427bac196932c19cb683c930e205",
         "commit": "3c8c4c5862c573db4a6221a80752250c9e8961af",
         "path": "server/src/__tests__/agent-adapter-validation-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-directory-working-copies.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: keeps an invalid warm checkpoint unsaved and requests stopped collection (L1260)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: keeps an invalid warm checkpoint unsaved and requests stopped collection (L1287)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: keeps an invalid warm checkpoint unsaved and requests stopped collection (L1260)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-instruction-revisions.ts",
+            "commit": "f6697e91f4684a371fb5e0ec17d163e9ac9d36e2",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-runtime.ts",
+            "commit": "6227fd21ef213f301829421ce6ea1c21c9c7fea7",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat-run-events.ts",
+            "commit": "40e93eeba5229589ee00fc3190ada8a58a0e1532",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/remote-workspace-transport.ts",
+            "commit": "616dcf1c0d64df45012678e0338884b947261451",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
       }
     },
     {
@@ -425,6 +869,80 @@
       }
     },
     {
+      "path": "server/src/__tests__/agent-permissions-routes.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: requires instance administration to enable agent-scoped raw provider traces (L730)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: requires instance administration to enable agent-scoped raw provider traces (L731)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: requires instance administration to enable agent-scoped raw provider traces (L730)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-lifecycle.ts",
+            "commit": "2db3ca0a8956a775edf18e217cf97a0fd091c2ce",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-runner-selection.ts",
+            "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agents.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/issues.ts",
+            "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "server/src/__tests__/agent-task-hierarchy-depth.test.ts",
       "classes": [
         "client-or-principal-data"
@@ -454,6 +972,231 @@
       }
     },
     {
+      "path": "server/src/__tests__/agent-test-environment-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: rejects an active environment bound to another company (L1457)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: rejects an active environment bound to another company (L1404)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. data: rejects an active environment bound to another company (L1457)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-lifecycle.ts",
+            "commit": "2db3ca0a8956a775edf18e217cf97a0fd091c2ce",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-runner-selection.ts",
+            "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-runtime.ts",
+            "commit": "6227fd21ef213f301829421ce6ea1c21c9c7fea7",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-volume-free-config-patch.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data isolation: another company cannot change an agent configuration or tracing policy (L143)",
+          "ref": "default",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. client-data isolation: another company cannot change an agent configuration or tracing policy (L143)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/ai-connections.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: commits one exchanged token without writable credential recovery storage (L434)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: commits one exchanged token without writable credential recovery storage (L392)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: commits one exchanged token without writable credential recovery storage (L434)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-runtime.ts",
+            "commit": "6227fd21ef213f301829421ce6ea1c21c9c7fea7",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/setup-readiness.ts",
+            "commit": "67cbd53c34c903ec3c1678aef451f64772861925",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/tool-access.ts",
+            "commit": "368fd5e480e8aa81b10dbbd8bed36ae220505504",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/ai-provider-routing.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: routes OpenRouter through each harness (L164)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: routes OpenRouter through each harness (L129)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: routes OpenRouter through each harness (L164)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/ai-provider-routing.ts",
+            "commit": "8b5fb40f63550a94e6e3fa7cc937536d312b1129",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "server/src/__tests__/chat-channels.integration.test.ts",
       "classes": [
         "client-or-principal-data"
@@ -480,6 +1223,81 @@
         "base": "1b1861c29d13427bac196932c19cb683c930e205",
         "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
         "path": "server/src/__tests__/chat-channels.integration.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/company-portability.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exports referenced skills as stubs by default with sanitized Paperclip extension data (L624)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exports referenced skills as stubs by default with sanitized Paperclip extension data (L624)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: exports referenced skills as stubs by default with sanitized Paperclip extension data (L624)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-lifecycle.ts",
+            "commit": "2db3ca0a8956a775edf18e217cf97a0fd091c2ce",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-runner-selection.ts",
+            "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agents.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/issues.ts",
+            "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/provider-profile.ts",
+            "commit": "6101e8e84359c52e50adce6d0ba6ffc9725c0e15",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
       }
     },
     {
@@ -1051,6 +1869,40 @@
       }
     },
     {
+      "path": "server/src/__tests__/provider-trace-store.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: removes exact bytes and masks secret-shaped fields and values (L28)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: removes exact bytes and masks secret-shaped fields and values (L28)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: removes exact bytes and masks secret-shaped fields and values (L28)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/services/provider-trace-store.ts",
+            "commit": "bb89c0a5ad68dd782ede977b8829636aaf7f5652",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "server/src/__tests__/task-cold-open.test.ts",
       "classes": [
         "client-or-principal-data",
@@ -1283,6 +2135,45 @@
         "base": "1b1861c29d13427bac196932c19cb683c930e205",
         "commit": "5860e2b249c0cd75b938b8b8b74d35f4290a82a2",
         "path": "server/src/modules/wake-queue/adapters/postgres.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/execution-continuation-history-read.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: keeps full ordered history and source-agent scope without cross-company or cross-task receipts (L106)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: keeps full ordered history and source-agent scope without cross-company or cross-task receipts (L199)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. data: keeps full ordered history and source-agent scope without cross-company or cross-task receipts (L106)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/execution-continuation.ts",
+            "commit": "457b10c7e16abd08c0475fc45514a920c4162955",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
       }
     },
     {
@@ -1656,6 +2547,55 @@
       }
     },
     {
+      "path": "server/src/services/native-runtime/native-run-log-watermark.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "privacy: leaves an old privacy-mangled canonical prefix failed and byte-identical (L326)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "privacy: leaves an old privacy-mangled canonical prefix failed and byte-identical (L321)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. privacy: leaves an old privacy-mangled canonical prefix failed and byte-identical (L326)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat/run-output.ts",
+            "commit": "8893505abaeb1d5a8b9cd056e8a2859f6b76c4eb",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "server/src/services/native-runtime/native-runner-execution-driver.test.ts",
       "classes": [
         "client-or-principal-data",
@@ -1683,6 +2623,65 @@
         "base": "1b1861c29d13427bac196932c19cb683c930e205",
         "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
         "path": "server/src/services/native-runtime/native-runner-execution-driver.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-runner-file-handoff.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: stages only exact wake-bound inbound bytes without exposing an API credential (L682)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: stages only exact wake-bound inbound bytes without exposing an API credential (L681)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: stages only exact wake-bound inbound bytes without exposing an API credential (L682)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat-run-summary.ts",
+            "commit": "134b085a4c25f8aebf5bc9286b5ed83feb1a77c1",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/issues.ts",
+            "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/native-runner-file-handoff.ts",
+            "commit": "133a08861bea3b9d12e436ed99dc32aeaea6a193",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/paperclip-runner-tool-authority.ts",
+            "commit": "63acd890204dcd92ce381aa5129c8e876bc371cb",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
       }
     },
     {
@@ -1796,6 +2795,95 @@
       }
     },
     {
+      "path": "server/src/services/native-runtime/native-usage-accounting.test.ts",
+      "classes": [
+        "money",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "money/session custody: restored turns missing a final receipt must retain explicit incomplete-cost provenance and replay idempotently (L77)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "money/session custody: restored turns missing a final receipt must retain explicit incomplete-cost provenance and replay idempotently (L77)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. money/session custody: restored turns missing a final receipt must retain explicit incomplete-cost provenance and replay idempotently (L77)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/services/native-runtime/native-usage-accounting.ts",
+            "commit": "3f4b7cb37af3006099663004533f1a1ed8f79623",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-usage-delivery.integration.test.ts",
+      "classes": [
+        "money"
+      ],
+      "evidence": [
+        {
+          "reason": "money accounting custody: attribute delivered usage to its actual owner instead of charging the delivering run (L304)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "money accounting custody: attribute delivered usage to its actual owner instead of charging the delivering run (L304)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. money accounting custody: attribute delivered usage to its actual owner instead of charging the delivering run (L304)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/native-usage-delivery.ts",
+            "commit": "a19c343e5d536c60090a70696d24e1f39f22cbb8",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
       "path": "server/src/services/native-runtime/native-warm-capability.test.ts",
       "classes": [
         "client-or-principal-data",
@@ -1854,6 +2942,65 @@
         "base": "1b1861c29d13427bac196932c19cb683c930e205",
         "commit": "e6baef454180dd8447631986682e81a194d5f99c",
         "path": "server/src/services/native-runtime/paperclip-control-plane-port.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/setup-readiness.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: redacts checked file credentials from %s native probe errors without exporting them to env (L330)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: redacts checked file credentials from %s native probe errors without exporting them to env (L296)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: redacts checked file credentials from %s native probe errors without exporting them to env (L330)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/realtime/runner-prp-ws.ts",
+            "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/native-session-executor.ts",
+            "commit": "2aa0f08df41effc38404e72aa80fece9319643ec",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/setup-readiness.ts",
+            "commit": "67cbd53c34c903ec3c1678aef451f64772861925",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
       }
     },
     {
@@ -2058,5 +3205,5 @@
   ],
   "ownershipBase": "1b1861c29d13427bac196932c19cb683c930e205",
   "ownershipHead": "3ef176572e97e71d69151587791021181ea5cb9d",
-  "ownershipMethod": "git log --name-only --no-renames BASE..HEAD (not a net diff); ALWAYS retains guard test files themselves added or changed by this fork, plus issue-linked recorded faults. Source-only ownership does not qualify; those guards run affected or nightly."
+  "ownershipMethod": "git log --name-only --no-renames BASE..HEAD (not a net diff); ALWAYS retains guard test files themselves added or changed by this fork, audited guards with ours or upstream-modified evidence, plus issue-linked recorded faults. Other source-only ownership runs affected or nightly."
 }

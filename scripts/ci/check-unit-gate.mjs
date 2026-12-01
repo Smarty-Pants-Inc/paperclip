@@ -16,10 +16,12 @@ assert.equal(list.ownershipBase, "1b1861c29d13427bac196932c19cb683c930e205");
 const forkChanges = new Set(execFileSync("git", ["log", "--format=", "--name-only", "--no-renames", `${list.ownershipBase}..${list.ownershipHead}`], { cwd: repoRoot, encoding: "utf8" }).split("\n").filter(Boolean));
 const realIndex = directTestIndex();
 // Narrowing must preserve every prior never-OK guard test changed by this fork,
-// plus issue-linked faults. Source-only ownership runs affected or nightly.
-const priorAudit = JSON.parse(execFileSync("git", ["show", `${list.ownershipHead}:scripts/ci/unit-gate-always.json`], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
+// plus audited fork-owned/modified guards and issue-linked faults. Other source-only
+// ownership runs affected or nightly.
+const priorAudit = JSON.parse(execFileSync("git", ["show", "07e3763ba:scripts/ci/unit-gate-always.json"], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
 for (const entry of priorAudit.files) {
   const eligible = forkChanges.has(entry.path)
+    || entry.evidence.some(evidence => ["ours", "upstream-modified"].includes(evidence.owner))
     || (entry.classes.includes("recorded-fault") && entry.evidence.some(evidence => evidence.faultIssues?.length));
   assert.equal(always.has(entry.path), eligible, `Prior guard has wrong fork/nightly policy: ${entry.path}`);
 }
@@ -31,7 +33,10 @@ for (const entry of list.files) {
   const ownership = entry.ownership;
   assert.ok(ownership, `Missing fork/fault ownership: ${entry.path}`);
   if (ownership.kind === "fork-changed-test") assert.ok(forkChanges.has(entry.path));
-  else assert.equal(ownership.kind, "recorded-fault");
+  else if (ownership.kind === "tests-fork-changed-source") {
+    assert.ok(entry.evidence.some(evidence => ["ours", "upstream-modified"].includes(evidence.owner)));
+    assert.ok(ownership.sources.length && ownership.sources.every(source => forkChanges.has(source.path)));
+  } else assert.equal(ownership.kind, "recorded-fault");
 }
 const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
 const fallback = await selectUnitGate({ head, changed: ["package.json"], planner: async () => ({ kind: "broad", reason: "exit 2 / broad input" }) });
