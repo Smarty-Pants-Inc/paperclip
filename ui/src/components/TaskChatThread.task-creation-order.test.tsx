@@ -3,7 +3,7 @@ import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationTaskHandoff, Issue, IssueDocument, IssueThreadInteraction } from "@paperclipai/shared";
+import type { ActivityEvent, ConversationTaskHandoff, Issue, IssueDocument, IssueThreadInteraction } from "@paperclipai/shared";
 import { TaskChatThread } from "./TaskChatThread";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
@@ -17,7 +17,13 @@ const state = vi.hoisted(() => ({
   transcripts: new Map<string, TranscriptEntry[]>(),
   handoffs: [] as ConversationTaskHandoff[],
   plan: null as IssueDocument | null,
+  deleted: [] as string[],
+  handoffsFetching: false,
+  handoffsSuccess: true,
+  handoffsHasNextPage: false,
 }));
+const activityList = vi.hoisted(() => vi.fn());
+vi.mock("@/api/activity", () => ({ activityApi: { list: activityList } }));
 vi.mock("@/components/transcript/useLiveRunTranscripts", () => ({
   useLiveRunTranscripts: () => ({ transcriptByRun: new Map(), hydratedRunIds: new Set(state.transcripts.keys()),
     errorsByRun: new Map(), truncatedRunIds: new Set(), isInitialHydrating: false }),
@@ -35,7 +41,8 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 vi.mock("@/components/coordinator/CoordinatorChatTaskHandoffs", async importOriginal => ({
   ...await importOriginal<typeof import("@/components/coordinator/CoordinatorChatTaskHandoffs")>(),
-  useCoordinatorChatTaskHandoffs: () => ({ handoffs: state.coordinator ? state.handoffs : [], isSuccess: true, enabled: state.coordinator }),
+  useCoordinatorChatTaskHandoffs: () => ({ handoffs: state.coordinator ? state.handoffs : [], isSuccess: state.handoffsSuccess,
+    isFetching: state.handoffsFetching, hasNextPage: state.handoffsHasNextPage, enabled: state.coordinator }),
 }));
 vi.mock("@/components/coordinator/CoordinatorChatDecisionReceipts", async importOriginal => ({
   ...await importOriginal<typeof import("@/components/coordinator/CoordinatorChatDecisionReceipts")>(),
@@ -93,6 +100,13 @@ const suggestion = (status: "pending" | "accepted"): IssueThreadInteraction => (
 beforeEach(() => {
   state.coordinator = true;
   state.handoffs = [];
+  state.deleted = [];
+  state.handoffsFetching = false;
+  state.handoffsSuccess = true;
+  state.handoffsHasNextPage = false;
+  activityList.mockClear();
+  activityList.mockImplementation(async (_companyId: string, filters: { entityId: string }) => state.deleted.includes(filters.entityId)
+    ? [{ action: "issue.deleted", entityType: "issue", entityId: filters.entityId }] : []);
   state.plan = null;
   state.transcripts.clear();
   state.transcripts.set("source-run", [
@@ -143,9 +157,9 @@ describe("Coordinator task creation ordering", () => {
   it("keeps two cards between three tool groups while live, settling, and settled", async () => {
     state.handoffs = [handoff("first"), handoff("second")];
     state.transcripts.set("source-run", [
-      { kind: "tool_call", ts: at(1), toolUseId: "create-first", name: "mcp__paperclip__create_task", input: {} },
+      { kind: "tool_call", ts: at(1), toolUseId: "create-first", name: "mcp__paperclip__create_task", input: { title: "Created first" } },
       { kind: "tool_result", ts: at(2), toolUseId: "create-first", content: JSON.stringify({ id: "first" }), isError: false },
-      { kind: "tool_call", ts: at(3), toolUseId: "create-second", name: "create_task", input: {} },
+      { kind: "tool_call", ts: at(3), toolUseId: "create-second", name: "create_task", input: { title: "Created second" } },
       { kind: "tool_result", ts: at(4), toolUseId: "create-second", content: JSON.stringify({ id: "second" }), isError: false },
       { kind: "tool_call", ts: at(6), toolUseId: "last", name: "read", input: {} },
       { kind: "tool_result", ts: at(7), toolUseId: "last", content: "Read complete", isError: false },
@@ -163,12 +177,65 @@ describe("Coordinator task creation ordering", () => {
     const live: LiveRunForIssue = { id: "source-run", agentId: "agent", agentName: "Assistant",
       adapterType: "paperclip_runner", runModel: null, runtimeMode: "native", status: "running",
       invocationSource: "on_demand", triggerDetail: null, createdAt: at(0), startedAt: at(0), finishedAt: null };
-    await paint({ comments: [], linkedRuns: [{ ...sourceRun, status: "running", finishedAt: null }], liveRuns: [live] });
+    await paint({ companyId: "company", comments: [], linkedRuns: [{ ...sourceRun, status: "running", finishedAt: null }], liveRuns: [live] });
     check();
-    await paint({ comments: [], linkedRuns: [{ ...sourceRun, status: "running", finishedAt: null }] });
+    await paint({ companyId: "company", comments: [], linkedRuns: [{ ...sourceRun, status: "running", finishedAt: null }] });
     check();
-    await paint();
+    await paint({ companyId: "company" });
     check();
+    expect(activityList).not.toHaveBeenCalled(); // Readable tasks need no deletion read.
+    // The chat's newest 60 rows no longer contain either delete. Only each
+    // target task's durable receipt can reconstruct deletion on a cold mount.
+    state.deleted = ["first", "second"];
+    state.handoffs = [];
+    const recent = Array.from({ length: 60 }, (_, index) => ({ id: `newer-${index}`, action: "issue.updated", entityType: "issue", entityId: "chat" }) as ActivityEvent);
+    await paint({ companyId: "company", creationActivity: recent });
+    expect([...host.querySelectorAll(".coordinator-created-task")].every(card => card.textContent?.includes("Deleted"))).toBe(true);
+    await act(() => root.render(null));
+    client.clear();
+    activityList.mockClear();
+    state.handoffsFetching = true;
+    await paint({ companyId: "company", creationActivity: recent });
+    expect(activityList).not.toHaveBeenCalled(); // An unsettled read cannot establish absence.
+    state.handoffsFetching = false;
+    state.handoffsHasNextPage = true;
+    await paint({ companyId: "company", creationActivity: recent });
+    expect(activityList).not.toHaveBeenCalled(); // A later page could still contain the task.
+    state.handoffsHasNextPage = false;
+    state.handoffsSuccess = false;
+    await paint({ companyId: "company", creationActivity: recent });
+    expect(activityList).not.toHaveBeenCalled(); // A failed read cannot establish absence.
+    state.handoffsSuccess = true;
+    await paint({ companyId: "company", creationActivity: recent, createdTasks: [createdTask({ id: "first" })] });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(activityList).toHaveBeenCalledTimes(1);
+    expect(activityList.mock.calls[0][1].entityId).toBe("second");
+    await paint({ companyId: "company", creationActivity: recent });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(activityList).toHaveBeenCalledTimes(2); // Exactly once per gone task.
+    await act(async () => { await client.invalidateQueries({ queryKey: ["activity", "company"] }); });
+    await act(() => root.render(null));
+    await paint({ companyId: "company", creationActivity: recent });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(activityList).toHaveBeenCalledTimes(2); // Neither activity invalidation nor remount refetches.
+    expect(host.querySelectorAll(".coordinator-created-task")).toHaveLength(2);
+    expect([...host.querySelectorAll(".coordinator-created-task")].every(card => card.textContent?.includes("Deleted"))).toBe(true);
+    for (const entityId of state.deleted) expect(activityList).toHaveBeenCalledWith("company", { entityType: "issue", entityId, limit: 500 }, expect.objectContaining({ signal: expect.any(AbortSignal), cache: "no-store" }));
+    // A denied read cannot be mistaken for a deletion receipt.
+    await act(() => root.render(null));
+    client.clear();
+    activityList.mockClear();
+    activityList.mockRejectedValue(new Error("Forbidden"));
+    await paint({ companyId: "company", creationActivity: recent });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect([...host.querySelectorAll(".coordinator-created-task")].every(card => card.textContent?.includes("Deleted"))).toBe(false);
+    expect(activityList).toHaveBeenCalledTimes(2);
+    state.handoffsFetching = true;
+    await paint({ companyId: "company", creationActivity: recent });
+    state.handoffsFetching = false;
+    await paint({ companyId: "company", creationActivity: recent });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(activityList).toHaveBeenCalledTimes(2); // An activity refresh must not retry denied receipts either.
   });
 
   it("shows agent-created subtasks in ordinary task feeds at creation time and refreshes their status", async () => {
