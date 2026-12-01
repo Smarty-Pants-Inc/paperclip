@@ -3820,6 +3820,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The interruption projection can still say "working" for a run whose end the page
   // already has (its status event or its terminal entry); that run is not starting again.
   const observedRunId = props.interruption?.observedRunId ?? "";
+  const observedRunStatus = terminalStatuses.get(observedRunId) ?? linkedRunMetaById.get(observedRunId)?.status;
+  const confirmedRecoveryFailure = props.interruption?.state === "failed" && isConversationRecovery(props.interruption, observedRunStatus);
   // After a reload the live status event is gone; the polled run status still says it ended.
   const observedRunEnded = terminalStatuses.has(observedRunId) ||
     isTerminalRunStatus(linkedRunMetaById.get(observedRunId)?.status ?? "") ||
@@ -4528,7 +4530,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     sealed: Boolean(newestInput?.sealed) && !retryStartup,
     selfStarted: Boolean(selfStartedRun), agentId: selfStartedRun?.agentId,
     heard: Boolean(selfStartedRun || statusHeard), runId: statusOwnerRunId, status: selfStartedRun ? "running" : retryStartup ? undefined : newestInput?.runStatus ??
-      (!retryStartup && newestInput?.commentId && props.interruption?.state === "failed" && props.interruption.unansweredCommentId === newestInput.commentId ? "failed" : undefined),
+      (!retryStartup && newestInput?.commentId && confirmedRecoveryFailure && props.interruption?.unansweredCommentId === newestInput.commentId ? "failed" : undefined),
     execution: statusOwnerRunId === liveRun?.id ? liveExecution : statusRunMeta?.execution,
     // One run-phase input. The server's startupStage can replace this local feed.
     runPhaseLabel: runStartupStageLabel(!selfStartedRun && statusLineRun?.status === "queued" ? "getting_ready" : null),
@@ -4561,7 +4563,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     toMs(latestUserComment.createdAt) <= toMs(linkedRunMetaById.get(latestRun.id)?.finishedAt ?? latestRun.createdAt);
   // The backend's saved-input receipt beats inferred transcript answers and
   // resource-only recovery. It names the exact current-session person message.
-  const owedMessage = props.interruption?.state === "failed" && props.interruption.canRetry &&
+  const owedMessage = (confirmedRecoveryFailure || issueStatus === "blocked" && observedRunStatus !== "succeeded" &&
+    (!props.interruption?.observedRunId || props.interruption.failure)) && props.interruption?.state === "failed" && props.interruption.canRetry &&
     props.interruption.unansweredCommentId === latestUserComment?.id;
   const blockedChat = conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
     latestUserComment.body.trim() !== "/new" && !requestStopped && (owedMessage || (!requestAnswered && !savedAnswer)) &&
