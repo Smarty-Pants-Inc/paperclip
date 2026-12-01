@@ -200,7 +200,14 @@ function statusCopy(text: string, content: ReactNode) {
   return <TaskStatusCopy text={text}>{content}</TaskStatusCopy>;
 }
 
-export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus">) {
+type ExecutionNoticeProps = Omit<ComponentProps<typeof executionBlockerNoticeCopy>, "heldVisible" | "retainingSlowStatus">;
+
+export function ExecutionBlockerNotice(props: ExecutionNoticeProps) {
+  return useExecutionBlockerNotice(props).content;
+}
+
+/** Resolve the actual mounted copy before the page elects its run-end owner. */
+export function useExecutionBlockerNotice(props: ExecutionNoticeProps) {
   const { heldVisible } = useTaskChatStatus();
   const errorState = useRef<{ error: Error; presentation: string; active: boolean } | null>(null);
   const identity = JSON.stringify([props.presentation, props.blocker]);
@@ -222,14 +229,17 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
   const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
-  return <TaskStatusNoticeRun.Provider value={props.presentation?.observedRunId ?? null}><ExecutionBlockerNoticeContent {...props} error={error} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
+  const copy = executionBlockerNoticeCopy({ ...props, error, heldVisible, retainingSlowStatus: Boolean(retainSlowStatus) });
+  const runId = copy ? props.presentation?.observedRunId ?? props.blocker?.runId ?? null : null;
+  const content = <TaskStatusNoticeRun.Provider value={runId}>{copy}
     {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
       <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
       {retainSlowRetry ? <Button variant="outline" size="sm" onClick={props.onRetry} data-testid="task-execution-retry">Retry</Button> : null}
     </div> : null}</TaskStatusNoticeRun.Provider>;
+  return { content, runId };
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function executionBlockerNoticeCopy({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   retainingSlowStatus?: boolean;
