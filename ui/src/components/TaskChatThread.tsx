@@ -2038,6 +2038,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       if (runId && finishedUnknownRunIds.has(runId)) continue;
+      // The same holds for ended ACK-only runs: they cannot hear more input.
+      if (runId && deliveryPointsByRun.get(runId)?.protocol !== "INPUT_AWARE" &&
+          isTerminalRunStatus(runsById.get(runId)?.status ?? "") && activeRun?.id !== runId &&
+          !liveRuns?.some(live => live.id === runId)) continue;
       const openingRunId = comment.consumedByRunId;
       const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
         openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
