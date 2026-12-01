@@ -1865,7 +1865,11 @@ describe("answer footer end-state ownership", () => {
     nativeTranscriptState.hydratedRunIds = new Set([runId]);
     nativeTranscriptState.terminalHydratedRunIds = new Set([runId]);
     transcriptState.hydratedRunIds = new Set([runId]);
-    renderThread({ issueId: "issue", companyId: "company", conversationMode: true, comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+    renderThread({ issueId: "issue", companyId: "company", conversationMode: true, comments: [{
+      id: "request", companyId: "company", issueId: "issue", authorType: "user", authorUserId: "person", authorAgentId: null,
+      body: "Check the release notes.", presentation: null, metadata: null, consumedByRunId: runId,
+      createdAt: new Date("2026-11-28T10:00:00Z"), updatedAt: new Date("2026-11-28T10:00:00Z"),
+    }], onAdd: async () => {}, issueStatus: "in_progress",
       linkedRuns: [{ runId, runtimeMode: "native", adapterType: "paperclip_runner", status: "cancelled", agentId: "agent-1", agentName: "Assistant",
         createdAt: "2026-11-28T10:00:00Z", startedAt: "2026-11-28T10:00:00Z", finishedAt: "2026-11-28T10:00:09Z",
         resultJson: { personStop: { returned: [] } } }] });
