@@ -61,7 +61,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 24.11.0
+          node-version: 24
       - name: Activate pnpm 9.15.4
         run: corepack enable && corepack prepare pnpm@9.15.4 --activate
       - name: Cache the pnpm store
