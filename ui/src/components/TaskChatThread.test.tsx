@@ -3347,8 +3347,8 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(transcriptHookRuns.legacy.at(-1)).toMatchObject([{ id: "native-run", status }]);
 
     render(<TaskChatThread {...props} linkedRuns={[{ ...props.linkedRuns[0], status: "succeeded" }]} />);
-    // HIST10: read both durable sources on settled runs too; native history can be older than the saved log.
-    expect(transcriptHookRuns.legacy.at(-1)).toMatchObject([{ id: "native-run", status: "succeeded" }]);
+    // Settled native event history no longer needs the fallback log transport.
+    expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
   });
 
   it("does not download fallback logs until native events are empty or fail", () => {
