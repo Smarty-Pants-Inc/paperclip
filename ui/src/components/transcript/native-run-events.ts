@@ -4,6 +4,7 @@ import type { TranscriptEntry } from "@/adapters";
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
 import { canonicalRunnerItemId as normalizedItemId, canonicalRunnerToolResult, canonicalRunnerItemText, canonicalRunnerEventId, canonicalRunnerContentVersion, canonicalRunnerChannel, suppressStructuredFinalDelta, structuredResultSummary, workspaceChangeEntry } from "@/adapters/paperclip-runner";
+import { createBridgeCallPairing } from "./bridge-call-pairing";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -795,26 +796,17 @@ function fileChangeDiffEntries(
   return entries;
 }
 
-/** Current receipt-backed activity, not elapsed-time guesses or retrospective span starts. */
+/** Current agent work from receipts. Claimed-run startup stages come from the
+ * server's startupStage projection, not a second lifecycle-derived stage map. */
 export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): string | undefined {
-  let stage = 0;
+  let working = false;
   let label: string | undefined;
-  const advance = (next: number, value: string) => {
-    if (next > stage) { stage = next; label = value; }
-  };
   const identities = new Map<string, ItemIdentity>();
   const active = new Map<string, string>();
   const requests = new Set<string>();
   const seen = new Set<string>();
   for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
     const outer = record(event.payload);
-    if (event.eventType === "lifecycle" && ["snapshot.git", "snapshot.baseline", "pack", "stage.workspace"].includes(String(outer?.phase))) {
-      advance(1, "Preparing run…");
-    }
-    if (event.eventType === "run.startup.reuse" && outer?.schema === "paperclip.startup-reuse.v1"
-      && outer.layer === "workspace" && ["fresh", "reused"].includes(String(outer.state))) {
-      advance(2, "Workspace ready");
-    }
     const envelope = record(outer?.prpEvent);
     if (!envelope || envelope.schema !== "paperclip.prp.event.v1" || envelope.schemaVersion !== 1
       || envelope.runId !== event.runId || envelope.eventType !== event.eventType) continue;
@@ -823,15 +815,15 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
     if (sourceId) seen.add(sourceId);
     const payload = record(envelope.payload);
     if (!payload) continue;
-    if (["session.started", "session.resumed", "run.attached"].includes(event.eventType)) advance(3, "Conversation ready");
-    // Submitted precedes the provider request; only accepted acknowledges it.
     if (event.eventType === "turn.submitted") {
       active.clear();
-      stage = 4;
-      label = "Sending message…";
+      working = false;
+      label = undefined;
     }
-    if (event.eventType === "turn.accepted") advance(5, "Message sent");
-    if (event.eventType === "turn.started") advance(6, "Working");
+    if (event.eventType === "turn.started") {
+      working = true;
+      label = "Working";
+    }
     const id = normalizedItemId(envelope, payload, record(event)?.sourceEventId);
     const identity = resolveItemIdentity(payload, id ? identities.get(id) : undefined);
     if (id && isItemIdentityEvent(event.eventType)) identities.set(id, identity);
@@ -844,15 +836,15 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
       else if (["tool.execution.started", "tool.execution.progressed", "item.started", "item.delta"].includes(event.eventType)) {
         active.set(`tool:${toolId}`, payload.operation === "edit" ? "Editing files" : "Running a tool");
       }
-      stage = 6;
+      working = true;
       label = [...active.values()].at(-1) ?? "Working";
     } else if (id && identity.kind === "reasoning" && isItemIdentityEvent(event.eventType)) {
       if (event.eventType === "item.completed") active.delete(`thinking:${id}`);
       else if (event.eventType === "item.started" || normalizedItemText(payload)) active.set(`thinking:${id}`, "Thinking");
-      stage = 6;
+      working = true;
       label = [...active.values()].at(-1) ?? "Working";
     } else if (isAssistantItemKind(identity.kind) && ["item.delta", "item.completed"].includes(event.eventType) && normalizedItemText(payload)) {
-      stage = 6;
+      working = true;
       label = "Writing an answer";
     }
     if (event.eventType.startsWith("runtime_request.")) {
@@ -860,7 +852,7 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
       if (request) {
         if (request.status === "pending") requests.add(request.requestId);
         else requests.delete(request.requestId);
-        label = [...active.values()].at(-1) ?? (stage >= 6 ? "Working" : label);
+        label = [...active.values()].at(-1) ?? (working ? "Working" : label);
       }
     }
   }
@@ -976,6 +968,19 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       fileChangesByExecutionId.set(executionId, payload.fileChanges);
     }
   }
+  // A bridge call under its own id joins the provider's row for the same call.
+  const bridgeCalls = createBridgeCallPairing();
+  for (const event of orderedEvents) {
+    const envelope = record(event.payload?.prpEvent);
+    const payload = record(envelope?.payload);
+    if (!envelope || !payload) continue;
+    if (event.eventType.startsWith("tool.execution.")) bridgeCalls.execution(event.eventType, payload);
+    else if (event.eventType === "item.started") {
+      const tool = nativeToolItemDetails(payload);
+      const itemId = normalizedItemId(envelope, payload, record(event)?.sourceEventId);
+      if (tool?.kind === "tooluse" && itemId) bridgeCalls.bridgeCall(itemId, tool.details.name);
+    }
+  }
   for (const event of orderedEvents) {
     if (!isItemIdentityEvent(event.eventType)) continue;
     const envelope = record(event.payload?.prpEvent);
@@ -992,7 +997,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (!itemId) continue;
     const toolItem = nativeToolItemDetails(payload);
     if (toolItem) {
-      const toolId = itemId;
+      const toolId = bridgeCalls.pairedExecution(itemId) ?? itemId;
       const previous = nativeToolItemsById.get(toolId);
       nativeToolItemsById.set(toolId, {
         name: toolItem.details.name ?? previous?.name ?? null,
@@ -1198,6 +1203,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (nativeToolEvent) {
       const toolId = itemId;
       if (!toolId) continue;
+      // Shown on the provider's own row for the same call.
+      if (bridgeCalls.pairedExecution(toolId)) continue;
       const nativeToolItem = nativeToolItemsById.get(toolId)
         ?? nativeToolEvent.details;
       const presentation = toolPresentation({}, nativeToolItem);

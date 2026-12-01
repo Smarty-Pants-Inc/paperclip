@@ -30,6 +30,7 @@ import {
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { carrySmartyWorkspaceConfig, hasRequiredSmartyConfigReset } from "./smarty-workspace-carry.js";
+import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -41,7 +42,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt" | "scheduledRetryReason">;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -381,6 +382,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
       (context.wakeReason === "heartbeat_timer" && !deriveTaskKey(context, null)),
   }).continue) resetTaskSession = false;
+  if (run.scheduledRetryReason === "native_resume_refused_continuation" ||
+      await runContentDeleted(db, agent.companyId, taskSession?.lastRunId)) resetTaskSession = true;
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;

@@ -65,12 +65,8 @@ import {
   ToolGatewayHttpError,
 } from "../services/tool-gateway.js";
 import { canonicalToolArguments, readSignedToolArgumentsPayload, signToolArguments, summarizeToolValue, toolRequestIdentityHash } from "../services/tool-content-guards.js";
-import {
-  getEmbeddedPostgresTestSupport,
-  startEmbeddedPostgresTestDatabase,
-} from "./helpers/embedded-postgres.js";
+import { useGoogleMcpTransport } from "./helpers/google-workspace-transport.js";
 
-import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerToolReviewRecoveryWork } from "../services/tool-review-recovery-work.js";
 import { registerToolReviewExpiryWork } from "../services/tool-review-expiry-work.js";
@@ -84,200 +80,25 @@ vi.mock("../services/github-app-credentials.js", async original => ({
     account: { login: connection.config.methodConfig.repositories.trim().split("/")[0] }, repository_selection: "all",
   })),
 }));
-const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TOOL_REVIEW_TEST_DATABASE_URL");
-const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-const testToolActionSigningSecret = "test-tool-action-signing-secret";
-type ToolGatewayServiceOptions = NonNullable<Parameters<typeof createToolGatewayService>[1]>;
+import {
+  createRemoteMcpToolFixture,
+  createRunFixture,
+  createTestToolGatewayService,
+  createToolGatewayDbHarness,
+  describeToolGatewayEmbeddedPostgres,
+  fakePluginDispatcher,
+  readPolicyRow,
+  reviewNotePolicyRow,
+  runSessionInput,
+  testToolActionSigningSecret,
+  type ToolGatewayServiceOptions,
+} from "./helpers/tool-gateway-service-harness.js";
 
-function createTestToolGatewayService(db: ReturnType<typeof createDb>, options: ToolGatewayServiceOptions = {}) {
-  return createToolGatewayService(db, {
-    ...options,
-    toolActionSigningSecret: options.toolActionSigningSecret ?? testToolActionSigningSecret,
-    remoteHttpRequest: options.remoteHttpRequest ?? (async (url, init) => fetch(url, init)),
-  });
-}
-
-async function createRunFixture(db: ReturnType<typeof createDb>) {
-  const company = await db.insert(companies).values({
-    name: `Gateway ${randomUUID()}`,
-    issuePrefix: `TG${randomUUID().slice(0, 6).toUpperCase()}`,
-  }).returning().then((rows) => rows[0]!);
-  const agent = await db.insert(agents).values({
-    companyId: company.id,
-    name: `Gateway Agent ${randomUUID()}`,
-    role: "engineer",
-    adapterType: "process",
-    adapterConfig: {},
-    runtimeConfig: {},
-    permissions: {},
-  }).returning().then((rows) => rows[0]!);
-  const issue = await db.insert(issues).values({
-    companyId: company.id,
-    title: "Gateway approval work",
-    status: "in_progress",
-    assigneeAgentId: agent.id,
-  }).returning().then((rows) => rows[0]!);
-  const run = await db.insert(heartbeatRuns).values({
-    companyId: company.id,
-    agentId: agent.id,
-    invocationSource: "assignment",
-    status: "running",
-    contextSnapshot: { issueId: issue.id },
-  }).returning().then((rows) => rows[0]!);
-  return { company, agent, issue, run };
-}
-
-async function createRemoteMcpToolFixture(db: ReturnType<typeof createDb>, companyId: string) {
-  const application = await db.insert(toolApplications).values({
-    companyId,
-    applicationKey: `remote-${randomUUID().slice(0, 8)}`,
-    name: "Remote MCP",
-    type: "mcp_http",
-    status: "active",
-  }).returning().then((rows) => rows[0]!);
-  const connection = await db.insert(toolConnections).values({
-    companyId,
-    applicationId: application.id,
-    name: "Remote connection",
-    uid: `test/${randomUUID()}`,
-    transport: "mcp_remote",
-    status: "active",
-    enabled: true,
-    healthStatus: "ok",
-    // Use a public IP literal so protocol tests remain independent of DNS while
-    // still exercising the production egress guard and their global fetch stub.
-    credentialPolicy: "shared",
-    config: { url: "https://8.8.8.8/mcp" },
-  }).returning().then((rows) => rows[0]!);
-  await db.insert(connectionGrants).values({
-    companyId,
-    connectionId: connection.id,
-    kind: "organization",
-    credentialSecretRefs: [],
-    status: "active",
-    isDefault: true,
-  });
-  const catalogEntry = await db.insert(toolCatalogEntries).values({
-    companyId,
-    applicationId: application.id,
-    connectionId: connection.id,
-    entryKind: "tool",
-    name: "needs_input",
-    toolName: "needs_input",
-    title: "Needs input",
-    riskLevel: "read",
-    isReadOnly: true,
-    status: "active",
-    versionHash: randomUUID(),
-    schemaHash: randomUUID(),
-  }).returning().then((rows) => rows[0]!);
-  return { application, connection, catalogEntry };
-}
-
-function fakePluginDispatcher(): PluginToolDispatcher {
-  return {
-    initialize: async () => {},
-    teardown: () => {},
-    listToolsForAgent: () => [
-      {
-        name: "fixture:delete_everything",
-        displayName: "Delete everything",
-        description: "Destructive fixture tool.",
-        parametersSchema: { type: "object" },
-        pluginId: "fixture-plugin",
-      },
-    ],
-    getTool: () => null,
-    executeTool: async (_name, parameters) => ({
-      pluginId: "fixture-plugin",
-      toolName: "delete_everything",
-      result: { content: "deleted", data: parameters },
-    }),
-    registerPluginTools: () => {},
-    unregisterPluginTools: () => {},
-    toolCount: () => 1,
-    getRegistry: () => {
-      throw new Error("not implemented");
-    },
-  };
-}
-
-type IdRef = { id: string };
-
-function reviewNotePolicyRow(company: IdRef): typeof toolPolicies.$inferInsert {
-  return {
-    companyId: company.id,
-    name: "Review note writes",
-    policyType: "require_approval",
-    selectors: { toolName: "mcp-remote-fixture:update_note" },
-  };
-}
-
-function readPolicyRow(company: IdRef, name: string): typeof toolPolicies.$inferInsert {
-  return {
-    companyId: company.id,
-    name: name,
-    policyType: "allow",
-    selectors: { riskLevel: "read" },
-  };
-}
-
-function runSessionInput(company: IdRef, agent: IdRef, run: IdRef): Parameters<ReturnType<typeof createToolGatewayService>["createSession"]>[0] {
-  return {
-    companyId: company.id,
-    agentId: agent.id,
-    runId: run.id,
-  };
-}
-
-describeEmbeddedPostgres("tool gateway service", () => {
+describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
+  const h = createToolGatewayDbHarness();
   let db!: ReturnType<typeof createDb>;
-  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-  let stopReviewWorker: (() => Promise<void>) | undefined;
-
-  beforeAll(async () => {
-    if (!externalDatabaseUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-tool-gateway-");
-    db = createDb(externalDatabaseUrl ?? tempDb!.connectionString, {
-      maxConnections: 6, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
-    });
-    await clearFixtures();
-  }, 20_000);
-
-  afterEach(async () => {
-    await stopReviewWorker?.(); stopReviewWorker = undefined;
-    await clearFixtures();
-  });
-
-  async function clearFixtures() {
-    vi.unstubAllEnvs();
-    await db.delete(activityLog);
-    await db.delete(agentWakeupRequests);
-    await db.delete(toolGatewaySessions);
-    await db.delete(toolCallEvents);
-    await db.delete(toolAccessAuditEvents);
-    await db.delete(toolActionRequests);
-    await db.delete(toolInvocations);
-    await db.delete(issueApprovals);
-    await db.delete(approvals);
-    await db.delete(issueThreadInteractions);
-    await db.delete(toolCatalogEntries);
-    await db.delete(toolConnections);
-    await db.delete(toolApplications);
-    await db.delete(companySecrets);
-    await db.delete(toolPolicies);
-    await db.delete(heartbeatRuns);
-    await db.delete(issues);
-    await db.delete(projects);
-    await db.delete(agents);
-    await db.delete(companyMemberships);
-    await db.delete(companies);
-  }
-
-  afterAll(async () => {
-    await db?.$client.end({ timeout: 1 });
-    await tempDb?.cleanup();
-  });
+  beforeAll(() => { db = h.db; });
+  const clearFixtures = () => h.clearFixtures();
 
   describe("pending review expiry worker", () => {
     let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
@@ -292,7 +113,7 @@ describeEmbeddedPostgres("tool gateway service", () => {
       await db.insert(toolPolicies).values(reviewNotePolicyRow(fixture.company));
       gateway = createTestToolGatewayService(db);
       draining = false; errors.length = 0;
-      stopReviewWorker = stopWorker;
+      h.setStopReviewWorker(stopWorker);
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], shouldAdvanceTime: true });
     });
     async function stopWorker() {
@@ -1368,7 +1189,7 @@ describeEmbeddedPostgres("tool gateway service", () => {
       it.each(["foreground", "recovery"] as const)("retries a Test-tab %s approval after a real pre-dispatch database timeout", async mode => {
         const remoteCall = providerFixture(); remoteCall.release();
         const { pending } = await testRequest(remoteCall.provider); await approve(pending);
-        const preparationDb = createDb(externalDatabaseUrl ?? tempDb!.connectionString, {
+        const preparationDb = createDb(h.connectionString, {
           maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
         });
         const preparingGateway = createTestToolGatewayService(preparationDb, { remoteHttpRequest: remoteCall.provider });
@@ -1421,7 +1242,7 @@ describeEmbeddedPostgres("tool gateway service", () => {
       it.each(["foreground", "recovery"] as const)("retries an agent-origin %s approval after a real pre-dispatch database timeout", async mode => {
         const remoteCall = providerFixture(); remoteCall.release();
         const pending = await agentRequest(remoteCall.provider); await approve(pending);
-        const preparationDb = createDb(externalDatabaseUrl ?? tempDb!.connectionString, {
+        const preparationDb = createDb(h.connectionString, {
           maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
         });
         const preparingGateway = createTestToolGatewayService(preparationDb, { remoteHttpRequest: remoteCall.provider });

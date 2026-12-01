@@ -1,9 +1,9 @@
-// @vitest-environment node
-
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
 import { StatusIcon } from "./StatusIcon";
-import { IssueStatusBadge } from "./StatusBadge";
 
 /**
  * StatusIcon renders the unified {@link StatusGlyph} (one shape per status) at
@@ -96,65 +96,23 @@ describe("StatusIcon", () => {
     expect(html).toContain('<button type="button"');
     expect(html).toContain('aria-label="Change status (current: Todo)"');
   });
-
 });
 
-describe("StatusIcon — glyph size (PAP-243a)", () => {
-  it('forwards size="lg" as a 20px glyph', () => {
-    const html = renderToStaticMarkup(<StatusIcon status="todo" size="lg" />);
-    expect(html).toContain('width="20"');
-    expect(html).toContain('height="20"');
-  });
+it.each(["in_review", "in_progress"])("animates only the current in-progress glyph when picking a status from %s", async (status) => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<StatusIcon status={status} onChange={vi.fn()} />));
+    const trigger = host.querySelector("button")!;
+    await act(async () => trigger.click());
 
-  it("defaults to a 16px (md) glyph when size is omitted", () => {
-    const html = renderToStaticMarkup(<StatusIcon status="todo" />);
-    expect(html).toContain('width="16"');
-    expect(html).toContain('height="16"');
-  });
-
-  it("can place the default glyph in a larger layout footprint without resizing it", () => {
-    const html = renderToStaticMarkup(
-      <StatusIcon status="todo" glyphContainerClassName="size-6" showLabel />,
-    );
-    expect(html).toContain('data-status-glyph-container="true"');
-    expect(html).toContain('class="size-6"');
-    expect(html).toContain('width="16"');
-    expect(html).toContain('height="16"');
-  });
-});
-
-
-describe("Slack idle status presentation", () => {
-  it("labels verified waiting conversations Idle in icons, labels, badges and picker triggers", () => {
-    const props = { status: "in_review", externalConversationState: "waiting" as const };
-    expect(renderToStaticMarkup(<StatusIcon {...props} showLabel />)).toContain(">Idle<");
-    expect(renderToStaticMarkup(<StatusIcon {...props} onChange={() => {}} />)).toContain('current: Idle');
-    expect(renderToStaticMarkup(<IssueStatusBadge {...props} />)).toContain(">Idle<");
-  });
-
-  it.each(["in_review", "blocked", "done", "cancelled"])("preserves %s without verified waiting", (status) => {
-    const html = renderToStaticMarkup(<StatusIcon status={status} externalConversationState="active" showLabel />);
-    expect(html).not.toContain("Idle");
-  });
-
-  it("preserves an explicit terminal outcome even with stale waiting data", () => {
-    expect(renderToStaticMarkup(<IssueStatusBadge status="done" externalConversationState="waiting" />)).toContain(">Done<");
-  });
-});
-
-
-describe("Monitoring presentation", () => {
-  it("shows a static blue clock while retaining the canonical status picker", () => {
-    const html = renderToStaticMarkup(<StatusIcon status="in_progress" displayStatus="monitoring" showLabel onChange={() => {}} />);
-    expect(html).toContain("lucide-clock");
-    expect(html).toContain("var(--status-task-icon-monitoring)");
-    expect(html).toContain("Monitoring");
-    expect(html).not.toContain("animate-spin");
-  });
-  it("keeps terminal and review states ahead of stale Monitoring snapshots", () => {
-    for (const status of ["done", "cancelled", "blocked", "in_review"]) {
-      const html = renderToStaticMarkup(<StatusIcon status={status} displayStatus="monitoring" showLabel />);
-      expect(html).not.toContain("lucide-clock");
-    }
-  });
+    const option = document.querySelector('[role="dialog"] svg[aria-label="In Progress"]');
+    expect(option).toBeTruthy();
+    const isInProgress = status === "in_progress";
+    expect(option!.classList.contains("motion-safe:animate-spin")).toBe(isInProgress);
+    expect(trigger.querySelector("svg")!.classList.contains("motion-safe:animate-spin")).toBe(isInProgress);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
 });

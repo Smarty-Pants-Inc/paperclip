@@ -169,86 +169,14 @@ function registerModuleMocks() {
     setAdapterDisabled: vi.fn(),
   }));
 }
-
-const externalAdapter: ServerAdapterModule = {
-  type: "external_test",
-  execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
-  testEnvironment: async () => ({
-    adapterType: "external_test",
-    status: "pass",
-    checks: [],
-    testedAt: new Date(0).toISOString(),
-  }),
-};
-
-const missingAdapterType = "missing_adapter_validation_test";
-
-async function createApp(actorOverride: Record<string, unknown> = {}) {
-  const [{ agentRoutes }, { errorHandler }] = await Promise.all([
-    vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-  ]);
-  const app = express();
-  app.use(express.json());
-  app.use((req, _res, next) => {
-    (req as any).actor = {
-      type: "board",
-      userId: "local-board",
-      companyIds: ["company-1"],
-      source: "local_implicit",
-      isInstanceAdmin: false,
-      ...actorOverride,
-    };
-    next();
-  });
-  const db = {
-    select: vi.fn(() => ({
-      from: vi.fn(() => ({
-        where: vi.fn(async () => [
-          {
-            id: "company-1",
-            requireBoardApprovalForNewAgents: false,
-          },
-        ]),
-      })),
-    })),
-  };
-  app.use("/api", agentRoutes(db as any));
-  app.use(errorHandler);
-  return app;
-}
-
-async function requestApp(
-  app: express.Express,
-  buildRequest: (baseUrl: string) => request.Test,
-) {
-  const { createServer } = await vi.importActual<typeof import("node:http")>("node:http");
-  const server = createServer(app);
-  try {
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Expected HTTP server to listen on a TCP port");
-    }
-    return await buildRequest(`http://127.0.0.1:${address.port}`);
-  } finally {
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
-  }
-}
-
-async function unregisterTestAdapter(type: string) {
-  const { unregisterServerAdapter } = await import("../adapters/index.js");
-  unregisterServerAdapter(type);
-}
+import {
+  createAgentValidationApp as createApp,
+  externalAdapter,
+  missingAdapterType,
+  requestAgentValidationApp as requestApp,
+  resetAgentValidationMocks,
+  unregisterTestAdapter,
+} from "./helpers/agent-adapter-validation-harness.js";
 
 describe("agent routes adapter validation", () => {
   beforeEach(async () => {
@@ -257,93 +185,24 @@ describe("agent routes adapter validation", () => {
     vi.doUnmock("../routes/agents.js");
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
-    vi.doUnmock("../routes/agents.js");
     registerModuleMocks();
-    vi.clearAllMocks();
-    mockAdapterPluginStore.getDisabledAdapterTypes.mockReturnValue([]);
-    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
-    mockCompanySkillService.resolveRequestedSkillKeys.mockResolvedValue([]);
-    mockAccessService.canUser.mockResolvedValue(true);
-    mockAccessService.decide.mockResolvedValue({
-      allowed: true,
-      reason: "allow_explicit_grant",
-      explanation: "Allowed by test grant",
+    await resetAgentValidationMocks({
+      mockAgentService,
+      mockAdapterPluginStore,
+      mockAccessService,
+      mockCompanySkillService,
+      mockSecretService,
+      mockAgentInstructionsService,
+      mockCheckProtectedKeys,
+      mockInstanceSettingsService,
+      mockManagedAgentProfileService,
+      mockRemoteAgentProfileService,
+      mockLogActivity,
     });
-    mockAccessService.hasPermission.mockResolvedValue(true);
-    mockAccessService.ensureMembership.mockResolvedValue(undefined);
-    mockAccessService.setPrincipalPermission.mockResolvedValue(undefined);
-    mockLogActivity.mockResolvedValue(undefined);
-    mockSecretService.syncEnvBindingsForTarget.mockResolvedValue(undefined);
-    mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
-    mockCheckProtectedKeys.mockReset();
-    mockCheckProtectedKeys.mockResolvedValue([]);
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: false });
-    mockManagedAgentProfileService.requireQualified.mockResolvedValue({
-      id: "managed-primary",
-      companyId: "company-1",
-      enabled: true,
-    });
-    mockRemoteAgentProfileService.requireQualified.mockResolvedValue({
-      id: "agentcore-primary",
-      companyId: "company-1",
-      enabled: true,
-    });
-    mockAgentInstructionsService.materializeManagedBundle.mockImplementation(async (agent: { adapterConfig: unknown }) => ({
-      adapterConfig: agent.adapterConfig,
-    }));
-    mockAgentService.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({
-      id: String(input.id ?? "11111111-1111-4111-8111-111111111111"),
-      companyId: "company-1",
-      name: String(input.name ?? "Agent"),
-      urlKey: "agent",
-      role: String(input.role ?? "general"),
-      title: null,
-      icon: null,
-      status: "idle",
-      reportsTo: null,
-      capabilities: null,
-      adapterType: String(input.adapterType ?? "process"),
-      adapterConfig: (input.adapterConfig as Record<string, unknown> | undefined) ?? {},
-      runtimeConfig: (input.runtimeConfig as Record<string, unknown> | undefined) ?? {},
-      budgetMonthlyCents: 0,
-      spentMonthlyCents: 0,
-      pauseReason: null,
-      pausedAt: null,
-      permissions: { canCreateAgents: false },
-      lastHeartbeatAt: null,
-      metadata: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    }));
-    mockAgentService.getById.mockResolvedValue({
-      id: "11111111-1111-4111-8111-111111111111",
-      companyId: "company-1",
-      name: "Codex",
-      urlKey: "codex",
-      role: "engineer",
-      title: null,
-      icon: null,
-      status: "idle",
-      reportsTo: null,
-      capabilities: null,
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      budgetMonthlyCents: 0,
-      spentMonthlyCents: 0,
-      pauseReason: null,
-      pausedAt: null,
-      permissions: { canCreateAgents: false },
-      lastHeartbeatAt: null,
-      metadata: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    mockAgentService.getConfigRevision.mockResolvedValue(null);
-    mockAgentService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
-      ...(await mockAgentService.getById()),
-      ...patch,
-    }));
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
     await unregisterTestAdapter("external_test");
     await unregisterTestAdapter(missingAdapterType);
   });
@@ -419,12 +278,6 @@ describe("agent routes adapter validation", () => {
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
-  afterEach(async () => {
-    vi.unstubAllEnvs();
-    await unregisterTestAdapter("external_test");
-    await unregisterTestAdapter(missingAdapterType);
-  });
-
   it("omits the default marker from the native Grok catalog while retaining Legacy defaults", async () => {
     const adapters = await import("../adapters/index.js");
     const models = [{ id: "grok-build", label: "Default" }, { id: "grok-4.7", label: "Grok 4.7" }];
@@ -492,44 +345,52 @@ describe("agent routes adapter validation", () => {
     expect(mockAntigravityModels).not.toHaveBeenCalled();
   });
 
-  it.each(["create", "hire", "edit"])("refuses pending Antigravity %s before persistence", async action => {
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true });
+  it("lists Antigravity models for both Gemini API keys and Google sign-in on a cloud environment once qualified", async () => {
+    const environments = await import("../services/environments.js");
+    const cloud = { id: "env-cloud", companyId: "company-1", driver: "daytona" };
+    vi.spyOn(environments, "environmentService").mockReturnValue({ getById: vi.fn(async () => cloud),
+      findManagedSandboxEnvironment: vi.fn(async () => null), listBoundCompanyIds: vi.fn(async () => []) } as never);
+    const catalog = [{ id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" }];
+    mockAntigravityModels.mockResolvedValue(catalog);
+    const app = await createApp();
+    const url = (method: string) => `/api/companies/company-1/adapters/paperclip_runner/models?provider=acpx&acpxAgent=antigravity&environmentId=env-cloud&aiConnection=${
+      encodeURIComponent(JSON.stringify({ provider: "google", method, mode: "responsible_user" }))}`;
+    const apiKey = await requestApp(app, base => request(base).get(url("api_key")));
+    expect(apiKey.status, JSON.stringify(apiKey.body)).toBe(200);
+    expect(apiKey.body).toEqual(catalog);
+    expect(mockAntigravityModels).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      binding: { provider: "google", method: "api_key", mode: "responsible_user" } }));
+    mockAntigravityModels.mockClear();
+    const signIn = await requestApp(app, base => request(base).get(url("subscription")));
+    expect(signIn.status, JSON.stringify(signIn.body)).toBe(200);
+    expect(signIn.body).toEqual(catalog);
+    expect(mockAntigravityModels).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      binding: { provider: "google", method: "subscription", mode: "responsible_user" } }));
+  });
+
+  it.each(["create", "hire", "edit"])("admits qualified Antigravity %s without an operator candidate grant", async action => {
     const app = await createApp();
     const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "exact-antigravity-model" };
     const response = action === "edit"
       ? await requestApp(app, base => request(base).patch("/api/agents/11111111-1111-4111-8111-111111111111").send({ adapterType: "paperclip_runner", adapterConfig }))
       : await requestApp(app, base => request(base).post(`/api/companies/company-1/${action === "hire" ? "agent-hires" : "agents"}`).send({ name: "Antigravity", adapterType: "paperclip_runner", adapterConfig }));
-    expect(response.status, JSON.stringify(response.body)).toBe(422);
-    expect(response.body.details).toMatchObject({ code: "paperclip_runner_acpx_agent_unavailable" });
-    expect(mockAgentService.create).not.toHaveBeenCalled();
-    expect(mockAgentService.update).not.toHaveBeenCalled();
-    expect(mockApprovalService.create).not.toHaveBeenCalled();
+    expect(response.status, JSON.stringify(response.body)).toBe(action === "edit" ? 200 : 201);
   });
 
-  it.runIf(process.platform === "darwin" && process.arch === "arm64")("saves only the exact company-authorized Antigravity candidate without persisting operator authority", async () => {
-    const [{ QUALIFIED_ACPX_PROFILES }, distributionJson] = await Promise.all([
-      import("../vendor/paperclip-runner/index.js"),
-      readFile(new URL("../../../packages/paperclip-runner/antigravity-distributions.json", import.meta.url), "utf8"),
-    ]);
-    const distributions = JSON.parse(distributionJson);
+  it("creates a qualified Google Antigravity agent without an operator candidate grant or experimental Runner flag", async () => {
+    const { QUALIFIED_ACPX_PROFILES } = await import("../vendor/paperclip-runner/index.js");
+    expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+    expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).toBeUndefined();
     const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "exact-antigravity-model" };
-    const admission = { schema: "paperclip.acpx-candidate-admission.v1", companyId: "company-1", agent: "antigravity",
-      model: adapterConfig.model, profileDigest: QUALIFIED_ACPX_PROFILES.antigravity.commandDigest,
-      nativeClosureDigest: `sha256:${distributions.platforms["darwin-arm64"].closureSha256}`,
-      platform: "darwin", architecture: "arm64", expiresAt: Date.now() + 60_000 };
-    vi.stubEnv("PAPERCLIP_ACPX_CANDIDATE_ADMISSION", JSON.stringify(admission));
+    vi.stubEnv("PAPERCLIP_ACPX_CANDIDATE_ADMISSION", undefined);
     const app = await createApp();
-    const created = await requestApp(app, base => request(base).post("/api/companies/company-1/agents").send({ name: "Antigravity candidate", adapterType: "paperclip_runner", adapterConfig }));
+    const created = await requestApp(app, base => request(base).post("/api/companies/company-1/agents").send({ name: "Antigravity agent", adapterType: "paperclip_runner", adapterConfig }));
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(mockAgentService.create).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterConfig: expect.objectContaining(adapterConfig) }), expect.any(Object));
     expect(JSON.stringify(mockAgentService.create.mock.calls)).not.toContain("paperclip.acpx-candidate-admission");
-    expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).toBe("pending");
     mockAgentService.create.mockClear();
-    for (const changed of [{ ...admission, companyId: "another-company" }, { ...admission, model: "another-model" }]) {
-      vi.stubEnv("PAPERCLIP_ACPX_CANDIDATE_ADMISSION", JSON.stringify(changed));
-      const denied = await requestApp(app, base => request(base).post("/api/companies/company-1/agents").send({ name: "Antigravity candidate", adapterType: "paperclip_runner", adapterConfig }));
-      expect(denied.status, JSON.stringify(denied.body)).toBe(422);
-    }
+    const missingModel = await requestApp(app, base => request(base).post("/api/companies/company-1/agents").send({ name: "Antigravity agent", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" } }));
+    expect(missingModel.status, JSON.stringify(missingModel.body)).toBe(422);
     expect(mockAgentService.create).not.toHaveBeenCalled();
   });
 

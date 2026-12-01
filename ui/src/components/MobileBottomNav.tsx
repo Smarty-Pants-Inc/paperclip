@@ -156,10 +156,10 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
             >
               {({ isActive }) => (
                 <>
-                  <span className="mobile-tab-icon">
+                  <span className="mobile-tab-icon relative inline-flex items-center justify-center">
                     <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
                     {item.badge != null && item.badge > 0 && (
-                      <span aria-hidden="true" className="mobile-tab-badge absolute">
+                      <span aria-hidden="true" data-slot="mobile-nav-badge" className="mobile-tab-badge pointer-events-none absolute tabular-nums">
                         {item.badge > 99 ? "99+" : item.badge}
                       </span>
                     )}

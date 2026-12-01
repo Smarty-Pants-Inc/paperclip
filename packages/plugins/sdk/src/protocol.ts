@@ -1,7 +1,7 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
-import type { AgentLifecycleRequest, AgentLifecycleResult, EnvironmentLeaseStatus } from "@paperclipai/shared";
+import type { AgentLifecycleRequest, AgentLifecycleResult, EnvironmentLeaseStatus, RunStartupStage } from "@paperclipai/shared";
 import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
@@ -1829,6 +1829,12 @@ export interface WorkerToHostMethods {
       entityId?: string;
       metadata?: Record<string, unknown>;
     },
+    result: void,
+  ];
+
+  // Environment tasks
+  "environmentTasks.reportStartupStage": [
+    params: { taskId: string; stage: RunStartupStage },
     result: void,
   ];
 
