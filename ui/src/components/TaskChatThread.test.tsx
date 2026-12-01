@@ -2875,7 +2875,8 @@ describe("HISTFAIL durable-source failures", () => {
     await settleThreadLayout();
     expect(container.textContent).toContain("Newest words from the saved log.");
     expect(container.textContent).toContain("Saved response history-11.");
-    expect(container.textContent?.includes("Some task history could not be loaded.")).toBe(state === "failed");
+    // A readable log is still history; its failed refresh does not need a page error.
+    expect(container.textContent).not.toContain("Some task history could not be loaded.");
   });
 
   it.each([false, true])("keeps the 417337-byte settled run's readable tail on cold open and reload (compact=%s)", async compactHistory => {
@@ -2997,8 +2998,9 @@ describe("HISTFAIL durable-source failures", () => {
     render(<TaskChatThread {...props} initialHistoryError={source === "initial history"} />);
     await settleThreadLayout();
     expect(container.textContent).toContain("Saved response history-11.");
-    expect(container.textContent).toContain("Some task history could not be loaded.");
-    expect([...container.querySelectorAll("button")].some(button => button.textContent === "Retry")).toBe(true);
+    // Native history has not failed in the empty-alternate case. Its log refresh alone is not a history failure.
+    expect(container.textContent?.includes("Some task history could not be loaded.")).toBe(source !== "empty alternate");
+    expect([...container.querySelectorAll("button")].some(button => button.textContent === "Retry")).toBe(source !== "empty alternate");
   });
 });
 
@@ -3080,8 +3082,9 @@ describe("bounded run output notes", () => {
       expect(container.textContent).not.toContain("Some task history could not be loaded.");
       errors.set("follow-up", new Error("HTTP 503"));
       render(page());
-      expect(container.textContent).toContain("Some task history could not be loaded.");
-      expect([...container.querySelectorAll("button")].some(button => button.textContent === "Retry")).toBe(true);
+      // A log refresh failure does not supersede the native history reader.
+      expect(container.textContent?.includes("Some task history could not be loaded.")).toBe(source === "native");
+      expect([...container.querySelectorAll("button")].some(button => button.textContent === "Retry")).toBe(source === "native");
       errors.clear();
       catchingUp.clear();
       render(page());
