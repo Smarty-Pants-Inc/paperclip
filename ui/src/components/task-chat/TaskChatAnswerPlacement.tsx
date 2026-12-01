@@ -14,6 +14,8 @@ export interface SavedAnswerPlacement {
   authoredAtMs?: number;
   /** Keep the authored slot even within the current heard-input group. */
   chronological?: boolean;
+  /** Credit-held prose must never fall back to an uncredited source slot. */
+  waitForSlot?: boolean;
 }
 
 type RunPlacementBoundary = Pick<RunHeardPoint, "runId" | "questionId" | "atMs" | "afterEventSeq">;
@@ -49,6 +51,12 @@ type PlacementContext = PlacementIndex & {
 };
 type PlacementStore = { value: PlacementContext; subscribe: (listener: () => void) => () => void; publish: (value: PlacementContext) => void };
 const Context = createContext<PlacementStore | null>(null);
+const CreditHeldAnswers = createContext<readonly SavedAnswerPlacement[]>([]);
+const EMPTY_CREDIT_SEALS: ReadonlySet<string> = new Set();
+export const TaskChatCreditSealsContext = createContext(EMPTY_CREDIT_SEALS);
+export function useTaskChatCreditSeal(clockKey: string) {
+  return useContext(TaskChatCreditSealsContext).has(clockKey.split(":")[0]!);
+}
 const noSubscription = () => () => {};
 
 // Subscribe to the facts this row uses, not every other question's ref. A
@@ -233,7 +241,7 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
     return store;
   });
   useLayoutEffect(() => { store.publish(value); }, [store, value]);
-  return <Context.Provider value={store}>{children}</Context.Provider>;
+  return <CreditHeldAnswers.Provider value={answers}><Context.Provider value={store}>{children}</Context.Provider></CreditHeldAnswers.Provider>;
 }
 
 export function TaskChatQuestionGroup({ questionId, children }: { questionId?: string; children: ReactNode }) {
@@ -505,6 +513,12 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
     return () => context?.registerSource(id, null);
   }, [context?.registerSource, id, answer?.answerId, atMs]);
   const target = useTaskChatAnswerTarget(itemId);
+  // The registry publishes in layout. Read this render's credit directly so
+  // even that first commit cannot expose prose at the source while its
+  // credited question's destination is being registered.
+  const creditHeld = useContext(CreditHeldAnswers).some(answer => answer.waitForSlot &&
+    (answer.answerId === itemId || itemId.startsWith(answer.transcriptPrefix)));
+  if (creditHeld && !target && (!answer || needsAnswerPlacement(context!, answer, questionId))) return null;
   // Discover the destination in layout before parsing/drawing the same saved
   // prose twice. Missing/unmounted questions still keep their source fallback.
   if (!target && context && answer && needsAnswerPlacement(context, answer, questionId) &&
