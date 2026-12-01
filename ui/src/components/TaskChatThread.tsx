@@ -4437,7 +4437,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       args[4] ??= crypto.randomUUID();
       const atMs = Date.now(), agentId = args[2] ? args[2].assigneeAgentId : issueAssigneeAgentId;
       setKnownStatusInput({ scope: historyKey, key: args[4], clientRequestId: args[4], atMs,
-        agentId, sentWhileLive: messageIntoLiveRun(atMs, agentId) });
+        agentId, localSend: true, sentWhileLive: messageIntoLiveRun(atMs, agentId) });
       const attempt = beginSubmission(args[4], args[2] ? {
         agentId: args[2].assigneeAgentId,
         agent: agentMap?.get(args[2].assigneeAgentId ?? ""),
@@ -4671,10 +4671,6 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
   const status = newestMessageStatus(newestInput, statusFacts);
   const statusAgent = agentMap?.get(status.agentId ?? "") ?? requestAgent;
   // Runless admission failures belong to the saved-message notice, not a run ending.
-  const statusLine = status.visible && (statusOwnerRunId || !failureNotice || retryStartup)
-    ? <TaskChatStatusLine key={selfStartedRun?.id ?? newestInput!.key} state={status.state}
-      clockKey={status.clockKey} startedAtMs={status.startedAtMs}
-      agent={statusAgent ?? (status.agentId ? { id: status.agentId } : undefined)} /> : null;
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -5124,6 +5120,21 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     for (const read of questionReads) if (read.isError) void read.refetch();
     void retryPlan();
   };
+
+  // The sender already drew its optimistic message at Send. Other seats must
+  // wait for the hydrated human row, not announce it from a bodyless frame.
+  const drawnStatusInput = useRef<{ scope: string | null; key: string } | null>(null);
+  if (newestInput && historyRevealed && threadItems.some(item =>
+    item.kind === "message" && item.author === "human" && item.id === newestInput.commentId)) {
+    drawnStatusInput.current = { scope: historyKey, key: newestInput.key };
+  }
+  const statusMessageDrawn = newestInput?.localSend || drawnStatusInput.current?.scope === historyKey
+    && drawnStatusInput.current.key === newestInput?.key;
+  const statusLine = status.visible && (selfStartedRun || retryStartup || statusMessageDrawn) &&
+    (statusOwnerRunId || !failureNotice || retryStartup)
+    ? <TaskChatStatusLine key={selfStartedRun?.id ?? newestInput!.key} state={status.state}
+      clockKey={status.clockKey} startedAtMs={status.startedAtMs}
+      agent={statusAgent ?? (status.agentId ? { id: status.agentId } : undefined)} /> : null;
 
   const tailUsesRunner = tailRunSource?.adapterType === "paperclip_runner" || optimisticRunnerStartup || tailBeforeTurn;
   const tailHeader = <TaskChatRunnerHeader

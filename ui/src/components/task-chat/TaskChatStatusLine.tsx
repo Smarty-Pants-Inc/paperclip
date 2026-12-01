@@ -179,6 +179,7 @@ export interface NewestChatInput {
   atMs: number;
   agentId: string | null;
   sentWhileLive: boolean;
+  localSend?: boolean;
   sendFailed?: boolean;
   sealed?: boolean;
   runId?: string;
