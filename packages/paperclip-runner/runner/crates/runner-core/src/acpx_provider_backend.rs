@@ -3350,6 +3350,20 @@ impl CommandExecutor for AcpxCommandExecutor {
         self.retained_events()
     }
 
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        if !self.provider_poll_is_live() {
+            return None;
+        }
+        self.session.as_ref().map(|session| {
+            session.event_source().with_buffered(
+                self.state
+                    .as_ref()
+                    .is_some_and(|state| !state.pending_events.is_empty()),
+            )
+        })
+    }
+
     fn provider_poll_is_live(&self) -> bool {
         self.restore_checked
             && self.persistence_error.is_none()
