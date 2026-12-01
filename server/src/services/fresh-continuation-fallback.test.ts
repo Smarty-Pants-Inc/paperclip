@@ -690,9 +690,8 @@ suite("fresh-continuation fallback", () => {
       const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.executionDisposition, () => notifications.push(Date.now()));
       try {
         await requeueContinuousUnanswered(db, { id: f.runId, companyId });
-        const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id,
-          String(source.resultJson!.continuousUnansweredWakeId)));
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
+          `continuous-unanswered:${f.runId}`));
         expect(wake).toMatchObject({ requestedByActorType: "user", status: "deferred_issue_execution" });
         expect(wake.payload?.preDispatchInputOnly).not.toBe(true);
         expect(notifications).toEqual([]); // The real producer itself never signals disposition.
@@ -749,9 +748,8 @@ suite("fresh-continuation fallback", () => {
       laterHoldId = laterHold.id;
     }
     await requeueContinuousUnanswered(db, { id: later.id, companyId });
-    const [producedBy] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, later.id));
-    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id,
-      String(producedBy.resultJson!.continuousUnansweredWakeId)));
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
+      `continuous-unanswered:${later.id}`));
     expect(wake).toMatchObject({ companyId, requestedByActorType: "user", status: "deferred_issue_execution" });
     expect(wake.payload?.preDispatchInputOnly).not.toBe(true);
     expect(wake.requestedAt.getTime()).toBeGreaterThan(oldEnd.getTime());
@@ -775,7 +773,7 @@ suite("fresh-continuation fallback", () => {
       const f = await laterRunHandback(hold);
       const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
       const laterBefore = f.laterHoldId ? JSON.stringify((await evidenceOf(f.laterHoldId)).evidence.freshContinuationCheck) : null;
-      const ownTs = await isPersonOwnWake(f.wake, db);
+      const ownTs = isPersonOwnWake(f.wake);
       const [ownSql] = await db.select({ own: isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
         companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
         payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
@@ -821,7 +819,7 @@ suite("fresh-continuation fallback", () => {
       const [personWake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
       expect(personWake).toBeDefined();
-      expect(await isPersonOwnWake(personWake, db)).toBe(true);
+      expect(isPersonOwnWake(personWake)).toBe(true);
       expect(await personAskedFor(f.issueId, f.runId)).toBe(true);
       const listed = await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100);
       // The old source remains superseded; the existing latest-source guard is unchanged.
@@ -910,11 +908,10 @@ suite("fresh-continuation fallback", () => {
       const f = await laterRunHandback("none");
       const labels = ["person_comment", "handback", "preDispatchInputOnly", "system", "interaction_retained", "postpress", "automatic_retry", "later_run_handback"];
       const ids = [...labels.slice(0, -1).map(() => randomUUID()), f.wake.id];
-      await db.update(heartbeatRuns).set({ resultJson: { continuousUnansweredWakeId: ids[1] } }).where(eq(heartbeatRuns.id, f.runId));
       for (const [index, id] of ids.slice(0, -1).entries()) await db.insert(agentWakeupRequests).values({ id, companyId, agentId,
         source: "on_demand", status: "deferred_issue_execution", reason: "issue_commented",
         requestedByActorType: index === 3 ? "system" : "user",
-        idempotencyKey: index === 4 ? `interaction-retained:${f.runId}:${id}` : index === 5 ? `person-stop-postpress:${f.runId}:${id}` : null,
+        idempotencyKey: index === 1 ? `continuous-unanswered:${f.runId}` : index === 4 ? `interaction-retained:${f.runId}:${id}` : index === 5 ? `person-stop-postpress:${f.runId}:${id}` : null,
         payload: { issueId: f.issueId, ...(index === 2 ? { preDispatchInputOnly: true } : {}),
           ...(index === 6 ? { taskRetry: { initiatedBy: "restart_recovery" } } : {}) } });
       const rows = await db.select({ wake: agentWakeupRequests, own: isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
@@ -922,7 +919,7 @@ suite("fresh-continuation fallback", () => {
         payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
         .from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, ids));
       for (const row of rows) {
-        const expected = row.wake.id === ids[0], ownTs = await isPersonOwnWake(row.wake, db);
+        const expected = row.wake.id === ids[0], ownTs = isPersonOwnWake(row.wake);
         expect.soft(ownTs).toBe(expected);
         expect.soft(row.own).toBe(expected);
         process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "ts_sql_agree", kind: labels[ids.indexOf(row.wake.id)],
