@@ -48,7 +48,11 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
       issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
         contextSnapshot.conversationSessionGeneration !== issue.conversationSessionGeneration))) return;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
-    if (result.continuousUnansweredWakeId || parseObject(result.personStop).requestedAt !== undefined) return;
+    if (parseObject(result.personStop).requestedAt !== undefined) return;
+    // One handback per failed run: its receipt's key is the record (this run's row lock serializes the check).
+    if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return;
     const outputWithoutResult = !preDispatch && row.run.errorCode === "native_provider_output_without_result";
     const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(value => {
       const ids = parseObject(value).questionCommentIds;
@@ -125,7 +129,7 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
       wakeReason: "issue_commented", forceFreshSession: false,
       ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
     }, ids);
-    const [wake] = await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
+    await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
       source: "issue", triggerDetail: "comment", reason: "issue_commented",
       // Retain exact per-message delivery identities for explicit user retry,
       // but never make these follow-ups dispatchable.
@@ -137,7 +141,7 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
         ...(preDispatch ? { preDispatchInputOnly: true, preDispatchSourceRunId: scope.id } : {}) }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
-      idempotencyKey: `continuous-unanswered:${scope.id}` }).returning({ id: agentWakeupRequests.id });
+      idempotencyKey: `continuous-unanswered:${scope.id}` });
     if (outputWithoutResult) {
       // Use the existing system-notice path rather than silently dropping ACKed
       // messages or misreporting a person's Stop. Same transaction/idempotency
@@ -147,7 +151,5 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
         {}, { authorType: "system", clientRequestId: `native-unanswered:${scope.id}:${id}`,
           presentation: { kind: "system_notice", tone: "danger", detailsDefaultOpen: false } }, tx);
     }
-    await tx.update(heartbeatRuns).set({ resultJson: { ...result, continuousUnansweredWakeId: wake.id } })
-      .where(eq(heartbeatRuns.id, scope.id));
   });
 }
