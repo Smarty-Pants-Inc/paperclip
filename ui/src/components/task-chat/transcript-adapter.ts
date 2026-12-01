@@ -82,6 +82,9 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], star
     ids.add(id);
   }
   const byQuestion = new Map<string, Point>();
+  // An unnamed read separated from its ACK by output is not a heard point.
+  // Retain only its identity for a later saved answer's drawing seal.
+  const lateByQuestion = new Map<string, Point>();
   const turns = new Map<string | null, Turn>();
   const seen = new Set<string>();
   let generation = 0;
@@ -111,6 +114,7 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], star
       if (read) {
         turn.readHead++;
         if (read.generation === generation) byQuestion.set(event.commentId, read.point);
+        else lateByQuestion.set(event.commentId, read.point);
       } else turn.acks.push(event.commentId);
       continue;
     }
@@ -131,7 +135,7 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], star
     else turn.reads.push({ point, generation });
   }
   const protocol = hasInputs ? "INPUT_AWARE" : startedAtMs !== undefined && startedAtMs < HEARD_INPUT_DRIVER_START_MS ? "ACK_ONLY" : "UNKNOWN";
-  return { byQuestion, hasInputs, opening, protocol };
+  return { byQuestion, lateByQuestion, hasInputs, opening, protocol };
 }
 
 export interface HeardPoint { atMs: number; afterEventSeq?: number; identity: string }
