@@ -8802,9 +8802,9 @@ describe("native opening placement and segment order", () => {
         activeRun={status === "running" ? active : null} linkedRuns={[{ ...active,
           ...oldDriverSteeringFacts({}), ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
-      assertBefore(output.body, steer.body);
-      if (status === "failed") assertBefore("Run failed", steer.body);
-      expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe("unheard");
+      assertBefore(status === "running" ? output.body : steer.body, status === "running" ? steer.body : output.body);
+      if (status === "failed") assertBefore(steer.body, "Run failed");
+      expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe(status === "running" ? "unheard" : null);
     }
   });
 

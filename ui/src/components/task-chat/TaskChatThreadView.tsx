@@ -46,6 +46,8 @@ interface TaskChatThreadViewProps {
   items: TaskChatItem[];
   /** Unacknowledged mid-run sends stay below the run, not inside its group. */
   pinnedInputIds?: ReadonlySet<string>;
+  /** Starting input stays in its opening slot while it waits to be heard. */
+  unheardInputIds?: ReadonlySet<string>;
   inputHeardPoints?: ReadonlyMap<string, RunHeardPoint>;
   runOutputRuns?: ReadonlyMap<string, string>;
   /**
@@ -354,6 +356,7 @@ export function TaskChatThreadView({
   scrollingHistory,
   items,
   pinnedInputIds,
+  unheardInputIds,
   inputHeardPoints,
   runOutputRuns,
   header,
@@ -468,6 +471,7 @@ export function TaskChatThreadView({
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+        unheardInputIds?.has(item.id),
       ));
     };
     const questionGroupEnds = new Map<string, string>();
@@ -549,7 +553,7 @@ export function TaskChatThreadView({
       </>
     );
   }, [
-    visibleItems, endStateOwners, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, unheardInputIds, endStateOwners, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
