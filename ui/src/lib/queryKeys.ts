@@ -335,6 +335,8 @@ export const queryKeys = {
       ["issues", companyId, "star-prompt-done"] as const,
     mentionPool: (companyId: string) =>
       ["issues", companyId, "mention-pool"] as const,
+    mentionPoolIndex: (companyId: string) =>
+      ["issues", companyId, "mention-pool-index"] as const,
     search: (
       companyId: string,
       q: string,

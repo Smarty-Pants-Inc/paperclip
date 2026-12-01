@@ -1035,16 +1035,15 @@ function activityChangesTaskIdentity(
 
 function refreshMentionPoolForActivity(
   queryClient: QueryClient,
-  companyId: string,
+  queryKey: readonly unknown[],
   entityId: string | null,
   identityChanged: boolean,
 ) {
-  const queryKey = queryKeys.issues.mentionPool(companyId);
   if (identityChanged) {
     queryClient.invalidateQueries({ queryKey });
     return;
   }
-  const pool = queryClient.getQueryData<Issue[]>(queryKey);
+  const pool = queryClient.getQueryData<Pick<Issue, "id" | "identifier">[]>(queryKey);
   if (!pool) return;
   const query = queryClient.getQueryCache().find({ queryKey, exact: true });
   if (!query) return;
@@ -1063,7 +1062,7 @@ function refreshMentionPoolForActivity(
   if (index >= 0) {
     if (index > 0) {
       // Keep the freshness clock: a reorder is not a fetch.
-      queryClient.setQueryData<Issue[]>(
+      queryClient.setQueryData<Pick<Issue, "id" | "identifier">[]>(
         queryKey,
         [pool[index], ...pool.slice(0, index), ...pool.slice(index + 1)],
         { updatedAt: query.state.dataUpdatedAt },
@@ -1076,8 +1075,9 @@ function refreshMentionPoolForActivity(
     refresh = new Map();
     mentionPoolRefreshes.set(queryClient, refresh);
   }
-  const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
-  refresh.set(companyId, state);
+  const poolId = JSON.stringify(queryKey);
+  const state = refresh.get(poolId) ?? { lastRequestedAt: 0, timer: null };
+  refresh.set(poolId, state);
   if (state.timer !== null) return;
   // Count both the last completed fetch and the last one requested here, so a
   // burst that arrives before the refetch finishes cannot start another.
@@ -1714,16 +1714,19 @@ function invalidateActivityQueries(
     }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.list(companyId),
-      predicate: excludingQueryKeys(queryKeys.issues.mentionPool(companyId), queryKeys.issues.listIndex(companyId),
+      predicate: excludingQueryKeys(queryKeys.issues.mentionPool(companyId), queryKeys.issues.mentionPoolIndex(companyId),
+        queryKeys.issues.listIndex(companyId),
         queryKeys.issues.summaries(companyId)),
     });
     refreshTaskIndexForActivity(queryClient, companyId, ownActorActivity);
-    refreshMentionPoolForActivity(
-      queryClient,
-      companyId,
-      entityId,
-      activityChangesTaskIdentity(payload, action, details),
-    );
+    for (const poolKey of [queryKeys.issues.mentionPool(companyId), queryKeys.issues.mentionPoolIndex(companyId)]) {
+      refreshMentionPoolForActivity(
+        queryClient,
+        poolKey,
+        entityId,
+        activityChangesTaskIdentity(payload, action, details),
+      );
+    }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.listMineByMe(companyId),
     });
