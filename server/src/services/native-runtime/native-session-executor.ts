@@ -1,5 +1,5 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
-import { nativeSessionHandoffMaxBytes } from "./native-session-handoff.js";
+import { NATIVE_HANDOFF_MAX_BYTES } from "./native-session-handoff.js";
 import { resolveSessionContinuity } from "./continued-session.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
@@ -13209,7 +13209,7 @@ async function executePaperclipNativeSessionAttempt(
             // Runtime requests history before attachments and the queued-input delivery commit.
             // Count the entire known envelope (including planning context); reserve the later additions.
             getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
+              turnHandoff = await input.getFreshSessionHandoff!(NATIVE_HANDOFF_MAX_BYTES) ?? "";
               return turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the
@@ -13460,18 +13460,6 @@ async function executePaperclipNativeSessionAttempt(
             onContinuityBreak: async (continuity) => {
               // Exact resume has failed; Runner will now render the full input.
               // Re-budget that actual fresh fallback before it composes/dispatches it.
-              const [savedRun] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
-              const context = record(savedRun?.context);
-              const originalPrompt = runnerExecution.task.prompt;
-              const staleEnvelope = buildNativeModelEnvelope(runnerExecution);
-              const bounded = budgetNativeFreshFallback(runnerExecution, context.paperclipWake,
-                nativeContinuationReadState(context.nativeContinuationReadState), context.paperclipCase as CaseExecutionContext | undefined);
-              registerNativeFreshFallback(input.execution.binding.runId, originalPrompt, runnerExecution.task.prompt,
-                staleEnvelope, buildNativeModelEnvelope(runnerExecution));
-              if (bounded) await input.db.update(heartbeatRuns).set({
-                contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: bounded })}::jsonb`,
-              }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
