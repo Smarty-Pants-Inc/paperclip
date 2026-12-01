@@ -2964,7 +2964,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && await hasUnchangedNativeInputRefusal(db, { companyId: agent.companyId, issueId })) {
       // Keep wake-only child/routine/agent context, not just task comments.
       // The hold refuses admission, never consumes the saved work request.
-      if (!executionWaitRequestId) await db.insert(agentWakeupRequests).values({
+      // One held wake per agent, task and reason: a repeating automatic wake (a
+      // monitor tick) must not pile a new deferred row on every attempt.
+      const [held] = executionWaitRequestId ? [] : await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.reason, reason),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+          sql`${agentWakeupRequests.payload}->>'nativeInputRefusalHold' = 'true'`)).limit(1);
+      if (!executionWaitRequestId && !held) await db.insert(agentWakeupRequests).values({
         companyId: agent.companyId, agentId, source, triggerDetail, reason,
         payload: { ...payload, issueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot,
           nativeInputRefusalHold: true },
