@@ -11,6 +11,7 @@ export interface TranscriptContentVersion {
 // Placement keeps event order across session reads; completion owns the clock.
 export type TranscriptEntry = SharedTranscriptEntry & {
   completedAt?: string;
+  answers?: string[];
   firstSeenAt?: string;
   /** A completed-only tool record supplied no durable call/start timestamp. */
   authoredAtUnknown?: boolean;
