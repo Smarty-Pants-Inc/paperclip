@@ -88,14 +88,14 @@ describe("TaskChatRunnerTurn", () => {
     const start = Date.parse("2026-11-28T10:00:00Z");
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatSessionLogContext.Provider value="run-1">
       <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status={status} personStopped={personStopped}
-        startedAtMs={start} finishedAtMs={start + 218_000} items={text ? [{ id: "final", kind: "message", author: "agent", text, channel: "final" }] : []} />
+        startedAtMs={start} finishedAtMs={start + 218_000} items={text ? [{ id: "final", kind: "message", author: "agent", text, channel: "final", completedAtMs: status === "succeeded" ? start + 218_000 : undefined }] : []} />
     </TaskChatSessionLogContext.Provider></ThemeProvider></MemoryRouter>));
     const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
-    expect(footer?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(label);
-    expect(container.textContent?.split(label)).toHaveLength(2);
+    expect(footer?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe(text || status !== "succeeded" ? label : undefined);
+    expect(container.textContent?.split(label)).toHaveLength(text || status !== "succeeded" ? 2 : 1);
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
-    expect(footer?.querySelector('[aria-label="Copy message"]') !== null).toBe(Boolean(text));
-    expect(footer?.querySelector("time")?.getAttribute("dateTime")).toBe("2026-11-28T10:03:38.000Z");
+    expect(Boolean(footer?.querySelector('[aria-label="Copy message"]'))).toBe(Boolean(text));
+    expect(footer?.querySelector("time")?.getAttribute("dateTime")).toBe(text || status !== "succeeded" ? "2026-11-28T10:03:38.000Z" : undefined);
   });
 
   it.each([null, "Waiting for your approval."])("gives waiting-on-person answers a neutral ending with summary %s", waitSummary => {
@@ -106,7 +106,7 @@ describe("TaskChatRunnerTurn", () => {
         continuationLabel={waiting ? "Waiting for your answer." : null} waitSummary={waiting ? waitSummary : null} />
     </ThemeProvider></MemoryRouter>));
     paint("succeeded");
-    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 1h 12m");
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
     expect(container.querySelector('[aria-label="Copy message"]')).toBeNull();
     paint("succeeded", true);
     const waiting = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
@@ -138,9 +138,9 @@ describe("TaskChatRunnerTurn", () => {
   it("does not name a person from a transcript-only yield without an addressee", () => {
     render([{ id: "yield", kind: "protocol", surface: "run_result", disposition: "yielded", summary: "Choose a region.",
       objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [] }], { status: "succeeded", finishedAtMs: Date.now() });
-    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 2s");
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
     expect(container.textContent).not.toContain("Waiting for your answer.");
-    expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(0);
   });
 
   it.each([false, true])("wraps the complete compact failure with Retry at phone width (recovery=%s)", recovery => {
@@ -224,6 +224,7 @@ describe("TaskChatRunnerTurn", () => {
         awaitingContinuation={waiting} continuationLabel={waiting ? "Waiting for your answer." : null} waitSummary={waiting ? label : null} />
     </ThemeProvider></MemoryRouter>));
     const footer = container.querySelector('[data-testid="task-chat-answer-footer"]')!;
+    if (status === "succeeded") { expect(footer).toBeNull(); return; }
     const left = footer.querySelector('[data-testid="task-chat-answer-footer-line"]')!.firstElementChild!;
     expect(left.textContent).toBe(label);
     expect(left.classList.contains("text-destructive")).toBe(alert);
@@ -393,6 +394,7 @@ describe("TaskChatRunnerTurn", () => {
         startedAtMs={0} finishedAtMs={4_320_000} items={[]} />
     </ThemeProvider></MemoryRouter>));
     const state = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    if (status === "succeeded") { expect(state).toBeNull(); return; }
     expect(state.textContent).toBe(label);
     expect(state.className).toBe("min-w-0 truncate");
     expect(state.getAttribute("title")).toBe(label);
@@ -421,15 +423,15 @@ describe("TaskChatRunnerTurn", () => {
     act(() => root.render(<MemoryRouter><ThemeProvider><TaskChatThreadView scroll={false} onRetryFailedRun={retry} items={[
       { id: "run-1:turn:earlier", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [],
         finalResponse: { id: "first", kind: "message", author: "agent", text: "The first answer." },
-        summary: { durationLabel: "10s", toolCount: 0, added: 0, removed: 0, failed: true } },
+        summary: { durationLabel: "10s", toolCount: 0, added: 0, removed: 0, failed: false } },
       { id: "steer", kind: "message", author: "human", text: "Use the existing release." },
       { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [], finishedAtMs: 218_000,
         summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0, failed: true } },
       { id: "run-1:failure", kind: "marker", runId: "run-1", variant: "interrupted", tone: "error", label: noticeLabel, detail: "The provider stopped before it could finish.", retryable: true, collapsible: true },
     ]} /></ThemeProvider></MemoryRouter>));
-    const label = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+    const label = [...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].at(-1)!;
     const footer = label.closest('[data-testid="task-chat-answer-footer"]')!;
-    expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(2);
     expect(container.querySelectorAll('[data-testid="task-chat-run-failed-try-again"]')).toHaveLength(1);
     expect(container.querySelectorAll('[aria-label="Copy message"]')).toHaveLength(1);
     expect(label.textContent).toBe(`${noticeLabel} after 3m 38s`);
@@ -463,17 +465,17 @@ describe("TaskChatRunnerTurn", () => {
       : content === "tool" ? [{ id: "tool", kind: "tool", name: "Bash", target: "git status", status: "completed" }]
       : content === "reasoning" ? [{ id: "reason", kind: "thinking", lines: ["Checking the release notes."] }] : [];
     render(items, "succeeded");
-    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')?.classList.contains("pt-2")).toBe(true);
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
   });
 
   it.each(["turn", "attached", "native"])("ends a steered run once below its last answer (%s)", renderer => {
     const items: TaskChatItem[] = [
       { id: "run-1:turn:0", kind: "turn", standaloneHeader: true, historical: true, settled: true, agentName: "Assistant", items: [],
-        finalResponse: { id: "first", kind: "message", author: "agent", text: "The first answer." },
+        finalResponse: { id: "first", kind: "message", author: "agent", text: "The first answer.", completedAtMs: 218_000 },
         summary: { durationLabel: "3m 38s", toolCount: 0, added: 0, removed: 0 } },
       { id: "steer", kind: "message", author: "human", text: "Now check the other file." },
       { id: "run-1:turn:1", kind: "turn", standaloneHeader: true, settled: true, agentName: "Assistant", items: [],
-        finalResponse: { id: "second", kind: "message", author: "agent", text: "The second answer." },
+        finalResponse: { id: "second", kind: "message", author: "agent", text: "The second answer.", completedAtMs: 4_320_000 },
         summary: { durationLabel: "1h 12m", toolCount: 0, added: 0, removed: 0 } },
     ];
     const renderedItems = renderer === "attached" ? items.map(item => item.kind === "turn" && item.finalResponse
@@ -483,9 +485,9 @@ describe("TaskChatRunnerTurn", () => {
         status="succeeded" startedAtMs={0} finishedAtMs={4_320_000} items={[]} finalResponse={item.finalResponse} /> : undefined}
     /></ThemeProvider></MemoryRouter>));
     const endings = container.querySelectorAll('[data-testid="task-chat-answer-end-state"]');
-    expect([...endings].map(node => node.textContent)).toEqual(["Worked for 1h 12m"]);
+    expect([...endings].map(node => node.textContent)).toEqual(["Worked for 3m 38s", "Worked for 1h 12m"]);
     const lastAnswer = [...container.querySelectorAll('[data-testid="task-chat-agent-bubble"]')].find(node => node.textContent?.includes("The second answer."))!;
-    expect(lastAnswer.compareDocumentPosition(endings[0]! ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(lastAnswer.compareDocumentPosition(endings[1]! ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelectorAll('[aria-label="Copy message"]')).toHaveLength(2);
   });
 
@@ -1456,7 +1458,7 @@ describe("TaskChatRunnerTurn", () => {
     expect(
       container.querySelector('[data-testid="task-chat-answer-end-state"]')
         ?.textContent,
-    ).toContain("Worked for");
+    ).toBeUndefined();
     expect(
       container.querySelector('[data-testid="task-chat-phase-interstitial"]')
         ?.textContent,
@@ -1673,7 +1675,7 @@ describe("TaskChatRunnerTurn", () => {
     expect(
       container.querySelector('[data-testid="task-chat-answer-end-state"]')
         ?.textContent,
-    ).toContain("Worked for");
+    ).toBeUndefined();
     expect(
       container.querySelector('[data-testid="task-chat-thinking-inline"]')
         ?.textContent,
@@ -1953,7 +1955,7 @@ describe("TaskChatRunnerTurn", () => {
           kind: "message",
           author: "agent",
           text: "The plan is ready.",
-          channel: "final",
+          channel: "final", completedAtMs: Date.now(),
         },
       ],
       { status: "succeeded", finishedAtMs: Date.now() },
@@ -2085,7 +2087,7 @@ describe("TaskChatRunnerTurn", () => {
       [{ ...items[0], kind: "tool", status: "completed" } as TaskChatItem],
       { status: "succeeded", finishedAtMs: Date.now() },
     );
-    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked for");
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
   });
 
   it("resets phase disclosure state when a different run takes over", () => {
