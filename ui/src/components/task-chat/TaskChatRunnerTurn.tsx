@@ -18,9 +18,9 @@ import type {
   TaskChatRuntimeRequestDecision,
   TaskChatRuntimeRequestItem,
 } from "./task-chat-model";
-import { TaskChatAgentIdentity, TaskChatBubble } from "./TaskChatBubble";
+import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerFooter, TaskChatAnswerEndStateContext, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice } from "./TaskChatAnswerFooter";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
@@ -174,12 +174,17 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   const waitingToStart = useRunnerWaitingToStart(props);
   const dockRunId = useTaskChatSessionRun();
   const sessionOwnsStatus = dockRunId !== undefined;
-  if (sessionOwnsStatus && !props.hasContent) return null;
-  return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">
+  const feedback = isTerminalRunStatus(props.status) || sessionOwnsStatus ? null
+    : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null)
+      ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
+        continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)}
+        working={props.working === true} personStopped={props.personStopped} />;
+  // Standalone startup feedback is not an identity or a reserved header box.
+  if (!props.hasContent) return feedback;
+  return <TaskChatAnswerIdentity>
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {isTerminalRunStatus(props.status) || sessionOwnsStatus ? null : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
-      continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} working={props.working === true} personStopped={props.personStopped} />}
-  </div>;
+    {feedback}
+  </TaskChatAnswerIdentity>;
 }
 
 export function TaskChatRunnerTurn({
@@ -402,10 +407,7 @@ export function TaskChatRunnerTurn({
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={
-            <TaskChatAnswerEndStateContext.Provider value={false}>
-              <TaskChatAnswerFooter runId={runId} placedWithAnswer state=""
-                at={reply.createdAtIso ?? reply.atMs} timestamp={reply.timestamp} copyText={reply.text} />
-            </TaskChatAnswerEndStateContext.Provider>
+            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
           } />
       </div>,
     });
@@ -415,10 +417,12 @@ export function TaskChatRunnerTurn({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  // Only a successful answer owns its completion footer. Other terminal
-  // notices belong after the run's work, even when its saved prose moves.
-  const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForContinuation;
-  const footer = (terminal || pendingWait) && (hasContent || showHeader || failed || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+  // The answer's seal is independent of the next tool/answer or run terminal.
+  // Recovery notices retain their one owner after the remaining work.
+  const answerFooter = final
+    ? <TaskChatSealedAnswerFooter answer={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso }}
+        runId={runId} startedAtMs={startedAtMs} /> : null;
+  const footer = (terminal || pendingWait) && (failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !waitingForContinuation && finishedAtMs == null
       ? "" : answerEndState({ duration, failed, personStopped,
@@ -436,9 +440,8 @@ export function TaskChatRunnerTurn({
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
-      // A separate run ending still owns this answer's time/copy actions.
-      // null suppresses the bubble's default clock without moving the ending.
-      animateEntry={false} hideAgentIdentity footer={footerWithAnswer ? footer : footer ? null : undefined}
+      // Until this exact answer seals, there is no ending or loose clock.
+      animateEntry={false} hideAgentIdentity footer={answerFooter}
     />
   </div> });
   }
@@ -471,10 +474,10 @@ export function TaskChatRunnerTurn({
         header={hasContent || dockRunId === undefined ? header ?? (showHeader ? <TaskChatRunnerHeader hasContent={hasContent} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
           status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
           finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null) : null}
-        identity={<TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} />}
+        identity={<TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} /></TaskChatAnswerIdentity>}
         parts={parts} renderParts={renderParts}
       />
-      {!footerWithAnswer ? footer : null}
+      {footer}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope></RunnerReasoningDisplay>
