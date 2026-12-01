@@ -1438,9 +1438,10 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
               : scenario === "absent" ? {} : { answers: [] }) } } });
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
-      const onLater = scenario === "explicit" || scenario === "late-ack";
-      expect(replies["ownership-0"].questionCommentIds).toEqual(onLater ? firstAnswerIds : [openingId, steered.id]);
-      expect(replies["ownership-1"].questionCommentIds).toEqual(onLater ? [steered.id] : []);
+      // Explicit answers (empty included) own only the ACKs they name; only absent answers pair by ACK cursor.
+      expect(replies["ownership-0"].questionCommentIds).toEqual(scenario === "explicit" ? firstAnswerIds
+        : scenario === "absent" ? [openingId, steered.id] : [openingId]);
+      expect(replies["ownership-1"].questionCommentIds).toEqual(scenario === "explicit" ? [steered.id] : []);
     } });
   });
 
@@ -1484,7 +1485,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       } finally { authority.close(); }
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       expect((saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>)["count-final"].questionCommentIds)
-        .toEqual(scenario === "before-count" ? [openingId, askingId] : [openingId]);
+        .toEqual([openingId]); // explicit answers: [] own no ACK, before or after the count
     } });
     await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId: f.companyId, status: "in_progress" },
       interactionId, { answers: [{ questionId: "color", optionIds: ["blue"] }] }, { userId: f.userId });
@@ -1581,7 +1582,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
           } } });
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       countCommentIds = (saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>)["count-final"].questionCommentIds;
-      expect(countCommentIds).toEqual(steered ? [opening.id, askingCommentId] : [opening.id]);
+      expect(countCommentIds).toEqual(scenario === "steered-legacy" ? [opening.id, askingCommentId] : [opening.id]);
       await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId,
         seq: 173, eventType: "turn.started", payload: { prpEvent: { turnId: "count-turn" } } });
       await db.update(heartbeatRuns).set({ nextEventSeq: 174 }).where(eq(heartbeatRuns.id, scope.runId));
@@ -1616,7 +1617,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
         payload: { kind: "agentMessage", channel: "final", text: "Blue it is.", answers: [] } } });
     const [savedAnswer] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, answerRun.id));
     const blue = (savedAnswer.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[]; commentId: string }>)["blue-final"];
-    expect(countCommentIds).toEqual(steered ? [f.wakeId, askingCommentId] : [f.wakeId]);
+    expect(countCommentIds).toEqual(scenario === "steered-legacy" ? [f.wakeId, askingCommentId] : [f.wakeId]);
     expect(blue.questionCommentIds).toEqual([askingCommentId]);
     const [savedBlue] = await db.select().from(issueComments).where(eq(issueComments.id, blue.commentId));
     expect(savedBlue.body).toBe("Blue it is.");
@@ -1644,8 +1645,9 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
           payload: { kind: "agentMessage", channel: "final", text: "Answer for this turn", ...(explicit ? { answers: [] } : {}) } } });
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
-      expect(replies["turn-final-0"].questionCommentIds).toEqual([openingId, ids[0], ids[1]]);
-      expect(replies["turn-final-1"].questionCommentIds).toEqual([ids[2]]);
+      // Explicit answers: [] own no ACK; the union applies only when answers are absent.
+      expect(replies["turn-final-0"].questionCommentIds).toEqual(explicit ? [openingId] : [openingId, ids[0], ids[1]]);
+      expect(replies["turn-final-1"].questionCommentIds).toEqual(explicit ? [] : [ids[2]]);
       expect(replies["turn-final-2"].questionCommentIds).toEqual([]);
     } });
   });
