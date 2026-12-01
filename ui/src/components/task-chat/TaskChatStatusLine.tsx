@@ -188,10 +188,12 @@ export interface NewestChatInput {
   heardPoint?: { atMs: number; afterEventSeq?: number; identity?: string };
 }
 
-/** One message owns the dock, from local click or saved-comment frame to its
- * own answer. Missing reads and an ending predecessor are not transitions. */
+/** A person's newest message owns the dock until its answer; otherwise a live
+ * self-started run owns its words. The thread owns failed-attempt feedback. */
 export function newestMessageStatus(input: NewestChatInput | null, facts: {
   sealed: boolean;
+  selfStarted?: boolean;
+  agentId?: string | null;
   heard: boolean;
   runId?: string | null;
   status?: string;
@@ -206,16 +208,17 @@ export function newestMessageStatus(input: NewestChatInput | null, facts: {
   clockKey: string;
   startedAtMs: number | null;
 }) {
-  const result = { visible: Boolean(input && !facts.sealed), sealed: facts.sealed,
-    agentId: input?.agentId, runId: facts.runId, clockKey: facts.clockKey,
+  const failed = ["failed", "timed_out"].includes(facts.status ?? "");
+  const result = { visible: !failed && Boolean((input && !facts.sealed) || facts.selfStarted), sealed: facts.sealed,
+    agentId: facts.selfStarted ? facts.agentId : input?.agentId, runId: facts.runId, clockKey: facts.clockKey,
     startedAtMs: facts.startedAtMs };
   let state: TaskChatLineState;
   if (input?.sendFailed) state = { label: "Couldn't send", working: false };
   else if (facts.notice) state = { label: facts.notice, working: false };
   else if (facts.stopping) state = { label: "Stopping", working: true };
   else if (facts.withdrawn) state = { label: "Message withdrawn", working: false };
-  else if (["cancelled", "interrupted", "failed", "timed_out"].includes(facts.status ?? ""))
-    state = { label: ["cancelled", "interrupted"].includes(facts.status!) ? "Stopped" : "Couldn't finish", working: false };
+  else if (["cancelled", "interrupted"].includes(facts.status ?? ""))
+    state = { label: "Stopped", working: false };
   else if (facts.socketLost) state = { label: "Reconnecting", working: true };
   else if (facts.execution && (facts.execution.cause || agentQueueWaitOf(facts.execution) ||
     ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(facts.execution.phase))) state = taskChatLineState({ status: facts.status ?? "queued",
