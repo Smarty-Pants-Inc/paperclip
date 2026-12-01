@@ -1835,7 +1835,14 @@ function createSandboxEnvironmentDriver(
           input.heartbeatRunId !== null &&
           (input.executionWorkspaceId !== null || input.issueId !== null) &&
           input.agentId !== null
-          ? (await environmentsSvc.listLeases(input.environment.id))
+          ? (await environmentsSvc.listLeases(input.environment.id, {
+              reusableScope: {
+                executionWorkspaceId: input.executionWorkspaceId,
+                issueId: input.issueId,
+                agentId: input.agentId,
+                heartbeatRunId: input.heartbeatRunId,
+              },
+            }))
               .filter((lease) =>
                 lease.leasePolicy === "reuse_by_environment" &&
                 !reusableSandboxKeptAfterReplacement(lease) &&
@@ -2247,7 +2254,14 @@ function createSandboxEnvironmentDriver(
         input.heartbeatRunId !== null &&
         (input.executionWorkspaceId !== null || input.issueId !== null) &&
         input.agentId !== null
-          ? (await environmentsSvc.listLeases(input.environment.id))
+          ? (await environmentsSvc.listLeases(input.environment.id, {
+              reusableScope: {
+                executionWorkspaceId: input.executionWorkspaceId,
+                issueId: input.issueId,
+                agentId: input.agentId,
+                heartbeatRunId: input.heartbeatRunId,
+              },
+            }))
               .filter((lease) =>
                 lease.leasePolicy === "reuse_by_environment" &&
                 !reusableSandboxKeptAfterReplacement(lease) &&
