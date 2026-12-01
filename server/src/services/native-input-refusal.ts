@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { NativeTurnPromptExceedsCommandBoundError, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
 
 type Scope = { companyId: string; issueId: string };
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
@@ -58,6 +58,11 @@ export async function hasUnchangedNativeInputRefusal(db: Db, scope: Scope): Prom
       ${heartbeatRuns.contextSnapshot}->>'issueId') = ${scope.issueId}`,
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!run || run.status !== "failed" || !isNativeInputSizeRefusal(run.errorCode)) return false;
+  // Only the final command guard's refusal still refuses the same input. A
+  // refusal by the removed early start limit (any other saved cause) no longer
+  // holds the task: its next wake is sent and answered.
+  const cause = object(object(run.resultJson).nativeTurnPromptRefusalCause);
+  if (cause.kind !== "command" || cause.measure !== "command" || !(Number(cause.bytes) > NATIVE_TURN_COMMAND_MAX_BYTES)) return false;
   const saved = object(object(run.resultJson).nativeTurnPromptRefusalInput).fingerprint;
   if (typeof saved !== "string" || !/^[a-f0-9]{64}$/.test(saved)) return true;
   const current = await currentInputRevision(db, scope);
