@@ -12503,7 +12503,7 @@ describe("native session same-turn steering", () => {
       const prepare = async (runtimeConfig: Record<string, unknown>, taskSession: typeof agentTaskSessions.$inferSelect | null) => {
         const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
         return prepareHeartbeatSession(db, {
-          run: { id: scope.runId, createdAt: new Date() }, agent,
+          run: { id: scope.runId, createdAt: new Date(), scheduledRetryReason: null }, agent,
           task: { context: { issueId, wakeReason: "issue_commented" }, issueRef: { id: issueId }, issueContext: null,
             taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
           session: { taskSession, taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null,
@@ -12952,7 +12952,7 @@ describe("native session same-turn steering", () => {
         taskSession: typeof agentTaskSessions.$inferSelect | null) => {
         const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
         return prepareHeartbeatSession(db, {
-          run: { id: runId, createdAt: new Date() }, agent,
+          run: { id: runId, createdAt: new Date(), scheduledRetryReason: null }, agent,
           task: { context: { issueId, wakeReason: "issue_commented" }, issueRef: { id: issueId }, issueContext: null,
             taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
           session: { taskSession, taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null,
