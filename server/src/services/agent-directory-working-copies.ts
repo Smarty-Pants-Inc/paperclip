@@ -101,7 +101,13 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       const [root, reuse, scope, digest, scratch, probe] = process.argv.slice(1);
       const marker = reuse + '.scope', lock = reuse + '.lock';
       fs.mkdirSync(require('node:path').dirname(reuse), {recursive:true});
-      try { fs.mkdirSync(lock); } catch (error) { if (digest && error.code === 'EEXIST') process.exit(0); throw error; }
+      try { fs.mkdirSync(lock); } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (digest) process.exit(0);
+        // A lock left by a killed command must not stop release: remove this
+        // run's root and scratch as before, never keeping a per-run copy.
+        fs.rmSync(root, {recursive:true, force:true}); fs.rmSync(scratch, {recursive:true, force:true}); process.exit(0);
+      }
       try {
         if (digest) {
           let equal = false;
