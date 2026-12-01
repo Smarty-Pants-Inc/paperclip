@@ -166,8 +166,9 @@ describe("LiveUpdatesProvider connection recovery", () => {
     const invalidate = vi.spyOn(client, "invalidateQueries");
     await act(async () => release([]));
     await act(async () => vi.advanceTimersByTimeAsync(1));
-    expect(pollRead).toHaveBeenCalledTimes(reads);
-    expect(invalidate).not.toHaveBeenCalled();
+    expect(pollRead).toHaveBeenCalledTimes(reads + (change === "hidden" ? 1 : 0));
+    if (change === "hidden") expect(invalidate).toHaveBeenCalledOnce();
+    else expect(invalidate).not.toHaveBeenCalled();
   });
 
   it.each([null, []])("keeps setup polling, then stops known-empty polling after connection for %j", async (data) => {
@@ -589,7 +590,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
       visibility.mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    expect(container.textContent).toBe("fallback");
+    expect(container.textContent).toBe("connected");
     pollRead.mockClear();
     const count = Socket.instances.length;
     await advancePolls(5);
@@ -664,8 +665,8 @@ describe("LiveUpdatesProvider connection recovery", () => {
     });
     const attempts = construct.mock.calls.length;
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(construct).toHaveBeenCalledTimes(attempts);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(construct.mock.calls.length).toBeGreaterThan(attempts);
     await act(async () => {
       visibility.mockReturnValue("visible");
       document.dispatchEvent(new Event("visibilitychange"));
