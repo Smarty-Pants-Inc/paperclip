@@ -545,7 +545,8 @@ export async function buildExecutionContinuation(input: {
       for (const id of earlierReads) read.add(id);
     }
     const lastRun = priorRuns.findLast(run => run.id !== input.runId);
-    input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
+    input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read],
+      selfAgentId: input.agentId });
   }
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(

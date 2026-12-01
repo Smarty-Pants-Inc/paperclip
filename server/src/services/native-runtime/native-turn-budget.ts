@@ -179,6 +179,8 @@ export type NativeContinuationReadState = {
   readCommentIds: string[];
   nativeSessionId?: string | null;
   providerSessionId?: string | null;
+  /** The run's own agent: its own words are never unread input to itself. */
+  selfAgentId?: string | null;
 };
 export type NativeContinuationCoverage = ExecutionContinuationEnvelope["coverage"] & {
   omitted?: Array<{ id: string; updatedAt: string }>;
@@ -197,7 +199,7 @@ export function nativeContinuationReadState(value: unknown, target?: {
   const sameGeneration = target === undefined || !!(target && nativeSessionId && providerSessionId
     && nativeSessionId === target.nativeSessionId && providerSessionId === target.providerSessionId);
   return { lastRunAt: typeof state.lastRunAt === "string" ? state.lastRunAt : null,
-    nativeSessionId, providerSessionId,
+    nativeSessionId, providerSessionId, ...(typeof state.selfAgentId === "string" ? { selfAgentId: state.selfAgentId } : {}),
     readCommentIds: sameGeneration && Array.isArray(state.readCommentIds)
       ? state.readCommentIds.filter((id): id is string => typeof id === "string") : [] };
 }
@@ -292,8 +294,12 @@ export function boundNativeExecutionContinuation(
   const protectedIds = new Set([...original.originCommentIds, original.objectiveSource?.id, latestPerson?.id]);
   for (const message of original.messages) {
     const createdAt = Date.parse(message.createdAt), updatedAt = Date.parse(message.updatedAt);
-    if (protectedIds.has(message.id) || !read.has(message.id) || !Number.isFinite(lastRunAt)
-      || !Number.isFinite(createdAt) || !Number.isFinite(updatedAt) || createdAt >= lastRunAt || updatedAt >= lastRunAt) continue;
+    const older = Number.isFinite(lastRunAt) && Number.isFinite(createdAt) && Number.isFinite(updatedAt)
+      && createdAt < lastRunAt && updatedAt < lastRunAt;
+    // A person's words stay protected until read; an agent's history may be cut:
+    // its own words at any age, another agent's once older than the last run.
+    if (protectedIds.has(message.id) || !(nativeOmittableAgentMessage(message, readState) || older
+      && (read.has(message.id) || !nativePersonMessage(message)))) continue;
     continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
     continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
     mark(); coverage.omittedMessages! += 1;
@@ -301,6 +307,11 @@ export function boundNativeExecutionContinuation(
   }
   throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
 }
+
+export const nativePersonMessage = (message: { authorType: string; createdByRunId?: string | null }) =>
+  message.authorType === "user" && !message.createdByRunId;
+export const nativeOmittableAgentMessage = (message: { authorType: string; authorId: string | null }, readState?: NativeContinuationReadState) =>
+  message.authorType === "agent" && !!readState?.selfAgentId && message.authorId === readState.selfAgentId;
 
 const freshFallbacks = new Map<string, { original: string; bounded: string; removedMiddle: string; staleEnvelope?: object; budgetedPrompt?: string }>();
 export function registerNativeFreshFallback(runId: string, original: string, bounded: string, staleEnvelope?: object, budgetedEnvelope?: object): void {
