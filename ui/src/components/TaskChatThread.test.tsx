@@ -8802,7 +8802,8 @@ describe("native opening placement and segment order", () => {
         activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
       assertBefore(output.body, older.body);
-      assertBefore(heard ? newer.body : older.body, heard ? older.body : newer.body);
+      // This input-aware run has no follow-up read; an ACK cannot release the newer send.
+      assertBefore(older.body, newer.body);
       expect(container.textContent).not.toContain("eslint-disable");
       expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe("unheard");
     }
@@ -8850,15 +8851,16 @@ describe("native opening placement and segment order", () => {
       render(<TaskChatThread {...props} />);
       await settleThreadLayout();
       assertBefore(saved.body, "Subsequent commentary");
-      assertBefore(heard ? steer.body : "Subsequent commentary", heard ? saved.body : steer.body);
+      // An ACK alone cannot move this input-aware run's follow-up above authored output.
+      assertBefore("Subsequent commentary", steer.body);
       expect(container.textContent?.split(saved.body)).toHaveLength(2);
       expect(container.textContent?.split("Subsequent commentary")).toHaveLength(2);
     }
     render(<div />);
     render(<TaskChatThread {...props} />);
     await settleThreadLayout();
-    assertBefore(steer.body, saved.body);
     assertBefore(saved.body, "Subsequent commentary");
+    assertBefore("Subsequent commentary", steer.body);
   });
 
   it.each(["native", "log"] as const)("keeps an older receipt below the saved answer's authored floor on %s", async source => {
@@ -8986,11 +8988,12 @@ describe("continuous heartbeat two-answer chronology", () => {
           expect(position("B reasoning before read.")).toBeLessThan(position(steerB.body));
           expect(position(steerB.body)).toBeLessThan(position("B reasoning after read."));
         } else if (!steer) {
-          // The fixture keeps the named ACK even when it omits session reads.
-          // That explicit receipt now places B's prefix after B, without
-          // pushing A's finished answer below the later reasoning.
+          // With an opening input this run is input-aware: B's ACK without a
+          // follow-up read leaves B after the already-authored reasoning.
+          // The no-input legacy fixture keeps its separate expectation.
           expect(position(finalA.body)).toBeLessThan(position(requestB.body));
-          expect(position(requestB.body)).toBeLessThan(position("B reasoning before read."));
+          if (opening) expect(position("B reasoning before read.")).toBeLessThan(position(requestB.body));
+          else expect(position(requestB.body)).toBeLessThan(position("B reasoning before read."));
         }
         // The same incomplete opening evidence also duplicates A's final;
         // the complete driver event contract must not do so.
