@@ -1845,17 +1845,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return result;
   }, [comments, commentsById, requestCommentByRun]);
 
+  // A finished UNKNOWN run has no read boundary to recover. Its saved answer
+  // credit chooses drawing order only; it must not invent a heard point.
+  const finishedUnknownRunIds = useMemo(() => new Set(runs.filter(run =>
+    isTerminalRunStatus(run.status) && activeRun?.id !== run.id &&
+    !liveRuns?.some(live => live.id === run.id) &&
+    !deliveryPointsByRun.get(run.id)?.hasInputs && linkedRunMetaById.get(run.id)?.preHeardDriver !== true,
+  ).map(run => run.id)), [runs, activeRun, liveRuns, deliveryPointsByRun, linkedRunMetaById]);
+
   // Preserve already-sealed older answer groups, without inventing a heard point.
   const sealedHistoricalInputs = useMemo(() => {
     const ids = new Set<string>();
     for (const key of nativeReplyKeysByCommentId.values()) {
       const run = linkedRunMetaById.get(key.runId);
-      if (run && isTerminalRunStatus(run.status) && activeRun?.id !== key.runId &&
+      if (finishedUnknownRunIds.has(key.runId)) {
+        for (const id of key.questionIds) ids.add(id);
+      } else if (run && isTerminalRunStatus(run.status) && activeRun?.id !== key.runId &&
           !liveRuns?.some(live => live.id === key.runId) && (linkedRuns ?? []).some(later => later.agentId === run.agentId && toMs(later.createdAt) > toMs(run.createdAt)))
         for (const id of key.questionIds) if (toMs(commentsById.get(id)?.createdAt) <= toMs(run.finishedAt)) ids.add(id);
     }
     return ids;
-  }, [nativeReplyKeysByCommentId, linkedRunMetaById, activeRun, liveRuns, linkedRuns, commentsById]);
+  }, [nativeReplyKeysByCommentId, linkedRunMetaById, activeRun, liveRuns, linkedRuns, commentsById, finishedUnknownRunIds]);
 
   // One heard result owns pin/fade, segmentation, saved text and work placement.
   const lastHeardPoints = useRef<{ issueId: string | null; points: RunHeardPoint[]; owners: Map<string, string> }>({ issueId, points: [], owners: new Map() });
@@ -2001,6 +2011,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
+      // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
+      // Only a live UNKNOWN run can leave its unread input faded at the tail.
+      if (runId && finishedUnknownRunIds.has(runId)) continue;
       const openingRunId = comment.consumedByRunId;
       const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
         openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
@@ -2016,7 +2029,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     return pinned;
-  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs]);
+  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
