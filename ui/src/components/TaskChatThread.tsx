@@ -1654,11 +1654,9 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
   const missingOutputRunIds = useMemo(() => new Set(transcriptRuns.filter(run =>
     incompleteLogRunIds?.has(run.id) && selectedTranscriptByRun.get(run.id) !== nativeTranscriptByRun.get(run.id),
   ).map(run => run.id)), [transcriptRuns, incompleteLogRunIds, selectedTranscriptByRun, nativeTranscriptByRun]);
-  // A bounded tail or a not-yet-hydrated source is not a failed read.
-  const transcriptHistoryErrors = new Set(transcriptRuns.filter(run => selectedNativeRunIds.has(run.id)
-    ? nativeTranscriptErrorsByRun.has(run.id)
-    : logErrorsByRun.has(run.id) ||
-      (nativeTranscriptErrorsByRun.has(run.id) && !(selectedTranscriptByRun.get(run.id)?.length))
+  const transcriptHistoryErrors = new Set(transcriptRuns.filter(run => run.runtimeMode === "native"
+    ? nativeTranscriptErrorsByRun.has(run.id) && (logTranscriptByRun.get(run.id)?.length ?? 0) === 0
+    : Boolean(logErrorsByRun?.has(run.id))
   ).map(run => run.id));
   const drawnCutLogRunIdsRef = useRef(new Set<string>());
   const { rawTranscriptByRun, cutLogRunIds } = useMemo(() => {
