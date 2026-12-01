@@ -1894,11 +1894,11 @@ describe("sent message before run creation", () => {
     const retry = vi.fn(() => render(<TaskChatThread {...props} retryPreparing onTryAgainNoLiveExecutionPath={retry} />));
     render(<TaskChatThread {...props} onTryAgainNoLiveExecutionPath={retry} />);
     await settleThreadLayout();
-    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Couldn't finish");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
     expect(retry).toHaveBeenCalledOnce();
     const line = container.querySelector('[data-testid="task-chat-status-line"]');
-    expect(line?.textContent).toBe("Couldn't finish0s");
+    expect(line?.textContent).toBe("Getting ready0s");
     expect(line?.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("Worker");
     expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
     vi.spyOn(Date, "now").mockReturnValue(pressedAt + 4_000);
@@ -1937,7 +1937,7 @@ describe("sent message before run creation", () => {
     render(<TaskChatThread {...props} onTryAgainNoLiveExecutionPath={retry} />);
     await settleThreadLayout();
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]')!.click());
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Couldn't finish0s");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe("Getting ready0s");
     expect(container.querySelector('[data-testid="task-chat-status-avatar"] [role="img"]')?.getAttribute("aria-label")).toBe("Worker");
     expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBeNull();
     const run = { ...nativeRunningRun(), id: "retry-attempt", agentId: "agent", agentName: "Worker",
@@ -1957,7 +1957,7 @@ describe("sent message before run creation", () => {
       interruption={{ ...props.interruption!, observedRunId: run.id, sourceRunIds: [run.id] }}
       onRetryFailedRun={retry} onTryAgainNoLiveExecutionPath={retry} />);
     await settleThreadLayout();
-    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Couldn't finish");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
     expect(container.textContent).not.toContain("Starting");
     const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
     expect(footer?.textContent).toContain("Couldn’t finish this attempt. Your message is saved.");
@@ -8050,8 +8050,8 @@ describe("TaskChatThread status surface ownership", () => {
     render(<TaskChatThread {...base} activeRun={run} />);
     await settleThreadLayout();
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
-    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(0);
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Working");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
   });
@@ -8060,7 +8060,7 @@ describe("TaskChatThread status surface ownership", () => {
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
     render(<TaskChatThread {...base} activeRun={run} onCancelRun={async () => {}} />);
     await settleThreadLayout();
-    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-testid="task-chat-status-line"]')).toHaveLength(1);
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
   });
@@ -8072,7 +8072,7 @@ describe("TaskChatThread status surface ownership", () => {
     await settleThreadLayout();
     expect(container.textContent).toContain("Some task history could not be loaded.");
     expect(container.querySelector('[data-testid="task-chat-activity-unavailable"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Working");
   });
 
   it("shows the answer footer when a final answer leaves the run open without a status line", async () => {
@@ -8082,7 +8082,7 @@ describe("TaskChatThread status surface ownership", () => {
     render(<TaskChatThread {...base} activeRun={run} onCancelRun={async () => {}} />);
     await settleThreadLayout();
     expect(container.textContent).toContain("The review is complete.");
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-status-line"] [role="status"]')?.textContent).toBe("Writing the answer");
     expect(container.querySelectorAll('[data-testid="task-chat-answer-footer"]')).toHaveLength(1);
     expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
