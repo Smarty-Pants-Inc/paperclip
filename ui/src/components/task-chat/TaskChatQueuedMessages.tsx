@@ -419,7 +419,7 @@ function TaskChatQueuedMessageQueue({
     if (autoSteerDelayMs === null || queue.executionWait) return deadlines;
     for (const entry of autoSteerEntries) {
       if (queuedMessageAutoSteerEligible({ queue, entry,
-        holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? true,
+        holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? false,
         cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
@@ -452,7 +452,7 @@ function TaskChatQueuedMessageQueue({
       const deadline = autoSteerDeadlines.get(entry.comment.id);
       // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
-        && (autoSteerCommentIds?.has(entry.comment.id) ?? true)
+        && (autoSteerCommentIds?.has(entry.comment.id) ?? false)
         && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
