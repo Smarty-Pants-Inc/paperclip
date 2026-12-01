@@ -189,7 +189,7 @@ export interface NewestChatInput {
 }
 
 /** A person's newest message owns the dock until its answer; otherwise a live
- * self-started run owns its words. The thread owns failed-attempt feedback. */
+ * self-started run owns its words. The thread owns terminal-attempt feedback. */
 export function newestMessageStatus(input: NewestChatInput | null, facts: {
   sealed: boolean;
   selfStarted?: boolean;
@@ -208,8 +208,9 @@ export function newestMessageStatus(input: NewestChatInput | null, facts: {
   clockKey: string;
   startedAtMs: number | null;
 }) {
-  const failed = ["failed", "timed_out"].includes(facts.status ?? "");
-  const result = { visible: !failed && Boolean((input && !facts.sealed) || facts.selfStarted), sealed: facts.sealed,
+  const terminal = ["failed", "timed_out"].includes(facts.status ?? "") ||
+    (!facts.stopping && ["cancelled", "interrupted"].includes(facts.status ?? ""));
+  const result = { visible: !terminal && Boolean((input && !facts.sealed) || facts.selfStarted), sealed: facts.sealed,
     agentId: facts.selfStarted ? facts.agentId : input?.agentId, runId: facts.runId, clockKey: facts.clockKey,
     startedAtMs: facts.startedAtMs };
   let state: TaskChatLineState;
@@ -217,8 +218,6 @@ export function newestMessageStatus(input: NewestChatInput | null, facts: {
   else if (facts.notice) state = { label: facts.notice, working: false };
   else if (facts.stopping) state = { label: "Stopping", working: true };
   else if (facts.withdrawn) state = { label: "Message withdrawn", working: false };
-  else if (["cancelled", "interrupted"].includes(facts.status ?? ""))
-    state = { label: "Stopped", working: false };
   else if (facts.socketLost) state = { label: "Reconnecting", working: true };
   else if (facts.execution && (facts.execution.cause || agentQueueWaitOf(facts.execution) ||
     ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(facts.execution.phase))) state = taskChatLineState({ status: facts.status ?? "queued",
