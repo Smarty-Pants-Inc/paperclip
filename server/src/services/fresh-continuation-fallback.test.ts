@@ -748,6 +748,7 @@ suite("fresh-continuation fallback", () => {
       laterHoldId = laterHold.id;
     }
     await requeueContinuousUnanswered(db, { id: later.id, companyId });
+    const [producedBy] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, later.id));
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
       `continuous-unanswered:${later.id}`));
     expect(wake).toMatchObject({ companyId, requestedByActorType: "user", status: "deferred_issue_execution" });
