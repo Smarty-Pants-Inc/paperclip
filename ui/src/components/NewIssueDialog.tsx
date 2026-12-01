@@ -7,6 +7,7 @@ import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import type { AgentEnvConfig, EnvBinding, IssueWorkMode } from "@paperclipai/shared";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
+import { TaskMentionPickerContext } from "../context/EditorAutocompleteContext";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
 import { MissingUserSecretsBanner } from "../pages/secrets/MissingUserSecretsBanner";
@@ -532,7 +533,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     ...companyProjectsQuery(effectiveCompanyId!),
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
-  const { data: mentionIssues } = useQuery({
+  const { data: mentionIssues, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
     queryKey: queryKeys.issues.mentionPool(effectiveCompanyId!),
     queryFn: () => issuesApi.list(effectiveCompanyId!, {
       limit: 100,
@@ -1530,6 +1531,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           className="min-h-0 overflow-y-auto overscroll-contain"
         >
           {filesStorageError ? <p className="mb-2 text-sm text-destructive" role="alert">{filesStorageError}</p> : null}
+          <TaskMentionPickerContext.Provider value={{
+            open: false, setOpen: () => {}, setStatus: () => {},
+            // This editor uses the dialog's pool, not the page's lazy index pool.
+            status: mentionIssuesPending ? "pending" : mentionIssuesError ? "error" : "ready",
+          }}>
           <TaskChatPresentationProvider mode={streamlinedUiEnabled || coordinatorEnabled ? "streamlined" : "production"}>
             <TaskChatComposer
               workMode={workMode}
@@ -1872,6 +1878,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               }}
             />
           </TaskChatPresentationProvider>
+          </TaskMentionPickerContext.Provider>
         </div>
       </DialogContent>
     </Dialog>
