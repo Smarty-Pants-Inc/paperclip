@@ -102,6 +102,7 @@ function QueuedComposer({ protocol, steeringDisposition, initialEdit, mobile, au
             onDiscard={async (id) => { remove(id); setNotice("Queued message discarded."); }}
             editingCommentId={editingId}
             autoSteerDelayMs={autoSteer ? QUEUED_MESSAGE_AUTO_STEER_DELAY_MS : null}
+            autoSteerCommentIds={new Set(entries.map(entry => entry.comment.id))}
           /> : null}
           <div className="relative z-10" data-testid="queued-composer">
             <TaskChatComposer
