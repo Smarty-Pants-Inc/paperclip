@@ -9430,7 +9430,7 @@ describe("native turn budget executor metadata", () => {
         const [own] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: userId,
           body: `Fresh own request ${index}` }).returning();
         const [run] = await db.insert(heartbeatRuns).values({ ...scope, status: "running", runtimeMode: "native", nativeIssueId: issue.id,
-          nativeSessionId: sessionId, responsibleUserId: userId, startedAt: new Date(),
+          nativeSessionId: sessionId, responsibleUserId: userId, startedAt: new Date(own.createdAt.getTime() + 1),
           contextSnapshot: { issueId: issue.id, wakeCommentId: own.id, wakeCommentIds: [own.id] } }).returning();
         await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issue.id));
         // Constructed mixed-config seam test: saved Pi agent, supported Codex
