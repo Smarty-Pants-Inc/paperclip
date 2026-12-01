@@ -1,4 +1,3 @@
-import { getPageVisibility } from "./page-visibility";
 import type { InvalidateQueryFilters, QueryClient } from "@tanstack/react-query";
 
 /**
@@ -78,9 +77,7 @@ export function createInvalidationBatcher(
     pending.clear();
     lastFlushAt = Date.now();
     try {
-      await Promise.all(filtersList.map((filters) => queryClient.invalidateQueries(
-        getPageVisibility().visible ? filters : { ...filters, refetchType: "none" },
-      )));
+      await Promise.all(filtersList.map((filters) => queryClient.invalidateQueries(filters)));
     } finally {
       deferred?.resolve();
     }
