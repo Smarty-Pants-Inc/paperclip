@@ -316,7 +316,7 @@ import {
   PopoverContent,
 } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
-import { usePageSettled } from "@/hooks/usePageSettled";
+import { useTaskMentionPicker } from "@/context/EditorAutocompleteContext";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { describeError, isTransientError } from "@/api/errors";
 import {
@@ -3910,27 +3910,26 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
-  // Bounded pool of recently-updated issues to back the `@task` reference picker.
-  // The picker filters this list client-side by identifier/title. It is a large
-  // read (full rows) that never affects the first chat frame, so it starts once
-  // the page's own reads have finished.
-  const mentionPoolReady = usePageSettled();
-  const { data: mentionIssues = EMPTY_ISSUES } = useQuery({
+  // Search at most 100 lightweight recent tasks, only while a picker is open.
+  const { open: taskPickerOpen, setStatus: setTaskPickerStatus } = useTaskMentionPicker();
+  const { data: mentionIssues = EMPTY_ISSUES, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
     queryKey: resolvedCompanyId
-      ? queryKeys.issues.mentionPool(resolvedCompanyId)
-      : ["issues", "mention-pool", "pending"],
+      ? queryKeys.issues.mentionPoolIndex(resolvedCompanyId)
+      : ["issues", "mention-pool-index", "pending"],
     queryFn: () =>
-      issuesApi.list(resolvedCompanyId!, {
+      issuesApi.listCompact(resolvedCompanyId!, {
+        projection: "index",
         limit: 100,
         sortField: "updated",
         sortDir: "desc",
       }),
-    enabled: !!resolvedCompanyId && mentionPoolReady,
+    enabled: !!resolvedCompanyId && taskPickerOpen,
     staleTime: 60_000,
-    placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
-      resolvedCompanyId ?? "pending",
-    ),
   });
+  useEffect(() => {
+    setTaskPickerStatus(mentionIssuesPending ? "pending" : mentionIssuesError ? "error" : "ready");
+    return () => setTaskPickerStatus(null);
+  }, [mentionIssuesPending, mentionIssuesError, setTaskPickerStatus]);
 
   const { data: session, isFetched: sessionResolved, dataUpdatedAt: sessionUpdatedAt } = useQuery({
     queryKey: queryKeys.auth.session,
