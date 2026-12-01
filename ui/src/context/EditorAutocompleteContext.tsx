@@ -41,6 +41,25 @@ export interface ActionCommandOption {
 
 export type SlashCommandOption = SkillCommandOption | RoutineCommandOption | ActionCommandOption;
 
+interface TaskMentionPickerContextValue {
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  status: "pending" | "error" | "ready" | null;
+  setStatus: (status: "pending" | "error" | "ready" | null) => void;
+}
+
+const TaskMentionPickerContext = createContext<TaskMentionPickerContextValue>({
+  open: false,
+  setOpen: () => {},
+  status: null,
+  setStatus: () => {},
+});
+
+/** Shared with the task page so only an open editor picker enables its pool. */
+export function useTaskMentionPicker() {
+  return useContext(TaskMentionPickerContext);
+}
+
 interface EditorAutocompleteContextValue {
   slashCommands: SlashCommandOption[];
   /** Starts the skills and routines reads. Editors call it when they mount. */
@@ -60,6 +79,12 @@ const EditorAutocompleteContext = createContext<EditorAutocompleteContextValue>(
  */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
   const { selectedCompanyId } = useCompany();
+  const [taskPickerOpen, setTaskPickerOpen] = useState(false);
+  const [taskPickerStatus, setTaskPickerStatus] = useState<TaskMentionPickerContextValue["status"]>(null);
+  const taskPicker = useMemo(() => ({
+    open: taskPickerOpen, setOpen: setTaskPickerOpen,
+    status: taskPickerStatus, setStatus: setTaskPickerStatus,
+  }), [taskPickerOpen, taskPickerStatus]);
   const [requested, setRequested] = useState(false);
   const requestSlashCommands = useCallback(() => setRequested(true), []);
   const { data: companySkills = [] } = useQuery({
@@ -107,9 +132,11 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
   }), [companySkills, requestSlashCommands, routines]);
 
   return (
-    <EditorAutocompleteContext.Provider value={value}>
-      {children}
-    </EditorAutocompleteContext.Provider>
+    <TaskMentionPickerContext.Provider value={taskPicker}>
+      <EditorAutocompleteContext.Provider value={value}>
+        {children}
+      </EditorAutocompleteContext.Provider>
+    </TaskMentionPickerContext.Provider>
   );
 }
 
