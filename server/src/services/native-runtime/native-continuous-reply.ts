@@ -128,8 +128,19 @@ export async function publishContinuousNativeReply(input: {
       ? continued.commentIds.filter((id): id is string => typeof id === "string" && !answered.has(id)) : [];
     const handback = row.run.contextSnapshot?.preDispatchInputHandback === true;
     const nonemptyExplicitAnswers = explicitAnswers && answers.length > 0;
+    // A driver's explicit answers name the steers it took in. The run's opening
+    // is answered too when Pi took it in before this final: the driver's own
+    // 'heard' item for the opening ('<turn>:input:opening'), committed earlier in
+    // the same run's event sequence as this final's cursor. Never by position.
+    const openingHeard = nonemptyExplicitAnswers && firstInputIds.length > 0 && !!input.event.turnId &&
+      (await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+        eq(heartbeatRunEvents.eventType, "item.completed"), lt(heartbeatRunEvents.seq, input.cursor),
+        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}' = ${`${input.event.turnId}:input:opening`}`,
+      )).limit(1)).length > 0;
     let questionCommentIds = [...new Set(nonemptyExplicitAnswers
       ? [
+        ...(openingHeard ? firstInputIds : []),
         ...answers.filter((id): id is string => typeof id === "string" && !answered.has(id)),
         ...(answers.some(id => submittedInputIds.includes(id)) ? sealedIds.filter(id => !answered.has(id)) : []),
       ]

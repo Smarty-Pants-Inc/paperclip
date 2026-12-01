@@ -507,6 +507,24 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     } });
   });
 
+  it.each(["opening heard", "steer heard only"] as const)("an explicit-answers first final credits the opening only after Pi's heard item for it (%s)", async mode => {
+    heldSteering.available = false;
+    await fixture(true, { beforeFinalize: async scope => {
+      const s = await seamInputs(scope);
+      const other = await s.queueComment("Unrelated question");
+      const heardItem = mode === "opening heard" ? "held-turn:input:opening" : `held-turn:input:${other.comment.id}`;
+      await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId, seq: 175,
+        eventType: "item.completed", payload: { prpEvent: { runId: scope.runId, turnId: "held-turn", itemId: heardItem,
+          eventType: "item.completed", payload: { kind: "userMessage", content: [] } } } });
+      await publishContinuousNativeReply({ db, cursor: 180, execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: s.run.nativeSessionId!, sourceEventId: "heard-F1",
+          itemId: "heard-F1", turnId: "held-turn", payload: { kind: "agentMessage", channel: "final", text: "Reply heard-F1", answers: [other.comment.id] } } });
+      const replies = (await s.readRun()).resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(replies["heard-F1"].questionCommentIds).toEqual(mode === "opening heard"
+        ? [s.opening.id, s.c.comment.id, s.card.id, other.comment.id] : [other.comment.id]);
+    } });
+  });
+
   it.each(["before-acceptance", "after-acceptance", "after-final-ingest"] as const)("0462 RFL: finalization recovers a failed sealed turn without losing its card (%s)", async stage => {
     heldSteering.available = false;
     let s!: Awaited<ReturnType<typeof seamInputs>>;
