@@ -25,7 +25,7 @@ import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
-import { TaskChatAnswerFooter, TaskChatAnswerFooterScope, TaskChatAnswerEndStateContext, answerEndState } from "./TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatAnswerFooterScope, answerEndState } from "./TaskChatAnswerFooter";
 import { Button } from "@/components/ui/button";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
@@ -404,21 +404,6 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
-  // A run may contain several answer segments. Only its last turn owns
-  // the ending; earlier answers still retain their copy/time actions.
-  const endStateOwners = useMemo(() => {
-    const owners = new Map<string, TaskChatTurnItem>();
-    for (const item of groupedItems) {
-      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
-      if (!turn?.standaloneHeader) continue;
-      const runId = turn.id.split(":turn")[0]!;
-      // Empty successful discovery slots do not render a native ending. They
-      // must not take it from the last saved answer that actually has content.
-      if (!owners.has(runId) || !turn.settled || turn.summary.failed || turn.waitingLabel || turn.footerNotice ||
-          item.kind === "message" || turn.finalResponse || turn.items.length) owners.set(runId, turn);
-    }
-    return owners;
-  }, [groupedItems]);
   const visibleItems = useMemo(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
     // At the receipt, the bubble is already below everything authored before
@@ -450,25 +435,20 @@ export function TaskChatThreadView({
   const history = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
       if (executionNotice?.itemId === item.id) return executionNotice.content;
-      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
-      const owner = turn ? endStateOwners.get(turn.id.split(":turn")[0]!) : undefined;
-      const withEndStateOwner = (content: ReactNode) => owner
-        ? <TaskChatAnswerEndStateContext.Provider value={owner.id === turn?.id}>{content}</TaskChatAnswerEndStateContext.Provider>
-        : content;
       const renderedTurn = item.kind === "turn" ? renderTurn?.(item) : undefined;
-      if (renderedTurn !== undefined) return withEndStateOwner(renderedTurn);
+      if (renderedTurn !== undefined) return renderedTurn;
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
       const runId = marker?.retryable !== false ? marker?.runId : undefined;
       const runRetry = !onTryAgainNoLiveExecutionPath && onRetryFailedRun && runId
         ? () => onRetryFailedRun(runId)
         : undefined;
-      return withEndStateOwner(renderItem(
+      return renderItem(
         item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions,
         renderQueuedAction, onRuntimeRequestDecision, "classic",
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-      ));
+      );
     };
     const questionGroupEnds = new Map<string, string>();
     const questionByItemId = new Map<string, string | undefined>();
@@ -549,7 +529,7 @@ export function TaskChatThreadView({
       </>
     );
   }, [
-    visibleItems, endStateOwners, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
