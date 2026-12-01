@@ -3,7 +3,12 @@ import type { TranscriptEntry } from "@/adapters";
 
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { canonicalRunnerItemId as normalizedItemId, canonicalRunnerToolResult, canonicalRunnerItemText, canonicalRunnerEventId, canonicalRunnerContentVersion, canonicalRunnerChannel, suppressStructuredFinalDelta, structuredResultSummary, workspaceChangeEntry } from "@/adapters/paperclip-runner";
+=======
+import { createBridgeCallPairing } from "./bridge-call-pairing";
+import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -976,6 +981,17 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       fileChangesByExecutionId.set(executionId, payload.fileChanges);
     }
   }
+  // A bridge call under its own id joins the provider's row for the same call.
+  const bridgeCalls = createBridgeCallPairing();
+  for (const event of orderedEvents) {
+    const payload = record(record(event.payload?.prpEvent)?.payload);
+    if (!payload) continue;
+    if (event.eventType.startsWith("tool.execution.")) bridgeCalls.execution(event.eventType, payload);
+    else if (event.eventType === "item.started") {
+      const tool = nativeToolItemDetails(payload);
+      if (tool?.kind === "tooluse" && tool.id) bridgeCalls.bridgeCall(tool.id, tool.details.name);
+    }
+  }
   for (const event of orderedEvents) {
     if (!isItemIdentityEvent(event.eventType)) continue;
     const envelope = record(event.payload?.prpEvent);
@@ -992,7 +1008,11 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (!itemId) continue;
     const toolItem = nativeToolItemDetails(payload);
     if (toolItem) {
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       const toolId = itemId;
+=======
+      const toolId = (toolItem.id && bridgeCalls.pairedExecution(toolItem.id)) ?? toolItem.id ?? itemId;
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       const previous = nativeToolItemsById.get(toolId);
       nativeToolItemsById.set(toolId, {
         name: toolItem.details.name ?? previous?.name ?? null,
@@ -1198,6 +1218,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (nativeToolEvent) {
       const toolId = itemId;
       if (!toolId) continue;
+      // Shown on the provider's own row for the same call.
+      if (bridgeCalls.pairedExecution(toolId)) continue;
       const nativeToolItem = nativeToolItemsById.get(toolId)
         ?? nativeToolEvent.details;
       const presentation = toolPresentation({}, nativeToolItem);

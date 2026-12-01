@@ -156,10 +156,21 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
             >
               {({ isActive }) => (
                 <>
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
                   <span className="mobile-tab-icon">
                     <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
                     {item.badge != null && item.badge > 0 && (
                       <span aria-hidden="true" className="mobile-tab-badge absolute">
+=======
+                  <span className="relative inline-flex items-center justify-center">
+                    <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
+                    {item.badge != null && item.badge > 0 && (
+                      <Badge
+                        variant="ghost"
+                        data-slot="mobile-nav-badge"
+                        className="pointer-events-none absolute -top-1.5 left-3 min-w-4 bg-primary px-1 py-0.5 text-(length:--text-nano) leading-none tabular-nums text-primary-foreground"
+                      >
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
                         {item.badge > 99 ? "99+" : item.badge}
                       </span>
                     )}

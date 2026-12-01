@@ -68,27 +68,17 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpers/issue-queued-comments-harness.js";
+
 describeEmbeddedPostgres("issue queued-comment routes", () => {
-  let db!: ReturnType<typeof createDb>;
-  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-
-  beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-queued-comments-");
-    db = createDb(tempDb.connectionString);
-  }, 30_000);
-
-  const testProcesses = new Map<string, ChildProcess>();
-
-  afterEach(async () => {
-    for (const [id, child] of testProcesses) {
-      runningProcesses.delete(id);
-      child.kill();
-    }
-    testProcesses.clear();
-    // Each case owns the entire disposable database. Clear the full company
-    // graph, including attribution rows and constraints added by migrations.
-    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+  const h = createIssueQueuedCommentsHarness("paperclip-queued-comments-");
+  let db!: QueuedCommentsDb;
+  let tempDb: typeof h.tempDb = null;
+  beforeAll(() => {
+    db = h.db;
+    tempDb = h.tempDb;
   });
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 
   afterAll(async () => {
     await db?.$client.end();
@@ -224,6 +214,9 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId,
       runId: f.runId, phase: "committed", resultId });
   }
+=======
+  const { testProcesses, app, seedQueue, commitNativeSuccess, promoteQueue, seedDispatchIdentity } = h;
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
   it.each([false, true])("polls queued comments without transferring run snapshots (agent fallback: %s)", async fallback => {
     const f = await seedQueue(), payload = "saved-execution-input🙂".repeat(25_000), sessionId = randomUUID();
@@ -945,6 +938,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(await db.select().from(heartbeatRuns)).toHaveLength(3);
   });
 
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   it.each(["stale revision", "different issue"] as const)(
     "rejects queued interruption for a %s without stopping the run",
     async (scenario) => {
@@ -2742,4 +2736,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(successor.status).toBe("queued");
     expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
   });
+=======
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 });

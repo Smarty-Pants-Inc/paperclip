@@ -17,8 +17,11 @@ import {
   activityLog,
   agents,
   agentWakeupRequests,
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   agentRuntimeState,
   agentTaskSessions,
+=======
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   authUsers,
   companies,
   companyMemberships,
@@ -898,11 +901,24 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
     const retry = await request(app).post(`/api/issues/${f.issueId}/retry`)
       .send({ idempotencyKey: randomUUID(), observedRunId: f.retryRunId });
     const retryNow = await request(app).post(`/api/issues/${f.issueId}/scheduled-retry/retry-now`).send({});
+    // The banner's Check now starts the same retry, so it needs the same access.
+    const checkNow = await request(app).post(`/api/issues/${f.issueId}/monitor/check-now`).send({});
 
     expect(retry.status, JSON.stringify(retry.body)).toBe(404);
     expect(retryNow.status, JSON.stringify(retryNow.body)).toBe(404);
+    expect(checkNow.status, JSON.stringify(checkNow.body)).toBe(404);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.retryRunId));
     expect(run!.status).toBe("scheduled_retry");
+  });
+
+  it("starts the waiting retry from Check now for a member who can see the task", async () => {
+    const f = await seedIssueWithRetry();
+    const app = createApp(boardActor(f.companyId));
+    const checkNow = await request(app).post(`/api/issues/${f.issueId}/monitor/check-now`).send({});
+    expect(checkNow.status, JSON.stringify(checkNow.body)).toBe(200);
+    expect(checkNow.body).toMatchObject({ ok: true, outcome: "promoted" });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.retryRunId));
+    expect(run!.status).toBe("queued");
   });
 
   it("promotes the existing scheduled retry and treats duplicate clicks as idempotent", async () => {
@@ -1255,6 +1271,7 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
       expect(await retryRunStatus(f)).toBe("scheduled_retry");
     });
 
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     it("refuses a connected-chat task even when the agent holds a tasks:retry grant", async () => {
       const f = await seedIssueWithRetry();
       await grant(f, "board-user");
@@ -1266,6 +1283,8 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
       expect(await retryRunStatus(f)).toBe("scheduled_retry");
     });
 
+=======
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     it("caps an agent's Retries on one task per day", async () => {
       const f = await seedIssueWithRetry();
       await grant(f, "board-user");

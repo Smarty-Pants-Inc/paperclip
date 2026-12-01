@@ -1,10 +1,14 @@
 import { issueService } from "../issues.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
+<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "../heartbeat/session-preparation.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { getAdapterSessionCodec } from "../heartbeat/run-state.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../heartbeat/workspaces.js";
 import * as issueCommentWrites from "../issue-comment-writes.js";
+=======
+import { DELETED_TEXT } from "../tool-access/connections/content-cleaning.js";
+>>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { plugins } from "@paperclipai/db";
 import { readTaskPanelActivations } from "../plugin-task-panels.js";
@@ -826,6 +830,23 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(JSON.stringify(result)).toContain('"turnTerminalState":"completed"');
     expect(JSON.stringify(result)).toContain('"runTerminalState":"succeeded"');
     expect(JSON.stringify(result)).toContain('"status":"satisfied"');
+  });
+
+  it.each([false, true])("cleans a checkpoint saved after the run's connection content was deleted (deleted: %s)", async deleted => {
+    const f = await terminalObserverFixture();
+    const text = "Quarterly board notes from https://docs.google.com/document/d/board-notes";
+    if (deleted) await db.update(heartbeatRuns).set({ resultJson: { contentDeletedAt: new Date().toISOString() } })
+      .where(eq(heartbeatRuns.id, f.identity.runId));
+    await f.port.checkpointSession({ ...f.snapshot, semanticResult: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: text } });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.identity.runId));
+    const checkpoint = run!.runnerProfileJson?.sessionCheckpoint as { semanticResult: { summary: string }; contentDeletedAt?: string };
+    if (deleted) {
+      expect(JSON.stringify(run!.runnerProfileJson)).not.toContain("board-notes");
+      expect(checkpoint).toMatchObject({ semanticResult: { summary: DELETED_TEXT }, contentDeletedAt: expect.any(String) });
+    } else {
+      expect(checkpoint.semanticResult.summary).toBe(text);
+      expect(checkpoint.contentDeletedAt).toBeUndefined();
+    }
   });
 
   it.each(["default", "deferred"] as const)("keeps %s terminal observation owned before checkpoint and result acceptance", async mode => {
@@ -2249,9 +2270,6 @@ describe("PaperclipControlPlanePort conformance", () => {
     const repair = () => repairCommittedNativeChatResponse(db, {
       companyId: identity.companyId, issueId: taskIssueId, runId: taskRunId,
     });
-    expect(await repair()).toBe(false);
-    await db.update(heartbeatRuns).set({ contextSnapshot: { externalChatContinuation: true } })
-      .where(eq(heartbeatRuns.id, taskRunId));
     expect(await repair()).toBe(false);
     await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, taskRunId));
     const work = nativeResponsePresentationWork(db);
