@@ -154,7 +154,7 @@ describe("TaskChatRunnerTurn", () => {
       <TaskChatAnswerNoticeContext.Provider value={{ runId: "run-1", content: <ExecutionBlockerNotice compact
         presentation={{ state: "failed", responsibility: "system", canRetry: true, intentId: null, nextRetryAt: null,
           userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1" }}
-        savedMessageBlocked={!recovery} canRetry onRetry={retry} /> }}>
+        savedMessageBlocked={!recovery} observedStatus="failed" canRetry onRetry={retry} /> }}>
         <TaskChatRunnerTurn runId="run-1" agentName="Assistant" status="failed" startedAtMs={0} finishedAtMs={218_000}
           items={[{ id: "partial", kind: "message", author: "agent", text: "The first part is ready.", channel: "final" }]} />
       </TaskChatAnswerNoticeContext.Provider>
@@ -362,7 +362,7 @@ describe("TaskChatRunnerTurn", () => {
       presentation={{ state: "failed", responsibility: "system", canRetry: projectedRetry, intentId: null, nextRetryAt: null,
         userAction: null, sourceRunIds: ["run-1"], observedRunId: "run-1",
         retryWait: recovery ? undefined : { reason: "dependency_blocked", message: "Waiting for dependency." } }}
-      canRetry={canRetry} onRetry={vi.fn()} />));
+      observedStatus="failed" canRetry={canRetry} onRetry={vi.fn()} />));
     const status = container.querySelector('[role="status"]')!;
     // The page's explicit dependency hold is not a failed recovery. Keep its
     // existing neutral treatment; actual failed recovery stays red without Retry.
