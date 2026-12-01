@@ -31,7 +31,7 @@ describe("C31 standalone refusal", () => {
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); vi.restoreAllMocks(); });
   async function mount(options: Partial<ComponentProps<typeof ExecutionBlockerNotice>> = {}) {
     await act(async () => root.render(<QueryClientProvider client={client}>
-      <ExecutionBlockerNotice presentation={refusal} canRetry onRetry={retry} conversationMode onNewSession={newSession} {...options} />
+      <ExecutionBlockerNotice presentation={refusal} observedStatus="failed" canRetry onRetry={retry} conversationMode onNewSession={newSession} {...options} />
     </QueryClientProvider>));
   }
   it("wraps the complete compact refusal instead of hiding it in a title", async () => {
@@ -255,7 +255,7 @@ describe("ordinary task interruption", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); });
   const render = async (presentation = failed, options: { canRetry?: boolean; optimistic?: boolean; takingLonger?: boolean; error?: Error } = {}) => {
-    await act(async () => root.render(<ExecutionBlockerNotice presentation={presentation} canRetry onRetry={retry} {...options} />));
+    await act(async () => root.render(<ExecutionBlockerNotice presentation={presentation} observedStatus={presentation.state === "failed" ? "failed" : undefined} canRetry onRetry={retry} {...options} />));
   };
   const personStops = [
     { personStop: { requestedAt: "2026-11-24T20:00:00Z" } },
