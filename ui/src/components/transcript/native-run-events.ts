@@ -1052,6 +1052,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     const append = (...rows: TranscriptEntry[]) => {
       for (const row of rows) {
         row.eventSeq ??= event.seq;
+        row.driverTurnId ??= text(envelope.turnId) ?? undefined;
         row.contentVersion ??= contentVersion;
       }
       entries.push(...rows);
@@ -1084,6 +1085,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         inputItemIds.add(itemId);
         append({ kind: "system", text: "", ts, steeringEvent: {
           kind: "input", turnId: text(envelope.turnId), inputId: itemId,
+          ...(/^\/compact(?:\s|$)/.test(normalizedItemText(payload)?.trim() ?? "") ? { command: true } : {}),
         } });
       }
       continue;

@@ -22,7 +22,6 @@ export interface RunLivenessFields {
 
 export interface ActiveRunForIssue {
   resultJson?: HeartbeatRun["resultJson"];
-  preHeardDriver?: HeartbeatRun["preHeardDriver"];
   execution?: HeartbeatRun["execution"];
   runModel: RunModel | null;
   id: string;
@@ -60,7 +59,6 @@ export interface ActiveRunForIssue {
 
 export interface LiveRunForIssue {
   resultJson?: HeartbeatRun["resultJson"];
-  preHeardDriver?: HeartbeatRun["preHeardDriver"];
   execution?: HeartbeatRun["execution"];
   runModel: RunModel | null;
   id: string;

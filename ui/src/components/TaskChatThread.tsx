@@ -1850,8 +1850,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const finishedUnknownRunIds = useMemo(() => new Set(runs.filter(run =>
     isTerminalRunStatus(run.status) && activeRun?.id !== run.id &&
     !liveRuns?.some(live => live.id === run.id) &&
-    !deliveryPointsByRun.get(run.id)?.hasInputs && linkedRunMetaById.get(run.id)?.preHeardDriver !== true,
-  ).map(run => run.id)), [runs, activeRun, liveRuns, deliveryPointsByRun, linkedRunMetaById]);
+    (deliveryPointsByRun.get(run.id)?.protocol ?? "UNKNOWN") === "UNKNOWN",
+  ).map(run => run.id)), [runs, activeRun, liveRuns, deliveryPointsByRun]);
 
   // Preserve already-sealed older answer groups, without inventing a heard point.
   const sealedHistoricalInputs = useMemo(() => {
@@ -1870,9 +1870,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // One heard result owns pin/fade, segmentation, saved text and work placement.
   const lastHeardPoints = useRef<{ issueId: string | null; points: RunHeardPoint[]; owners: Map<string, string> }>({ issueId, points: [], owners: new Map() });
   const { points: heardPoints, owners: inputRunIds } = useMemo(() => {
-    const preHeardDrivers = new Map((linkedRuns ?? []).map(run => [run.runId, run.preHeardDriver]));
-    for (const run of [...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])])
-      preHeardDrivers.set(run.id, run.preHeardDriver ?? preHeardDrivers.get(run.id));
     const safe = new Map((lastHeardPoints.current.issueId === issueId ? lastHeardPoints.current.points : [])
       .filter(point => runs.some(run => run.id === point.runId)).map(point => [`${point.runId}:${point.questionId}`, point]));
     const owners = new Map([...(lastHeardPoints.current.issueId === issueId ? lastHeardPoints.current.owners : [])]
@@ -1901,7 +1898,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           if (receipt) receipts[id] = { ...receipts[id], ...receipt };
       }
       for (const id of Object.keys(receipts ?? {})) owners.set(id, run.id);
-      for (const [questionId, point] of heardDeliveryPoints(delivery, preHeardDrivers.get(run.id), receipts))
+      for (const [questionId, point] of heardDeliveryPoints(delivery, receipts))
         safe.set(`${run.id}:${questionId}`, { ...point, runId: run.id, questionId });
     }
     const points = [...safe.values()].sort((a, b) => a.runId.localeCompare(b.runId) ||

@@ -49,7 +49,6 @@ export interface IssueChatComment extends IssueComment {
 }
 
 export interface IssueChatLinkedRun {
-  preHeardDriver?: import("@paperclipai/shared").HeartbeatRun["preHeardDriver"];
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
