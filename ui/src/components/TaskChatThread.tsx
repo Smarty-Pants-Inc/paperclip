@@ -4143,7 +4143,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       : Boolean(statusOpening && newestInput && authoredAt >= newestInput.atMs);
   });
   const statusItems = transcriptToTaskChatItems(statusEntries, { runId: statusRunId ?? "", running: true });
-  const statusAnswerSealed = statusEntries.some(entry => entry.kind === "assistant" && entry.channel === "final" &&
+  const statusAnswerSealed = newestInput?.runStatus === "succeeded" || (transcriptByRun.get(statusRunId ?? "") ?? []).some(entry => entry.kind === "assistant" && entry.channel === "final" &&
+    !entry.delta && Boolean(entry.text.trim()) && entry.answers?.includes(newestInput?.commentId ?? "")) || statusEntries.some(entry => entry.kind === "assistant" && entry.channel === "final" &&
     !entry.delta && Boolean(entry.text.trim())) || comments.some(comment => {
       const key = nativeReplyKeysByCommentId.get(comment.id);
       if (comment.deletedAt || !key?.questionIds.includes(newestInput?.commentId ?? "")) return false;
