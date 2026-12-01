@@ -635,6 +635,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   hiddenThreadCommentIds?: ReadonlySet<string>;
+  /** Per-message receipts accepted by the composer, scoped by task. */
+  restoredStoppedCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -4132,7 +4134,12 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
   if (newestInput) newestInput = { ...newestInput, runId: statusRunId, heardPoint: statusHeard,
     runStatus: terminalStatuses.get(statusRunId ?? "") ?? statusRunMeta?.status ?? statusLineRun?.status ??
       (newestInput.runId === statusRunId ? newestInput.runStatus : undefined),
-    withdrawn: statusComment ? Boolean(statusComment.deletedAt) : newestInput.withdrawn };
+    withdrawn: statusComment ? Boolean(statusComment.deletedAt) : newestInput.withdrawn,
+    returnedToComposer: newestInput.returnedToComposer || returnedCommentIds.has(newestInput.commentId ?? "") ||
+      props.restoredStoppedCommentIds?.has(`${issueId}:${newestInput.commentId}`) };
+  // Provider settlement is not the person's stopping state.
+  if (newestInput?.runStatus === "succeeded" && statusRunId && isUserStop(statusRunId))
+    newestInput = { ...newestInput, runStatus: "cancelled" };
   const statusEntries = (transcriptByRun.get(statusRunId ?? "") ?? []).filter(entry => {
     const authoredAt = toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts);
     return statusHeard ? !authoredBeforeHeard(authoredAt, transcriptAuthoredCursor(entry), statusHeard)
@@ -4507,7 +4514,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
   // A sealed answer keeps its own run quiet. A different live wake/routine
   // has no human send to wait for, and owns its clock from the run's start.
-  const selfStartedRun = (!newestInput || (newestInput.sealed && statusRunId !== liveRun?.id)) &&
+  const selfStartedRun = (!newestInput || ((newestInput.sealed || newestInput.returnedToComposer) && statusRunId !== liveRun?.id)) &&
     liveRun && (terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) === "running" &&
     !(transcriptByRun.get(liveRun.id) ?? []).some(entry => entry.kind === "run_terminal") ? liveRun : null;
   const selfStartedItems = selfStartedRun
