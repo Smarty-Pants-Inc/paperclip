@@ -2959,7 +2959,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     let agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
-    if (issueId && (source === "automation" || opts.requestedByActorType !== "user")
+    // A person's own wake (a comment, including a reopen by comment, which arrives
+    // with source automation) is never held: only automatic wakes wait here.
+    if (issueId && opts.requestedByActorType !== "user"
       && await latestTaskRunIsNativeInputSizeRefusal(db, { companyId: agent.companyId, issueId })
       && await hasUnchangedNativeInputRefusal(db, { companyId: agent.companyId, issueId })) {
       // Keep wake-only child/routine/agent context, not just task comments.
