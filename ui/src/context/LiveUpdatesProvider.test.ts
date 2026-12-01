@@ -1601,7 +1601,7 @@ describe("LiveUpdatesProvider visible issue comment hydration", () => {
     const comment = { id: "new-reply", issueId: "issue-1", body: "A saved live reply" };
     getCommentMock.mockResolvedValueOnce(comment);
     await __liveUpdatesTestUtils.hydrateVisibleIssueComment(client, "/PAP/issues/PAP-759", {
-      entityType: "issue", entityId: "issue-1", action: "issue.comment_added", details: { commentId: comment.id },
+      entityType: "issue", entityId: "issue-1", action: "issue.comment_added", notificationDetails: { commentId: comment.id },
     }, { isForegrounded: true });
     for (const ref of ["PAP-759", "issue-1"]) {
       expect(client.getQueryData(queryKeys.issues.acknowledgedComments(ref))).toEqual([comment]);
