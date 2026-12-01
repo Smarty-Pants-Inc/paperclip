@@ -188,17 +188,20 @@ vi.mock("../lib/assignees", () => ({
 
 vi.mock("./MarkdownEditor", async () => {
   const React = await import("react");
+  const { useTaskMentionPicker } = await import("../context/EditorAutocompleteContext");
   return {
     MarkdownEditor: React.forwardRef<
       { focus: () => void },
       { value: string; onChange?: (value: string) => void; placeholder?: string }
     >(function MarkdownEditorMock({ value, onChange, placeholder }, ref) {
+      const { status } = useTaskMentionPicker();
       React.useImperativeHandle(ref, () => ({
         focus: () => undefined,
       }));
       return (
         <textarea
           aria-label={placeholder ?? "Description"}
+          data-task-picker-status={status}
           value={value}
           onChange={(event) => onChange?.(event.target.value)}
         />
@@ -2470,8 +2473,15 @@ describe("NewIssueDialog", () => {
   });
 
   it("allows editor autocomplete portal pointer events inside the modal", async () => {
+    let resolvePool!: (issues: unknown[]) => void;
+    mockIssuesApi.list.mockReturnValue(new Promise((resolve) => { resolvePool = resolve; }));
     const { root } = renderDialog(container);
     await flush();
+    expect(container.querySelector("[data-task-picker-status=pending]")).not.toBeNull();
+    await act(async () => { resolvePool([]); });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-task-picker-status=ready]")).not.toBeNull();
+    });
 
     const menu = document.createElement("div");
     menu.setAttribute("data-paperclip-floating-ui", "");
