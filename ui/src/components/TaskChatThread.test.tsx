@@ -2153,7 +2153,7 @@ describe("one dock status through the current-run lifecycle", () => {
     expect(line?.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe("40s");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     render(<TaskChatThread {...props} activeRun={null} issueStatus="done" linkedRuns={[{ ...run, runId: run.id, status: "succeeded", finishedAt: new Date(sentAt + 45_000) }]} />);
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
   });
 
 });
