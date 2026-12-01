@@ -109,6 +109,35 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       progress: { operationId: "report_progress", result: { commentId: answer.id } } } } }).where(eq(heartbeatRuns.id, runId));
     expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
     await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, answer.id));
+    // An expired naming receipt is no record, not an endless promise to send.
+    // Keep the prior completed run as Retry's continuation target, but remove
+    // its claim of this input so only the wake can own its delivery.
+    const old = new Date(Date.now() - 60 * 60_000);
+    await db.update(issueComments).set({ createdAt: old }).where(eq(issueComments.id, message.id));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 3 } })
+      .where(eq(heartbeatRuns.id, runId));
+    for (const receipt of [{ status: "claimed", preDispatchInputOnly: false },
+      { status: "deferred_issue_execution", preDispatchInputOnly: true },
+      { status: "deferred_issue_execution", preDispatchInputOnly: false }]) {
+      await db.update(agentWakeupRequests).set({ status: receipt.status, createdAt: new Date(),
+        claimedAt: receipt.status === "claimed" ? new Date() : null, runId: null,
+        payload: { issueId: issue.id, preDispatchInputOnly: receipt.preDispatchInputOnly,
+          _paperclipWakeContext: { wakeCommentIds: [message.id] } } }).where(eq(agentWakeupRequests.id, wake.id));
+      expect(await project()).toMatchObject({ state: "working", canRetry: false });
+      // A recent claim, not the wake's earlier creation, is the progress clock.
+      if (receipt.status === "claimed") {
+        await db.update(agentWakeupRequests).set({ createdAt: old }).where(eq(agentWakeupRequests.id, wake.id));
+        expect(await project()).toMatchObject({ state: "working", canRetry: false });
+      }
+      await db.update(agentWakeupRequests).set({ createdAt: old, claimedAt: old })
+        .where(eq(agentWakeupRequests.id, wake.id));
+      expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
+      expect(await project()).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: message.id });
+    }
+    await db.update(agentWakeupRequests).set({ status: "failed" }).where(eq(agentWakeupRequests.id, wake.id));
+    await db.update(issueComments).set({ createdAt: message.createdAt }).where(eq(issueComments.id, message.id));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 3,
+      wakeCommentId: message.id } }).where(eq(heartbeatRuns.id, runId));
     await db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { cancelledByActorType: "user",
       cancelledByUserId: "person", nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId,
         issueId: issue.id, scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged",
