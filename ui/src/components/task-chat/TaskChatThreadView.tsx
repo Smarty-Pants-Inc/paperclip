@@ -1,5 +1,6 @@
-import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
+import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
@@ -45,8 +46,8 @@ interface TaskChatThreadViewProps {
   items: TaskChatItem[];
   /** Unacknowledged mid-run sends stay below the run, not inside its group. */
   pinnedInputIds?: ReadonlySet<string>;
-  inputAcknowledgements?: ReadonlyMap<string, number>;
-  runOutputIds?: ReadonlySet<string>;
+  inputHeardPoints?: ReadonlyMap<string, RunHeardPoint>;
+  runOutputRuns?: ReadonlyMap<string, string>;
   /**
    * Content rendered above the first message INSIDE the scroll viewport (the
    * issue header when hosted by the live thread) — it scrolls away with the
@@ -353,8 +354,8 @@ export function TaskChatThreadView({
   scrollingHistory,
   items,
   pinnedInputIds,
-  inputAcknowledgements,
-  runOutputIds,
+  inputHeardPoints,
+  runOutputRuns,
   header,
   onApprovalDecision,
   onRuntimeRequestDecision,
@@ -423,15 +424,16 @@ export function TaskChatThreadView({
     // At the receipt, the bubble is already below everything authored before
     // it. Freeze it there; later run items can then be placed after it. This
     // is drawing order only, independent of admission/segment/status state.
-    for (const [id, atMs] of [...(inputAcknowledgements ?? [])].sort((a, b) => a[1] - b[1])) {
+    for (const [id, point] of inputHeardPoints ?? []) {
       const index = visible.findIndex(item => item.id === id && item.kind === "message" && item.author === "human");
       if (index < 0) continue;
       const [input] = visible.splice(index, 1);
-      const before = visible.findLastIndex(item => runOutputIds?.has(item.id) && (taskChatAuthoredAt(item) ?? Infinity) < atMs);
+      const before = visible.findLastIndex(item => runOutputRuns?.get(item.id) === point.runId &&
+        authoredBeforeHeard(taskChatAuthoredAt(item) ?? Infinity, taskChatAuthoredEventSeq(item), point));
       visible.splice(Math.max(index, before + 1), 0, input!);
     }
     return visible;
-  }, [groupedItems, pinnedInputIds, inputAcknowledgements, runOutputIds]);
+  }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns]);
   const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath

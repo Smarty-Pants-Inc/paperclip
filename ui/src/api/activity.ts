@@ -4,6 +4,7 @@ import { api, type RequestOptions } from "./client";
 export type { RunLivenessState } from "@paperclipai/shared";
 
 export interface RunForIssue {
+  preHeardDriver?: import("@paperclipai/shared").HeartbeatRun["preHeardDriver"];
   runId: string;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";

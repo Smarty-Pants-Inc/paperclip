@@ -171,6 +171,7 @@ export interface TaskChatMessageItem {
   atMs?: number;
   /** First authored event, independent of a later canonical completion. */
   authoredAtMs?: number;
+  eventSeq?: number;
   /** Index of the latest transcript event folded into this logical block. */
   transcriptIndex?: number;
   /**
@@ -203,6 +204,7 @@ export interface TaskChatThinkingItem {
   kind: "thinking";
   /** Authoring boundary for render-only saved-answer insertion. */
   atMs?: number;
+  eventSeq?: number;
   lines: string[];
   streaming?: boolean;
   /** When true, render collapsed ("Worked for N") with an expand affordance. */
@@ -231,6 +233,7 @@ export interface TaskChatToolItem {
   kind: "tool";
   /** First invocation, not its later result/update time. */
   atMs?: number;
+  eventSeq?: number;
   name: string;
   /** Call window retained for task cards created inside script tools. */
   startedAtMs?: number;
