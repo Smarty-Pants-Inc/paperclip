@@ -1857,19 +1857,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (deliveryPointsByRun.get(run.id)?.protocol ?? "UNKNOWN") === "UNKNOWN",
   ).map(run => run.id)), [runs, activeRun, liveRuns, deliveryPointsByRun]);
 
-  // Preserve already-sealed older answer groups, without inventing a heard point.
+  // A saved reply naming an UNKNOWN input answers it immediately, even live.
+  // Credit chooses drawing order, never an invented heard/segment boundary.
   const sealedHistoricalInputs = useMemo(() => {
     const ids = new Set<string>();
     for (const key of nativeReplyKeysByCommentId.values()) {
       const run = linkedRunMetaById.get(key.runId);
-      if (finishedUnknownRunIds.has(key.runId)) {
+      if ((deliveryPointsByRun.get(key.runId)?.protocol ?? "UNKNOWN") === "UNKNOWN") {
         for (const id of key.questionIds) ids.add(id);
       } else if (run && isTerminalRunStatus(run.status) && activeRun?.id !== key.runId &&
           !liveRuns?.some(live => live.id === key.runId) && (linkedRuns ?? []).some(later => later.agentId === run.agentId && toMs(later.createdAt) > toMs(run.createdAt)))
         for (const id of key.questionIds) if (toMs(commentsById.get(id)?.createdAt) <= toMs(run.finishedAt)) ids.add(id);
     }
     return ids;
-  }, [nativeReplyKeysByCommentId, linkedRunMetaById, activeRun, liveRuns, linkedRuns, commentsById, finishedUnknownRunIds]);
+  }, [nativeReplyKeysByCommentId, linkedRunMetaById, activeRun, liveRuns, linkedRuns, commentsById, deliveryPointsByRun]);
 
   // One heard result owns pin/fade, segmentation, saved text and work placement.
   const lastHeardPoints = useRef<{ issueId: string | null; points: RunHeardPoint[]; owners: Map<string, string> }>({ issueId, points: [], owners: new Map() });
@@ -2008,17 +2009,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
   // durable provenance on reload; never latch a browser-local delivery guess.
-  const pinnedInputIds = useMemo(() => {
+  const { pinnedInputIds, unheardInputIds } = useMemo(() => {
     const acknowledged = new Set(inputHeardPoints.keys());
+    const answered = new Set([...nativeReplyKeysByCommentId.values()].flatMap(reply => reply.questionIds));
+    const liveOwners = runs.filter(run => !isTerminalRunStatus(run.status) &&
+      (!issueAssigneeAgentId || linkedRunMetaById.get(run.id)?.agentId === issueAssigneeAgentId))
+      .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
     const queuedTargets = new Map([
       ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
     ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
     const runsById = new Map(runs.map(run => [run.id, run]));
     const pinned = new Set<string>();
+    const unheard = new Set<string>();
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
-      if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
-      const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
+      if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || answered.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
+      const runId = comment.steeredIntoRunId ?? comment.consumedByRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id) ??
+        liveOwners.find(run => toMs(run.createdAt) < toMs(comment.createdAt))?.id;
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       if (runId && finishedUnknownRunIds.has(runId)) continue;
@@ -2027,17 +2034,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
       if (heardOpening) continue;
       const run = runId ? runsById.get(runId) : undefined;
-      const midRun = run && !openingInputsByRun.get(run.id)?.questionIds.has(comment.id) &&
+      const opening = run && openingInputsByRun.get(run.id)?.questionIds.has(comment.id);
+      // Starting-input attribution is ownership, not hearing. Keep its opening
+      // position, but fade it until a read, agent item, named reply or run end.
+      if (opening && !isTerminalRunStatus(run.status) && toMs(comment.createdAt) > toMs(run.createdAt) &&
+          !(rawTranscriptByRun.get(run.id) ?? []).some(entry =>
+            ["assistant", "thinking", "tool_call"].includes(entry.kind) && toMs(entry.firstSeenAt ?? entry.ts) >= toMs(comment.createdAt)))
+        unheard.add(comment.id);
+      const midRun = run && !opening && !isTerminalRunStatus(run.status) &&
         toMs(comment.createdAt) > toMs(run.createdAt);
       // An admission (or a newer send with no run yet) is not its own receipt.
       // Until heard, later inputs join the same send-ordered pending tail.
       if (midRun || olderUnheard) {
         pinned.add(comment.id);
+        unheard.add(comment.id);
         olderUnheard = true;
       }
     }
-    return pinned;
-  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
+    return { pinnedInputIds: pinned, unheardInputIds: unheard };
+  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds, rawTranscriptByRun, nativeReplyKeysByCommentId, issueAssigneeAgentId, linkedRunMetaById]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
@@ -5150,6 +5165,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         items={requestPending ? threadItems.filter(item => runnerSegmentsById.has(item.id) || !requestChain.some(id => item.id.startsWith(`${id}:turn`) || item.id === `${id}:execution-wait`)) : threadItems}
                         scrollingHistory={scrollingHistory}
                         pinnedInputIds={pinnedInputIds}
+                        unheardInputIds={unheardInputIds}
                         inputHeardPoints={inputHeardPoints}
                         runOutputRuns={placementItemRuns}
                         attachments={attachments}
