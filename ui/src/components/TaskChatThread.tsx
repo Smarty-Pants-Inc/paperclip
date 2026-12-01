@@ -1579,18 +1579,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     terminalHydratedRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
-  const logRuns = useMemo(() => transcriptRuns.filter((run) =>
-    (!nativeRuns.some((nativeRun) => nativeRun.id === run.id && nativeRun.conversationOnly) ||
-      nativeTranscriptErrorsByRun.has(run.id) ||
-      (hydratedNativeRunIds.has(run.id) && (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0)) && (
-    run.runtimeMode !== "native" ||
-    // Active runs still need the websocket log stream. Only settled native
-    // history can skip the legacy transport when event history is available.
-    run.status === "running" || run.status === "queued" ||
-    nativeTranscriptErrorsByRun.has(run.id) ||
-    (hydratedNativeRunIds?.has(run.id) &&
-      (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0)
-  )), [transcriptRuns, nativeRuns, nativeTranscriptErrorsByRun, hydratedNativeRunIds, nativeTranscriptByRun]);
+  // Read both durable sources, including settled/compact reloads. Native history
+  // existing is not evidence that its content is as recent as the saved log.
+  const logRuns = transcriptRuns;
+  // Native availability restrains repeat reads, never which hydrated logs the
+  // freshness selector can see. A cold load still compares both durable sources.
+  const settledNativeRunIds = new Set(nativeRuns.filter(run =>
+    isTerminalRunStatus(run.status) && terminalHydratedRunIds.has(run.id) &&
+    !nativeTranscriptErrorsByRun.has(run.id) && !nativeCatchingUpRunIds?.has(run.id) &&
+    (nativeTranscriptByRun.get(run.id)?.length ?? 0) > 0,
+  ).map(run => run.id));
   const {
     transcriptByRun: logTranscriptByRun,
     isInitialHydrating: logsAreInitiallyHydrating,
@@ -1600,7 +1598,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     incompleteRunIds: incompleteLogRunIds,
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
-  } = useLiveRunTranscripts({ runs: logRuns, companyId, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
   const historyKey = conversationMode && draftKey ? draftKey : issueId;
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
