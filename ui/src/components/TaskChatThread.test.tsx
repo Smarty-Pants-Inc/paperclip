@@ -8401,7 +8401,8 @@ describe("native opening placement and segment order", () => {
       questions.forEach((question, index) => {
         if (index && mark !== "none") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
           steeringEvent: { kind: "ack", turnId: "turn", commentId: question.id } });
-        if (index && mark === "read") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
+        // Each saved follow-up models input the driver actually read, with or without an ACK.
+        if (index) entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
           steeringEvent: { kind: "input", turnId: "turn" } });
         const answer = answers[index];
         if (answer) entries.push({ kind: "assistant", channel: "final", text: answer.body, itemId: answer.id,
