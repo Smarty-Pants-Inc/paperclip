@@ -1040,7 +1040,7 @@ describe("native serialized-command budget", () => {
   });
   it("names the unread SUM when no one message alone would make the turn fit", () => {
     const c = shape(3, 100);
-    for (const message of c.messages) message.body = "u".repeat(250000);
+    for (const message of c.messages) Object.assign(message, { authorType: "user", createdByRunId: null, body: "u".repeat(250000) });
     c.originCommentIds = [];
     expect(() => prepare(c, { continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] } })).toThrow(expect.objectContaining({
       promptCause: { kind: "unread_messages", bytes: 750000, count: 3, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
@@ -1081,8 +1081,9 @@ describe("native serialized-command budget", () => {
     expect(nativeContinuationReadState({ lastRunAt: saved.lastRunAt, readCommentIds: ["read"] },
       { nativeSessionId: "session", providerSessionId: "provider" }).readCommentIds).toEqual([]);
   });
-  it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 fresh fallback never cuts old-only input (%s)", generation => {
+  it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 fresh fallback never cuts person input read only in an old generation (%s)", generation => {
     const c = shape(3, 100);
+    Object.assign(c.messages[1]!, { authorType: "user", createdByRunId: null });
     c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(400000);
     c.originCommentIds = [c.messages.at(-1)!.id];
     const readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id),
@@ -1121,8 +1122,9 @@ describe("native serialized-command budget", () => {
       code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "protected_inputs" }),
     }));
   });
-  it("classifies an unread oversized message when a kept turn falls back to fresh input", () => {
+  it("classifies an unread oversized person message when a kept turn falls back to fresh input", () => {
     const c = shape(3, 100);
+    Object.assign(c.messages[1]!, { authorType: "user", createdByRunId: null });
     c.messages[1]!.body = "x".repeat(600000);
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
@@ -1137,8 +1139,9 @@ describe("native serialized-command budget", () => {
       expect(String(error)).toMatch(/unread message.*new short follow-up task/);
     }
   });
-  it("carries an unread comment over the queued share whole or refuses with its cause, never shortens it", () => {
+  it("carries an unread person comment over the queued share whole or refuses with its cause, never shortens it", () => {
     const c = shape(3, 100), readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] };
+    Object.assign(c.messages[1]!, { authorType: "user", createdByRunId: null });
     c.messages[1]!.body = "UNREAD: " + "u".repeat(100000) + " END OF UNREAD WORDS";
     expect(prepare(c, { continuationReadState: readState }).input.task.prompt).toContain(c.messages[1]!.body);
     c.messages[1]!.body = "u".repeat(600000);
@@ -1359,8 +1362,9 @@ describe("native serialized-command budget", () => {
     expect(retained.completedActions![0]!.result).toMatchObject({ resultOmittedForSize: true, resultSha256: expect.stringMatching(/^sha256:/) });
     expect(retained.coverage).toMatchObject({ shortenedCompletedActions: 2, omittedCompletedActions: 3 });
   });
-  it("never cuts unread, new, or edited-after-last-run messages; refuses an irreducible known prompt", () => {
+  it("never cuts unread, new, or edited-after-last-run person messages; refuses an irreducible known prompt", () => {
     const c = shape(10, 690000);
+    for (const message of c.messages) Object.assign(message, { authorType: "user", createdByRunId: null });
     for (const extra of [{ continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] } },
       { continuationReadState: { lastRunAt: "2025-01-01T00:00:00Z", readCommentIds: c.messages.map(m => m.id) } },
       { taskPrompt: "x".repeat(600000) }]) expect(() => prepare(c, extra)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);

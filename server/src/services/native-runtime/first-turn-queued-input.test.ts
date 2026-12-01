@@ -134,24 +134,24 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(savedWake).toEqual(wake);
     expect(JSON.stringify(savedWake)).not.toBe(JSON.stringify(wake));
     const readState = { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id) };
-    if (chars > 100) {
-      expect(() => budgetNativeFreshFallback(input, savedWake, readState)).toThrow(expect.objectContaining({
-        code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "unread_messages" }),
-      }));
-      expect(input.task.prompt).toBe(originalPrompt);
-      expect((savedWake as typeof wake).executionContinuation.messages).toEqual(messages);
-      console.info(JSON.stringify({ jsonbFallback: "fresh-refused-old-generation-cuts", chars, unicodeKeys, messagesKept: messages.length }));
-      return;
-    }
     const bounded = budgetNativeFreshFallback(input, savedWake, readState);
-    expect(input.task.prompt).toBe(originalPrompt);
+    if (chars > 100) {
+      // Old agent history is cut even though its read proof belongs to another generation.
+      expect(input.task.prompt).not.toBe(originalPrompt);
+      expect(bounded!.coverage.omitted).toContainEqual({ id: messages[0]!.id, updatedAt: messages[0]!.updatedAt });
+      expect(bounded!.coverage.omitted).toEqual(messages.filter(message => !bounded!.messages.some(kept => kept.id === message.id))
+        .map(message => ({ id: message.id, updatedAt: message.updatedAt })));
+      expect(bounded!.messages).toContainEqual(messages[30]);
+      expect(bounded!.completedActions).toEqual(continuation.completedActions);
+      expect((savedWake as typeof wake).executionContinuation.messages).toEqual(messages);
+    } else expect(input.task.prompt).toBe(originalPrompt);
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
     expect(input.task.prompt.split(body)).toHaveLength(2);
     expect(input.task.prompt).toContain(body);
     expect(input.continuationPrompt).toBeNull();
     console.info(JSON.stringify({ jsonbFallback: "fresh-cut", chars, unicodeKeys,
       ...(unicodeKeys ? { inputKeys: Object.keys(continuation.completedActions![0]!.result as object), savedKeys: Object.keys((savedWake as typeof wake).executionContinuation.completedActions![0]!.result as object) } : {}),
-      knownBytes: commandEnvelopeBytes(buildNativeModelEnvelope(input)), retainedMessages: bounded!.messages.length }));
+      knownBytes: commandEnvelopeBytes(buildNativeModelEnvelope(input)), retainedMessages: bounded!.messages.length, omitted: bounded!.coverage.omitted ?? [] }));
   });
 
   it("gives a message that arrived during preparation to the first turn, without a stop", async () => {
