@@ -48,7 +48,7 @@ interface TaskMentionPickerContextValue {
   setStatus: (status: "pending" | "error" | "ready" | null) => void;
 }
 
-const TaskMentionPickerContext = createContext<TaskMentionPickerContextValue>({
+export const TaskMentionPickerContext = createContext<TaskMentionPickerContextValue>({
   open: false,
   setOpen: () => {},
   status: null,
