@@ -2068,9 +2068,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (heardOpening) continue;
       const run = runId ? runsById.get(runId) : undefined;
       const opening = run && openingInputsByRun.get(run.id)?.questionIds.has(comment.id);
-      // Starting-input attribution is ownership, not hearing. Keep its opening
-      // position, but fade it until a read, agent item, named reply or run end.
+      const sentWhileLive = runs.some(previous => {
+        const meta = linkedRunMetaById.get(previous.id);
+        return previous.id !== runId &&
+          (!issueAssigneeAgentId || meta?.agentId === issueAssigneeAgentId) &&
+          toMs(previous.createdAt) < toMs(comment.createdAt) &&
+          (meta?.finishedAt ? toMs(meta.finishedAt) >= toMs(comment.createdAt) : !isTerminalRunStatus(previous.status));
+      });
+      // A fresh idle send stays solid during startup. Only input sent into a
+      // live run, or carried from its closing queue, waits faded for hearing.
       if (opening && !isTerminalRunStatus(run.status) &&
+          (toMs(comment.createdAt) > toMs(run.createdAt) || sentWhileLive || queuedTargets.has(comment.id)) &&
           !deliveryPointsByRun.get(run.id)?.opening &&
           !(rawTranscriptByRun.get(run.id) ?? []).some(entry =>
             ["assistant", "thinking", "tool_call"].includes(entry.kind) && toMs(entry.firstSeenAt ?? entry.ts) >= toMs(comment.createdAt)))
