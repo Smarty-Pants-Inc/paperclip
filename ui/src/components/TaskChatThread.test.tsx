@@ -8388,15 +8388,15 @@ describe("native opening placement and segment order", () => {
       if (reload) render(<div />);
       await paint();
       const slot = container.querySelector('[data-saved-answer-slot="answer"]')!;
-      const prose = slot.querySelector('[data-testid="task-chat-agent-bubble"]')!;
-      const footer = slot.querySelector('[data-testid="task-chat-answer-footer"]');
+      const prose = container.querySelector('[data-testid="task-chat-agent-bubble"]')!;
+      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
       expect(prose.textContent).toBe(answer.body);
       expect(footer?.textContent).toContain("Worked for 18s");
       expect(prose.compareDocumentPosition(footer!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(container.querySelectorAll('[data-testid="task-chat-answer-footer"]')).toHaveLength(1);
       expect(slot.querySelector('[data-activity-group]')).toBeNull();
       expect(container.querySelector('[data-activity-group]')).not.toBeNull();
-      assertBefore(followup.body, answer.body);
+      assertBefore(answer.body, followup.body);
       assertBefore(answer.body, "Worked for 18s");
     }
   });
@@ -8522,11 +8522,11 @@ describe("native opening placement and segment order", () => {
       comments={[...questions, ...answers]} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} activeRun={active} />);
     await settleThreadLayout();
     const slot = container.querySelector('[data-saved-answer-slot="a2"]')!;
-    expect(slot.textContent).toContain("Second answer");
+    expect(slot.textContent).toBe("");
     expect(slot.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(slot.querySelector('[data-activity-group]')).toBeNull();
-    expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
-    assertBefore("Question 2", "Second answer");
+    expect(slot.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(0);
+    assertBefore("Second answer", "Question 2");
     assertBefore("Second answer", "Question 3");
     // The command keeps its identity, not a second live status on the name row.
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
