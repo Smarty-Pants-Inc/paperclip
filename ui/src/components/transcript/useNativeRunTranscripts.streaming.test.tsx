@@ -85,6 +85,11 @@ it.each(["agentMessage", "reasoning"])("streams %s deltas after hydration withou
   envelope.eventType = "item.delta";
   envelope.payload = { kind, text: "still writing" };
   await act(async () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(sent.at(-1)?.runIds).toEqual(["run-1"]);
+  await act(async () => {
     for (const listener of listeners) listener({ id: 2, companyId: delta.companyId,
       type: "heartbeat.run.event", createdAt: delta.createdAt.toISOString(), payload: { ...delta } });
     await vi.advanceTimersByTimeAsync(90_000);
