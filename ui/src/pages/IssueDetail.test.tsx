@@ -42,6 +42,7 @@ import {
 } from "./IssueDetail";
 import { queryKeys } from "../lib/queryKeys";
 import { TaskCancellationProvider } from "../context/TaskCancellationContext";
+import { EditorAutocompleteProvider, useTaskMentionPicker } from "../context/EditorAutocompleteContext";
 import { prefetchIssueDetailForNavigation } from "../lib/issueDetailCache";
 import { markCachedSession } from "../lib/cached-session";
 import { startPersistedQueryCache } from "../lib/persisted-query-cache";
@@ -82,6 +83,7 @@ const mockIssuesApi = vi.hoisted(() => ({
   getComment: vi.fn(),
   recentComments: vi.fn(),
   list: vi.fn(),
+  listCompact: vi.fn(),
   listAll: vi.fn(),
   listAcceptedPlanDecompositions: vi.fn(),
   listComments: vi.fn(),
@@ -7299,19 +7301,22 @@ describe("IssueDetail", () => {
       identifier: "PAP-9",
       title: "Mentionable task",
     };
-    mockIssuesApi.list.mockImplementation(
-      (_companyId: string, filters?: { sortField?: string }) =>
-        Promise.resolve(
-          filters?.sortField === "updated" ? [mentionPoolIssue] : [],
-        ),
-    );
+    mockIssuesApi.listCompact.mockResolvedValue([mentionPoolIssue]);
     mockIssuesApi.get.mockResolvedValue(createIssue());
+    function PickerControl() {
+      const { open, setOpen } = useTaskMentionPicker();
+      return <button data-testid="open-task-picker" onClick={() => setOpen(!open)}>Toggle picker</button>;
+    }
 
     await act(async () => {
-      renderIssueView();
+      renderIssueView(<EditorAutocompleteProvider><PickerControl /><IssueDetail /></EditorAutocompleteProvider>);
     });
     await flushReact();
     await flushReact();
+    expect(mockIssuesApi.listCompact).not.toHaveBeenCalled();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-task-picker"]')!.click();
+    });
 
     await waitForAssertion(() => {
       expect(mockIssueChatThreadRender.mock.calls.at(-1)?.[0].mentions).toEqual(
@@ -7320,10 +7325,21 @@ describe("IssueDetail", () => {
         ]),
       );
     });
-    expect(mockIssuesApi.list).toHaveBeenCalledWith(
+    expect(mockIssuesApi.listCompact).toHaveBeenCalledWith(
       "company-1",
-      expect.objectContaining({ sortField: "updated" }),
+      expect.objectContaining({ projection: "index", limit: 100, sortField: "updated" }),
     );
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.issues.mentionPool("company-1") });
+    });
+    expect(mockIssuesApi.listCompact).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-task-picker"]')!.click();
+    });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.issues.mentionPool("company-1") });
+    });
+    expect(mockIssuesApi.listCompact).toHaveBeenCalledTimes(2);
   });
 
   it("forwards composer work mode changes to the issues API", async () => {
