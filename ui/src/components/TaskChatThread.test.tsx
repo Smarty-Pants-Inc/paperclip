@@ -1029,7 +1029,7 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
   await act(async () => { send!.click(); });
   expect(onAdd).toHaveBeenCalledTimes(1);
   const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
-  expect(identity?.textContent).toBe("Worker");
+  expect(identity?.textContent).toBe(surface === "legacy" ? undefined : "Worker");
   const saved = { id: "saved-message", companyId: "company", issueId: "issue", authorType: "user" as const,
     authorUserId: "board", authorAgentId: null, body: "Please check again.", presentation: null, metadata: null,
     clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
@@ -1084,22 +1084,22 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
   const identity = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
   const responder = identity[identity.length - 1];
   const avatar = responder?.querySelector("img");
-  expect(responder?.textContent).toBe("Worker");
-  expect(avatar).not.toBeNull();
+  expect(responder?.textContent).toBeUndefined();
+  expect(avatar).toBeUndefined();
   const saved = { ...prior, id: "saved-message", authorType: "user" as const, authorAgentId: null, authorUserId: "board",
     body: "Please check again.", clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(serverTime), updatedAt: new Date(serverTime) };
   render(<Component {...props} comments={[prior, saved]} />);
   await act(async () => { acknowledge(); });
-  expect(container.contains(responder)).toBe(true);
-  expect(responder.querySelector("img")).toBe(avatar);
+  expect(container.contains(responder ?? null)).toBe(false);
+  expect(responder?.querySelector("img")).toBe(avatar);
   render(<Component {...props} comments={[prior, saved]} linkedRuns={[{
     runId: "older-run", agentId: "agent", status: "succeeded", createdAt: "2026-01-01", startedAt: "2026-01-01",
   }]} />);
-  expect(container.contains(responder)).toBe(true);
+  expect(container.contains(responder ?? null)).toBe(false);
   render(<Component {...props} comments={[prior, saved]} linkedRuns={[{
     runId: "new-run", agentId: "agent", status: "succeeded", createdAt: new Date(serverTime + 1), startedAt: new Date(serverTime + 1),
   }]} />);
-  expect(container.contains(responder)).toBe(false);
+  expect(container.contains(responder ?? null)).toBe(false);
 });
 
 it.each((["task", "legacy"] as const).flatMap(surface => [
@@ -4442,7 +4442,7 @@ describe("TaskChatThread runtime transcript selection", () => {
           resultJson: { acceptedResult: { schema: "paperclip.run_result.v1", summary: "Saved the useful response." } },
         } : {}),
       }] });
-      const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+      const marker = container.querySelector('[data-testid="task-chat-answer-footer"]:has(button[aria-expanded="false"])');
       expect(marker).not.toBeNull();
       flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
       const detail = container.querySelector('[data-testid="task-chat-answer-details"]')?.textContent;
@@ -7949,9 +7949,8 @@ describe("TaskChatThread live transcript", () => {
       container.querySelector('[data-testid="task-chat-live-transcript"]'),
     ).not.toBeNull();
     expect(container.textContent).toContain("Last words before the run stops");
-    // The pill has settled to its "Worked" state rather than flipping back to a
-    // spinner while it waits for the reply comment.
-    expect(container.textContent).toContain("Worked");
+    // A run ending without an answer's saved/native final is not an answer seal.
+    expect(container.querySelector('[data-testid="task-chat-answer-footer"]')).toBeNull();
   });
 });
 
@@ -8256,8 +8255,8 @@ describe("native opening placement and segment order", () => {
       expect(container.textContent!.split(opening.body)).toHaveLength(2);
       expect(container.textContent!.split(later.body)).toHaveLength(2);
       expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent))
-        .toEqual([`Worked for ${readAt + 1}s`]);
-      const ending = container.querySelector('[data-testid="task-chat-answer-end-state"]')!;
+        .toEqual(["Worked for 5s", `Worked for ${readAt + 1}s`]);
+      const ending = [...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].at(-1)!;
       const laterAnswer = [...container.querySelectorAll('[data-testid="task-chat-agent-bubble"]')].find(node => node.textContent === later.body)!;
       expect(laterAnswer.compareDocumentPosition(ending) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
@@ -8608,7 +8607,7 @@ describe("native opening placement and segment order", () => {
       <TaskChatQuestionGroup questionId="m1"><div>First question<TaskChatAnswerSlot /></div></TaskChatQuestionGroup>
       <TaskChatQuestionGroup questionId="m2"><div>Second question</div>
         <TaskChatRunnerTurn runId={runId} agentName="Assistant" status="succeeded" startedAtMs={Date.parse(at(0))} finishedAtMs={Date.parse(at(30))}
-          items={[]} finalResponse={{ kind: "message", id: "a1", author: "agent", channel: "final", text: "Moved answer text\n\n[report.pdf](/api/attachments/report/content)", atMs: Date.parse(at(8)) }} />
+          items={[]} finalResponse={{ kind: "message", id: "a1", author: "agent", channel: "final", text: "Moved answer text\n\n[report.pdf](/api/attachments/report/content)", atMs: Date.parse(at(8)), completedAtMs: Date.parse(at(30)) }} />
       </TaskChatQuestionGroup>
     </TaskChatAnswerPlacementProvider>);
     const slot = container.querySelector('[data-saved-answer-slot="a1"]')!;
@@ -8692,7 +8691,7 @@ describe("native opening placement and segment order", () => {
       (source === "native" ? nativeTranscriptState : transcriptState).transcriptByRun.set(runId, entries);
       render(<TaskChatThread {...props} />);
       await settleThreadLayout();
-      const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
+      const footer = [...container.querySelectorAll('[data-testid="task-chat-answer-footer"]')].at(-1) ?? null;
       const tool = container.querySelector('[data-activity-group]');
       expect(footer).not.toBeNull();
       expect(tool).not.toBeNull();
