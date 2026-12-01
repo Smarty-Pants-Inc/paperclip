@@ -92,6 +92,7 @@ type LaunchAssetsInput = {
   stageFile: (input: StageAsset) => Promise<void>;
   stageDirectory: (input: StageAsset) => Promise<void>;
   stageRuntimeBundle?: (input: StageAsset) => Promise<void>;
+  stageRuntimeBundles?: (assets: readonly StageAsset[]) => Promise<void>;
   isolatedCodexSkills?: { workspaceRoot: string };
   trace?: NativeRunTrace;
 };
@@ -216,7 +217,10 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: targets[index]!.rootPath, mode: 0o555 }));
       if (input.stageRuntimeBundle && !input.runner.syncIn) {
         const bundlesToStage = await missingRuntimeBundles(input.runner, assets);
-        const stage = async () => { for (const bundle of bundlesToStage) await input.stageRuntimeBundle!(bundle); };
+        const stage = async () => {
+          if (bundlesToStage.length > 1 && input.stageRuntimeBundles) await input.stageRuntimeBundles(bundlesToStage);
+          else for (const bundle of bundlesToStage) await input.stageRuntimeBundle!(bundle);
+        };
         if (input.trace) {
           await input.trace.measure("stage.asset.runtime_context.bundles", stage,
             { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
