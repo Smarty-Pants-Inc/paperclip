@@ -29,7 +29,7 @@ import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from 
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
-import { recordedTaskHandoffs, type RecordedTaskHandoff } from "@/components/task-chat/task-creation-records";
+import { recordedTaskHandoffs, taskCreationDrawEntries, type RecordedTaskHandoff } from "@/components/task-chat/task-creation-records";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useConnectivity } from "@/lib/connectivity";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -1732,7 +1732,9 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     return [run.id, steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined)];
   })), [runs, rawTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
   // A missing ACK/question never suppresses later output, finals or terminal.
-  const transcriptByRun = rawTranscriptByRun;
+  // Apply across the whole run, before steering segments and final replies split.
+  const transcriptByRun = useMemo(() => new Map([...rawTranscriptByRun].map(([runId, entries]) =>
+    [runId, taskCreationDrawEntries(entries)])), [rawTranscriptByRun]);
 
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;

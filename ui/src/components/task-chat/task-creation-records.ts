@@ -11,6 +11,26 @@ function object(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
+/** The same creation identity governs history and its live draw boundary. */
+export function isTaskCreationCall(name: string | null | undefined, content?: unknown): boolean {
+  const result = object(content);
+  return !!name?.replaceAll("-", "_").match(/(^|[_.])create_task$/) ||
+    (typeof result.commandId === "string" && result.commandId.startsWith("create-task:"));
+}
+
+/** Keep later prose undrawn until every preceding create has a complete result. */
+export function taskCreationDrawEntries(entries: TranscriptEntry[]): TranscriptEntry[] {
+  const completed = new Set(entries.flatMap(entry =>
+    entry.kind === "tool_result" && !entry.delta ? [entry.toolUseId] : []));
+  const boundary = entries.findIndex(entry => entry.kind === "tool_call" &&
+    !!entry.toolUseId && isTaskCreationCall(entry.name) && !completed.has(entry.toolUseId));
+  if (boundary < 0) return entries;
+  // Keep indices and all non-prose facts intact, including errors and results.
+  // The card record and these words become available in the same render.
+  return entries.map((entry, index) => index > boundary && entry.kind === "assistant" && entry.text
+    ? { ...entry, text: "" } : entry);
+}
+
 /** Creation is history; current task reads only decorate that history. */
 export function recordedTaskHandoffs(
   sources: readonly ReadonlyMap<string, readonly TranscriptEntry[]>[],
@@ -29,8 +49,7 @@ export function recordedTaskHandoffs(
       const result = object(entry.content);
       const task = object(result.task);
       const id = typeof task.id === "string" ? task.id : typeof result.id === "string" ? result.id : null;
-      const creation = call?.name.replaceAll("-", "_").match(/(^|[_.])create_task$/) ||
-        (typeof result.commandId === "string" && result.commandId.startsWith("create-task:"));
+      const creation = isTaskCreationCall(call?.name, entry.content);
       const title = typeof task.title === "string" ? task.title : input.title;
       if (creation && id && typeof title === "string" && !records.has(id)) {
         records.set(id, {
