@@ -10,10 +10,11 @@ import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
-import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState, taskChatTurnStart } from "@/components/task-chat/TaskChatStatusLine";
+import { TaskChatStatusContext, TaskChatStatusLine, newestMessageStatus, type NewestChatInput, taskChatActivityLabel, taskChatTurnStart } from "@/components/task-chat/TaskChatStatusLine";
+import { runStartupStageLabel } from "@/components/task-chat/run-startup-stage";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
-import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
+import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -4045,97 +4046,82 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
       !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
-  // Status is readable even when this viewer cannot Stop. Execution authority
-  // and the existing Stop/Send controls remain unchanged; an ended attempt or
-  // an answered turn must never light the working line.
-  const statusLineRun = liveRun && !tailEnded &&
-    !failureNoticeIds.has(liveRun.id) &&
-    ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
-    ? liveRun : null;
-  const statusLineTurn = useMemo(() => runnerSubmissionPending && statusLineRun
-    ? { startedAtMs: submissionStartedAtMs, newTurn: true }
-    : statusLineRun
-      ? taskChatTurnStart(statusLineRun, comments, requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? [])
-      : { startedAtMs: null, newTurn: false }, [statusLineRun, comments, requestCommentByRun, transcriptByRun, runnerSubmissionPending, submissionStartedAtMs]);
-  const statusLineStartedAt = statusLineTurn.startedAtMs;
-  // Use placement's actual heard record, without creating a segment or treating
-  // send time as a receipt. While that receipt is missing, newly authored output
-  // can still describe live work; an earlier answer cannot own this send's line.
-  const statusLineFollowup = statusLineRun && latestUserComment &&
-    !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id)
-    ? latestUserComment : null;
-  // Status may use a legacy ACK as delivery, but never as a placement read.
-  // Input-aware streams must identify this question's own session input.
-  const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
-  const statusLineDeferred = statusLineFollowup && (
-    statusLineFollowup.queueState === "queued" || queuedMessageQueue?.entries.some(entry =>
-      entry.comment.id === statusLineFollowup.id));
-  // Legacy streams without delivery events retain their output-based clock,
-  // but an explicitly deferred input cannot borrow the predecessor's output.
-  const statusLineLegacyOutput = statusLineFollowup && !statusLineDeferred &&
-    !statusLineTranscript.some(entry => entry.steeringEvent?.kind === "input" || entry.steeringEvent?.kind === "ack")
-    ? statusLineTranscript.find(entry => ["assistant", "thinking", "tool_call", "tool_result"].includes(entry.kind) &&
-      toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts) >= toMs(statusLineFollowup.createdAt))
-    : undefined;
-  const statusLineRead = statusLineFollowup
-    ? deliveryPointsByRun.get(statusLineRun!.id)?.byQuestion.get(statusLineFollowup.id) : undefined;
-  const statusLineHeard = statusLineFollowup
-    ? statusLineRead ??
-      (!deliveryPointsByRun.get(statusLineRun!.id)?.hasInputs
-        ? (() => {
-          const ack = statusLineTranscript.find(entry => entry.steeringEvent?.kind === "ack" &&
-            entry.steeringEvent.commentId === statusLineFollowup.id);
-          return ack ? { atMs: toMs(ack.ts), afterEventSeq: ack.eventSeq } : undefined;
-        })() : undefined) ?? (statusLineLegacyOutput ? {
-          atMs: toMs("firstSeenAt" in statusLineLegacyOutput ? statusLineLegacyOutput.firstSeenAt ?? statusLineLegacyOutput.ts : statusLineLegacyOutput.ts),
-        } : undefined)
-    : undefined;
-  const statusLineInputAt = runnerSubmissionPending ? submissionStartedAtMs
-    : statusLineFollowup ? statusLineHeard?.atMs ?? toMs(statusLineFollowup.createdAt)
-    : statusLineTurn.newTurn ? statusLineStartedAt : null;
-  const statusLineEntries = useMemo(() => statusLineRun
-    ? (transcriptByRun.get(statusLineRun.id) ?? []).filter(entry => statusLineInputAt == null ||
-      toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts) >= statusLineInputAt)
-    : [], [statusLineRun, transcriptByRun, statusLineInputAt]);
-  const statusLineItems = useMemo(() => statusLineRun
-    ? transcriptToTaskChatItems(statusLineEntries, { runId: statusLineRun.id, running: true })
-    : [], [statusLineRun, statusLineEntries]);
-  // This is status ownership, not a heard receipt or a placement boundary.
-  // An open run can answer several sends without emitting any turn events.
-  // Its previous segment's final must not hide a later send or light up again
-  // after that send's own answer has finished.
-  const statusLineKey = `${statusLineRun?.id}:${statusLineFollowup?.id ?? statusLineStartedAt}`;
-  const statusLineFinalRef = useRef<string | null>(null);
-  const statusLineAnswerEnded = statusLineEntries.some(entry =>
-    entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
-    (statusLineFollowup || runnerSubmissionPending ? statusLineHeard != null &&
-      toMs(entry.firstSeenAt ?? entry.ts) >= statusLineHeard.atMs : true)) ||
-    (!runnerSubmissionPending && latestUserComment != null && comments.some(comment => {
-      if (comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") return false;
+  const latestStatusComment = comments.reduce<(typeof comments)[number] | null>((latest, comment) =>
+    comment.authorType === "user" && !comment.createdByRunId && (!latest || toMs(comment.createdAt) >= toMs(latest.createdAt)) ? comment : latest, null);
+  const [knownStatusInput, setKnownStatusInput] = useState<(NewestChatInput & { scope: typeof historyKey }) | null>(null);
+  const retainedStatusInput = useRef<typeof knownStatusInput>(null);
+  const statusSocketConnected = useHasCompanyLiveConnection(companyId);
+  const openedStatusSocket = useRef<string | null>(null);
+  if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
+  else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  const messageIntoLiveRun = (atMs: number, agentId: string | null) => runs.some(run => {
+    const meta = linkedRunMetaById.get(run.id);
+    return (meta?.agentId ?? (liveRun?.id === run.id ? liveRun.agentId : null)) === agentId &&
+      toMs(run.createdAt) < atMs && (!meta?.finishedAt || toMs(meta.finishedAt) >= atMs) &&
+      (!isTerminalRunStatus(meta?.status ?? run.status) || Boolean(meta?.finishedAt));
+  });
+  // The saved-message frame knows its identity before any comment/queue/run read.
+  useCompanyLiveEvent(event => {
+    const p = event.payload;
+    const details = (p.details ?? p.notificationDetails) as { commentId?: string } | undefined;
+    if (event.companyId !== companyId || p.entityId !== issueId || p.actorType !== "user" ||
+        !["activity.logged", "issue.comment_added"].includes(event.type) ||
+        (event.type === "activity.logged" && p.action !== "issue.comment_added") || !details?.commentId) return;
+    const atMs = toMs(event.createdAt);
+    setKnownStatusInput(current => current?.scope === historyKey && (current.atMs > atMs ||
+      (current.clientRequestId && !current.commentId && p.actorId === currentUserId)) ? current : {
+      scope: historyKey, key: details.commentId!, commentId: details.commentId,
+      atMs, agentId: issueAssigneeAgentId, sentWhileLive: messageIntoLiveRun(atMs, issueAssigneeAgentId),
+    });
+  });
+  const previousStatusInput = retainedStatusInput.current?.scope === historyKey ? retainedStatusInput.current : null;
+  let newestInput = knownStatusInput?.scope === historyKey && (!previousStatusInput || knownStatusInput.atMs >= previousStatusInput.atMs)
+    ? previousStatusInput?.key === knownStatusInput.key ? { ...previousStatusInput, ...knownStatusInput } : knownStatusInput : previousStatusInput;
+  const savedStatusInput = [...comments, ...(queuedMessageQueue?.entries.map(entry => entry.comment) ?? [])].find(comment => comment.id === newestInput?.commentId ||
+    (newestInput?.clientRequestId && comment.clientRequestId === newestInput.clientRequestId));
+  if (savedStatusInput && newestInput) newestInput = { ...newestInput, commentId: savedStatusInput.id };
+  if (latestStatusComment && (!newestInput || (latestStatusComment.id !== newestInput.commentId &&
+      !(newestInput.clientRequestId && latestStatusComment.clientRequestId === newestInput.clientRequestId) && toMs(latestStatusComment.createdAt) > newestInput.atMs))) {
+    const atMs = toMs(latestStatusComment.createdAt);
+    const agentId = linkedRunMetaById.get(latestStatusComment.steeredIntoRunId ?? latestStatusComment.consumedByRunId ?? "")?.agentId ?? issueAssigneeAgentId;
+    newestInput = { scope: historyKey, key: latestStatusComment.id, commentId: latestStatusComment.id,
+      clientRequestId: latestStatusComment.clientRequestId, atMs, agentId,
+      sentWhileLive: messageIntoLiveRun(atMs, agentId) };
+  }
+  useLayoutEffect(() => { retainedStatusInput.current = newestInput; });
+  const statusComment = commentsById.get(newestInput?.commentId ?? "");
+  const statusRunId = (newestInput?.commentId ? runs.findLast(run =>
+    requestCommentByRun.get(run.id) === newestInput?.commentId)?.id : undefined) ??
+    inputHeardPoints.get(newestInput?.commentId ?? "")?.runId ?? statusComment?.consumedByRunId ??
+    statusComment?.steeredIntoRunId ?? inputRunIds.get(newestInput?.commentId ?? "") ?? newestInput?.runId;
+  const statusLineRun = statusRunId ? runs.find(run => run.id === statusRunId) : null;
+  const statusRunMeta = linkedRunMetaById.get(statusRunId ?? "");
+  const statusOpening = openingInputsByRun.get(statusRunId ?? "")?.questionIds.has(newestInput?.commentId ?? "");
+  const statusHeard = inputHeardPoints.get(newestInput?.commentId ?? "") ??
+    (statusOpening ? deliveryPointsByRun.get(statusRunId ?? "")?.opening : undefined) ??
+    (deliveryPointsByRun.get(statusRunId ?? "")?.hasInputs && newestInput?.heardPoint?.identity?.startsWith("ack:")
+      ? undefined : newestInput?.heardPoint);
+  if (newestInput) newestInput = { ...newestInput, runId: statusRunId, heardPoint: statusHeard,
+    runStatus: terminalStatuses.get(statusRunId ?? "") ?? statusRunMeta?.status ?? statusLineRun?.status ??
+      (newestInput.runId === statusRunId ? newestInput.runStatus : undefined),
+    withdrawn: statusComment ? Boolean(statusComment.deletedAt) : newestInput.withdrawn };
+  const statusEntries = (transcriptByRun.get(statusRunId ?? "") ?? []).filter(entry => {
+    const authoredAt = toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts);
+    return statusHeard ? !authoredBeforeHeard(authoredAt, transcriptAuthoredCursor(entry), statusHeard)
+      : Boolean(statusOpening && newestInput && authoredAt >= newestInput.atMs);
+  });
+  const statusItems = transcriptToTaskChatItems(statusEntries, { runId: statusRunId ?? "", running: true });
+  const statusAnswerSealed = statusEntries.some(entry => entry.kind === "assistant" && entry.channel === "final" &&
+    !entry.delta && Boolean(entry.text.trim())) || comments.some(comment => {
       const key = nativeReplyKeysByCommentId.get(comment.id);
-      return key != null && key.runId === statusLineRun?.id && key.questionIds.includes(latestUserComment.id);
-    }));
-  if (statusLineAnswerEnded) statusLineFinalRef.current = statusLineKey;
-  const statusLineFinished = statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn
-    ? statusLineFinalRef.current === statusLineKey
-    : tailHasFinalResponse || statusLineFinalRef.current === statusLineKey;
-  const statusLineFreshTurn = Boolean(statusLineDeferred && !statusLineHeard) ||
-    (!statusLineRead && (statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn) && statusLineItems.length === 0);
-  const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
-    agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
-    clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
-    startedAtMs={statusLineStartedAt}
-    state={taskChatLineState({
-      status: statusLineFreshTurn ? "queued" : statusLineRun.status,
-      execution: liveExecution,
-      activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
-        statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? nativeActivityLabelByRun.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
-      items: statusLineItems,
-      stopping: stoppingReply,
-      reconnecting: tailActivityUnavailable,
-    })}
-  /> : null;
+      if (comment.deletedAt || !key?.questionIds.includes(newestInput?.commentId ?? "")) return false;
+      const answer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId);
+      return sealedHistoricalInputs.has(newestInput?.commentId ?? "") || Boolean(key.runId === statusRunId &&
+        (statusOpening || statusHeard) && (!answer || statusEntries.some(entry => entry.kind === "assistant" && entry.itemId === key.itemId)));
+
+    });
+  if (statusAnswerSealed && newestInput) newestInput = { ...newestInput, sealed: true };
+
 
   const tailTurnStatus = useMemo(
     () =>
@@ -4395,6 +4381,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
+      const atMs = Date.now(), agentId = args[2] ? args[2].assigneeAgentId : issueAssigneeAgentId;
+      setKnownStatusInput({ scope: historyKey, key: args[4], clientRequestId: args[4], atMs,
+        agentId, sentWhileLive: messageIntoLiveRun(atMs, agentId) });
       const attempt = beginSubmission(args[4], args[2] ? {
         agentId: args[2].assigneeAgentId,
         agent: agentMap?.get(args[2].assigneeAgentId ?? ""),
@@ -4406,6 +4395,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         await onAdd(...args);
         dismissInput(pendingComposerInputs.map(input => input.kind === "durable" ? input.interaction.id : input.key));
       } catch (error) {
+        setKnownStatusInput(current => current && current.key === args[4] ? { ...current, sendFailed: true } : current);
         if (inputSelectionVersionRef.current === selectionVersion) {
           explicitlyOpenedInputRef.current = selectedPendingInput?.key ?? null;
           setSelectedPendingKey(selectedPendingInput?.key ?? null);
@@ -4415,7 +4405,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, issueId, historyKey, issueAssigneeAgentId, runs, linkedRunMetaById, liveRun],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
@@ -4480,42 +4470,38 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     retryStartRef.current = { issueId, atMs: Date.now() };
   // Admission has no run owner yet. A send uses its captured recipient and
   // send time, while Retry belongs to the task's agent, not the next draft.
-  const runlessRequestPending = !liveRun && hasAgentAssignee && !composerPause && !heldRequestVisible &&
-    (retryStartup || (!recoveryOwnsStatus && (runnerSubmissionPending ||
-      (!requestRun && issueStatus !== "blocked" && !startupBlocked &&
-        (requestPending || commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending"))))));
   const requestAgentId = retryStartup ? issueAssigneeAgentId : submissionAgentId ?? issueAssigneeAgentId;
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
   const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
     : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
-  // Another device has no local submission. Only the server's admission for
-  // this person's exact saved message can own the runless line. A comment by
-  // itself is not a promise to start, and a named hold owns its notice instead.
-  const admittedStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
-    currentUserId != null && latestUserComment.authorUserId === currentUserId &&
-    hasAgentAssignee && !startupBlocked && !requestAnswered &&
-    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
-    queuedMessageQueue != null && ["queued", "deferred", "first_turn_pending"].includes(queuedMessageQueue.state ?? "") &&
-    !queuedMessageQueue.executionWait &&
-    (queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment.id) ||
-      queuedMessageQueue.firstTurnCommentIds?.includes(latestUserComment.id)) &&
-    !composerPause && issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus) &&
-    !comments.some(comment => !comment.deletedAt &&
-      nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(latestUserComment.id));
-  const visibleRunStatusLine = statusLineDeferred && queuedMessageQueue?.targetRunId === statusLineRun?.id &&
-    (composerPause || issueStatus === "blocked" || heldRequestVisible) ? null : runStatusLine;
-  const statusLine = visibleRunStatusLine ?? (admittedStatusPending ? <TaskChatStatusLine
-    clockKey={`send:${latestUserComment!.id}`}
-    startedAtMs={toMs(latestUserComment!.createdAt)}
-    agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
-  /> : runlessRequestPending ? <TaskChatStatusLine
-    clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
-    startedAtMs={requestStartedAtMs}
-    agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    agentName={requestAgent?.name}
-    state={{ label: "Starting", working: true }}
-  /> : null);
+  const statusClock = statusLineRun ? taskChatTurnStart({ ...statusLineRun, createdAt: statusLineRun.createdAt ?? "" }, comments,
+    requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? []).startedAtMs
+    : retryStartup ? requestStartedAtMs : newestInput?.runStartedAtMs ?? newestInput?.atMs ?? null;
+  if (newestInput) newestInput = { ...newestInput, runStartedAtMs: statusClock };
+  const status = newestMessageStatus(newestInput, {
+    sealed: Boolean(newestInput?.sealed) && !retryStartup,
+    heard: Boolean(statusHeard), runId: statusRunId, status: newestInput?.runStatus ??
+      (!retryStartup && newestInput?.commentId && props.interruption?.state === "failed" && props.interruption.unansweredCommentId === newestInput.commentId ? "failed" : undefined),
+    execution: statusRunId === liveRun?.id ? liveExecution : statusRunMeta?.execution,
+    // One run-phase input. The server's startupStage can replace this local feed.
+    runPhaseLabel: runStartupStageLabel(statusLineRun?.status === "queued" ? "getting_ready" : null),
+    activityLabel: taskChatActivityLabel(statusItems), items: statusItems,
+    notice: queuedMessageQueue?.entries.some(entry => entry.comment.id === newestInput?.commentId)
+      ? queuedMessageQueue.executionWait?.message : null,
+    stopping: stoppingReply && statusRunId === liveRun?.id,
+    socketLost: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
+    withdrawn: newestInput?.withdrawn,
+    clockKey: statusRunId ? `${statusRunId}:${statusClock ?? ""}` : `send:${newestInput?.key ?? ""}`, startedAtMs: statusClock,
+  });
+  // Keep header/log suppression on the existing live-content contract, not a
+  // saved input's terminal run. This context does not elect the dock status.
+  const statusHeaderRunId = liveRun && !tailEnded && !failureNoticeIds.has(liveRun.id) &&
+    ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
+    ? liveRun.id : null;
+  const statusAgent = agentMap?.get(status.agentId ?? "") ?? requestAgent;
+  const statusLine = status.visible ? <TaskChatStatusLine key={newestInput!.key} state={status.state}
+    clockKey={status.clockKey} startedAtMs={status.startedAtMs}
+    agent={statusAgent ?? (status.agentId ? { id: status.agentId } : undefined)} /> : null;
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
@@ -5052,7 +5038,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   return (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
-    <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
+    <TaskChatStatusContext.Provider value={statusHeaderRunId}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
@@ -5106,7 +5092,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 )}
                 inert={!historyRevealed}
               >
-                <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}><TaskChatAnswerNoticeContext.Provider value={answerNotice}>
+                <TaskChatSessionLogContext.Provider value={statusHeaderRunId}><TaskChatAnswerNoticeContext.Provider value={answerNotice}>
                 {prepareInitialContent ? (
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
