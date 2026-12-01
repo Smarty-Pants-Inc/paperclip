@@ -20,6 +20,13 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Download this head's per-change unit selection
+      if: env.PAPERCLIP_CI_UNIT_SELECTION != '' && env.PAPERCLIP_CI_UNIT_GATE != 'off'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: unit-selection
+        path: .ci-unit-gate
+
     - name: Compute dependency inputs
       id: inputs
       shell: bash

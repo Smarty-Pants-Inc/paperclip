@@ -10,6 +10,8 @@ import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
 
 import { assertSelectedTests, partitionTestLines } from "./test-line-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
+import { ciUnitGateEnabled, ciSelectedFiles } from "./ci/unit-gate.mjs";
+const unitSelection = ciUnitGateEnabled() ? ciSelectedFiles() : null;
 
 const repoRoot = process.cwd();
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -526,7 +528,9 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
 }
 
 function chatShardWorkers(index, count) {
-  const workers = count > 1 && !hasSharedTestDatabase && !options.serialChat ? 3 : 1;
+  // The compact PR plan can own all chat lines in one job. Keep that job's
+  // existing three isolated workers instead of accidentally serializing it.
+  const workers = (count > 1 || Boolean(unitSelection)) && !hasSharedTestDatabase && !options.serialChat ? 3 : 1;
   return Array.from({ length: workers }, (_, offset) => ({
     index: (index ?? 0) * workers + offset,
     count: (count ?? 1) * workers,
@@ -535,6 +539,7 @@ function chatShardWorkers(index, count) {
 
 async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCount = null, additionalExcludedSuites = []) {
   if (groupName === generalChatGroupName) {
+    if (unitSelection && !unitSelection.has(chatSuite)) return;
     // Each invocation gets its own temporary home and embedded PostgreSQL.
     // Wait for both children even on failure so no sibling is abandoned.
     const args = ["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite];
@@ -654,6 +659,7 @@ async function runSerializedSuites(routeTests, shardIndex, shardCount) {
 
 const routeTests = walk(serverTestsDir)
   .filter((file) => isRouteOrAuthzTest(toRepoPath(file)))
+  .filter((file) => !unitSelection || unitSelection.has(toRepoPath(file)))
   .map((file) => ({
     repoPath: toRepoPath(file),
     serverPath: toServerPath(file),
@@ -667,7 +673,9 @@ const routeTests = walk(serverTestsDir)
 // explicit shared test database requires serial execution.
 // Suites are partitioned by recorded duration (scripts/general-server-shard.mjs)
 // rather than round-robin, so one slow suite cluster can't stretch a single shard.
-const serializedRepoPaths = new Set(routeTests.map(test => test.repoPath));
+// Use the full serialized ownership set even when this head selects no route
+// test; otherwise a non-selected route could move into a general invocation.
+const serializedRepoPaths = new Set(walk(serverTestsDir).filter(file => isRouteOrAuthzTest(toRepoPath(file))).map(toRepoPath));
 const generalServerTestFiles = [
   ...walk(serverSrcDir).filter(file => file.endsWith(".test.ts")),
   ...walk(serverScriptsDir).filter(file => file.endsWith(".test.mjs")),
@@ -676,6 +684,7 @@ const generalServerTestFiles = [
   // Only exclude suites actually assigned to the serialized lane. A name
   // such as services/openrouter-models.test.ts is not a serialized route.
   .filter((repoPath) => !serializedRepoPaths.has(repoPath))
+  .filter((repoPath) => !unitSelection || unitSelection.has(repoPath))
   .sort((a, b) => a.localeCompare(b));
 
 const options = parseCliOptions(process.argv.slice(2));
