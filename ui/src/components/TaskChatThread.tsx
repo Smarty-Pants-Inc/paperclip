@@ -184,6 +184,7 @@ import {
 } from "@/lib/issue-artifacts";
 import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
+import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
@@ -2627,17 +2628,42 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // heavy assembly memo doesn't recompute on every parent render.
   const hasBrief = Boolean(issueBrief);
 
+  const recordedHandoffs = useMemo(() => conversationMode ? recordedTaskHandoffs(
+    [logTranscriptByRun, transcriptByRun], taskHandoffs.handoffs, props.creationActivity ?? [],
+  ) : [], [conversationMode, logTranscriptByRun, transcriptByRun, taskHandoffs.handoffs, props.creationActivity]);
+  const currentTaskIds = useMemo(() => new Set([
+    ...taskHandoffs.handoffs.map(task => task.issueId), ...(props.createdTasks ?? []).map(task => task.id),
+  ]), [taskHandoffs.handoffs, props.createdTasks]);
+  // Only a settled, complete current-task read can establish absence. A readable
+  // task needs no deletion read; absence alone (including denial) is not deletion.
+  const deletedTaskIds = useQueries({
+    queries: (taskHandoffs.isSuccess && !taskHandoffs.isFetching && !taskHandoffs.hasNextPage
+      ? recordedHandoffs.filter(task => !task.deleted && !currentTaskIds.has(task.issueId)) : []).map(task => ({
+      queryKey: ["task-card-deletion", companyId, currentUserId, task.issueId],
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const events = await activityApi.list(companyId!, { entityType: "issue", entityId: task.issueId, limit: 500 }, { signal, cache: "no-store" });
+        return events.some(event => event.action === "issue.deleted" && event.entityType === "issue" && event.entityId === task.issueId)
+          ? task.issueId : null;
+      },
+      enabled: Boolean(companyId),
+      retry: false,
+      retryOnMount: false,
+      // Deletion is permanent; activity bursts and remounts must not repeat this read.
+      staleTime: Infinity,
+    })),
+    combine: results => results.flatMap(result => result.isSuccess && result.data ? [result.data] : []),
+  });
   const creationHistory = useRef<{ scope: string; records: Map<string, RecordedTaskHandoff>; observed: Set<string>; anchors: TaskCreationAnchors }>({ scope: "", records: new Map(), observed: new Set(), anchors: new Map() });
   const creationScope = `${companyId}:${currentUserId}:${issueId}`;
   if (creationHistory.current.scope !== creationScope) creationHistory.current = { scope: creationScope, records: new Map(), observed: new Set(), anchors: new Map() };
   const taskHandoffItems = useMemo(() => {
     if (!conversationMode) return [];
     const records = creationHistory.current.records;
-    for (const handoff of recordedTaskHandoffs(
-      [logTranscriptByRun, transcriptByRun], taskHandoffs.handoffs, props.creationActivity ?? [],
-    )) {
+    const deleted = new Set(deletedTaskIds);
+    for (const handoff of recordedHandoffs) {
       const drawn = records.get(handoff.issueId);
-      records.set(handoff.issueId, drawn ? { ...drawn, status: handoff.status, deleted: drawn.deleted || handoff.deleted } : handoff);
+      records.set(handoff.issueId, { ...(drawn ?? handoff), status: handoff.status,
+        deleted: drawn?.deleted || handoff.deleted || deleted.has(handoff.issueId) });
     }
     if (taskHandoffs.isSuccess && !taskHandoffs.hasNextPage) {
       const currentIds = new Set(taskHandoffs.handoffs.map(handoff => handoff.issueId));
@@ -2655,7 +2681,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       .map(handoff => ({ id: handoff.id, kind: "task_handoff" as const,
         handoff: { ...handoff, currentTask: currentTasks.get(handoff.issueId) ?? null },
         animateEntry: liveHandoffIds.has(handoff.id) }));
-  }, [creationScope, conversationMode, logTranscriptByRun, transcriptByRun, props.creationActivity, props.createdTasks,
+  }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
   const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
     const embeddedHandoffIds = new Set<string>();
