@@ -235,6 +235,7 @@ import {
   type IssueChatRunFinalizationAction,
 } from "../components/IssueChatThread";
 import { TaskChatThread } from "../components/TaskChatThread";
+import { isTerminalRunStatus } from "../components/task-chat/transcript-adapter";
 import { TaskChatStatusProvider, TaskStatusBoundary, TaskTerminalNoticeSlot } from "../components/task-chat/TaskChatStatusContext";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "../components/task-chat/queued-message-auto-steer";
 import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
@@ -1709,9 +1710,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const linkedRuns = useMemo(() => {
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
-    // Batches fill older runs, but must not overwrite the every-second poll's receipts.
+    // The poll owns receipts, but a stale non-terminal row cannot undo completion.
     for (const run of conversationMode && !historyExpanded ? commentRuns.data ?? [] : []) {
-      if (!byId.has(run.runId)) byId.set(run.runId, run);
+      const polled = byId.get(run.runId);
+      if (!polled) byId.set(run.runId, run);
+      else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
+        byId.set(run.runId, {
+          ...polled,
+          status: run.status,
+          finishedAt: run.finishedAt,
+        });
+      }
     }
     return [...byId.values()];
   }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data]);
