@@ -9,7 +9,7 @@ import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRel
 import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
-import { TaskTerminalNoticeElection } from "./TaskChatStatusContext";
+import { TaskTerminalNoticeElection, useReportTaskStatus } from "./TaskChatStatusContext";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
@@ -85,6 +85,7 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   const humanized = message ? humanizeSystemNotice({ body: message.text, presentation: message.presentation }) : undefined;
   const noticeLabel = marker?.label ?? humanized?.title;
   const label = useProviderLimitMessage(waiting ? state : noticeLabel && failed && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
+  useReportTaskStatus(showEndState && (failed || /^Stopped\b/.test(state)) && override === undefined ? label : "", "footer", runId);
   const detail = useProviderLimitMessage(marker?.detail ?? message?.text ?? "", open);
   const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);

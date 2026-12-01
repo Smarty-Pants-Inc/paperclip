@@ -70,6 +70,7 @@ export function TaskTerminalNoticeSlot() {
 }
 export const TaskStatusNoticeRun = createContext<string | null>(null);
 const TaskChatStatusContext = createContext({
+  provided: false,
   text: { top: "", footer: "" }, heldVisible: false, canRetry: undefined as boolean | undefined,
   noticeRunIds: new Set<string>() as ReadonlySet<string>,
   report: (_place: Place, _owner: string, _text: string, _runId?: string | null) => {},
@@ -114,17 +115,18 @@ export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId
   }), [copies]);
   // Only mounted copy reports ownership; a projection that returned null has none.
   const noticeRunIds = useMemo(() => new Set(Object.values(copies).flatMap(copy => copy.runId ? [copy.runId] : [])), [copies]);
-  const value = useMemo(() => ({ text, heldVisible, canRetry, noticeRunIds, report, reportHeld }), [text, heldVisible, canRetry, noticeRunIds, report, reportHeld]);
+  const value = useMemo(() => ({ provided: true, text, heldVisible, canRetry, noticeRunIds, report, reportHeld }), [text, heldVisible, canRetry, noticeRunIds, report, reportHeld]);
   return <TaskChatStatusContext.Provider value={value}><TaskTerminalNoticePage.Provider value={page}>{children}</TaskTerminalNoticePage.Provider></TaskChatStatusContext.Provider>;
 }
 
 export const useTaskChatStatus = () => useContext(TaskChatStatusContext);
 
 /** Change-keyed source reports; no DOM reads, cloning or streaming-render walk. */
-export function useReportTaskStatus(text: string, place: Place) {
+export function useReportTaskStatus(text: string, place: Place, noticeRunId?: string | null) {
   const { report } = useTaskChatStatus();
   const owner = useId();
-  const runId = useContext(TaskStatusNoticeRun);
+  const contextRunId = useContext(TaskStatusNoticeRun);
+  const runId = noticeRunId ?? contextRunId;
   useLayoutEffect(() => { report(place, owner, text, runId); }, [text, place, owner, report, runId]);
   useLayoutEffect(() => () => report(place, owner, ""), [place, owner, report]);
 }

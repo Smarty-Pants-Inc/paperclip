@@ -4089,10 +4089,29 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry),
     onRetry: taskRetry.retry, optimistic: taskRetry.optimistic, takingLonger: taskRetry.takingLonger, error: taskRetry.error,
   });
-  const terminalPageNotice = issue?.conversationAgentId && resolvedDetailTab === "chat" && pageExecutionNotice.runId &&
+  const cancelledNoticeRunId = ["cancelled", "interrupted"].includes(interruptionRun?.status ?? "") && !isPersonStoppedRun(interruptionRun)
+    ? interruptionRunId : null;
+  const endedBeforeNotice = ["failed", "timed_out"].includes(interruptionRun?.status ?? "")
+    && issue?.interruption?.state === "working" && !issue.interruption.recoveryStep && !issue.interruption.retryWait
+    && !issue.interruption.projectAccess && !issue.interruption.setupFailure && !issue.interruption.workspaceFailure
+    && !issue.executionBlocker;
+  const terminalPageNoticeRunId = cancelledNoticeRunId ?? pageExecutionNotice.runId;
+  const terminalPageNotice = issue?.conversationAgentId && resolvedDetailTab === "chat" && terminalPageNoticeRunId &&
     (["failed", "timed_out", "cancelled", "interrupted"].includes(interruptionRun?.status ?? "") ||
       issue.interruption?.state === "failed" && (issue.interruption.failure || issue.interruption.setupFailure || issue.interruption.workspaceFailure)) && !isPersonStoppedRun(interruptionRun)
-    ? { runId: pageExecutionNotice.runId, content: <TaskStatusBoundary>{pageExecutionNotice.content}</TaskStatusBoundary> } : null;
+    ? { runId: terminalPageNoticeRunId, content: <TaskStatusBoundary>{cancelledNoticeRunId
+      ? <div className={shellSectionClass} data-testid="task-chat-terminal-notice">
+          <div role="status" className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
+            <span>This attempt was cancelled.</span>
+            {canResolveBoardRecoveryAction && issue.interruption?.canRetry && issue.executionBlocker?.canRetry !== false &&
+              !isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson) && !issue.executionBlocker?.workspaceRepairRequired
+              ? <Button variant="outline" size="sm" disabled={taskRetry.optimistic} onClick={taskRetry.retry}>Retry</Button> : null}
+          </div>
+          {issue.executionBlocker?.workspaceRepairRequired || issue.executionBlocker?.workspaceRecovery
+            || issue.interruption?.retryWait?.reason === "workspace_repair_required" ? pageExecutionNotice.content : null}
+        </div> : endedBeforeNotice
+          ? <div role="status" className={shellSectionClass} data-testid="task-chat-terminal-notice">Couldn't finish this attempt.</div>
+          : pageExecutionNotice.content}</TaskStatusBoundary> } : null;
   const userProfileMap = useMemo(
     () => buildCompanyUserProfileMap(companyMembers?.users),
     [companyMembers?.users],
