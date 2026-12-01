@@ -71,7 +71,7 @@ import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answ
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
 import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
-import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./task-chat/adjacent-errors";
+import { compactAdjacentErrors, isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./task-chat/adjacent-errors";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
 import {
   TaskChatTurnStatusIsland,
@@ -159,7 +159,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
-import { isRequestHeld, TaskStatusBoundary } from "@/components/task-chat/TaskChatStatusContext";
+import { isRequestHeld, TaskStatusBoundary, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -4527,7 +4527,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? []).startedAtMs
     : retryStartup ? requestStartedAtMs : newestInput?.runStartedAtMs ?? newestInput?.atMs ?? null;
   if (newestInput) newestInput = { ...newestInput, runStartedAtMs: statusClock };
-  const status = newestMessageStatus(newestInput, {
+  // Use the same surviving rows as the thread renderer, not the run's status
+  // or the mere presence of an interruption projection. Footer notices keep
+  // their run ownership when the renderer moves them beside an answer.
+  const { noticeRunIds } = useTaskChatStatus();
+  const terminalNoticeRunIds = new Set(noticeRunIds);
+  const drawn = compactAdjacentErrors(threadItems);
+  for (const item of drawn.items) {
+    const marker = item.kind === "marker" ? item : drawn.retryMarkers.get(item.id);
+    const runId = marker?.runId ?? (marker && /:(failure|terminal-notice)$/.test(marker.id)
+      ? marker.id.replace(/:(failure|terminal-notice)$/, "") : undefined);
+    if (runId && marker && (marker.variant === "interrupted" || /:(failure|terminal-notice)$/.test(marker.id)))
+      terminalNoticeRunIds.add(runId);
+    if (item.kind === "message") {
+      const receiptRunId = item.endStateRunId ?? [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
+      if (receiptRunId) terminalNoticeRunIds.add(receiptRunId);
+    }
+    const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+    if (turn?.settled && !turn.historical && (turn.summary.failed || turn.summary.personStopped))
+      terminalNoticeRunIds.add(turn.id.split(":turn")[0]!);
+  }
+  const statusFacts = {
+    terminalNoticeRunIds,
     sealed: Boolean(newestInput?.sealed) && !retryStartup,
     selfStarted: Boolean(selfStartedRun), agentId: selfStartedRun?.agentId,
     heard: Boolean(selfStartedRun || statusHeard), runId: statusOwnerRunId, status: selfStartedRun ? "running" : retryStartup ? undefined : newestInput?.runStatus ??
@@ -4543,16 +4564,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     socketLost: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
     withdrawn: !selfStartedRun && newestInput?.withdrawn,
     clockKey: statusOwnerRunId ? `${statusOwnerRunId}:${statusClock ?? ""}` : `send:${newestInput?.key ?? ""}`, startedAtMs: statusClock,
-  });
+  };
   // Keep header/log suppression on the existing live-content contract, not a
   // saved input's terminal run. This context does not elect the dock status.
   const statusHeaderRunId = liveRun && !tailEnded && !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun.id : null;
-  const statusAgent = agentMap?.get(status.agentId ?? "") ?? requestAgent;
-  const statusLine = status.visible ? <TaskChatStatusLine key={selfStartedRun?.id ?? newestInput!.key} state={status.state}
-    clockKey={status.clockKey} startedAtMs={status.startedAtMs}
-    agent={statusAgent ?? (status.agentId ? { id: status.agentId } : undefined)} /> : null;
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
@@ -4616,6 +4633,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   });
   const answerNotice = failureNotice && failureFooterRunId && failureHasAnswer
     ? { runId: failureFooterRunId, content: cloneElement(failureNotice.content, { compact: true }) } : null;
+  if (failureNotice && failureFooterRunId) terminalNoticeRunIds.add(failureFooterRunId);
+  const status = newestMessageStatus(newestInput, statusFacts);
+  const statusAgent = agentMap?.get(status.agentId ?? "") ?? requestAgent;
+  // Runless admission failures belong to the saved-message notice, not a run ending.
+  const statusLine = status.visible && (statusOwnerRunId || !failureNotice || retryStartup)
+    ? <TaskChatStatusLine key={selfStartedRun?.id ?? newestInput!.key} state={status.state}
+      clockKey={status.clockKey} startedAtMs={status.startedAtMs}
+      agent={statusAgent ?? (status.agentId ? { id: status.agentId } : undefined)} /> : null;
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
