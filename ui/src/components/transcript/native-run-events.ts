@@ -1176,6 +1176,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       } : {
         kind: "assistant", ts, text: value, ...(delta ? { delta: true } : {}), completedAt: completion?.ts, contentVersion: completion?.contentVersion,
         channel: contentIdentity.assistantChannel,
+        ...(!delta && contentIdentity.assistantChannel === "final" && Array.isArray((completion?.payload ?? payload).answers) ? { answers: (completion?.payload ?? payload).answers as string[] } : {}),
         ...(itemId ? { itemId } : {}),
       });
       continue;
