@@ -207,11 +207,17 @@ const disconnectedSnapshot = () => DISCONNECTED_TRANSCRIPT_STREAM;
 export function useTranscriptLiveStream(runIds: readonly string[], options: { companyId?: string | null; enabled?: boolean }, handler: CompanyLiveEventHandler) {
   const subscription = useContext(LiveEventSubscriptionContext);
   const { visible } = usePageVisibility();
+  const wasHidden = useRef(!visible);
+  const [resumeEpoch, setResumeEpoch] = useState(0);
+  useEffect(() => {
+    if (!visible) { wasHidden.current = true; return; }
+    if (wasHidden.current) { wasHidden.current = false; setResumeEpoch(epoch => epoch + 1); }
+  }, [visible]);
   useCompanyLiveEvent(event => {
-    if (visible && options.enabled !== false && (options.companyId === undefined || event.companyId === options.companyId)) handler(event);
+    if (options.enabled !== false && (options.companyId === undefined || event.companyId === options.companyId)) handler(event);
   });
   const key = [...new Set(runIds)].sort().join(",");
-  const active = visible && options.enabled !== false && subscription?.transcripts !== undefined
+  const active = options.enabled !== false && subscription?.transcripts !== undefined
     && (options.companyId === undefined || subscription.companyId === options.companyId);
   const state = useSyncExternalStore(subscription?.transcripts?.subscribe ?? subscribeNoop,
     subscription?.transcripts?.snapshot ?? disconnectedSnapshot, disconnectedSnapshot);
@@ -221,8 +227,9 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
   }, [active, subscription, key]);
   return active ? {
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
-    epoch: state.epoch,
-  } : DISCONNECTED_TRANSCRIPT_STREAM;
+    // A frozen page may retain its socket but miss delivery. Re-read on wake.
+    epoch: state.epoch + resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
 }
 
 function readString(value: unknown): string | null {
@@ -421,8 +428,8 @@ function resolveVisibleIssueRouteContext(
   pathname: string,
   options?: VisibleRouteOptions,
 ): VisibleIssueRouteContext | null {
-  const isForegrounded = options?.isForegrounded ?? isPageForegrounded();
-  if (!isForegrounded) return null;
+  // Data follows the mounted route, even when the page is not foregrounded.
+  if (options?.isForegrounded === false) return null;
 
   const relativePath = toCompanyRelativePath(pathname);
   const segments = relativePath.split("/").filter(Boolean);
@@ -545,6 +552,7 @@ function shouldSuppressActivityToastForVisibleIssue(
   payload: Record<string, unknown>,
   options?: VisibleRouteOptions,
 ): boolean {
+  if (!(options?.isForegrounded ?? isPageForegrounded())) return false;
   const entityType = readString(payload.entityType);
   const entityId = readString(payload.entityId);
   if (entityType !== "issue" || !entityId) return false;
@@ -1821,6 +1829,11 @@ function invalidateActivityQueries(
         if (action === "issue.comment_added" || action === "issue.conversation_session_started" || visibleConversation) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(ref), ...(visibleConversation ? undefined : invalidationOptions) });
         }
+        // Continuous replies update run receipts without ending the run.
+        // Hidden tabs have no foreground poll to hand the live answer over.
+        if (action === "issue.comment_added" && actorType === "agent") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
+        }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.
         if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
@@ -2556,16 +2569,18 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     if (!visible) {
       wasHidden.current = true;
       hasNeededSocketRecovery.current = true;
-      invalidationBatcher.dispose();
       return;
     }
     if (!canConnectSocket || !liveCompanyId) return;
     if (wasHidden.current) {
       wasHidden.current = false;
-      // Reconcile events missed while hidden, including completed runs/issues.
+      // Frozen/offline pages still reconcile; ordinary hidden tabs keep listening.
       void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
     }
+  }, [visible, canConnectSocket, liveCompanyId, queryClient]);
 
+  useEffect(() => {
+    if (!canConnectSocket || !liveCompanyId) return;
     let closed = false;
     let reconnectAttempt = 0;
     let reconnectTimer: number | null = null;
@@ -2622,7 +2637,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       socket = nextSocket;
       let recoveryActive = true;
       const recoverQueries = createLiveQueryRecovery(queryClient,
-        () => !closed && recoveryActive && socket === nextSocket && getPageVisibility().visible,
+        () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isLiveReconciledQuery });
 
       nextSocket.onopen = () => {
@@ -2670,7 +2685,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             }
             return;
           }
-          if (!getPageVisibility().visible) return;
           handleLiveEvent(
             coalescingClient,
             liveCompanyId,
@@ -2738,8 +2752,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       closeSocketQuietly(activeSocket, "provider_unmount");
     };
   }, [
-    visible,
-    invalidationBatcher,
     queryClient,
     coalescingClient,
     liveCompanyId,
@@ -2753,7 +2765,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
   return (
     <CompanyLiveConnectionContext.Provider value={
-      visible && canConnectSocket && connectedScopeKey === socketScopeKey ? liveCompanyId : null
+      canConnectSocket && connectedScopeKey === socketScopeKey ? liveCompanyId : null
     }>
       <LiveEventSubscriptionContext.Provider value={subscriptionValue}>
         {children}
