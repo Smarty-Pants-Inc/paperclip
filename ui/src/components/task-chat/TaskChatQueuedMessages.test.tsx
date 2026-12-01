@@ -78,6 +78,7 @@ describe("TaskChatQueuedMessages", () => {
       onReorder: vi.fn().mockResolvedValue(undefined),
       onSteer: vi.fn().mockResolvedValue(undefined),
       onDiscard: vi.fn().mockResolvedValue(undefined),
+      autoSteerCommentIds: new Set((overrides.queue ?? queue).entries.map(entry => entry.comment.id)),
       ...overrides,
     };
     flushSync(() => root.render(<MemoryRouter><ThemeProvider><TaskChatQueuedMessages {...props} /></ThemeProvider></MemoryRouter>));
@@ -753,6 +754,16 @@ describe("TaskChatQueuedMessages", () => {
         const props = render({ queue: candidate, autoSteerDelayMs: delay });
         await advance(10_000);
         expect(props.onSteer).not.toHaveBeenCalled();
+      }
+      // This person's other screen can edit the send, but does not own it.
+      for (const autoSteerCommentIds of [undefined, new Set<string>()]) {
+        for (const autoSteerDelayMs of [delay, 0]) {
+          const props = render({ queue: fresh(), autoSteerCommentIds, autoSteerDelayMs });
+          expect(countdown()).toBeNull();
+          await advance(10_000);
+          expect(props.onSteer).not.toHaveBeenCalled();
+          expect(container.querySelector('[data-testid="task-chat-queued-steer-comment-1"]')).not.toBeNull();
+        }
       }
     });
 
