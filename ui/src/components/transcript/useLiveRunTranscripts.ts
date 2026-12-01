@@ -21,6 +21,23 @@ const LOG_POLL_INTERVAL_MS = 2000;
 const LOG_READ_LIMIT_BYTES = 256_000;
 const REALTIME_FALLBACK_POLL_INTERVAL_MS = 30_000;
 const EMPTY_RUN_LOG_CHUNKS: RunLogChunk[] = [];
+// Per tab, across hook instances: two cold 15-run chats must not fill the
+// server's 32 waiting slots. Live reads bypass this terminal-history queue.
+const MAX_CONCURRENT_TERMINAL_LOG_READS = 4;
+let terminalLogReads = 0;
+const terminalLogReadWaiters: Array<() => void> = [];
+async function acquireTerminalLogRead(): Promise<() => void> {
+  if (terminalLogReads >= MAX_CONCURRENT_TERMINAL_LOG_READS) {
+    await new Promise<void>((resolve) => terminalLogReadWaiters.push(resolve));
+  } else {
+    terminalLogReads += 1;
+  }
+  return () => {
+    const next = terminalLogReadWaiters.shift();
+    if (next) next();
+    else terminalLogReads -= 1;
+  };
+}
 // Retained transcript payload budget for full task views. A byte budget (rather
 // than a tiny chunk count) keeps the whole streamed scrollback intact — a
 // delta-streaming run emits thousands of one-token chunks in seconds, and the
@@ -51,6 +68,8 @@ export interface RunTranscriptSource {
 interface UseLiveRunTranscriptsOptions {
   runs: RunTranscriptSource[];
   companyId?: string | null;
+  /** Available native history permits skipping only an already complete repeat read. */
+  settledNativeRunIds?: ReadonlySet<string>;
   /**
    * Compact chunk-count cap for ticker-style consumers (dashboard). When set,
    * trimming is silent — the historical behavior. Full task views omit this and
@@ -92,6 +111,7 @@ export function resolveInitialLogOffset(run: RunTranscriptSource, limitBytes: nu
 export function useLiveRunTranscripts({
   runs,
   companyId,
+  settledNativeRunIds,
   maxChunksPerRun,
   maxBytesPerRun = TASK_VIEW_MAX_BYTES_PER_RUN,
   logPollIntervalMs = LOG_POLL_INTERVAL_MS,
@@ -125,9 +145,12 @@ export function useLiveRunTranscripts({
   const [chunksByRun, setChunksByRun] = useState<Map<string, RunLogChunk[]>>(new Map());
   const [hydratedRunIds, setHydratedRunIds] = useState<Set<string>>(new Set());
   const [errorsByRun, setErrorsByRun] = useState<ReadonlyMap<string, Error>>(new Map());
+  const successfulTerminalHydrationsRef = useRef(new Map<string, string>());
+  const settledNativeRunsKey = [...(settledNativeRunIds ?? [])].sort().join(",");
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => {
     missingTerminalLogRunIdsRef.current.clear();
+    successfulTerminalHydrationsRef.current.clear();
     setRetryGeneration((value) => value + 1);
   }, []);
   const seenChunkKeysRef = useRef(new Set<string>());
@@ -153,6 +176,7 @@ export function useLiveRunTranscripts({
   const requestCatchUp = (runId: string) => {
     if (gapPendingRef.current.has(runId)) return;
     gapPendingRef.current.add(runId);
+    successfulTerminalHydrationsRef.current.delete(runId);
     setCatchingUpRunIds(new Set(gapPendingRef.current));
     missingTerminalLogRunIdsRef.current.delete(runId);
     // A stream gap requests durable history; it is not a failed history read.
@@ -165,6 +189,7 @@ export function useLiveRunTranscripts({
     if (prior === identity) return "same";
     if (retiredLogIdentitiesRef.current.get(runId)?.has(identity)) return "stale";
     logIdentityRef.current.set(runId, identity);
+    successfulTerminalHydrationsRef.current.delete(runId);
     if (!prior) return "same";
     const retired = retiredLogIdentitiesRef.current.get(runId) ?? new Set<string>();
     retired.add(prior);
@@ -211,6 +236,7 @@ export function useLiveRunTranscripts({
     seenChunkKeysRef.current.clear(); trimmedSeqFloorByRunRef.current.clear();
     pendingLogRowsByRunRef.current.clear(); logOffsetByRunRef.current.clear(); logReadLimitByRunRef.current.clear();
     logIdentityRef.current.clear(); retiredLogIdentitiesRef.current.clear(); sequencesRef.current.clear();
+    successfulTerminalHydrationsRef.current.clear();
     gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); setIncompleteRunIds(new Set()); missingTerminalLogRunIdsRef.current.clear();
     absenceDeadlineByRunRef.current.clear(); prevKnownRunIdsRef.current.clear(); transcriptCacheRef.current.clear();
   }, [companyId]);
@@ -348,7 +374,7 @@ export function useLiveRunTranscripts({
       }
     }
 
-    for (const map of [logIdentityRef.current, retiredLogIdentitiesRef.current, sequencesRef.current]) {
+    for (const map of [logIdentityRef.current, retiredLogIdentitiesRef.current, sequencesRef.current, successfulTerminalHydrationsRef.current]) {
       for (const id of map.keys()) if (!retainedRunIds.has(id)) map.delete(id);
     }
     for (const id of gapPendingRef.current) if (!retainedRunIds.has(id)) gapPendingRef.current.delete(id);
@@ -425,6 +451,9 @@ export function useLiveRunTranscripts({
   });
 
   useEffect(() => {
+    for (const run of normalizedRuns) {
+      if (!isTerminalStatus(run.status)) successfulTerminalHydrationsRef.current.delete(run.id);
+    }
     if (!visible || !enabled) return;
     const readableRuns = normalizedRuns.filter(canReadPersistedLog);
     if (readableRuns.length === 0) return;
@@ -434,6 +463,10 @@ export function useLiveRunTranscripts({
     const inFlightRunIds = new Set<string>();
     const retryTimers = new Map<string, number>();
     const pendingRefresh = new Set<string>();
+    const hydrationKey = (run: RunTranscriptSource) => JSON.stringify([
+      companyId, run.id, run.status, run.logRef, logIdentityRef.current.get(run.id),
+      run.logBytes, run.lastOutputBytes, run.hasStoredOutput, logReadLimitBytes,
+    ]);
 
     const readRunLog = async (run: RunTranscriptSource) => {
       if (cancelled || missingTerminalLogRunIdsRef.current.has(run.id) || inFlightRunIds.has(run.id)) {
@@ -443,6 +476,8 @@ export function useLiveRunTranscripts({
       window.clearTimeout(retryTimers.get(run.id));
       retryTimers.delete(run.id);
       inFlightRunIds.add(run.id);
+      successfulTerminalHydrationsRef.current.delete(run.id);
+      let releaseTerminalRead: (() => void) | undefined;
       let failed = false;
       let alignStartToRecord = !logOffsetByRunRef.current.has(run.id);
       let offset = logOffsetByRunRef.current.get(run.id) ?? resolveInitialLogOffset(run, logReadLimitBytes);
@@ -458,6 +493,8 @@ export function useLiveRunTranscripts({
       }
       let recordInitialWindow = previousReadLimit === undefined || rewinding;
       try {
+        if (isTerminalStatus(run.status)) releaseTerminalRead = await acquireTerminalLogRead();
+        if (cancelled) return;
         for (;;) {
           const result = await readTranscriptRequest(
             (signal) => heartbeatsApi.log(run.id, offset, logReadLimitBytes, {
@@ -507,6 +544,10 @@ export function useLiveRunTranscripts({
           return next;
         });
         failed = gapRemains && !incomplete;
+        if (isTerminalStatus(run.status) && !gapRemains && !pendingRefresh.has(run.id) &&
+          !pendingLogRowsByRunRef.current.get(`${run.id}:records`)) {
+          successfulTerminalHydrationsRef.current.set(run.id, hydrationKey(run));
+        }
         if (!failed && gapPendingRef.current.delete(run.id)) setCatchingUpRunIds(new Set(gapPendingRef.current));
         setErrorsByRun(previous => {
           if (!previous.has(run.id)) return previous;
@@ -535,6 +576,7 @@ export function useLiveRunTranscripts({
           });
         }
       } finally {
+        releaseTerminalRead?.();
         inFlightRunIds.delete(run.id);
         if (!cancelled) {
           if (pendingRefresh.has(run.id)) {
@@ -559,7 +601,13 @@ export function useLiveRunTranscripts({
         if (force) { pendingRefresh.add(run.id); missingTerminalLogRunIdsRef.current.delete(run.id); }
         void readRunLog(run);
       });
-      void readRunLog(run);
+      // Availability is independent of repeat-read eligibility: keep the parsed
+      // log exposed to the freshness selector even after native history settles.
+      if (!(settledNativeRunIds?.has(run.id) &&
+        successfulTerminalHydrationsRef.current.get(run.id) === hydrationKey(run) &&
+        !gapPendingRef.current.has(run.id) && !sequence(run.id).needsCatchup)) {
+        void readRunLog(run);
+      }
     }
     const activeRuns = readableRuns.filter((run) => run.status === "running");
     // The realtime websocket is the primary live source when enabled, so the
@@ -581,7 +629,7 @@ export function useLiveRunTranscripts({
       for (const timer of retryTimers.values()) window.clearTimeout(timer);
       if (interval !== null) window.clearInterval(interval);
     };
-  }, [visible, enableRealtimeUpdates, logPollIntervalMs, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId, stream.healthy, stream.epoch]);
+  }, [visible, enableRealtimeUpdates, logPollIntervalMs, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId, settledNativeRunsKey, stream.healthy, stream.epoch]);
 
 
   const transcriptByRun = useMemo(() => {
