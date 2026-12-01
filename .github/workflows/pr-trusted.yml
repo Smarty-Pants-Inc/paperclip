@@ -238,7 +238,7 @@ jobs:
         run: node scripts/check-query-error-rendering.mjs --enforce --summary
 
       - name: Test query-error rendering check
-        run: node --test ./scripts/check-query-error-rendering.test.mjs
+        run: node scripts/ci-profile/node-test.mjs ./scripts/check-query-error-rendering.test.mjs
 
       - name: Test PR quality-gate scripts
         run: node "$CI_NODE_TEST" '.github/scripts/tests/*.test.mjs'
@@ -656,7 +656,7 @@ jobs:
           version: v5.5.1
 
       - name: Verify Compose signing secret forwarding
-        run: node --test scripts/docker-compose-secrets.test.mjs
+        run: node scripts/ci-profile/node-test.mjs scripts/docker-compose-secrets.test.mjs
 
       # Same .dockerignore semantics as the real image builds: a
       # context-slimming change that strips a committed build input must
