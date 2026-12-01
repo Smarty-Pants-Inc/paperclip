@@ -1006,7 +1006,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
     }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     // Missing/incompatible checkpoints normally rotate here. An automatic
     // recovery that already tried fresh must not silently spend another session
     // (and another whole hand-over) through that stock fallback. Keep saved state
@@ -1023,11 +1022,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           (previous.binding.executionWorkspaceId !== previous.binding.runId || nativeExecution.binding.executionWorkspaceId !== nativeExecution.binding.runId)))
         workspaceContinuationSource = previous;
     }
-    if (nativeResumeCheckpoint && nativeExecution.provider.kind === "acpx"
-      && nativeExecution.provider.agent === "antigravity") {
-=======
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({

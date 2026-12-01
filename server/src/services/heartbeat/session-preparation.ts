@@ -29,11 +29,8 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { carrySmartyWorkspaceConfig, hasRequiredSmartyConfigReset } from "./smarty-workspace-carry.js";
-=======
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -45,7 +42,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt" | "scheduledRetryReason">;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -238,7 +235,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   // Adapter config exemptions are per-key in the fingerprint, never per-category.
   // Instruction content, environment/binding/secret revisions and skill lists may advance here;
   // each run resolves current values; missing/versioned metadata and mixed changes still reset.
@@ -386,11 +382,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
       (context.wakeReason === "heartbeat_timer" && !deriveTaskKey(context, null)),
   }).continue) resetTaskSession = false;
-=======
-  const resetTaskSession =
-    context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset
-    || await runContentDeleted(db, agent.companyId, taskSession?.lastRunId);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+  if (run.scheduledRetryReason === "native_resume_refused_continuation" ||
+      await runContentDeleted(db, agent.companyId, taskSession?.lastRunId)) resetTaskSession = true;
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;

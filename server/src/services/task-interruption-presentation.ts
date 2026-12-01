@@ -14,13 +14,10 @@ import { unionAll } from "drizzle-orm/pg-core";
 import { EXECUTION_RECONCILIATION_CAUSES, HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
-=======
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { authorizationService } from "./authorization.js";

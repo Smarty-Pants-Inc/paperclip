@@ -1,11 +1,7 @@
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { isNativeInputSizeRefusal } from "../native-input-refusal.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import type { IssueCommentMetadata, IssueCommentPresentation, TaskInterruptionPresentation } from "@paperclipai/shared";
-=======
-import type { IssueCommentMetadata, IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import {

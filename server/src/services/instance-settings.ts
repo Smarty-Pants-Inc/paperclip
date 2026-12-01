@@ -298,11 +298,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enablePaperclipDeveloperMode: parsed.data.enablePaperclipDeveloperMode ?? false,
       enableSimplifiedEnglishInteractions: parsed.data.enableSimplifiedEnglishInteractions ?? false,
       enableFirstTaskPlanProposal: parsed.data.enableFirstTaskPlanProposal ?? false,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       enableQueuedMessageSteerCountdown: parsed.data.enableQueuedMessageSteerCountdown ?? false,
-=======
       enableCloudTrialInference: parsed.data.enableCloudTrialInference ?? false,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       autoRestartDevServerWhenIdle: parsed.data.autoRestartDevServerWhenIdle ?? false,
       enableWorkspaceBranchReconcileForward: parsed.data.enableWorkspaceBranchReconcileForward ?? true,
       enableWorkspaceDirtyQuarantineRepair: parsed.data.enableWorkspaceDirtyQuarantineRepair ?? true,
@@ -367,11 +364,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enablePaperclipDeveloperMode: false,
     enableSimplifiedEnglishInteractions: false,
     enableFirstTaskPlanProposal: false,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     enableQueuedMessageSteerCountdown: false,
-=======
     enableCloudTrialInference: false,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     autoRestartDevServerWhenIdle: false,
     enableWorkspaceBranchReconcileForward: true,
     enableWorkspaceDirtyQuarantineRepair: true,

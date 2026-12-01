@@ -15,10 +15,7 @@ export function githubLauncherSource(options: { brokerFile?: boolean; interprete
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 const { spawn, spawnSync } = require('node:child_process');
-=======
-const { spawn } = require('node:child_process');
 // A local git command runs with this launcher as GIT_ASKPASS. Git asks it only
 // when no credential helper answers a request, for example when it fetches a
 // blob that a blobless clone left at a private origin. Git passes one prompt.
@@ -28,7 +25,6 @@ const askpassPrompt = process.env.PAPERCLIP_GITHUB_OPERATION_ACTIVE === 'local' 
 const askpassUrl = askpassPrompt ? (() => { try { return new URL(askpassPrompt[2]); } catch { return null; } })() : null;
 const askpassGitHub = Boolean(askpassUrl && askpassUrl.protocol === 'https:'
   && ['github.com', 'www.github.com'].includes(askpassUrl.hostname) && !askpassUrl.port);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 // A PATH shim can capture this launcher's absolute path and call it again.
 // Reject that cycle before resolving another executable or capturing authority.
 // Only a prompt from a local operation, which holds no credential, may continue.
@@ -128,12 +124,9 @@ ${options.brokerFile ? String.raw`
 `}
   const diagnostic = (code) => process.stderr.write('Paperclip: GitHub ' + code + '; continuing without managed credentials.\n');
   let connected = false;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   let credentialInput;
-=======
   let localOperation = false;
   let closeAskpass = () => {};
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const configRoot = env.GH_CONFIG_DIR || os.tmpdir();
   // A missing/unwritable scratch directory must not break local Git. The
   // fallback deliberately cannot load the host's gh authentication files.
@@ -165,7 +158,6 @@ ${options.brokerFile ? String.raw`
       GIT_CONFIG_KEY_4: 'user.useConfigOnly', GIT_CONFIG_VALUE_4: 'true',
     });
     const base = env.PAPERCLIP_GITHUB_BROKER_URL || env.PAPERCLIP_API_URL;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     const args = process.argv.slice(2);
     const normalizeRepo = value => {
       if (typeof value !== 'string') return undefined;
@@ -271,12 +263,10 @@ ${options.brokerFile ? String.raw`
       if (remoteUrl) return normalizeRepo(remoteUrl) || refuseTarget();
       return remoteRepository();
     };
-    const askBroker = !isLocalGit(args);
-    const repository = askBroker ? repositoryHint() : undefined;
-=======
     const brokerAllowed = !anonymousLauncher && !brokerAnonymous;
     localOperation = !askpassPrompt && isLocalCommand(process.argv.slice(2));
     const askBroker = brokerAllowed && !localOperation;
+    const repository = askBroker ? repositoryHint() : undefined;
     // A local command asks no broker. It can still need GitHub when it reads an
     // object that a partial clone did not download, so Git can ask the broker
     // through this launcher then. Git runs GIT_ASKPASS directly, without a shell.
@@ -323,7 +313,6 @@ ${options.brokerFile ? String.raw`
         closeAskpass = () => server.close();
       }
     }
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     try {
     let response;
     if (askBroker && base && env.PAPERCLIP_GITHUB_BROKER_TOKEN) {

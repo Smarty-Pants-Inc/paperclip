@@ -10,12 +10,8 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { transientDatabaseFailure } from "./environment-provider-unavailable-error.js";
-=======
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+import { transientDatabaseFailure } from "./environment-provider-unavailable-error.js";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
@@ -512,19 +508,14 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       // A classified failure already names its subsystem.
       const generic = !(error instanceof SystemRecoveryFailure) && failure.retryClass === "retry_transient"
         && (failure.code === "provider_unavailable" || failure.code === "export_interrupted");
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       const databaseTransient = generic && transientDatabaseFailure(error);
-      const cause = databaseTransient ? { label: "database_transient", code: null, status: null }
-        : diskFull ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE } : generic ? sandboxProviderFailureLabel(error) : undefined;
-=======
-      const cause = diskFull
+      const cause = databaseTransient ? { label: "database_transient", code: null, status: null } : diskFull
         ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE }
         : gitOperationInProgress
           ? { ...GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE }
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       const failed = failSystemRecovery(current!, failure, {
         immediate: databaseTransient && current!.retriesUsed === 0,
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),

@@ -13913,19 +13913,12 @@ export function issueService(db: Db) {
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
         throw forbidden("Chat message provenance is server-owned");
       }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       // Plugin tool calls carrying a run remain run-authored output and must
       // pass cancellation/session fences. Only run-less ingress is input.
       const conversationAgentInput = options?.allowConversationAgentInput === true
         && Boolean(actor.agentId) && actor.agentId !== issue.conversationAgentId && !actor.runId;
-      if (issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId && !conversationAgentInput) {
-        throw forbidden("Only this conversation's agent can post agent messages");
-      }
-      if (issue.conversationAgentId && actor.agentId && !actor.runId && !conversationAgentInput) {
-=======
       const peerChatMessage = Boolean(issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId);
-      if (issue.conversationAgentId && actor.agentId && !actor.runId) {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+      if (issue.conversationAgentId && actor.agentId && !actor.runId && !conversationAgentInput) {
         throw forbidden("Agent chat messages require an authenticated run");
       }
       if (issue.conversationAgentId && actor.runId) {

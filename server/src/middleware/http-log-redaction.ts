@@ -35,11 +35,8 @@ export const HTTP_LOG_REDACT_PATHS = [
   // each. The key names are chosen by the caller, so no fixed list of leaf
   // names can cover them. Redact the whole envelope instead.
   "reqBody.credentialValues",
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   "errorContext.details.credentialValues",
-=======
   "reqBody.browserCode",
   "reqBody.redirectUrl",
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   "errorContext.details.credentials",
 ] as const;

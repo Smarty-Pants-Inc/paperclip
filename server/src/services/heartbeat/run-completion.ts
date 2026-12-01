@@ -1485,12 +1485,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         resultJson: {
           ...parseObject(stopSnapshot?.resultJson),
           ...(failureCause && !stoppedDuringFailure ? { failureCause } : {}),
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
           ...(nativePromptCauseFromError(err) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(err) } : {}),
           ...promptRefusalEvidence,
-=======
           ...(pluginTaskError ? { pluginTaskError } : {}),
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
           ...(interruptedExactResume ? { nativeExactResumeRefusal: {
@@ -1792,11 +1789,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const ownedAiSelectionRejection = isOwnedAiConnectionSelectionRejection(
       configurationIncompleteSetupFailure?.resultJson.configurationIncomplete);
     const setupFailureErrorCode =
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       (outerErr instanceof NativeTurnPromptExceedsCommandBoundError ? outerErr.code : null) ??
-=======
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??

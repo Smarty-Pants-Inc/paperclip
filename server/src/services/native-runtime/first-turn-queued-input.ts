@@ -329,10 +329,9 @@ export async function claimFirstTurnQueuedInput(
       // guarantee for an arbitrary unguarded/injected backend.
       return renderWholeFirstTurnQueuedInput(await redact(messages));
     }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     // Conversation input pending at this seal is part of the submitted user
     // message too. Only later arrivals belong to the live-turn steer path.
-    const ownsIssue = ownsFirstTurnIssue(issue, run);
+    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true &&
       (wake.payload?.preDispatchInputOnly !== true || !issue?.conversationAgentId ||
@@ -353,16 +352,6 @@ export async function claimFirstTurnQueuedInput(
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
       commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
-=======
-    // Only the run that holds the task takes its queue. Conversations keep
-    // their own turn-boundary contract.
-    // A swarm run's instruction is only its recorded request; nothing joins it.
-    const joining = !issue || issue.conversationAgentId || issue.executionRunId !== run.id || isAntigravitySwarmRun(run)
-      ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run));
-    const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
-    const taken = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-      commentIds, excludeDelivered: true });
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
@@ -490,11 +479,8 @@ export async function firstTurnQueuedCommentIds(
     runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
-=======
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
     conversationSessionGeneration: issues.conversationSessionGeneration,
@@ -503,12 +489,8 @@ export async function firstTurnQueuedCommentIds(
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration } };
-=======
-    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt,
+    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {
     const sealed = new Set(receipt.commentIds);

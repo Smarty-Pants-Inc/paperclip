@@ -232,32 +232,15 @@ export async function stageProviderPackLayers(input: {
     bypassSession: true, timeoutMs: 10_000,
   }));
   if (capability.exitCode !== 0 || capability.timedOut) return false;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   const reuseBytes = archive.files.reduce((sum, file) => sum + file.bytes, 0);
-  const reused = await measure("provider_pack.archive.reuse", () => runner.execute({
-    command: "node", args: ["-e", reuseScript, spec], bypassSession: true,
-    timeoutMs: sandboxSyncMinimumTimeoutMs(Number.isSafeInteger(reuseBytes) ? reuseBytes : undefined),
-  }));
-  if (reused.exitCode !== 0 || reused.timedOut) throw Error("runner_remote_provider_archive_reuse_failed");
-  let missing: number[];
-  try { missing = JSON.parse(reused.stdout); } catch { throw Error("runner_remote_provider_archive_reuse_failed"); }
-  if (!Array.isArray(missing) || new Set(missing).size !== missing.length
-    || missing.some(index => !Number.isSafeInteger(index) || index < 0 || index >= archive.files.length)) {
-    throw Error("runner_remote_provider_archive_reuse_failed");
-  }
-  const layers = [
-    ...missing.map(index => ({ name: `${index}.tar.zst`, ...archive.files[index]!.archive })),
-    { name: "overlay.tar.zst", ...archive.overlay },
-  ];
-=======
   const scratch = `${input.targetPath}.upload-${randomUUID()}`;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const temporary = await mkdtemp(join(tmpdir(), "paperclip-provider-layers-"));
   const bundlePath = join(temporary, "selected.tar.zst");
   const remoteArchive = `${scratch}/selected.tar.zst`;
   try {
     const reused = await measure("provider_pack.archive.reuse", () => runner.execute({
-      command: "node", args: ["-e", reuseScript, spec], bypassSession: true, timeoutMs: 60_000,
+      command: "node", args: ["-e", reuseScript, spec], bypassSession: true,
+      timeoutMs: sandboxSyncMinimumTimeoutMs(Number.isSafeInteger(reuseBytes) ? reuseBytes : undefined),
     }));
     if (reused.exitCode !== 0 || reused.timedOut) throw Error("runner_remote_provider_archive_reuse_failed");
     let missing: number[];
@@ -300,10 +283,7 @@ export async function stageProviderPackLayers(input: {
     await measure("provider_pack.archive.transfer", () => runner.syncIn!([{
       operationId: `runner-provider-layers-${randomUUID()}`,
       files: [{ kind: "file", sourcePath: bundlePath, targetPath: remoteArchive, mode: 0o600 }],
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) }));
-=======
-    }]));
     const installCommands = supplement
       ? [
           `test ! -L ${quote(input.targetPath)}; test -d ${quote(input.targetPath)};`,
@@ -317,7 +297,6 @@ export async function stageProviderPackLayers(input: {
           ].join(" ")),
         ]
       : [`chmod 700 ${quote(input.targetPath)};`];
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     const result = await measure("provider_pack.archive.extract", () => runner.execute({
       command: "sh", args: ["-c", ["set -eu; umask 077;",
         `test ! -L ${quote(stageDir)}; test -d ${quote(stageDir)};`,

@@ -3089,13 +3089,10 @@ function toCompactIssue(issue: any): CompactIssue {
     title: issue.title,
     description: issue.description,
     status: issue.status,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     // Preserve the detail projection's block contract for both compact and index.
     displayStatus: issue.displayStatus,
     unblockDescriptor: issue.unblockDescriptor ?? null,
-=======
     ...(issue.scope !== undefined ? { scope: issue.scope } : {}),
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     workMode: issue.workMode,
     priority: issue.priority,
     reviewPolicy: issue.reviewPolicy,
@@ -10234,14 +10231,11 @@ export function issueRoutes(
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     if (agentRetry) {
       if (issue.conversationAgentId) throw forbidden("Only the conversation owner can retry a chat run");
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       // A connected chat (Slack, GitHub, other channels) is a person's conversation too.
       const [chatBinding] = issue.originKind === "chat_channel" ? [{ id: issue.id }] : await db
         .select({ id: chatConversations.id }).from(chatConversations)
         .where(and(eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id))).limit(1);
       if (chatBinding) throw forbidden("Only a person can retry a chat run");
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       const { recordAgentTaskRetry } = await import("../services/agent-task-retry.js");
       await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry, grantedByUserId: req.actor.userId!,
         idempotencyKey: req.body.idempotencyKey });
@@ -14989,17 +14983,11 @@ export function issueRoutes(
           return;
         }
       }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
         && !(await resolveManagedIssueForPrivacy(req, res, existing, privacyActor))) return;
-=======
-      // An authorized agent may restrict a task; widening access remains an owner/admin action.
-      if (req.body.visibility !== undefined && !(req.actor.type === "agent" && req.body.visibility === "private")
-        && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
@@ -19777,12 +19765,8 @@ export function issueRoutes(
 
   router.post(
     "/issues/:id/comments",
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    validate(addIssueCommentRouteSchema),
-=======
     // A /swarm request without a request text gets the route's documented refusal, not a validation error.
-    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentSchema)(req, res, next),
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(

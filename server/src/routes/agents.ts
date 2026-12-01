@@ -1,9 +1,6 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
-=======
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";

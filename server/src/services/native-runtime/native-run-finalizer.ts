@@ -1291,7 +1291,7 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
-        const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson);
+        const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const responseInput = {
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
@@ -1300,11 +1300,7 @@ async function recoverCommittedNativeChatResponseInScope(
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
           }),
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-          existingComment: findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey),
-=======
           existingComment,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
           finalAgentMessage,
         };
         // An external-chat reply presents its final answer, as on the live

@@ -225,7 +225,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       selectedEnvironmentForConfig?.driver ?? "local",
     );
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   // Launch-time identity is immutable even when accepted steering later changes
   // the run's responsibleUserId. Publish it before resolving user-secret values.
   if (!persistedNativeExecutionInput) {
@@ -240,15 +239,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ paperclipSecretIdentity: context.paperclipSecretIdentity, paperclipHeldConfiguration: context.paperclipHeldConfiguration })}::jsonb` })
       .where(eq(heartbeatRuns.id, run.id));
   }
-  const resolveConfiguration = (environmentEnv: unknown, projectEnv: unknown) => resolveExecutionRunAdapterConfig({
-      managedAiCredentials: Boolean(aiBinding),
-=======
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
   const stripAiEnv = Boolean(aiBinding) || isCloudTrial;
-  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
-    await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
+  const resolveConfiguration = (environmentEnv: unknown, projectEnv: unknown) => resolveExecutionRunAdapterConfig({
       managedAiCredentials: stripAiEnv,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       managedGitHubCredentials: !useHostGitHub,
       companyId: agent.companyId,
       agentId: agent.id,
@@ -256,24 +250,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       issueId,
       heartbeatRunId: run.id,
       environmentId: selectedEnvironmentForConfig?.id ?? null,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-      environmentEnv: aiBinding ? stripAiAuthBindings(environmentEnv) : environmentEnv,
-=======
-      environmentEnv: stripAiEnv ? stripAiAuthBindings(selectedEnvironmentForConfig?.envVars) : selectedEnvironmentForConfig?.envVars ?? null,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+      environmentEnv: stripAiEnv ? stripAiAuthBindings(environmentEnv) : environmentEnv,
       environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
       projectId: taskProjectContext?.id ?? null,
       routineId: routineEnvContext.routineId,
       responsibleUserId,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-      executionRunConfig: aiBinding ? { ...executionRunConfig, env: stripAiAuthBindings(executionRunConfig.env) } : executionRunConfig,
-      projectEnv: aiBinding ? stripAiAuthBindings(projectEnv) : projectEnv,
-      routineEnv: aiBinding ? stripAiAuthBindings(routineEnvContext.env) : routineEnvContext.env,
-=======
       executionRunConfig: stripAiEnv ? { ...executionRunConfig, env: stripAiAuthBindings(executionRunConfig.env) } : executionRunConfig,
-      projectEnv: stripAiEnv ? stripAiAuthBindings(taskProjectContext?.env) : taskProjectContext?.env ?? null,
+      projectEnv: stripAiEnv ? stripAiAuthBindings(projectEnv) : projectEnv,
       routineEnv: stripAiEnv ? stripAiAuthBindings(routineEnvContext.env) : routineEnvContext.env,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       secretsSvc,
       trustPreset,
     });

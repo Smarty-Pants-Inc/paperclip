@@ -71,10 +71,7 @@ export async function stageProviderPackArchive(input: {
     await measure("provider_pack.archive.transfer", () => input.runner.syncIn!([{
       operationId: `runner-provider-archive-${randomUUID()}`,
       files: [{ kind: "file", sourcePath: archive.sourcePath, targetPath: archivePath, mode: 0o600 }],
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(archive.bytes) }));
-=======
-    }]));
     const installCommands = supplement
       ? [
           `test ! -L ${quote(input.targetPath)}; test -d ${quote(input.targetPath)};`,
@@ -88,7 +85,6 @@ export async function stageProviderPackArchive(input: {
           ].join(" ")),
         ]
       : [`chmod 700 ${quote(input.targetPath)};`];
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     const result = await measure("provider_pack.archive.extract", () => input.runner.execute({
       command: "sh",
       args: ["-c", [

@@ -1,12 +1,7 @@
 import { createHash } from "node:crypto";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
-import { eq } from "drizzle-orm";
-import { companies } from "@paperclipai/db";
-=======
 import { and, eq, isNull } from "drizzle-orm";
 import { companies, issueThreadInteractions } from "@paperclipai/db";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";

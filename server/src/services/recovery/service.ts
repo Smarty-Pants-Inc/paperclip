@@ -1,12 +1,9 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
-=======
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -636,11 +633,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   "pi_model_provider_required",
-=======
   "configuration_incomplete",
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,

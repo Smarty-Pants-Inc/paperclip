@@ -1,13 +1,10 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { resolveSessionContinuity } from "./native-runtime/continued-session.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
-=======
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -2412,20 +2409,14 @@ export function heartbeatService(
           // workspace still finishes the interrupted attempt there first.
           const released = run.processLossRetryCount > 0 || (readiness && readiness.mode !== "fresh_isolated_workspace") ? false
             : await executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-          if (changed || released) {
+          const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
+            : await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
+          if (changed || released || reconciledProjectWorkspace) {
             if (!(agent.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "pi_rpc" &&
               resolveSessionContinuity("pi_rpc", parseObject(agent.adapterConfig).sessionContinuity) === "continuous")) {
               delete context.resumeSessionParams;
               delete context.resumeSessionDisplayId;
             }
-=======
-          const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
-            : await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
-          if (changed || released || reconciledProjectWorkspace) {
-            delete context.resumeSessionParams;
-            delete context.resumeSessionDisplayId;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
             context.workspaceSelectionChanged = true;
           }
         }

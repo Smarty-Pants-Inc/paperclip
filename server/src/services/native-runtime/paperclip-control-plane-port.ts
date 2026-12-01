@@ -1,12 +1,9 @@
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
-=======
 import { checkpointProfileForRun } from "../tool-access/connections/content-cleaning.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { applyNativeAcceptedOutcome, deriveNativeAcceptedOutcome, NATIVE_ACCEPTED_OUTCOME_KEY } from "./native-accepted-outcome.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
@@ -54,16 +51,13 @@ import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, valid
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
-=======
 import {
   extractRunPlatformDiagnosticsFromEvent,
   recordRunPlatformDiagnostics,
 } from "../run-platform-diagnostics.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;

@@ -550,11 +550,7 @@ export async function admitExplicitNativeContinuation(input: {
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
           eq(nativeRunResults.schemaStatus, "accepted"),
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-          sql`${nativeRunResults.resultJson}->'terminal'->>'runTerminalState' = ${run.status}`,
-=======
-          sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'failed'`,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+          sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = ${run.status}`,
         )).limit(1)
       : [];
     // A terminal failure may retain a result accepted before checkpoint or

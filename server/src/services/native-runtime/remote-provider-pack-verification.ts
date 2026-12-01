@@ -3,7 +3,6 @@ import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { runRemoteProviderVerification } from "./remote-provider-pack.js";
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 export function canonicalProviderPackJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalProviderPackJson).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b))
@@ -33,12 +32,8 @@ export type ProviderPackIdentity = {
 export function providerPackIncompatible(check: string, detail: string): Error & { failureCheck: string } {
   return Object.assign(new Error(`runner_remote_provider_artifact_incompatible: ${detail}`), { failureCheck: check });
 }
-=======
-import { canonicalProviderPackJson, providerPackIncompatible, compatibleProviderPackInstallation, requiredProviderAssetNames,
-  type ProviderPackIdentity, type ProviderPackInstallation, type PackProvider, type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
-export { canonicalProviderPackJson, providerPackIncompatible, type ProviderPackIdentity,
-  type ProviderPackInstallation, type PackProvider, type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+import { requiredProviderAssetNames, type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
+export { type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
 
 async function withProviderPackCheck<T>(step: "pack" | "opencode", verify: () => Promise<T>): Promise<T> {
   try {
@@ -52,7 +47,6 @@ async function withProviderPackCheck<T>(step: "pack" | "opencode", verify: () =>
   }
 }
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 export type ProviderPackInstallation = { root: string; manifest: unknown; immutable: boolean };
 export type PackProvider = { kind: "opencode" | "pi_rpc" } | { kind: "acpx"; agent: string };
 
@@ -112,7 +106,8 @@ function compatibleInstallation<T extends ProviderPackIdentity>(
     }
   }
   return structuredClone(actual);
-=======
+}
+
 /**
  * A Node expression defining `packIdentity(root)`: a digest of the kernel
  * identity of every entry under the pack's real root (path, mode, device,
@@ -144,7 +139,6 @@ function sealKeyFor(
 ): string | null {
   if (!seal?.targetKey) return null;
   return createHash("sha256").update(canonicalProviderPackJson([seal.targetKey, packRoot, manifest, acceptProvenance, requiredAssets])).digest("hex");
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 }
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
@@ -169,7 +163,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
 }): Promise<T> {
   if (installation) {
     if (!provider) throw new Error("runner_remote_provider_artifact_incompatible: provider interface is required");
-    return compatibleProviderPackInstallation(installation, manifest, packRoot, provider, requireExactIdentity, requireCurrentOpenCodeProxy, admittedReceipt);
+    return compatibleInstallation(installation, manifest, packRoot, provider, requireExactIdentity, requireCurrentOpenCodeProxy);
   }
   const providerNodeCommand = posix.join(
     packRoot,

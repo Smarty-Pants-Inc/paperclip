@@ -2,14 +2,11 @@ import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { nativeSessionHandoffMaxBytes } from "./native-session-handoff.js";
 import { resolveSessionContinuity } from "./continued-session.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { settleStartupStop } from "../person-stop-before-turn.js";
-=======
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -67,12 +64,8 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-import { type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
-=======
-import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { type ProviderPackIdentity, type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { toPackProvider } from "./provider-pack-compatibility.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 export { renewNativeSessionExecutionLease } from "./native-execution-lease.js";
@@ -6717,12 +6710,9 @@ async function migrateRunnerdStateRoot(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   admittedPreviousExecution?: NativeExecutionInput;
-=======
   pluginCheckpointUnavailableConfirmed?: boolean;
   onPluginCheckpointRetired?: () => void;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   const scoped = scopedRunnerdStateRoot(input.execution);
   const previousRoot = input.admittedPreviousExecution ? scopedRunnerdStateRoot(input.admittedPreviousExecution) : undefined;
@@ -9335,12 +9325,10 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED ||
     sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER ||
     sourceFailureCode === NATIVE_SANDBOX_DISK_FULL ||
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    sourceFailureCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
-=======
+    sourceFailureCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ||
+
     sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE ||
     sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
   return {
@@ -9543,11 +9531,8 @@ function classifyNativeSessionFailure(
 ):
   | typeof NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
   | "native_permission_declined"
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   | "native_provider_output_without_result"
-=======
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   | "native_provider_terminal_failed"
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
@@ -11784,11 +11769,8 @@ async function executePaperclipNativeSessionAttempt(
       restartRecovery: input.restartRecovery,
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       admittedPreviousExecution: input.workspaceContinuationSource,
-=======
       pluginCheckpointUnavailableConfirmed,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     }));
     retainedTransition = migration.binding;
     pluginCheckpointRetired = migration.pluginCheckpointRetired;
@@ -12732,15 +12714,12 @@ async function executePaperclipNativeSessionAttempt(
         );
       },
       onDuplicateEvent: async (event, cursor) => {
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
         await publishContinuousNativeReply({ db: input.db, execution: input.execution, event, cursor });
-=======
         // A replayed turn start or agent output, after a restart, shows the
         // turn was already under way, so the run is past startup.
         if (event.eventType === "turn.submitted" || event.eventType === "turn.started" || firstMeaningfulAgentEventKind(event)) {
           endRunStartup(input.execution.binding.runId);
         }
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
         await input.onPersistedNativeLog?.(cursor, formatNativeRunLogEvent(event));
         if (!firstTokenRecorded) observeDeliverableText(event);
         await observeAccountingEvent(event);
@@ -13166,7 +13145,6 @@ async function executePaperclipNativeSessionAttempt(
         if (executionContext) await finishStartupContextForFallback();
       }
     }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     let runnerdBackend: ManagedRunnerdBackend | null = null;
     if (input.useRunnerd && input.backend === undefined) {
       try {
@@ -13188,14 +13166,8 @@ async function executePaperclipNativeSessionAttempt(
         runnerdBackend = await createExecutionBackend();
       }
     }
-=======
-    let runnerdBackend =
-      input.useRunnerd && input.backend === undefined
-        ? await timeController("backend_setup", () => executionContext ? executionContext.wait(createExecutionBackend) : createExecutionBackend())
-        : null;
     let releasedRecoveryUnavailable: Error | undefined;
     let recovered: Awaited<ReturnType<NonNullable<NonNullable<typeof runnerdBackend>["recoverSession"]>>> | undefined;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     if (remoteWarmRecovery) {
       const recovery = remoteWarmRecovery;
       if (executionContext) await executionContext.wait(() => recovery.revalidate(leaseOwner));
@@ -13258,7 +13230,6 @@ async function executePaperclipNativeSessionAttempt(
           )).then(rows => rows[0])
       : null;
     let remoteCleanupLease = await readRemoteCleanupLease();
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     const continueAfterClosedWarmOwner = async (error: unknown) => {
       let cause = error;
       for (let depth = 0; depth < 6 && cause instanceof Error && !(cause instanceof NativeRunnerClosedBeforeAttachmentError); depth++) cause = cause.cause;
@@ -13285,10 +13256,7 @@ async function executePaperclipNativeSessionAttempt(
       remoteCleanupLease = await readRemoteCleanupLease();
       return true;
     };
-    const continueAfterUnavailableReuse = async (error: unknown) => {
-=======
     const continueAfterUnavailableReuse = async (error: unknown, recovering = false) => {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       const target = input.runnerExecutionTarget;
       const releasedRecovery = recovering && remoteWarmRecovery?.releasedSource ? remoteWarmRecovery : undefined;
       const retainedOwner = existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession)
@@ -13357,23 +13325,25 @@ async function executePaperclipNativeSessionAttempt(
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
         let turnBudgetBackend: NativeSessionBackend | undefined;
         let turnAttachmentPrompt = "", turnHandoff = "";
-        const runExecution = async () =>
-          executeNativeSession({
+        const runExecution = async () => {
+          const stateLossCheckpoint = pluginCheckpointRetired && !existingWarmSession
+            ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
+            : null;
+          return executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
             // Runtime requests history before attachments and the queued-input delivery commit.
             // Count the entire known envelope (including planning context); reserve the later additions.
-            getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
+            getFreshSessionHandoff: !isAntigravitySwarmExecution(input.execution) && input.getFreshSessionHandoff ? async () => {
               turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
               return turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the
             // turn boundary instead of failing this run before its turn.
-            prepareWakeAttachmentPrompt: input.prepareAttachmentPrompt ? async () => {
+            prepareWakeAttachmentPrompt: !isAntigravitySwarmExecution(input.execution) && input.prepareAttachmentPrompt ? async () => {
               turnAttachmentPrompt = await input.prepareAttachmentPrompt!();
               return turnAttachmentPrompt;
             } : undefined,
@@ -13412,6 +13382,7 @@ async function executePaperclipNativeSessionAttempt(
                 return reserved;
               });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
+              if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
                 if (queuedInput === null) return;
                 const freshEnvelope = buildNativeModelEnvelope(runnerExecution);
@@ -13437,26 +13408,6 @@ async function executePaperclipNativeSessionAttempt(
                 return null;
               });
             },
-=======
-        const runExecution = async () => {
-          const stateLossCheckpoint = pluginCheckpointRetired && !existingWarmSession
-            ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
-            : null;
-          return executeNativeSession({
-            resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
-              || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
-            providerTurnWait,
-            getFreshSessionHandoff: isAntigravitySwarmExecution(input.execution) ? undefined : input.getFreshSessionHandoff,
-            // A failed seal commits nothing: the messages stay queued for the
-            // turn boundary instead of failing this run before its turn.
-            // A swarm turn's instruction is only the user's recorded request:
-            // no wake attachments, queued messages or handoff text join it.
-            prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
-            getFirstTurnQueuedInput: () => isAntigravitySwarmExecution(input.execution) ? Promise.resolve(null) : claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
-              logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
-              return null;
-            }),
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
             getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
               companyId: input.execution.binding.companyId,
               runId: input.execution.binding.runId,
@@ -14703,7 +14654,6 @@ async function executePaperclipNativeSessionAttempt(
             .where(eq(issues.id, input.execution.binding.issueId));
         }
         if (!stillOwnsTask) return;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
         if (sourceFailureCode === "native_provider_output_without_result" && phase === "terminal_failure") {
           // The fenced terminal write and this system notice commit together.
           // It is not an assistant answer and does not consume the question.
@@ -14711,7 +14661,7 @@ async function executePaperclipNativeSessionAttempt(
             "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent.",
             {}, { authorType: "system", clientRequestId: `native-output-without-result:${input.execution.binding.runId}`,
               presentation: { kind: "system_notice", tone: "danger", detailsDefaultOpen: false } }, tx);
-=======
+        }
         if (resumeRefusedSuccessor) {
           await tx.update(nativeRunFinalizations).set({
             failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({
@@ -14719,7 +14669,6 @@ async function executePaperclipNativeSessionAttempt(
           }).where(and(eq(nativeRunFinalizations.runId, input.execution.binding.runId),
             eq(nativeRunFinalizations.companyId, input.execution.binding.companyId)));
           return;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
         }
         // The hold's reset deadline belongs to the provider-limit owner.
         if (providerLimit?.plan.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume,
@@ -15123,16 +15072,13 @@ async function executePaperclipNativeSessionAttempt(
       logger.warn({ runId: input.execution.binding.runId }, "Native finalization claim release failed after an earlier error");
     }
   }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   // Seal omission coverage to the actual provider generation, not merely the
   // stable normalized Runner identity (which survives a failed-resume fallback).
   await input.db.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
     '{executionContinuation,coverage,providerSessionId}', ${JSON.stringify(native.providerSessionId ?? native.normalizedSessionId)}::jsonb)`
   }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
     sql`${heartbeatRuns.contextSnapshot} #> '{executionContinuation,coverage,omitted}' IS NOT NULL`));
-=======
   const terminal = applyNativeAcceptedOutcome(acceptedOutcome, native.terminal);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const finalization: NativeFinalizationResult = {
     schema: "paperclip.native-finalization.v1",
     runtimeMode: "native",
@@ -18356,15 +18302,11 @@ async function createRunnerdBackendWithinSessionClaim(
           ? readBundledRemoteProviderPackManifest(bundledClaudeManifest, remoteClaudeTarget)
           : readBundledRemoteProviderPackManifest();
       }
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-      const selected = resolveRemoteProviderPackSource(configuredProviderPackRoot).manifest;
+      const selected = remoteOpenCodeManifest ?? resolveRemoteProviderPackSource(configuredProviderPackRoot).manifest;
       if (isPiRpcOnlyProviderPack(selected.payload) && input.execution.provider.kind !== "pi_rpc") {
         throw new Error("runner_remote_provider_artifact_incompatible: the selected provider pack declares only pi_rpc");
       }
       return selected;
-=======
-      return remoteOpenCodeManifest ?? resolveRemoteProviderPackSource(configuredProviderPackRoot).manifest;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     })();
     return currentProviderPackManifest;
   };
