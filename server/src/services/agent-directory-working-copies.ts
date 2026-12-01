@@ -87,6 +87,44 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     return store.locked(companyId, agentId, actor(row), false, async (_tx, _agent, root) =>
       directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash);
   }
+  function sandboxReuseCommand(row: Copy, remoteCwd: string, lease: Awaited<ReturnType<typeof ownedRemoteLease>>, digest = ""): string | null {
+    const cleanup = row.receipt?.cleanup as { leaseId?: string; remoteCwd?: string } | undefined;
+    if (!lease || !lease.provider || !lease.providerLeaseId || lease.status !== "active" || lease.releasedAt
+      || hasRemoteTerminationReceipt(lease) || cleanup?.leaseId !== lease.id || cleanup.remoteCwd !== remoteCwd
+      || row.location !== `remote:${lease.environmentId}`) return null;
+    const reuse = path.posix.join(path.posix.dirname(row.executionRoot), ".reuse");
+    // Lease rows rotate between runs; only the exact provider allocation may
+    // consume this slot. This sidecar fences ownership, never attests contents.
+    const scope = JSON.stringify([row.companyId, row.agentId, lease.environmentId, lease.provider, lease.providerLeaseId, remoteCwd]);
+    const program = `
+      const fs = require('node:fs');
+      const [root, reuse, scope, digest, scratch, probe] = process.argv.slice(1);
+      const marker = reuse + '.scope', lock = reuse + '.lock';
+      fs.mkdirSync(require('node:path').dirname(reuse), {recursive:true});
+      try { fs.mkdirSync(lock); } catch (error) { if (digest && error.code === 'EEXIST') process.exit(0); throw error; }
+      try {
+        if (digest) {
+          let equal = false;
+          try {
+            equal = fs.readFileSync(marker, 'utf8') === scope && JSON.parse(require('node:child_process').execFileSync(
+              process.execPath, ['-e', probe, reuse], {env:{}, timeout:10000, maxBuffer:1024, encoding:'utf8'})).digest === digest;
+          } catch {}
+          if (equal && !fs.existsSync(root)) {
+            fs.renameSync(reuse, root); fs.rmSync(marker, {force:true}); process.stdout.write('reused');
+          } else { fs.rmSync(reuse, {recursive:true, force:true}); fs.rmSync(marker, {force:true}); }
+        } else {
+          // A cleanup retry after the move must not delete the published slot.
+          if (fs.existsSync(root)) {
+            fs.rmSync(reuse, {recursive:true, force:true}); fs.rmSync(marker, {force:true});
+            fs.renameSync(root, reuse); fs.writeFileSync(marker, scope, {mode:0o600});
+          }
+          fs.rmSync(scratch, {recursive:true, force:true});
+        }
+      } finally { fs.rmdirSync(lock); }
+    `;
+    const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+    return `node -e ${[program, row.executionRoot, reuse, scope, digest, sandboxTransferRoot(row, remoteCwd), agentDirectoryProbeProgram].map(quote).join(" ")}`;
+  }
   async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean) {
     if (target.kind !== "remote" || row.location !== `remote:${target.environmentId ?? ""}`) throw new Error("Agent directory environment changed");
     if (target.transport === "ssh") {
@@ -264,7 +302,17 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     try {
       if (input.target?.kind === "remote") {
         await excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging");
-        const runtime = await transport(row, input.target, false);
+        const command = input.target.transport === "sandbox" && input.target.leaseId
+          ? sandboxReuseCommand(row, input.target.remoteCwd, await ownedRemoteLease(row).catch(() => null), agentDirectoryBaselineDigest(snapshot)) : null;
+        const reused = command ? await runAdapterExecutionTargetShellCommand(row.runId, input.target, command,
+          { cwd: input.target.remoteCwd, env: {}, timeoutSec: 15 })
+          .then(result => result.exitCode === 0 && !result.timedOut && result.stdout === "reused", () => false) : false;
+        // Adoption still registers the normal collector. Any uncertainty takes
+        // the existing full-transfer path before a provider can use the root.
+        const runtime = await transport(row, input.target, reused).catch(error => {
+          if (!reused) throw error;
+          return transport(row!, input.target!, false);
+        });
         transports.set(key(row), runtime);
         if (input.target.transport === "sandbox") {
           if (runtime.runtimeRootDir !== sandboxTransferRoot(row, input.target.remoteCwd)) throw new Error("Agent directory transfer scratch path changed");
@@ -598,7 +646,9 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       if (row.executionRoot !== expected) throw new Error("Agent directory cleanup path changed");
       const paths = cleanupTarget.transport === "sandbox" ? [expected, sandboxTransferRoot(row, cleanupTarget.remoteCwd)] : [expected];
       const quoted = paths.map(p => `'${p.replaceAll("'", `'"'"'`)}'`).join(" ");
-      const remoteCleanupFailed = await runAdapterExecutionTargetShellCommand(row.runId, cleanupTarget, `rm -rf -- ${quoted}`,
+      const reuse = cleanupTarget.transport === "sandbox" && (row.state === "saved" || row.state === "unchanged") && !row.errorCode
+        ? sandboxReuseCommand(row, cleanupTarget.remoteCwd, lease) : null;
+      const remoteCleanupFailed = await runAdapterExecutionTargetShellCommand(row.runId, cleanupTarget, reuse ?? `rm -rf -- ${quoted}`,
         { cwd: cleanupTarget.remoteCwd, env: {}, timeoutSec: 15 }).then(result => result.exitCode !== 0 || result.timedOut, () => true);
       cleanupPending ||= remoteCleanupFailed;
     } else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && row.location !== "local") {
@@ -693,7 +743,10 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const remoteCwd = cleanup?.remoteCwd ?? lease.metadata?.remoteCwd;
     if (typeof remoteCwd !== "string" || row.executionRoot !== path.posix.join(remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId))) return false;
     const paths = environment.driver === "sandbox" ? [row.executionRoot, sandboxTransferRoot(row, remoteCwd)] : [row.executionRoot];
-    const result = await environmentRuntime.execute({ environment: environment as Environment, lease: lease as EnvironmentLease, command: "rm", args: ["-rf", "--", ...paths],
+    const reuse = environment.driver === "sandbox" && (row.state === "saved" || row.state === "unchanged") && !row.errorCode
+      ? sandboxReuseCommand(row, remoteCwd, lease) : null;
+    const result = await environmentRuntime.execute({ environment: environment as Environment, lease: lease as EnvironmentLease,
+      command: reuse ? "sh" : "rm", args: reuse ? ["-c", reuse] : ["-rf", "--", ...paths],
       cwd: remoteCwd, env: {}, timeoutMs: 15_000, bypassSession: true });
     return result.exitCode === 0 && !result.timedOut;
   }

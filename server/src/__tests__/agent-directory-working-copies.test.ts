@@ -1072,8 +1072,9 @@ describe("persistent agent directories", () => {
     }
     expect(execute).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ lease: expect.objectContaining({ id: leaseId, providerLeaseId: "original-sandbox" }),
-      command: "rm", args: ["-rf", "--", executionRoot,
-        path.posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "agent-file-transfers", agentId, copy.runId)], bypassSession: true }));
+      command: "sh", args: ["-c", expect.stringContaining(".reuse")], bypassSession: true }));
+    expect(execute.mock.lastCall![0].args[1]).toContain(executionRoot);
+    expect(execute.mock.lastCall![0].args[1]).toContain(path.posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "agent-file-transfers", agentId, copy.runId));
     await copies.recoverCaptured();
     expect(execute).toHaveBeenCalledTimes(2);
     await copies.release(companyId, copy.runId);
@@ -1364,16 +1365,56 @@ describe("persistent agent directories", () => {
       };
       const remote = { kind: "remote" as const, transport: "sandbox" as const, environmentId: randomUUID(), leaseId: "", remoteCwd, runner };
       await db.insert(environments).values({ id: remote.environmentId, name: remote.environmentId, driver: "sandbox" });
-      const prepare = async (runId = randomUUID()) => {
+      const prepare = async (runId = randomUUID(), providerLeaseId = "retained-allocation") => {
         await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", responsibleUserId: userId });
         const target = { ...remote, leaseId: randomUUID() };
         await db.insert(environmentLeases).values({ id: target.leaseId, companyId, environmentId: target.environmentId,
-          heartbeatRunId: runId, provider: "daytona", providerLeaseId: "retained-allocation" });
+          heartbeatRunId: runId, provider: "daytona", providerLeaseId });
         const copy = (await copies.prepare({ companyId, agentId, runId, cwd: home, target, warm }))!;
         return { copy, target };
       };
       return { prepare, commands };
     }
+
+    it("adopts only an equal saved directory on the same provider lease and still collects edits", async () => {
+      const remote = await remoteCopies(false);
+      const staging = vi.spyOn(executionTargetTools, "prepareAdapterExecutionTargetRuntime");
+      try {
+        const first = await remote.prepare();
+        expect(staging.mock.lastCall![0].workspaceInboundMode).toBeUndefined();
+        await fs.writeFile(path.join(first.copy.executionRoot, "memory.txt"), "saved bytes");
+        const inode = (await fs.stat(first.copy.executionRoot)).ino;
+        expect(await copies.collectStopped({ companyId, runId: first.copy.runId, target: first.target })).toMatchObject({ state: "saved" });
+        const reuse = path.join(path.dirname(first.copy.executionRoot), ".reuse");
+        expect((await fs.stat(reuse)).ino).toBe(inode);
+        await expect(fs.stat(first.copy.executionRoot)).rejects.toMatchObject({ code: "ENOENT" });
+        await expect(fs.stat(path.join(first.target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "agent-file-transfers", agentId, first.copy.runId)))
+          .rejects.toMatchObject({ code: "ENOENT" });
+
+        const second = await remote.prepare();
+        expect(second.target.leaseId).not.toBe(first.target.leaseId); // New row, same provider allocation.
+        expect(staging.mock.lastCall![0].workspaceInboundMode).toBe("adopt_remote");
+        expect((await fs.stat(second.copy.executionRoot)).ino).toBe(inode);
+        await fs.writeFile(path.join(second.copy.executionRoot, "memory.txt"), "later bytes");
+        expect(await copies.collectStopped({ companyId, runId: second.copy.runId, target: second.target })).toMatchObject({ state: "saved" });
+        expect(await fs.readFile(path.join(root, "memory.txt"), "utf8")).toBe("later bytes");
+
+        // Same-length corruption is discovered by the box-side content digest.
+        await fs.writeFile(path.join(reuse, "memory.txt"), "wrong bytes");
+        const third = await remote.prepare();
+        expect(staging.mock.lastCall![0].workspaceInboundMode).toBeUndefined();
+        expect(await fs.readFile(path.join(third.copy.executionRoot, "memory.txt"), "utf8")).toBe("later bytes");
+        await expect(fs.stat(reuse)).rejects.toMatchObject({ code: "ENOENT" });
+        await copies.collectStopped({ companyId, runId: third.copy.runId, target: third.target });
+
+        // Even equal bytes on a different allocation must be shipped afresh.
+        const fourth = await remote.prepare(randomUUID(), "different-allocation");
+        expect(staging.mock.lastCall![0].workspaceInboundMode).toBeUndefined();
+        await expect(fs.stat(reuse)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await fs.readFile(path.join(fourth.copy.executionRoot, "memory.txt"), "utf8")).toBe("later bytes");
+        await copies.collectStopped({ companyId, runId: fourth.copy.runId, target: fourth.target });
+      } finally { staging.mockRestore(); }
+    });
 
     it.each([false, true])("keeps both copies after a collected save rejection and isolates the next run (warm=%s)", async warm => {
       const remote = await remoteCopies(warm);
