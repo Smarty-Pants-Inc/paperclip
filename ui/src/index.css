@@ -2860,10 +2860,12 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   background: color-mix(in oklab, var(--accent) 42%, transparent);
 }
 
-/* Inline issue references in markdown: no pill chrome, just a status icon
-   beside the link label — keeps the pair from splitting across lines. */
+/* Keep the status icon with the identifier; let the rest of the label wrap. */
 .paperclip-markdown-issue-ref {
   display: inline;
+  overflow-wrap: anywhere;
+}
+.paperclip-markdown-issue-ref-key {
   white-space: nowrap;
 }
 
