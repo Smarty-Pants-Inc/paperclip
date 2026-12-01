@@ -9,7 +9,7 @@ import { queryKeys } from "../lib/queryKeys";
 
 const COMPANY = "company-1";
 const ACTOR = { userId: "user-1", agentId: null };
-const POOL_KEY = queryKeys.issues.mentionPool(COMPANY);
+const POOL_KEY = queryKeys.issues.mentionPoolIndex(COMPANY);
 const WINDOW_MS = __liveUpdatesTestUtils.MENTION_POOL_REFRESH_WINDOW_MS;
 
 function task(id: string): Issue {
@@ -51,6 +51,7 @@ describe("LiveUpdatesProvider @task mention pool", () => {
 
   it("does not refetch for a burst of authenticated progress events on pooled tasks, and reorders in place", async () => {
     const pool = mountQuery(client, POOL_KEY, POOL);
+    const fullPool = mountQuery(client, queryKeys.issues.mentionPool(COMPANY), POOL);
     const otherList = mountQuery(client, [...queryKeys.issues.list(COMPANY), "descendants", "t1"]);
     await settle();
     expect(pool.queryFn).toHaveBeenCalledTimes(1);
@@ -65,6 +66,9 @@ describe("LiveUpdatesProvider @task mention pool", () => {
 
     expect(pool.queryFn).toHaveBeenCalledTimes(1);
     expect(client.getQueryData<Issue[]>(POOL_KEY)?.map((issue) => issue.id)).toEqual(["t2", "t3", "t1"]);
+    expect(fullPool.queryFn).toHaveBeenCalledTimes(1);
+    expect(client.getQueryData<Issue[]>(queryKeys.issues.mentionPool(COMPANY))?.map((issue) => issue.id)).toEqual(["t2", "t3", "t1"]);
+    fullPool.unsubscribe();
     // Other company-scoped issue queries keep their live refresh.
     expect(otherList.queryFn.mock.calls.length).toBeGreaterThan(1);
     pool.unsubscribe();
@@ -89,6 +93,7 @@ describe("LiveUpdatesProvider @task mention pool", () => {
 
   it("refetches at most once per window when events touch tasks outside the pool", async () => {
     const pool = mountQuery(client, POOL_KEY, POOL);
+    const fullPool = mountQuery(client, queryKeys.issues.mentionPool(COMPANY), POOL);
     await settle();
 
     for (let i = 0; i < 20; i += 1) {
@@ -101,9 +106,13 @@ describe("LiveUpdatesProvider @task mention pool", () => {
     await settle(WINDOW_MS);
     expect(pool.queryFn).toHaveBeenCalledTimes(2);
 
+    // Both cache shapes have their own trailing refresh, not a shared timer.
+    expect(fullPool.queryFn).toHaveBeenCalledTimes(2);
     // Quiet afterwards: no further refetch without new events.
     await settle(WINDOW_MS * 2);
     expect(pool.queryFn).toHaveBeenCalledTimes(2);
+    expect(fullPool.queryFn).toHaveBeenCalledTimes(2);
+    fullPool.unsubscribe();
     pool.unsubscribe();
   });
 
