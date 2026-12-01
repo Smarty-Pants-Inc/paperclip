@@ -15,12 +15,11 @@ assert.equal(always.size, list.files.length, "ALWAYS paths must be unique");
 assert.equal(list.ownershipBase, "1b1861c29d13427bac196932c19cb683c930e205");
 const forkChanges = new Set(execFileSync("git", ["log", "--format=", "--name-only", "--no-renames", `${list.ownershipBase}..${list.ownershipHead}`], { cwd: repoRoot, encoding: "utf8" }).split("\n").filter(Boolean));
 const realIndex = directTestIndex();
-// Narrowing must preserve every prior never-OK guard of fork code, not merely
-// prove that the paths left in the list qualify.
+// Narrowing must preserve every prior never-OK guard test changed by this fork,
+// plus issue-linked faults. Source-only ownership runs affected or nightly.
 const priorAudit = JSON.parse(execFileSync("git", ["show", `${list.ownershipHead}:scripts/ci/unit-gate-always.json`], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
-const guardsOfChangedSource = new Set([...forkChanges].filter(file => !/\.(?:test|spec|node-test|integration)\.[cm]?[jt]sx?$/.test(file)).flatMap(realIndex.guardsFor));
 for (const entry of priorAudit.files) {
-  const eligible = forkChanges.has(entry.path) || guardsOfChangedSource.has(entry.path)
+  const eligible = forkChanges.has(entry.path)
     || (entry.classes.includes("recorded-fault") && entry.evidence.some(evidence => evidence.faultIssues?.length));
   assert.equal(always.has(entry.path), eligible, `Prior guard has wrong fork/nightly policy: ${entry.path}`);
 }
@@ -32,13 +31,7 @@ for (const entry of list.files) {
   const ownership = entry.ownership;
   assert.ok(ownership, `Missing fork/fault ownership: ${entry.path}`);
   if (ownership.kind === "fork-changed-test") assert.ok(forkChanges.has(entry.path));
-  else if (ownership.kind === "tests-fork-changed-source") {
-    assert.ok(ownership.sources.length);
-    for (const source of ownership.sources) {
-      assert.ok(forkChanges.has(source.path), `Source not changed by fork: ${source.path}`);
-      assert.ok(realIndex.guardsFor(source.path).includes(entry.path), `Missing direct/own-test/source-read tie: ${entry.path} -> ${source.path}`);
-    }
-  } else assert.equal(ownership.kind, "recorded-fault");
+  else assert.equal(ownership.kind, "recorded-fault");
 }
 const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
 const fallback = await selectUnitGate({ head, changed: ["package.json"], planner: async () => ({ kind: "broad", reason: "exit 2 / broad input" }) });
