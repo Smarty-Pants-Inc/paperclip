@@ -621,6 +621,18 @@ impl WebSocketMessages for RunnerSocket {
 }
 
 impl RunnerSocket {
+    #[cfg(unix)]
+    fn tcp_stream(&self) -> Result<&TcpStream, DurableRunnerError> {
+        match self {
+            Self::Dial(socket) => match socket.get_ref() {
+                MaybeTlsStream::Plain(stream) => Ok(stream),
+                MaybeTlsStream::Rustls(stream) => Ok(&stream.sock),
+                _ => Err(DurableRunnerError::invalid("unsupported TLS stream")),
+            },
+            Self::Listen(socket) => Ok(socket.get_ref()),
+        }
+    }
+
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Dial(socket) => match socket.get_mut() {
@@ -1194,6 +1206,44 @@ impl AuthenticatedTransport {
         let message = self.receive_json();
         self.set_runtime_read_timeout(RUNTIME_READ_TIMEOUT)?;
         message
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn receive_json_or_provider(
+        &mut self,
+        source: crate::process_supervisor::ProviderEventSource<'_>,
+    ) -> Result<Option<Value>, DurableRunnerError> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        let deadline = Instant::now() + RUNTIME_READ_TIMEOUT;
+        // Read tungstenite/rustls buffers as well as the kernel socket before
+        // considering provider readiness. Never let both-ready select provider.
+        if let Some(message) = self.receive_queued_json()? {
+            return Ok(Some(message));
+        }
+        if !source.buffered {
+            let mut fds = [
+                PollFd::new(self.socket.tcp_stream()?, PollFlags::IN),
+                PollFd::new(&source.fd, PollFlags::IN),
+            ];
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timeout = Timespec::try_from(remaining)
+                    .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    Err(error) => return Err(DurableRunnerError::invalid(error.to_string())),
+                }
+            }
+        }
+        // A command may have arrived while waiting for provider output. It
+        // still wins, including when the provider's FIFO was already buffered.
+        self.receive_queued_json()
     }
 
     fn set_runtime_read_timeout(&mut self, timeout: Duration) -> Result<(), DurableRunnerError> {
@@ -1812,6 +1862,7 @@ mod tests {
     #[cfg(unix)]
     include!("tests/acpx_park_relaunch.rs");
     include!("tests/ack_release_poll.rs");
+    include!("tests/event_wait.rs");
     include!("tests/indeterminate_terminal_ack.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
