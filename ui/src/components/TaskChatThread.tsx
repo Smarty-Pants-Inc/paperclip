@@ -2067,6 +2067,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       // Starting-input attribution is ownership, not hearing. Keep its opening
       // position, but fade it until a read, agent item, named reply or run end.
       if (opening && !isTerminalRunStatus(run.status) && toMs(comment.createdAt) > toMs(run.createdAt) &&
+          !deliveryPointsByRun.get(run.id)?.opening &&
           !(rawTranscriptByRun.get(run.id) ?? []).some(entry =>
             ["assistant", "thinking", "tool_call"].includes(entry.kind) && toMs(entry.firstSeenAt ?? entry.ts) >= toMs(comment.createdAt)))
         unheard.add(comment.id);
