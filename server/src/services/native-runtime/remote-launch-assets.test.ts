@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
-import { stageRemoteRunnerDirectory, stageRemoteRunnerFile } from "./native-session-executor.js";
+import { stageRemoteRunnerDirectory, stageRemoteRunnerFile, stageRemoteRuntimeBundles } from "./native-session-executor.js";
 import { prepareIsolatedCodexHome, releaseMaterializedNativeRuntimeSkills, resolveRunnerdCodexSkillInputs } from "../../vendor/paperclip-runner/testing.js";
 
 function deferred() {
@@ -220,13 +220,34 @@ describe("remote launch asset staging", () => {
     context.target.instructions.bundle = instructions.target;
     context.source.skills[0]!.bundle = skill.source;
     context.target.skills[0]!.bundle = skill.target;
+    const additional = Array.from({ length: 10 }, (_, index) => index === 0
+      ? { source: instructions.source, target: { ...instructions.source, rootPath: join(context.filesystemRoot, `skill-${index}`) } }
+      : bundle(`skill-${index}`, `additional skill ${index}`));
+    for (const [index, asset] of additional.entries()) {
+      context.source.skills.push({ ...context.source.skills[0]!, key: `extra-${index}`, runtimeName: `extra-${index}`, bundle: asset.source });
+      context.target.skills.push({ ...context.target.skills[0]!, key: `extra-${index}`, runtimeName: `extra-${index}`, bundle: asset.target });
+    }
+    const bundles = [instructions, skill, ...additional];
+    function snapshot(root: string): unknown[] {
+      const stat = lstatSync(root);
+      return [stat.mode & 0o7777, stat.isDirectory()
+        ? readdirSync(root).sort().map(name => [name, snapshot(join(root, name))])
+        : readFileSync(root).toString("hex")];
+    }
     const presenceReads: string[][] = [];
+    let rejectedInstallTarget: string | null = null;
     const execute = vi.fn(async (command: { command: string; args?: string[]; stdin?: string }) => {
       let args = command.args;
       if (command.command === "node") {
         // Audit real target content reads, without replacing the actual fs/tar work.
         const audit = `const auditFs=require("node:fs"),read=auditFs.readFileSync; auditFs.readFileSync=function(path,...args){console.error("READ:"+path);return read.call(this,path,...args);};\n`;
         args = ["-e", audit + args![1], args![2]!];
+      }
+      if (command.command === "sh" && rejectedInstallTarget) {
+        // Fail the install rename after moving the old bundle aside; all other
+        // commands, including the EXIT trap's restore, still use the real mv.
+        const escaped = rejectedInstallTarget.replaceAll("'", "'\\''");
+        args = ["-c", `mv() { case "$2" in */compare) if [ "$3" = '${escaped}' ]; then return 1; fi;; esac; command mv "$@"; }; ` + args![1]];
       }
       const result = spawnSync(command.command, args, { input: command.stdin, encoding: "utf8" });
       if (command.command === "node") presenceReads.push(result.stderr.toString().split("\n").filter(line => line.startsWith("READ:")));
@@ -238,8 +259,18 @@ describe("remote launch asset staging", () => {
     f.input.stageDirectory = asset => stageRemoteRunnerDirectory({ target, runner, ...asset });
     f.input.stageFile = asset => stageRemoteRunnerFile({ target, runner, ...asset });
     f.input.stageRuntimeBundle = asset => stageRemoteRunnerDirectory({ target, runner, ...asset, runtimeBundle: true });
+    f.input.stageRuntimeBundles = assets => stageRemoteRuntimeBundles({ target, runner, assets });
+    const expected = [];
+    for (const [index, asset] of bundles.entries()) {
+      const targetPath = join(f.root, "per-bundle", String(index));
+      await f.input.stageRuntimeBundle({ sourcePath: asset.source.rootPath, targetPath, mode: 0o555 });
+      expected.push(snapshot(targetPath));
+    }
+    execute.mockClear();
     await stageRemoteLaunchAssets(f.input);
-    expect(execute.mock.calls.filter(([command]) => command.stdin).length).toBe(3); // Two bundles, then context.
+    expect(execute.mock.calls).toHaveLength(3); // Presence, ONE archive for all 12 missing bundles, context.
+    expect(execute.mock.calls.filter(([command]) => command.stdin).length).toBe(2);
+    expect(bundles.map(asset => snapshot(asset.target.rootPath))).toEqual(expected);
     expect(readFileSync(join(skill.target.rootPath, "entry.md"), "utf8")).toBe("first skill");
     expect(statSync(instructions.target.rootPath).mode & 0o777).toBe(0o555);
     execute.mockClear();
@@ -248,7 +279,7 @@ describe("remote launch asset staging", () => {
     expect(execute.mock.calls[0]![0].stdin).toBeUndefined();
     expect(execute.mock.calls[1]![0].stdin).toBe(Buffer.from("context").toString("base64"));
     expect(presenceReads[0]).toEqual([]); // Absent targets are never read.
-    expect(presenceReads.at(-1)).toHaveLength(2);
+    expect(presenceReads.at(-1)).toHaveLength(bundles.length);
     expect(statSync(join(skill.target.rootPath, "entry.md")).mode & 0o777).toBe(0o444);
     const changed = bundle("changed-skill", "changed skill");
     context.source.skills[0]!.bundle = changed.source;
@@ -270,7 +301,7 @@ describe("remote launch asset staging", () => {
     execute.mockClear();
     await stageRemoteLaunchAssets(f.input);
     expect(execute.mock.calls).toHaveLength(3);
-    expect(presenceReads.at(-1)).toHaveLength(2);
+    expect(presenceReads.at(-1)).toHaveLength(bundles.length);
     expect(readFileSync(entry, "utf8")).toBe("changed skill");
     // Mode changes alone also miss the content digest.
     chmodSync(entry, 0o400);
@@ -288,7 +319,7 @@ describe("remote launch asset staging", () => {
       execute.mockClear();
       await stageRemoteLaunchAssets(f.input);
       expect(execute.mock.calls).toHaveLength(3);
-      expect(presenceReads.at(-1)).toEqual([`READ:${join(instructions.target.rootPath, "entry.md")}`]);
+      expect(presenceReads.at(-1)).toEqual([instructions, ...additional].map(asset => `READ:${join(asset.target.rootPath, "entry.md")}`));
       expect(readdirSync(changed.target.rootPath)).toEqual(["entry.md"]);
       expect(readFileSync(entry, "utf8")).toBe("changed skill");
     }
@@ -301,7 +332,32 @@ describe("remote launch asset staging", () => {
     await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("runner_remote_directory_staging_failed");
     expect(readFileSync(join(context.filesystemRoot, "runtime-context.json"), "utf8")).toBe("context");
     expect(execute.mock.calls).toHaveLength(2);
-  });
+    // On a fresh box, a failing member of the batch must not publish context.
+    context.filesystemRoot = join(f.root, "failed box with 'quotes'");
+    context.target.instructions.bundle.rootPath = join(context.filesystemRoot, "instructions");
+    context.target.skills.forEach((selected: typeof context.target.skills[number], index: number) => { selected.bundle.rootPath = join(context.filesystemRoot, `skill-${index}`); });
+    mkdirSync(context.filesystemRoot);
+    symlinkSync(instructions.source.rootPath, context.target.skills[0]!.bundle.rootPath);
+    execute.mockClear();
+    await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("runner_remote_directory_staging_failed");
+    expect(existsSync(join(context.filesystemRoot, "runtime-context.json"))).toBe(false);
+    expect(execute.mock.calls).toHaveLength(2); // Presence, failed batch; no context command.
+    expect(snapshot(context.target.instructions.bundle.rootPath)).toEqual(expected[0]);
+    expect(readdirSync(context.filesystemRoot).some(name => name.startsWith(".paperclip-runtime-bundle."))).toBe(false);
+    // A later member fails after the old directory was moved aside: restore it
+    // sealed and keep context unpublished, even though earlier members succeed.
+    rmSync(context.target.skills[0]!.bundle.rootPath);
+    await f.input.stageRuntimeBundle({ sourcePath: skill.source.rootPath, targetPath: context.target.skills[0]!.bundle.rootPath, mode: 0o555 });
+    const failedTarget: string = context.target.skills[0]!.bundle.rootPath;
+    rejectedInstallTarget = failedTarget;
+    execute.mockClear();
+    await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("runner_remote_directory_staging_failed");
+    expect(execute.mock.calls).toHaveLength(2);
+    expect(existsSync(join(context.filesystemRoot, "runtime-context.json"))).toBe(false);
+    expect(readFileSync(join(failedTarget, "entry.md"), "utf8")).toBe("first skill");
+    expect(statSync(failedTarget).mode & 0o7777).toBe(0o555);
+    expect(readdirSync(context.filesystemRoot).some(name => name.startsWith(".paperclip-runtime-bundle."))).toBe(false);
+  }, 30_000);
   it("delivers the selected Codex skills to the same discoverable path used by explicit turn input", async () => {
     const f = await filesystemFixture();
     await stageRemoteLaunchAssets(f.input);
