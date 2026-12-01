@@ -5637,7 +5637,10 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun ? () => {
+                          onStop={liveRun && !tailEnded && (!tailHasFinalResponse || comments.some(comment =>
+                            unheardInputIds.has(comment.id) && (comment.steeredIntoRunId ?? comment.consumedByRunId ??
+                              comment.queueTargetRunId ?? inputRunIds.get(comment.id) ??
+                              (toMs(comment.createdAt) > toMs(liveRun.createdAt) ? liveRun.id : undefined)) === liveRun.id)) && onCancelRun ? () => {
                             const id = liveRun.id;
                             setStoppedRunIds(ids => new Set(ids).add(id));
                             setStoppingRunId(id);
