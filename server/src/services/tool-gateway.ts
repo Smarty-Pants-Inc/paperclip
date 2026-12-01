@@ -5383,7 +5383,7 @@ export function createToolGatewayService(
     allowInteraction = true,
     repository?: string,
   ): Promise<typeof connectionGrants.$inferSelect> {
-    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction);
+    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, repository);
     if (session.createdByUserId && grant.subjectUserId && grant.subjectUserId !== session.createdByUserId) {
       throw new ToolGatewayHttpError(
         403,
@@ -5398,6 +5398,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
     allowInteraction: boolean,
+    repository?: string,
   ): Promise<typeof connectionGrants.$inferSelect> {
     if (!(await pluginAppCatalogFor(db, [connection])).isAvailable(connectionSourceSlug(connection))) {
       throw new ToolGatewayHttpError(

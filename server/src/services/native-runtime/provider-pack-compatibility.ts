@@ -11,7 +11,7 @@ export type ProviderPackIdentity = {
   schema: string;
   digest: string;
   payload: {
-    compatibility?: { opencode: number; acpx: number };
+    compatibility?: { opencode: number; acpx: number; pi_rpc?: number };
     contractDigest?: string;
     acpxProfileDigests?: Record<string, string>;
     providers?: Record<string, unknown>;
@@ -29,7 +29,7 @@ export function providerPackIncompatible(check: string, detail: string): Error &
 }
 
 export type ProviderPackInstallation = { root: string; manifest: unknown; immutable: boolean };
-export type PackProvider = { kind: "opencode" } | { kind: "acpx"; agent: string };
+export type PackProvider = { kind: "opencode" } | { kind: "pi_rpc" } | { kind: "acpx"; agent: string };
 export type AdmittedProviderPackReceipt = {
   providerPackDigest: string;
   opencodeProxySha256: string;
@@ -60,7 +60,7 @@ export function requiredProviderAssetNames(
   provider?: PackProvider,
   manifest?: Pick<ProviderPackIdentity, "payload">,
 ): string[] | null {
-  if (!provider) return null;
+  if (!provider || provider.kind === "pi_rpc") return null;
   if (provider.kind === "opencode") return [];
   const agent = provider.agent;
   if (!SAFE_PROVIDER_ASSET_NAME.test(agent)) return null;

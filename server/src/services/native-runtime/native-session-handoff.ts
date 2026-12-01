@@ -6,14 +6,14 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { nativeFinalReplyKey } from "../heartbeat-run-summary.js";
-import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { modelFacingObject, type ModelFacingObject, type ModelFacingValue } from "@paperclipai/adapter-utils/model-facing-history";
 
 import { commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
 export { NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NATIVE_HANDOFF_COMMAND_MAX_BYTES, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES, nativeSessionHandoffMaxBytes } from "./native-turn-budget.js";
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
 
-export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
+export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: ModelFacingValue };
 type HandoffMode = "bounded" | "whole";
 const isConversationEntry = (entry: ModelFacingObject) => (["original_request", "message", "agent_reply"] as readonly unknown[]).includes(entry.kind);
 
@@ -306,7 +306,7 @@ export async function buildNativeSessionHandoff(input: {
     addedCommentIds.add(row.id);
     const { clientRequestId: _replyKey, bodySize: _bodySize, ...comment } = row;
     const safe = sanitizeQuarantinedCommentForHigherTrust(comment);
-    entries.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
+    entries.push({ ...safe, sourceTrust: safe.sourceTrust && { ...safe.sourceTrust, promotedFrom: safe.sourceTrust.promotedFrom && { ...safe.sourceTrust.promotedFrom } }, body: fastResponseHistoryBody(safe), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent" : "user" });
   };
   if (retainedOrigin[0]) addComment(retainedOrigin[0], "original_request");
@@ -315,17 +315,17 @@ export async function buildNativeSessionHandoff(input: {
   for (const row of whole ? retainedReplies : replies.slice(0, 4)) {
     const { executionPolicy, itemId: _itemId, savedCommentId: _savedCommentId, bodySize: _bodySize, ...entry } = row;
     const sourceTrust = historicalTrust(row.runId, executionPolicy);
-    entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
+    entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), sourceTrust: sourceTrust && { ...sourceTrust, promotedFrom: sourceTrust.promotedFrom && { ...sourceTrust.promotedFrom } }, kind: "agent_reply" });
   }
   savedDocuments.slice(0, 3).forEach(row => entries.push({ ...redactQuarantinedBodyForHigherTrust(
-    row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? { ...row, body: withoutLegacyRunLines(row.body) } : row), kind: "document",
+    row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? { ...row, body: withoutLegacyRunLines(row.body) } : row), sourceTrust: row.sourceTrust && { ...row.sourceTrust, promotedFrom: row.sourceTrust.promotedFrom && { ...row.sourceTrust.promotedFrom } }, kind: "document",
     ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
   }));
   for (const row of runSummaries.slice(0, 2)) {
     if (!row.body) continue;
     const { executionPolicy, ...entry } = row;
     const sourceTrust = historicalTrust(row.id, executionPolicy);
-    entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "run_summary" });
+    entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), sourceTrust: sourceTrust && { ...sourceTrust, promotedFrom: sourceTrust.promotedFrom && { ...sourceTrust.promotedFrom } }, kind: "run_summary" });
   }
   if (!entries.length && !omittedMessages) return null;
   omittedMessages += Number(!whole && recent.length > LIMIT) + Number(!whole && replies.length > 4);
