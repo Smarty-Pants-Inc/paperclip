@@ -4,6 +4,8 @@ import type { TaskChatItem } from "./task-chat-model";
 import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
 
 export interface SavedAnswerPlacement {
+  /** Notices/endings are never candidates for a block's identity. */
+  identity?: boolean;
   answerId: string;
   questionId: string;
   runId?: string;
@@ -127,7 +129,7 @@ function usePlacementRegistry<T>(equal: (a: T | undefined, b: T | undefined) => 
 const samePosition = (a?: Position, b?: Position) => a?.node === b?.node && a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.owner === b?.owner;
 const sameSource = (a?: Source, b?: Source) => a?.answerId === b?.answerId && a?.atMs === b?.atMs;
 const sameTarget = (a?: HTMLDivElement, b?: HTMLDivElement) => a === b;
-const sameRunItem = (a?: SavedAnswerPlacement, b?: SavedAnswerPlacement) => a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.runId === b?.runId;
+const sameRunItem = (a?: SavedAnswerPlacement, b?: SavedAnswerPlacement) => a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.runId === b?.runId && a?.identity === b?.identity;
 
 /** Render ownership only. Never feeds the run/segment/status projection. */
 export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BOUNDARIES, itemRuns = EMPTY_ITEM_RUNS, runIdentities = EMPTY_IDENTITIES, children }: {
@@ -191,8 +193,10 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
       for (const answer of answers) authoredByAnswer.set(answer.answerId, answer.authoredAtMs ?? sourceTimes.get(answer.answerId) ?? answer.atMs ?? -Infinity);
       const seenRuns = new Set<string>();
       for (const answer of [...answers].sort(compare)) {
-        if (!answer.runId || !seenRuns.has(answer.runId)) firstIdentityIds.add(answer.answerId);
-        if (answer.runId) seenRuns.add(answer.runId);
+        if (answer.identity !== false) {
+          if (!answer.runId || !seenRuns.has(answer.runId)) firstIdentityIds.add(answer.answerId);
+          if (answer.runId) seenRuns.add(answer.runId);
+        }
         const position = positionsByQuestion.get(questionId)?.find(([, position]) => position.atMs > authoredByAnswer.get(answer.answerId)!);
         if (position) {
           positionByAnswer.set(answer.answerId, position[0]);
@@ -324,6 +328,7 @@ export function useTaskChatAnswerTarget(itemId: string, enabled = true) {
 }
 
 export interface AnswerGroupPart {
+  identity?: boolean;
   key: string;
   answerId?: string;
   content: ReactNode;
@@ -368,11 +373,12 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
       return atMs > Math.min(previousPlacement.atMs, part.placement!.atMs) && atMs < Math.max(previousPlacement.atMs, part.placement!.atMs);
     });
     // Folding adjacent work must not swallow a saved answer's authored slot.
-    if (prior && previousPlacement?.questionId === part.placement?.questionId && !crossesAnswer) prior.push(part);
+    if (prior && previousPlacement?.questionId === part.placement?.questionId &&
+        (prior[0]!.identity !== false) === (part.identity !== false) && !crossesAnswer) prior.push(part);
     else blocks.push([part]);
   }
   return <RetainedContent.Provider value={retain}><Identity.Provider value={identity}>{empty ? null : header}{blocks.map(block => block[0]!.placement
-    ? <TaskChatPlacedRunItem key={block[0]!.key} itemId={block[0]!.key} placement={block[0]!.placement!}>{renderParts(block)}</TaskChatPlacedRunItem>
+    ? <TaskChatPlacedRunItem key={block[0]!.key} itemId={block[0]!.key} placement={block[0]!.placement!} ownsIdentity={block[0]!.identity !== false}>{renderParts(block)}</TaskChatPlacedRunItem>
     : context && !context.ready ? null : <Fragment key={block[0]!.key}>{renderParts(block)}</Fragment>)}</Identity.Provider></RetainedContent.Provider>;
 }
 
@@ -432,7 +438,7 @@ export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinis
   };
 }
 
-function TaskChatPlacedRunItem({ itemId, placement, children }: { itemId: string; placement: { questionId: string; atMs: number; runId?: string }; children: ReactNode }) {
+function TaskChatPlacedRunItem({ itemId, placement, ownsIdentity = true, children }: { itemId: string; placement: { questionId: string; atMs: number; runId?: string }; ownsIdentity?: boolean; children: ReactNode }) {
   const identity = useContext(Identity);
   const id = useId();
   const key = `run-item:${itemId}:${id}`;
@@ -440,9 +446,9 @@ function TaskChatPlacedRunItem({ itemId, placement, children }: { itemId: string
     context.byQuestion.get(placement.questionId)?.some(answer => answer.answerId === key), context.positionByAnswer.get(key),
     firstIdentity(context, { answerId: key, transcriptPrefix: "", ...placement })]);
   useLayoutEffect(() => {
-    context?.registerRunItem(key, { answerId: key, transcriptPrefix: "", ...placement });
+    context?.registerRunItem(key, { answerId: key, transcriptPrefix: "", ...placement, identity: ownsIdentity });
     return () => context?.registerRunItem(key, null);
-  }, [context?.registerRunItem, key, placement.questionId, placement.atMs, placement.runId]);
+  }, [context?.registerRunItem, key, placement.questionId, placement.atMs, placement.runId, ownsIdentity]);
   const target = context?.targets.get(key);
   return target ? createPortal(<RetainedContent.Provider value={null}><PlacementOwner.Provider value={key}><TaskChatQuestionGroup questionId={placement.questionId}>{firstIdentity(context, { answerId: key, transcriptPrefix: "", ...placement }) ? identity : null}{children}</TaskChatQuestionGroup></PlacementOwner.Provider></RetainedContent.Provider>, target, key) : context?.ready && context.byQuestion.get(placement.questionId)?.some(answer => answer.answerId === key) &&
     !context.positionByAnswer.has(key) ? children : null;
@@ -523,5 +529,5 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
   // prose twice. Missing/unmounted questions still keep their source fallback.
   if (!target && context && answer && needsAnswerPlacement(context, answer, questionId) &&
       (!context.ready || context.positionByAnswer.has(answer.answerId))) return null;
-  return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}{children}</>, target, itemId) : children;
+  return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}<div className="flex w-full flex-col gap-1">{children}</div></>, target, itemId) : children;
 }

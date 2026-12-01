@@ -3433,11 +3433,11 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
           (ownedReply ? messageItemsById.get(ownedReply.id) : undefined);
         // Placement uses the question slot; the response clock still ends at
         // completion, never at that slot's opening timestamp.
-        if (ownedItem) return { ...ownedItem, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
+        if (ownedItem) return { ...ownedItem, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
         // The server's reply map owns the saved answer even with empty/partial
         // history. A recovered transcript item uses that same question slot.
         if (mappedReply) {
-          return { ...mappedReply, atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
+          return { ...mappedReply, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
         }
         if (openSegments && !final) return undefined;
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
@@ -3455,7 +3455,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
-          return saved ? { ...saved, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
         }
         if (sourceYielded) {
           if (!sourceYieldedResponse) return undefined;
@@ -3551,7 +3551,11 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
-            return saved ? [{ ...saved, authoredAtMs: atMs }] : [];
+            const itemId = nativeReplyKeysByCommentId.get(id)?.itemId;
+            const sealed = itemId ? entries.findLast(entry => entry.kind === "assistant" &&
+              entry.itemId === itemId && !entry.delta) : undefined;
+            const completedAtMs = sealed?.kind === "assistant" ? toMs(sealed.completedAt ?? sealed.ts) : undefined;
+            return saved ? [{ ...saved, completedAtMs, authoredAtMs: atMs }] : [];
           }),
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
