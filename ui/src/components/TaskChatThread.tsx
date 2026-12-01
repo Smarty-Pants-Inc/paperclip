@@ -1888,20 +1888,30 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     deliveryPointsByRun.get(run.id)?.protocol === "UNKNOWN",
   ).map(run => run.id)), [runs, activeRun, liveRuns, deliveryPointsByRun]);
 
-  // A saved reply naming an UNKNOWN input answers it immediately, even live.
-  // Credit chooses drawing order, never an invented heard/segment boundary.
-  const sealedHistoricalInputs = useMemo(() => {
+  // A saved answer can seal drawing without inventing a heard point: UNKNOWN
+  // credit, or a late-identified unnamed read before that answer's authoring.
+  const { sealedHistoricalInputs, savedDrawingSeals } = useMemo(() => {
     const ids = new Set<string>();
+    const savedDrawingSeals = new Set<string>();
+    const sealSaved = (id: string) => { ids.add(id); savedDrawingSeals.add(id); };
     for (const key of nativeReplyKeysByCommentId.values()) {
       const run = linkedRunMetaById.get(key.runId);
-      if (deliveryPointsByRun.get(key.runId)?.protocol === "UNKNOWN") {
-        for (const id of key.questionIds) ids.add(id);
+      const delivery = deliveryPointsByRun.get(key.runId);
+      if (delivery?.protocol === "UNKNOWN") {
+        for (const id of key.questionIds) sealSaved(id);
       } else if (run && isTerminalRunStatus(run.status) && activeRun?.id !== key.runId &&
           !liveRuns?.some(live => live.id === key.runId) && (linkedRuns ?? []).some(later => later.agentId === run.agentId && toMs(later.createdAt) > toMs(run.createdAt)))
         for (const id of key.questionIds) if (toMs(commentsById.get(id)?.createdAt) <= toMs(run.finishedAt)) ids.add(id);
+      if (!delivery?.lateByQuestion.size) continue;
+      const answer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel === "final");
+      if (answer?.kind !== "assistant") continue;
+      for (const id of key.questionIds) {
+        const read = delivery.lateByQuestion.get(id);
+        if (read && !authoredBeforeHeard(Date.parse(answer.firstSeenAt ?? answer.ts), transcriptAuthoredCursor(answer), read)) sealSaved(id);
+      }
     }
-    return ids;
-  }, [nativeReplyKeysByCommentId, linkedRunMetaById, activeRun, liveRuns, linkedRuns, commentsById, deliveryPointsByRun]);
+    return { sealedHistoricalInputs: ids, savedDrawingSeals };
+  }, [nativeReplyKeysByCommentId, linkedRunMetaById, activeRun, liveRuns, linkedRuns, commentsById, deliveryPointsByRun, rawTranscriptByRun]);
 
   // One heard result owns pin/fade, segmentation, saved text and work placement.
   const lastHeardPoints = useRef<{ issueId: string | null; points: RunHeardPoint[]; owners: Map<string, string> }>({ issueId, points: [], owners: new Map() });
@@ -1995,7 +2005,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       // input's receipt arrives. Hearing that input changes its interleaving,
       // not the relative order of already-drawn answers and work.
       const chronological = authoredAtMs !== undefined && Number.isFinite(authoredAtMs);
-      if (authoredAtMs !== undefined && Number.isFinite(authoredAtMs) &&
+      if (authoredAtMs !== undefined && Number.isFinite(authoredAtMs) && !savedDrawingSeals.has(question.id) &&
           (!sealedHistoricalInputs.has(question.id) || heardPoints.some(point => point.runId === key.runId))) {
         // Credit names the answer; its first authored event chooses the slot.
         const openingId = requestCommentByRun.get(key.runId) ?? linkedRunMetaById.get(key.runId)?.firstTurnCommentIds?.[0];
@@ -2020,7 +2030,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
         authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
     }
     return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
-  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs]);
+  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs, savedDrawingSeals]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
@@ -2093,6 +2103,10 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       if (runId && finishedUnknownRunIds.has(runId)) continue;
+      // The same holds for ended ACK-only runs: they cannot hear more input.
+      if (runId && deliveryPointsByRun.get(runId)?.protocol !== "INPUT_AWARE" &&
+          isTerminalRunStatus(runsById.get(runId)?.status ?? "") && activeRun?.id !== runId &&
+          !liveRuns?.some(live => live.id === runId)) continue;
       const openingRunId = comment.consumedByRunId;
       const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
         openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
@@ -2114,7 +2128,8 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
           !(rawTranscriptByRun.get(run.id) ?? []).some(entry =>
             ["assistant", "thinking", "tool_call"].includes(entry.kind) && toMs(entry.firstSeenAt ?? entry.ts) >= toMs(comment.createdAt)))
         unheard.add(comment.id);
-      const midRun = run && !opening && !isTerminalRunStatus(run.status) &&
+      const midRun = run && !opening &&
+        (!isTerminalRunStatus(run.status) || deliveryPointsByRun.get(run.id)?.protocol === "INPUT_AWARE") &&
         toMs(comment.createdAt) > toMs(run.createdAt);
       // An admission (or a newer send with no run yet) is not its own receipt.
       // Until heard, later inputs join the same send-ordered pending tail.
