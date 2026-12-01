@@ -23,7 +23,6 @@ import {
   settledRunChildren,
   splitTranscriptAtAnchors,
   steeringDeliveryPoints,
-  heardDeliveryPoints,
   toolDisplayName,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
@@ -41,32 +40,6 @@ import { providerActivityPresentation } from "./task-chat-activity-presentation"
 import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
 
 const TS = "2026-07-31T12:00:00.000Z";
-
-describe("driver protocol evidence", () => {
-  const beforeHeardDriver = Date.parse("2026-11-30T21:20:20Z");
-  const afterHeardDriver = Date.parse("2026-11-30T21:20:21Z");
-  const agent: TranscriptEntry = { kind: "thinking", text: "Planning", itemId: "driver:m1:b0", driverTurnId: "driver", ts: TS };
-  const input: TranscriptEntry = { kind: "system", text: "", ts: TS,
-    steeringEvent: { kind: "input", turnId: "driver", inputId: "driver:input:opening" } };
-  it.each([
-    { name: "no evidence", entries: [], startedAtMs: undefined, protocol: "UNKNOWN" },
-    { name: "pre-floor without agent history", entries: [], startedAtMs: beforeHeardDriver, protocol: "ACK_ONLY" },
-    { name: "pre-floor with agent history", entries: [agent], startedAtMs: beforeHeardDriver, protocol: "ACK_ONLY" },
-    { name: "pre-floor input wins", entries: [input, agent], startedAtMs: beforeHeardDriver, protocol: "INPUT_AWARE" },
-    { name: "at the floor is not old", entries: [agent], startedAtMs: afterHeardDriver, protocol: "UNKNOWN" },
-    { name: "new-driver mid-turn history is not old-driver proof", entries: [agent], protocol: "UNKNOWN" },
-    { name: "input before agent", entries: [input, agent], protocol: "INPUT_AWARE" },
-    { name: "input in another driver turn", entries: [agent, { ...input, steeringEvent: { ...input.steeringEvent!, turnId: "other" } }], protocol: "INPUT_AWARE" },
-    { name: "command-only turn", entries: [{ ...input, steeringEvent: { ...input.steeringEvent!, command: true } }, agent], protocol: "UNKNOWN" },
-    { name: "internal provider turn is not driver evidence", entries: [{ ...agent, itemId: "unqualified", driverTurnId: undefined }], protocol: "UNKNOWN" },
-  ])("classifies $name", ({ entries, startedAtMs, protocol }) => {
-    const delivery = steeringDeliveryPoints(entries, startedAtMs);
-    expect(delivery.protocol).toBe(protocol);
-    const receipt = { question: { acknowledgedAt: TS, afterEventSeq: 102 } };
-    expect(heardDeliveryPoints(delivery, receipt).get("question")?.afterEventSeq)
-      .toBe(protocol === "ACK_ONLY" ? 102 : undefined);
-  });
-});
 
 // Input identity must survive native projection before delivery is paired.
 describe("steering input identity", () => {

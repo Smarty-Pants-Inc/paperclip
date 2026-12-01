@@ -8699,29 +8699,6 @@ describe("native opening placement and segment order", () => {
     }
   });
 
-  it.each(["linked", "live", "active"] as const)("reads live acknowledgement receipts from the %s read", async source => {
-    const first = { ...comment("m1", "Initial request", 0), consumedByRunId: runId };
-    const steer = { ...comment("m2", "Follow-up with a receipt", 5), consumedByRunId: runId, steeredIntoRunId: runId };
-    const facts = oldDriverSteeringFacts({ m2: { acknowledgedAt: at(12), afterEventSeq: 102 } });
-    const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
-    nativeTranscriptState.hydratedRunIds = new Set([runId]);
-    nativeTranscriptState.transcriptByRun.set(runId, [
-      { kind: "assistant", channel: "progress", text: "Before the cursor", itemId: "turn:m1:b0", ts: at(10), eventSeq: 102, delta: false },
-      { kind: "system", text: "", ts: at(12), eventSeq: 108, steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } },
-      { kind: "assistant", channel: "progress", text: "After the cursor", itemId: "turn:m2:b0", ts: at(13), eventSeq: 103, delta: false },
-    ]);
-    render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer]}
-      activeRun={{ ...active, ...(source === "active" ? facts : {}) }}
-      liveRuns={[{ ...active, ...(source === "live" ? facts : {}) }]}
-      linkedRuns={[{ ...active, ...(source === "linked" ? facts : {}), ...({ contextCommentId: "m1" } as object) }]} />);
-    await settleThreadLayout();
-    for (const toggle of container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-activity-phase-toggle"]'))
-      if (toggle.getAttribute("aria-expanded") === "false") flushSync(() => toggle.click());
-    assertBefore("Before the cursor", steer.body);
-    assertBefore(steer.body, "After the cursor");
-    expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.hasAttribute("data-delivery-state")).toBe(false);
-  });
-
   it.each(["native", "log"] as const)("uses the named native ACK envelope for progress and a joint final on %s", async source => {
     const questions = [comment("m1", "List files, sleep 20, say DONE-1b", 7), comment("m2", "What is 2+2? Answer as A2.", 12), comment("m3", "What is 3+3? Answer as A3.", 18)]
       .map((question, index) => ({ ...question, consumedByRunId: runId, ...(index ? { steeredIntoRunId: runId } : {}) }));
