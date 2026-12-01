@@ -74,10 +74,11 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   const reopen = await queue.enqueueWakeup(agent.id, { source: "automation", reason: "issue_reopened_via_comment", requestedByActorType: "user", requestedByActorId: user, payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, wakeReason: "issue_reopened_via_comment" } });
   expect(reopen).not.toBeNull();
   await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "operator_cancelled" }).where(eq(heartbeatRuns.id, reopen!.id));
-  // A refusal saved by the removed early start limit no longer holds the task.
+  // A refusal saved before the early start limit's removal (no build mark) no longer holds the task.
   const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
   expect(await hasUnchangedNativeInputRefusal(db, { companyId: company.id, issueId: issue.id })).toBe(true);
-  await db.update(heartbeatRuns).set({ resultJson: { ...saved.resultJson, nativeTurnPromptRefusalCause: { kind: "unread_messages", bytes: 299_200, count: 176, remedies: [] } } }).where(eq(heartbeatRuns.id, run.id));
+  const { nativeInputRefusalBuild: _mark, ...older } = saved.resultJson as Record<string, unknown>;
+  await db.update(heartbeatRuns).set({ resultJson: { ...older, nativeTurnPromptRefusalCause: { kind: "unread_messages", bytes: 299_200, count: 176, remedies: [] } } }).where(eq(heartbeatRuns.id, run.id));
   expect(await hasUnchangedNativeInputRefusal(db, { companyId: company.id, issueId: issue.id })).toBe(false);
   await db.update(heartbeatRuns).set({ resultJson: saved.resultJson }).where(eq(heartbeatRuns.id, run.id));
   await db.update(issueComments).set({ deletedAt: new Date(), updatedAt: new Date(), deletedByType: "user", deletedByUserId: user }).where(eq(issueComments.id, message.id));
