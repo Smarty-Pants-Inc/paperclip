@@ -1561,6 +1561,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Read both durable sources, including settled/compact reloads. Native history
   // existing is not evidence that its content is as recent as the saved log.
   const logRuns = transcriptRuns;
+  // Native availability restrains repeat reads, never which hydrated logs the
+  // freshness selector can see. A cold load still compares both durable sources.
+  const settledNativeRunIds = new Set(nativeRuns.filter(run =>
+    isTerminalRunStatus(run.status) && terminalHydratedRunIds.has(run.id) &&
+    !nativeTranscriptErrorsByRun.has(run.id) && !nativeCatchingUpRunIds?.has(run.id) &&
+    (nativeTranscriptByRun.get(run.id)?.length ?? 0) > 0,
+  ).map(run => run.id));
   const {
     transcriptByRun: logTranscriptByRun,
     isInitialHydrating: logsAreInitiallyHydrating,
@@ -1570,7 +1577,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     incompleteRunIds: incompleteLogRunIds,
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
-  } = useLiveRunTranscripts({ runs: logRuns, companyId, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
   const historyKey = conversationMode && draftKey ? draftKey : issueId;
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
