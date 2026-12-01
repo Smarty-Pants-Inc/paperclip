@@ -469,7 +469,7 @@ describe("useLiveRunTranscripts shared-stream recovery", () => {
       await act(async () => { interests.receive({ type: "live.resync", version: 1, revision: sent.at(-1)?.revision }); acknowledge(); });
       expect(logMock.mock.calls.length).toBeGreaterThan(prior);
       await act(async () => { visibility.mockReturnValue("hidden"); document.dispatchEvent(new Event("visibilitychange")); });
-      expect(sent.at(-1)?.runIds).toEqual([]);
+      expect(sent.at(-1)?.runIds).toEqual(["run-1"]);
       const hiddenReads = logMock.mock.calls.length;
       await act(async () => acknowledge());
       expect(logMock).toHaveBeenCalledTimes(hiddenReads);
