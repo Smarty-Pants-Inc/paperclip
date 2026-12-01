@@ -2694,7 +2694,6 @@ export async function buildPaperclipWakePayload(input: {
     )).limit(1) : [];
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
-    ...(input.contextSnapshot.nativeTaskUnclaimed === true ? { nativeTaskUnclaimed: true } : {}),
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     executionContinuation: input.contextSnapshot.executionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
