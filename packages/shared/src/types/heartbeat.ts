@@ -237,6 +237,9 @@ export interface HeartbeatRun {
   durationMs?: number | null;
   costUsd?: number | null;
   outputSilence?: HeartbeatRunOutputSilence;
+  /** The run's driver could not mark a steered message heard ('<turn>:input:<id>'): a known old Pi proxy, or a run
+   * begun before such a driver existed. With no heard item in its history, a reader takes the steer ACK as heard. */
+  preHeardDriver?: boolean;
   /**
    * Ephemeral, process-local current status message for an active run. Resolved
    * from the in-memory runtime status store (never persisted to the database)

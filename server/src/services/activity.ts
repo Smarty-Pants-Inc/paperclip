@@ -1,3 +1,4 @@
+import { preHeardDriverSql } from "./native-runtime/pre-heard-driver.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { skillAccessService } from "./skill-access.js";
@@ -562,6 +563,7 @@ export function activityService(db: Db) {
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
           // A person's Task Retry links its saved request here instead of retryOfRunId.
           taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
+          preHeardDriver: preHeardDriverSql(),
         })
         .from(heartbeatRuns)
         .innerJoin(

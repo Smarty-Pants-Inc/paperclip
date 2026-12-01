@@ -3,6 +3,7 @@ import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
 import { executionProjectionForRun, executionProjectionsForRuns } from "./execution-projection.js";
 import { runModelColumn } from "./heartbeat/run-model.js";
+import { preHeardDriverForRun, preHeardDriverSql } from "./native-runtime/pre-heard-driver.js";
 import type { heartbeatService } from "./heartbeat.js";
 import type { agentService } from "./agents.js";
 
@@ -71,6 +72,7 @@ export function issueRunPresenceService(
         lastOutputStream: heartbeatRuns.lastOutputStream,
         lastOutputBytes: heartbeatRuns.lastOutputBytes,
         processStartedAt: heartbeatRuns.processStartedAt,
+        preHeardDriver: preHeardDriverSql(),
       })
       .from(heartbeatRuns)
       .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
@@ -121,6 +123,7 @@ export function issueRunPresenceService(
     return {
       ...decoratedRun,
       execution: await executionProjectionForRun(db, issue.companyId, run.id),
+      preHeardDriver: await preHeardDriverForRun(db, issue.companyId, run.id),
       agentId: agent.id,
       agentName: agent.name,
       agentAppearance: agent.appearance,

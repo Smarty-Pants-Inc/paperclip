@@ -95,6 +95,7 @@ function registerModuleMocks() {
     getNativeReviewAssignment: mockNativeReviewAssignment,
   }));
   vi.doMock("../services/execution-projection.js", () => mockExecutionProjection);
+  vi.doMock("../services/native-runtime/pre-heard-driver.js", async () => ({ ...(await vi.importActual<object>("../services/native-runtime/pre-heard-driver.js")), preHeardDriverForRun: vi.fn(async () => false) }));
   vi.doMock("../routes/authz.js", async () =>
     vi.importActual("../routes/authz.js"),
   );
