@@ -4506,24 +4506,35 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
   const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
     : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
-  const statusClock = statusLineRun ? taskChatTurnStart({ ...statusLineRun, createdAt: statusLineRun.createdAt ?? "" }, comments,
+  // A sealed answer keeps its own run quiet. A different live wake/routine
+  // has no human send to wait for, and owns its clock from the run's start.
+  const selfStartedRun = (!newestInput || (newestInput.sealed && statusRunId !== liveRun?.id)) &&
+    liveRun && (terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) === "running" &&
+    !(transcriptByRun.get(liveRun.id) ?? []).some(entry => entry.kind === "run_terminal") ? liveRun : null;
+  const selfStartedItems = selfStartedRun
+    ? transcriptToTaskChatItems(transcriptByRun.get(selfStartedRun.id) ?? [], { runId: selfStartedRun.id, running: true }) : [];
+  const statusOwnerRunId = selfStartedRun?.id ?? statusRunId;
+  const statusClock = selfStartedRun ? toMs(linkedRunMetaById.get(selfStartedRun.id)?.startedAt ?? selfStartedRun.startedAt ?? selfStartedRun.createdAt)
+    : statusLineRun ? taskChatTurnStart({ ...statusLineRun, createdAt: statusLineRun.createdAt ?? "" }, comments,
     requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? []).startedAtMs
     : retryStartup ? requestStartedAtMs : newestInput?.runStartedAtMs ?? newestInput?.atMs ?? null;
   if (newestInput) newestInput = { ...newestInput, runStartedAtMs: statusClock };
   const status = newestMessageStatus(newestInput, {
     sealed: Boolean(newestInput?.sealed) && !retryStartup,
-    heard: Boolean(statusHeard), runId: statusRunId, status: newestInput?.runStatus ??
+    selfStarted: Boolean(selfStartedRun), agentId: selfStartedRun?.agentId,
+    heard: Boolean(selfStartedRun || statusHeard), runId: statusOwnerRunId, status: selfStartedRun ? "running" : retryStartup ? undefined : newestInput?.runStatus ??
       (!retryStartup && newestInput?.commentId && props.interruption?.state === "failed" && props.interruption.unansweredCommentId === newestInput.commentId ? "failed" : undefined),
-    execution: statusRunId === liveRun?.id ? liveExecution : statusRunMeta?.execution,
+    execution: statusOwnerRunId === liveRun?.id ? liveExecution : statusRunMeta?.execution,
     // One run-phase input. The server's startupStage can replace this local feed.
-    runPhaseLabel: runStartupStageLabel(statusLineRun?.status === "queued" ? "getting_ready" : null),
-    activityLabel: taskChatActivityLabel(statusItems), items: statusItems,
-    notice: queuedMessageQueue?.entries.some(entry => entry.comment.id === newestInput?.commentId)
+    runPhaseLabel: runStartupStageLabel(!selfStartedRun && statusLineRun?.status === "queued" ? "getting_ready" : null),
+    activityLabel: taskChatActivityLabel(selfStartedRun ? selfStartedItems : statusItems) ??
+      (selfStartedRun ? nativeActivityLabelByRun.get(selfStartedRun.id) : undefined), items: selfStartedRun ? selfStartedItems : statusItems,
+    notice: !selfStartedRun && queuedMessageQueue?.entries.some(entry => entry.comment.id === newestInput?.commentId)
       ? queuedMessageQueue.executionWait?.message : null,
-    stopping: stoppingReply && statusRunId === liveRun?.id,
+    stopping: stoppingReply && statusOwnerRunId === liveRun?.id,
     socketLost: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
-    withdrawn: newestInput?.withdrawn,
-    clockKey: statusRunId ? `${statusRunId}:${statusClock ?? ""}` : `send:${newestInput?.key ?? ""}`, startedAtMs: statusClock,
+    withdrawn: !selfStartedRun && newestInput?.withdrawn,
+    clockKey: statusOwnerRunId ? `${statusOwnerRunId}:${statusClock ?? ""}` : `send:${newestInput?.key ?? ""}`, startedAtMs: statusClock,
   });
   // Keep header/log suppression on the existing live-content contract, not a
   // saved input's terminal run. This context does not elect the dock status.
@@ -4531,7 +4542,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun.id : null;
   const statusAgent = agentMap?.get(status.agentId ?? "") ?? requestAgent;
-  const statusLine = status.visible ? <TaskChatStatusLine key={newestInput!.key} state={status.state}
+  const statusLine = status.visible ? <TaskChatStatusLine key={selfStartedRun?.id ?? newestInput!.key} state={status.state}
     clockKey={status.clockKey} startedAtMs={status.startedAtMs}
     agent={statusAgent ?? (status.agentId ? { id: status.agentId } : undefined)} /> : null;
 
