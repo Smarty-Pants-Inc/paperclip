@@ -8754,7 +8754,7 @@ describe("native opening placement and segment order", () => {
       { kind: "tool_call", name: "Bash", toolUseId: "long", input: { command: "long-before-ack" }, ts: at(10), eventSeq: 1 },
       { kind: "system", text: "", ts: at(12), eventSeq: 2, steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } },
       ...(completed ? [{ kind: "tool_result", toolName: "Bash", toolUseId: "long", content: "late result", isError: false, ts: at(20), eventSeq: 3 } as TranscriptEntry] : []),
-      { kind: "thinking", text: "Thinking after acknowledgement", ts: at(21), eventSeq: 4, itemId: "thinking", driverTurnId: "turn" },
+      { kind: "thinking", text: "Thinking after acknowledgement", ts: at(21), eventSeq: 4, itemId: "thinking" },
       { kind: "assistant", channel: "progress", text: "Progress after acknowledgement", ts: at(22), eventSeq: 5, itemId: "progress", delta: true },
     ];
     const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
@@ -8785,7 +8785,7 @@ describe("native opening placement and segment order", () => {
     const active = { ...run, id: runId, status, finishedAt: status === "running" ? null : at(10), runModel: null, invocationSource: "issue", triggerDetail: null };
     nativeTranscriptState.hydratedRunIds = new Set([runId]);
     nativeTranscriptState.transcriptByRun.set(runId, [
-      { kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", driverTurnId: "turn", ts: at(6), delta: false },
+      { kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false },
       ...(status === "failed" ? [{ kind: "run_terminal", runState: status, turnState: status, disposition: "blocked", ts: at(10) } as TranscriptEntry] : []),
     ]);
     for (let reload = 0; reload < 2; reload++) {
@@ -8832,7 +8832,7 @@ describe("native opening placement and segment order", () => {
     const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
     const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, steer, output], activeRun: active,
       linkedRuns: [{ ...active, ...oldDriverSteeringFacts({}), ...({ contextCommentId: "m1" } as object) }] };
-    const entries: TranscriptEntry[] = [{ kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", driverTurnId: "turn", ts: at(6), delta: false }];
+    const entries: TranscriptEntry[] = [{ kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false }];
     nativeTranscriptState.hydratedRunIds = new Set([runId]);
     nativeTranscriptState.transcriptByRun.set(runId, entries);
     render(<TaskChatThread {...props} />);

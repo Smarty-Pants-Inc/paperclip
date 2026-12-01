@@ -51,7 +51,7 @@ export function isTerminalRunStatus(
   return status != null && TERMINAL_STATUSES.has(status);
 }
 
-// Runs starting before the first heard-input driver use stored acknowledgement cursors.
+// Runs starting before the first run with a heard input item on our hosted server (2026-11-30T21:20:21Z) use stored acknowledgement cursors.
 const HEARD_INPUT_DRIVER_START_MS = Date.parse("2026-11-30T21:20:21Z");
 
 /** ACK identifies an input; only a session read can open its output slot. */

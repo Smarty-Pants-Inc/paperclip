@@ -17,8 +17,6 @@ export type TranscriptEntry = SharedTranscriptEntry & {
   providerEventId?: string;
   contentVersion?: TranscriptContentVersion;
   eventSeq?: number;
-  /** The driver's outer turn, not an internal provider turn. */
-  driverTurnId?: string;
   steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean };
 };
 export type { StdoutLineParser, CreateConfigValues } from "@paperclipai/adapter-utils";
