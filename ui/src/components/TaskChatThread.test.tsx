@@ -8870,7 +8870,7 @@ describe("native opening placement and segment order", () => {
       { kind: "assistant", channel: "final", text: saved.body, itemId: "answer", firstSeenAt: at(15), ts: at(16), delta: false },
       { kind: "assistant", channel: "progress", text: "Subsequent commentary", itemId: "later", ts: at(20), delta: false },
     ];
-    const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, steer, saved], activeRun: active,
+    const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, onCancelRun: async () => {}, comments: [first, steer, saved], activeRun: active,
       linkedRuns: [{ ...active, ...({ contextCommentId: "m1" } as object) }] };
     nativeTranscriptState.hydratedRunIds = new Set([runId]);
     const transcript = source === "native" ? nativeTranscriptState : transcriptState;
@@ -8881,8 +8881,10 @@ describe("native opening placement and segment order", () => {
       render(<TaskChatThread {...props} />);
       await settleThreadLayout();
       assertBefore(saved.body, "Subsequent commentary");
-      // An ACK alone cannot move this input-aware run's follow-up above authored output.
+      // An ACK alone cannot move this input-aware run's follow-up above authored output,
+      // or take away Stop while the live run still owes that input.
       assertBefore("Subsequent commentary", steer.body);
+      expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
       expect(container.textContent?.split(saved.body)).toHaveLength(2);
       expect(container.textContent?.split("Subsequent commentary")).toHaveLength(2);
     }
@@ -8891,6 +8893,25 @@ describe("native opening placement and segment order", () => {
     await settleThreadLayout();
     assertBefore(saved.body, "Subsequent commentary");
     assertBefore("Subsequent commentary", steer.body);
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+    const heardEntries: TranscriptEntry[] = [...entries,
+      { kind: "system", text: "", ts: at(24), eventSeq: 4, steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } },
+      { kind: "system", text: "", ts: at(25), eventSeq: 5, steeringEvent: { kind: "input", turnId: "turn", inputId: "turn:input:m2" } },
+      { kind: "assistant", channel: "progress", text: "Output after hearing", itemId: "heard", ts: at(26), eventSeq: 6, delta: false },
+    ];
+    transcript.transcriptByRun.set(runId, heardEntries);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    assertBefore("Subsequent commentary", steer.body);
+    assertBefore(steer.body, "Output after hearing");
+    expect(container.querySelector('#comment-m2 [data-delivery-state="unheard"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+    transcript.transcriptByRun.set(runId, [...heardEntries,
+      { kind: "run_terminal", runState: "succeeded", turnState: "succeeded", disposition: "completed", stopReason: null, ts: at(30), eventSeq: 7 },
+    ]);
+    render(<TaskChatThread {...props} />);
+    await settleThreadLayout();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
   });
 
   it.each(["native", "log"] as const)("keeps an older receipt below the saved answer's authored floor on %s", async source => {

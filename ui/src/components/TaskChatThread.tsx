@@ -2113,7 +2113,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
   // durable provenance on reload; never latch a browser-local delivery guess.
-  const { pinnedInputIds, unheardInputIds } = useMemo(() => {
+  const { pinnedInputIds, unheardInputIds, unheardOwnerByComment } = useMemo(() => {
     const acknowledged = new Set(inputHeardPoints.keys());
     const answered = new Set([...nativeReplyKeysByCommentId.values()].flatMap(reply => reply.questionIds));
     const liveOwners = runs.filter(run => !isTerminalRunStatus(run.status) &&
@@ -2134,11 +2134,13 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     const runsById = new Map(runs.map(run => [run.id, run]));
     const pinned = new Set<string>();
     const unheard = new Set<string>();
+    const unheardOwnerByComment = new Map<string, string>();
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || answered.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
       const runId = comment.steeredIntoRunId ?? comment.consumedByRunId ?? comment.queueTargetRunId ?? wakeOwners.get(comment.id) ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id) ??
         liveOwners.find(run => toMs(run.createdAt) < toMs(comment.createdAt))?.id;
+      if (runId) unheardOwnerByComment.set(comment.id, runId);
       // A closing queue target never heard the carried input. Hold its fade
       // through admission until a run's own record names it (including failure).
       if (queuedTargets.has(comment.id) && !wakeOwners.has(comment.id)) {
@@ -2181,7 +2183,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
         olderUnheard = true;
       }
     }
-    return { pinnedInputIds: pinned, unheardInputIds: unheard };
+    return { pinnedInputIds: pinned, unheardInputIds: unheard, unheardOwnerByComment };
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds, rawTranscriptByRun, nativeReplyKeysByCommentId, issueAssigneeAgentId, linkedRunMetaById, requestCommentByRun, activeRun, liveRuns]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
@@ -5637,7 +5639,8 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={liveRun && !tailEnded && !tailHasFinalResponse && onCancelRun ? () => {
+                          onStop={liveRun && !tailEnded && (!tailHasFinalResponse || [...unheardInputIds].some(commentId =>
+                            unheardOwnerByComment.get(commentId) === liveRun.id)) && onCancelRun ? () => {
                             const id = liveRun.id;
                             setStoppedRunIds(ids => new Set(ids).add(id));
                             setStoppingRunId(id);
