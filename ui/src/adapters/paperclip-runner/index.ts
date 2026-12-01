@@ -870,7 +870,8 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
     return entries.map(entry => {
       const firstSeenAt = entry.kind === "assistant" || entry.kind === "thinking"
         ? (id ? state.firstSeenAtByItem.get(id) : authoredAt) : authoredAt;
-      return { ...entry, ...(firstSeenAt ? { firstSeenAt } : {}),
+      return { ...entry,
+        ...(firstSeenAt ? { firstSeenAt } : {}),
         ...(contentVersion ? { contentVersion } : {}),
         ...(event.eventType === "item.completed" && authoredAt ? { completedAt: authoredAt } : {}),
         ...((entry.kind === "assistant" || entry.kind === "thinking") && !id ? { itemId: undefined } : {}) };

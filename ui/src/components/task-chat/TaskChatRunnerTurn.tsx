@@ -1,5 +1,5 @@
 import { groupImageResources } from "./image-resources";
-import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
+import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerLookup, useTaskChatAnswerBoundary, useTaskChatRunItemPlacement, type AnswerGroupPart } from "./TaskChatAnswerPlacement";
 import { RunnerReasoningDisplay } from "./reasoning-display";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -359,16 +359,16 @@ export function TaskChatRunnerTurn({
   </> });
   for (const row of timelineRows) {
     if (row.kind !== "activity_phase") {
-      parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row)), timeline: true, content: renderRow(row) });
+      parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row), taskChatAuthoredEventSeq(row)), timeline: true, content: renderRow(row) });
       continue;
     }
     // Split at receipt and authored answer boundaries from the first frame.
     // Each tool stays whole, including its result and all later updates.
     const pieces: { interstitial?: TaskChatMessageItem; items: typeof row.items; placement?: AnswerGroupPart["placement"] }[] = [];
     if (row.interstitial) pieces.push({ interstitial: row.interstitial, items: [],
-      placement: answerFor(row.interstitial.id) ? undefined : placeWorkAt(taskChatAuthoredAt(row.interstitial)) });
+      placement: answerFor(row.interstitial.id) ? undefined : placeWorkAt(taskChatAuthoredAt(row.interstitial), taskChatAuthoredEventSeq(row.interstitial)) });
     for (const activity of row.items) {
-      const placement = placeWorkAt(taskChatAuthoredAt(activity));
+      const placement = placeWorkAt(taskChatAuthoredAt(activity), taskChatAuthoredEventSeq(activity));
       const previous = pieces.at(-1);
       const previousAt = previous?.items.at(-1) ?? previous?.interstitial;
       const before = previousAt ? taskChatAuthoredAt(previousAt) : undefined;

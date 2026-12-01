@@ -1084,6 +1084,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         inputItemIds.add(itemId);
         append({ kind: "system", text: "", ts, steeringEvent: {
           kind: "input", turnId: text(envelope.turnId), inputId: itemId,
+          ...(/^\/compact(?:\s|$)/.test(normalizedItemText(payload)?.trim() ?? "") ? { command: true } : {}),
         } });
       }
       continue;

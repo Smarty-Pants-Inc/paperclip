@@ -8179,6 +8179,14 @@ it("explains a missing provider runtime with an installation repair", () => {
   expect(container.textContent).toContain("test the agent's runtime");
 });
 
+// Old-driver fixtures carry the same persisted ACK timestamp and inclusive
+// pre-delivery output cursor as their real run receipts. Stream ACKs alone
+// identify the input but cannot supply that stored fact.
+const OLD_DRIVER_STARTED_AT = "2026-01-01T12:00:00.000Z"; // Before the heard-input driver floor.
+function oldDriverSteeringFacts(acknowledgements: Record<string, { acknowledgedAt: string; afterEventSeq: number }>) {
+  return { startedAt: OLD_DRIVER_STARTED_AT, resultJson: { queuedSteeringAcknowledgements: acknowledgements } };
+}
+
 describe("native opening placement and segment order", () => {
   const runId = "native-turn";
   const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 12, 0, second)).toISOString();
@@ -8387,7 +8395,7 @@ describe("native opening placement and segment order", () => {
   // Saved native-final keys own answer placement, not work/status projection.
   // The same persisted fixtures are exercised through both transcript sources.
   describe("saved replies while the native run stays open", () => {
-    const fixture = (mark: "none" | "ack" | "read", savedCount: number) => {
+    const fixture = (_mark: "none" | "ack" | "read", savedCount: number, ackIdentity = true) => {
       const questions = [0, 11, 13].map((second, index) => ({
         ...comment(`m${index + 1}`, `m${index + 1} — request ${index + 1}`, second), consumedByRunId: runId,
         ...(index ? { steeredIntoRunId: runId } : {}),
@@ -8399,9 +8407,11 @@ describe("native opening placement and segment order", () => {
       const entries: TranscriptEntry[] = [{ kind: "system", text: "", ts: at(0), eventSeq: 1,
         steeringEvent: { kind: "input", turnId: "turn" } }];
       questions.forEach((question, index) => {
-        if (index && mark !== "none") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
+        // Each read follow-up also has the ACK identity real steered runs carry.
+        if (index && ackIdentity) entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
           steeringEvent: { kind: "ack", turnId: "turn", commentId: question.id } });
-        if (index && mark === "read") entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
+        // Each saved follow-up models input the driver actually read.
+        if (index) entries.push({ kind: "system", text: "", ts: at(index === 1 ? 11 : 13),
           steeringEvent: { kind: "input", turnId: "turn" } });
         const answer = answers[index];
         if (answer) entries.push({ kind: "assistant", channel: "final", text: answer.body, itemId: answer.id,
@@ -8466,7 +8476,8 @@ describe("native opening placement and segment order", () => {
       verifySlots(data);
     });
     it.each(["missing", "unknown"] as const)("retains baseline placement for a %s question slot", async slot => {
-      const data = fixture("none", 2);
+      // This negative fixture deliberately has neither answer credit nor ACK identity.
+      const data = fixture("none", 2, false);
       const answers = data.answers.map(answer => ({ ...answer, clientRequestId:
         slot === "missing" ? `native-final:${runId}:${answer.id}` : `native-final:${runId}:${answer.id}:unknown-question` }));
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
@@ -8721,7 +8732,10 @@ describe("native opening placement and segment order", () => {
       if (reload) render(<div />);
       load();
       render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[...questions, final]}
-        activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+        activeRun={active} linkedRuns={[{ ...active, ...oldDriverSteeringFacts({
+          m2: { acknowledgedAt: at(13), afterEventSeq: 95 },
+          m3: { acknowledgedAt: at(20), afterEventSeq: 118 },
+        }), ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
       for (const toggle of container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-activity-phase-toggle"]')) if (toggle.getAttribute("aria-expanded") === "false") flushSync(() => toggle.click());
       assertBefore("list-files", questions[1]!.body);
@@ -8749,7 +8763,9 @@ describe("native opening placement and segment order", () => {
       nativeTranscriptState.hydratedRunIds = new Set([runId]);
       nativeTranscriptState.transcriptByRun.set(runId, entries);
       render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer]}
-        activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+        activeRun={active} linkedRuns={[{ ...active, ...oldDriverSteeringFacts({
+          m2: { acknowledgedAt: at(12), afterEventSeq: 1 },
+        }), ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
       // Expand the pre-ACK activity so a completed call's target is visible.
       for (const toggle of container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-activity-phase-toggle"]')) if (toggle.getAttribute("aria-expanded") === "false") flushSync(() => toggle.click());
@@ -8775,7 +8791,8 @@ describe("native opening placement and segment order", () => {
     for (let reload = 0; reload < 2; reload++) {
       if (reload) render(<div />);
       render(<TaskChatThread issueId="issue" currentUserId="viewer" onAdd={async () => {}} comments={[first, steer, output]}
-        activeRun={status === "running" ? active : null} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
+        activeRun={status === "running" ? active : null} linkedRuns={[{ ...active,
+          ...oldDriverSteeringFacts({}), ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
       assertBefore(output.body, steer.body);
       if (status === "failed") assertBefore("Run failed", steer.body);
@@ -8801,7 +8818,8 @@ describe("native opening placement and segment order", () => {
         activeRun={active} linkedRuns={[{ ...active, ...({ contextCommentId: "m1" } as object) }]} />);
       await settleThreadLayout();
       assertBefore(output.body, older.body);
-      assertBefore(heard ? newer.body : older.body, heard ? older.body : newer.body);
+      // This input-aware run has no follow-up read; an ACK cannot release the newer send.
+      assertBefore(older.body, newer.body);
       expect(container.textContent).not.toContain("eslint-disable");
       expect(container.querySelector('#comment-m2 [data-testid="task-chat-human-bubble"]')?.getAttribute("data-delivery-state")).toBe("unheard");
     }
@@ -8813,7 +8831,7 @@ describe("native opening placement and segment order", () => {
     const output = { ...comment("notice", "Run output after the send", 7), authorType: "system" as const, authorUserId: null, createdByRunId: runId };
     const active = { ...run, id: runId, status: "running", finishedAt: null, runModel: null, invocationSource: "issue", triggerDetail: null };
     const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, comments: [first, steer, output], activeRun: active,
-      linkedRuns: [{ ...active, ...({ contextCommentId: "m1" } as object) }] };
+      linkedRuns: [{ ...active, ...oldDriverSteeringFacts({}), ...({ contextCommentId: "m1" } as object) }] };
     const entries: TranscriptEntry[] = [{ kind: "assistant", channel: "progress", text: "Still working", itemId: "progress", ts: at(6), delta: false }];
     nativeTranscriptState.hydratedRunIds = new Set([runId]);
     nativeTranscriptState.transcriptByRun.set(runId, entries);
@@ -8821,6 +8839,9 @@ describe("native opening placement and segment order", () => {
     await settleThreadLayout();
     const before = [...container.querySelectorAll("[data-thread-anchor]")].map(node => node.getAttribute("data-thread-anchor"));
     nativeTranscriptState.transcriptByRun.set(runId, [...entries, { kind: "system", text: "", ts: at(10), steeringEvent: { kind: "ack", turnId: "turn", commentId: "m2" } }]);
+    props.linkedRuns = [{ ...props.linkedRuns[0]!, ...oldDriverSteeringFacts({
+      m2: { acknowledgedAt: at(10), afterEventSeq: 0 },
+    }) }];
     render(<TaskChatThread {...props} />);
     await settleThreadLayout();
     expect([...container.querySelectorAll("[data-thread-anchor]")].map(node => node.getAttribute("data-thread-anchor"))).toEqual(before);
@@ -8849,15 +8870,16 @@ describe("native opening placement and segment order", () => {
       render(<TaskChatThread {...props} />);
       await settleThreadLayout();
       assertBefore(saved.body, "Subsequent commentary");
-      assertBefore(heard ? steer.body : "Subsequent commentary", heard ? saved.body : steer.body);
+      // An ACK alone cannot move this input-aware run's follow-up above authored output.
+      assertBefore("Subsequent commentary", steer.body);
       expect(container.textContent?.split(saved.body)).toHaveLength(2);
       expect(container.textContent?.split("Subsequent commentary")).toHaveLength(2);
     }
     render(<div />);
     render(<TaskChatThread {...props} />);
     await settleThreadLayout();
-    assertBefore(steer.body, saved.body);
     assertBefore(saved.body, "Subsequent commentary");
+    assertBefore("Subsequent commentary", steer.body);
   });
 
   it.each(["native", "log"] as const)("keeps an older receipt below the saved answer's authored floor on %s", async source => {
@@ -8953,12 +8975,16 @@ describe("continuous heartbeat two-answer chronology", () => {
           .filter(event => (event.payload!.prpEvent as Record<string, unknown>).itemId !== "b-final")));
       const run = { ...nativePlanRun(historyReadRunA), agentId: "assistant", agentName: "Assistant",
         createdAt: historyReadAt(0), startedAt: historyReadAt(0) };
+      const facts = oldDriverSteeringFacts({
+        "request-b": { acknowledgedAt: historyReadAt(31), afterEventSeq: 5 },
+        "steer-b": { acknowledgedAt: historyReadAt(37), afterEventSeq: 12 },
+      });
       const props = { issueId: "issue", currentUserId: "viewer", onAdd: async () => {}, compactHistory: compact,
         conversationMode: true, comments: [requestA, finalA, requestB, steerB], activeRun: run,
-        linkedRuns: [{ ...run, runId: run.id, wakeCommentId: requestA.id,
-          resultJson: { continuousReplies: { "a-final": { commentId: finalA.id, questionCommentIds: [requestA.id] } },
-            queuedSteeringAcknowledgements: { "request-b": { acknowledgedAt: historyReadAt(31) },
-              "steer-b": { acknowledgedAt: historyReadAt(37) } } } }],
+        linkedRuns: [{ ...run,
+          runId: run.id, wakeCommentId: requestA.id,
+          resultJson: { ...facts.resultJson,
+            continuousReplies: { "a-final": { commentId: finalA.id, questionCommentIds: [requestA.id] } } } }],
       };
       for (let reload = 0; reload < 2; reload++) {
         if (reload) render(<div />);
@@ -8985,11 +9011,12 @@ describe("continuous heartbeat two-answer chronology", () => {
           expect(position("B reasoning before read.")).toBeLessThan(position(steerB.body));
           expect(position(steerB.body)).toBeLessThan(position("B reasoning after read."));
         } else if (!steer) {
-          // The fixture keeps the named ACK even when it omits session reads.
-          // That explicit receipt now places B's prefix after B, without
-          // pushing A's finished answer below the later reasoning.
+          // With an opening input this run is input-aware: B's ACK without a
+          // follow-up read leaves B after the already-authored reasoning.
+          // The no-input legacy fixture keeps its separate expectation.
           expect(position(finalA.body)).toBeLessThan(position(requestB.body));
-          expect(position(requestB.body)).toBeLessThan(position("B reasoning before read."));
+          if (opening) expect(position("B reasoning before read.")).toBeLessThan(position(requestB.body));
+          else expect(position(requestB.body)).toBeLessThan(position("B reasoning before read."));
         }
         // The same incomplete opening evidence also duplicates A's final;
         // the complete driver event contract must not do so.
