@@ -907,7 +907,7 @@ function shouldDeferVisibleIssueCommentActivity(
   const entityType = readString(payload.entityType);
   const entityId = readString(payload.entityId);
   const action = readString(payload.action);
-  const details = readRecord(payload.details);
+  const details = { ...readRecord(payload.notificationDetails), ...readRecord(payload.details) };
 
   if (entityType !== "issue" || !entityId) return false;
   if (action !== "issue.comment_added") return false;
@@ -936,8 +936,8 @@ async function hydrateVisibleIssueComment(
 ) {
   const entityType = readString(payload.entityType);
   const action = readString(payload.action);
-  const details = readRecord(payload.details);
-  const commentId = readString(details?.commentId);
+  const details = { ...readRecord(payload.notificationDetails), ...readRecord(payload.details) };
+  const commentId = readString(details.commentId);
 
   if (entityType !== "issue" || action !== "issue.comment_added" || !commentId)
     return false;
