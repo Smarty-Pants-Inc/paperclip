@@ -50,9 +50,7 @@ export async function notifySavedPersonExecutionDisposition(transaction: object,
     eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
     executionBlockerPredicate(),
   ));
-  // Receipt ownership is task-wide even when the later producer has no hold,
-  // or its hold has already settled. One indexed lookup covers every blocker.
-  if (!held.length || scope.wake && !await isPersonOwnWake(scope.wake, db)) return;
+  if (!held.length || scope.wake && !isPersonOwnWake(scope.wake)) return;
   // Lazy import avoids adding this producer to the recovery owner's module
   // initialization cycle. Its existing make-due road owns the deadline write.
   const { expediteFreshContinuationChecks } = await import("./fresh-continuation-fallback.js");

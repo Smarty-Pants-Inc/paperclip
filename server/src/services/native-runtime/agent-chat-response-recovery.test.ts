@@ -1259,7 +1259,8 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(wakes[0].finishedAt).toBeInstanceOf(Date);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     expect(run.resultJson?.continuousReplies).toBeUndefined();
-    expect(run.resultJson?.continuousUnansweredWakeId).toBe(wakes[0].id);
+    expect(run.resultJson?.continuousUnansweredWakeId).toBeUndefined();
+    expect(wakes[0].idempotencyKey).toBe(`continuous-unanswered:${f.runId}`);
     const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
     expect(notices).toHaveLength(1);
     expect(notices[0].body).toContain(`message ${f.wakeId}`);

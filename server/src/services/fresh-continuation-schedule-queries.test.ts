@@ -37,11 +37,9 @@ function previousRecentInterruptionSourceSql(now: Date) {
       and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
       and person_wake.requested_at > source.finished_at
       and coalesce(person_wake.requested_by_actor_type = 'user', false)
-      and not exists (select 1 from ${heartbeatRuns} handback where handback.company_id = person_wake.company_id
-        and (handback.issue_id::text = person_wake.payload->>'issueId' or handback.native_issue_id::text = person_wake.payload->>'issueId')
-        and handback.result_json->>'continuousUnansweredWakeId' = person_wake.id::text)
       and not (left(coalesce(person_wake.idempotency_key, ''), length('interaction-retained:')) = 'interaction-retained:')
       and not (left(coalesce(person_wake.idempotency_key, ''), length('person-stop-postpress:')) = 'person-stop-postpress:')
+      and not (left(coalesce(person_wake.idempotency_key, ''), length('continuous-unanswered:')) = 'continuous-unanswered:')
       and not coalesce(jsonb_typeof(person_wake.payload#>'{taskRetry,initiatedBy}') = 'string', false)
       and not coalesce(person_wake.payload->'preDispatchInputOnly' = 'true'::jsonb, false)))`);
   const systemRetriedSource = sql`(${continuationCauseIsSystemOwnedSql("source")}
