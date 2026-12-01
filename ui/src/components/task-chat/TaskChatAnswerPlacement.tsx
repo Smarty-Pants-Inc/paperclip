@@ -1,6 +1,7 @@
 import { createContext, Fragment, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { TaskChatItem } from "./task-chat-model";
+import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
 
 export interface SavedAnswerPlacement {
   answerId: string;
@@ -15,7 +16,7 @@ export interface SavedAnswerPlacement {
   chronological?: boolean;
 }
 
-export interface RunPlacementBoundary { runId: string; questionId: string; atMs: number }
+type RunPlacementBoundary = Pick<RunHeardPoint, "runId" | "questionId" | "atMs" | "afterEventSeq">;
 type Position = { node: HTMLDivElement; questionId: string; atMs: number; owner?: string };
 type Source = { answerId: string; atMs: number };
 type PlacementIndex = {
@@ -209,11 +210,11 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
     const logicalRunKeys = new Map<string, unknown[]>();
     for (const runId of new Set([...boundariesByRun.keys(), ...answersByRun.keys()])) {
       const keys: unknown[] = [];
-      for (const boundary of boundariesByRun.get(runId) ?? []) keys.push(boundary.questionId, boundary.atMs, endByQuestion.get(boundary.questionId));
+      for (const boundary of boundariesByRun.get(runId) ?? []) keys.push(boundary.questionId, boundary.atMs, boundary.afterEventSeq, endByQuestion.get(boundary.questionId));
       for (const answer of answersByRun.get(runId) ?? []) keys.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId), endByQuestion.get(answer.questionId));
       runKeys.set(runId, keys);
       const logical: unknown[] = [];
-      for (const boundary of boundariesByRun.get(runId) ?? []) logical.push(boundary.questionId, boundary.atMs);
+      for (const boundary of boundariesByRun.get(runId) ?? []) logical.push(boundary.questionId, boundary.atMs, boundary.afterEventSeq);
       for (const answer of answersByRun.get(runId) ?? []) logical.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId), answer.chronological);
       logicalRunKeys.set(runId, logical);
     }
@@ -386,16 +387,16 @@ export function useTaskChatAnswerBoundary(runId?: string | null) {
       authoredAt(context!, answer) >= before && authoredAt(context!, answer) < after);
 }
 
-/** Explicit ACKs can move later-authored work forward, never backward. */
+/** The shared heard point can move later-authored work forward, never backward. */
 export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinishedAnswers = false) {
   const questionId = useContext(Question);
   const questionOrder = useContext(QuestionOrder);
   const context = usePlacementContext(context => questionOrder
     ? [...(runId ? context.logicalRunKeys.get(runId) ?? [] : [])]
     : [questionId ? context.endByQuestion.get(questionId) : undefined, ...(runId ? context.runKeys.get(runId) ?? [] : [])]);
-  return (atMs: number | undefined) => {
+  return (atMs: number | undefined, eventSeq?: number) => {
     if (!context || !runId || atMs === undefined || !Number.isFinite(atMs)) return undefined;
-    const boundary = context.boundariesByRun.get(runId)?.findLast(boundary => boundary.atMs < atMs);
+    const boundary = context.boundariesByRun.get(runId)?.findLast(point => !authoredBeforeHeard(atMs, eventSeq, point));
     // A finished saved answer is a chronological floor, not an inferred ACK.
     // An older receipt must not pull subsequent work above that answer's
     // known question while a newer receipt is still missing.
@@ -459,6 +460,15 @@ function TaskChatProvenancedItem({ item, children }: { item: TaskChatItem; child
   if (!placement) return children;
   const identity = item.kind === "marker" || (item.kind === "message" && item.author === "system") ? null : context?.runIdentities.get(runId!);
   return <Identity.Provider value={identity}><TaskChatPlacedRunItem itemId={item.id} placement={placement}>{children}</TaskChatPlacedRunItem></Identity.Provider>;
+}
+
+export function taskChatAuthoredEventSeq(item: TaskChatItem): number | undefined {
+  if (item.kind === "activity_phase" || item.kind === "turn") {
+    const first = (item.kind === "activity_phase" ? item.interstitial : undefined) ??
+      item.items.find(child => taskChatAuthoredAt(child) !== undefined) ?? (item.kind === "turn" ? item.finalResponse : undefined);
+    return first ? taskChatAuthoredEventSeq(first) : undefined;
+  }
+  return "eventSeq" in item ? item.eventSeq : undefined;
 }
 
 /** Timestamp metadata is used only to choose a drawing boundary. */

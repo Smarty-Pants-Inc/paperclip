@@ -83,9 +83,21 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
   const seen = new Set<string>();
   let generation = 0;
   let hasInputs = false;
+  // An agent item without an earlier read in its DRIVER turn proves the old
+  // protocol. Tool-only prefixes and command-only turns prove neither protocol.
+  const commandTurns = new Set(entries.flatMap(entry => entry.steeringEvent?.command && entry.steeringEvent.turnId
+    ? [entry.steeringEvent.turnId] : []));
+  const inputTurns = new Set<string>();
+  let hasUnreadAgentTurn = false;
   let opening: Point | undefined;
   for (const entry of entries) {
     const event = entry.steeringEvent;
+    const driverTurn = entry.driverTurnId ?? event?.turnId ??
+      ((entry.kind === "assistant" || entry.kind === "thinking") && entry.itemId?.includes(":") ? entry.itemId.split(":")[0] : undefined);
+    if ((entry.kind === "assistant" || entry.kind === "thinking") && driverTurn &&
+      !inputTurns.has(driverTurn) && !commandTurns.has(driverTurn)) hasUnreadAgentTurn = true;
+    if (event?.kind === "input" && event.command) continue;
+    if (event?.kind === "input" && driverTurn) inputTurns.add(driverTurn);
     if (!event || event.kind === "end") {
       // Never hold a suffix waiting for an identity. Once output is drawable,
       // an unnamed read cannot retroactively claim it. A later ACK consumes
@@ -126,7 +138,42 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
     if (id) { turn.ackHead++; byQuestion.set(id, point); }
     else turn.reads.push({ point, generation });
   }
-  return { byQuestion, hasInputs, opening };
+  const protocol = hasInputs ? "INPUT_AWARE" : hasUnreadAgentTurn ? "ACK_ONLY" : "UNKNOWN";
+  return { byQuestion, hasInputs, opening, protocol };
+}
+
+export interface HeardPoint { atMs: number; afterEventSeq?: number; identity: string }
+export interface RunHeardPoint extends HeardPoint { runId: string; questionId: string }
+
+/** Input evidence wins; an old driver's agent item must prove ACK-only. */
+export function heardDeliveryPoints(
+  delivery: ReturnType<typeof steeringDeliveryPoints>,
+  acknowledgements?: Record<string, { acknowledgedAt?: string; afterEventSeq?: number }>,
+): ReadonlyMap<string, HeardPoint> {
+  const heard = new Map<string, HeardPoint>();
+  if (delivery.hasInputs) {
+    for (const [id, point] of delivery.byQuestion)
+      if (Number.isFinite(point.atMs)) heard.set(id, { ...point, identity: `input:${id}` });
+  } else if (delivery.protocol === "ACK_ONLY") {
+    for (const [id, receipt] of Object.entries(acknowledgements ?? {})) {
+      if (!receipt) continue;
+      const atMs = Date.parse(receipt.acknowledgedAt ?? "");
+      const cursor = receipt.afterEventSeq;
+      if (Number.isFinite(atMs) && typeof cursor === "number" && Number.isFinite(cursor))
+        heard.set(id, { atMs, afterEventSeq: cursor, identity: `ack:${id}` });
+    }
+  }
+  return heard;
+}
+
+/** The cursor is pre-delivery: output at the cursor belongs ABOVE the input. */
+export function authoredBeforeHeard(atMs: number, eventSeq: number | undefined, heard: Pick<HeardPoint, "atMs" | "afterEventSeq">): boolean {
+  return heard.afterEventSeq !== undefined && eventSeq !== undefined
+    ? eventSeq <= heard.afterEventSeq : atMs < heard.atMs;
+}
+
+export function transcriptAuthoredCursor(entry: TranscriptEntry): number | undefined {
+  return entry.firstSeenAt && Date.parse(entry.firstSeenAt) !== Date.parse(entry.ts) ? undefined : entry.eventSeq;
 }
 
 export interface TranscriptTimeSegment {
@@ -178,10 +225,8 @@ export function splitTranscriptAtAnchors(
       const middle = (low + high) >>> 1;
       const cursor = anchorCursors?.[middle];
       const toolStart = entry.kind === "tool_call" && entry.firstSeenAt ? Date.parse(entry.firstSeenAt) : undefined;
-      const before = toolStart !== undefined && Number.isFinite(toolStart)
-        ? toolStart < anchors[middle]!
-        : cursor !== undefined && entry.eventSeq !== undefined
-          ? entry.eventSeq <= cursor : entryMs < anchors[middle]!;
+      const before = authoredBeforeHeard(toolStart !== undefined && Number.isFinite(toolStart) ? toolStart : entryMs,
+        transcriptAuthoredCursor(entry), { atMs: anchors[middle]!, afterEventSeq: cursor });
       if (before) high = middle;
       else low = middle + 1;
     }
@@ -947,6 +992,7 @@ export function transcriptToTaskChatItems(
             id: `${runId}:think:${entry.itemId ?? "anonymous"}:${entry.eventSeq ?? i}`,
             kind: "thinking",
             atMs: Date.parse(entry.ts),
+            eventSeq: entry.eventSeq,
             lines: entry.text ? entry.text.split("\n") : [],
             streaming: running && entry.lifecycle !== "completed",
             // Settled history folds its thinking behind the header (v7);
@@ -1003,6 +1049,7 @@ export function transcriptToTaskChatItems(
             interstitial: channel !== "final",
             atMs: Number.isFinite(atMs) ? atMs : undefined,
             authoredAtMs: Date.parse(entry.firstSeenAt ?? entry.ts),
+            eventSeq: transcriptAuthoredCursor(entry),
             transcriptIndex: i,
           });
           messageIndex = items.length - 1;
@@ -1042,6 +1089,7 @@ export function transcriptToTaskChatItems(
             id: `${runId}:tool:${toolCallId}`,
             kind: "tool",
             atMs: entry.authoredAtUnknown ? undefined : Date.parse(entry.firstSeenAt ?? entry.ts),
+            eventSeq: transcriptAuthoredCursor(entry),
             startedAtMs: Date.parse(entry.ts),
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
