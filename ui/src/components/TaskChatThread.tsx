@@ -1948,9 +1948,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Missing/unknown slots retain the baseline rendering, without guessing
       // from an ACK, a read cursor or the time the answer was saved.
       if (questions.some(question => !question || question.deletedAt)) continue;
-      let question = questions.reduce((latest, candidate) =>
-        toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
-        (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest)!;
+      let question = questions.reduce((latest, candidate) => {
+        const latestHeard = inputHeardPoints.get(latest!.id);
+        const candidateHeard = inputHeardPoints.get(candidate!.id);
+        const heardOrder = latestHeard?.runId === key.runId && candidateHeard?.runId === key.runId
+          ? (candidateHeard.afterEventSeq ?? Infinity) - (latestHeard.afterEventSeq ?? Infinity) || candidateHeard.atMs - latestHeard.atMs
+          : 0;
+        const order = heardOrder || toMs(candidate!.createdAt) - toMs(latest!.createdAt) || candidate!.id.localeCompare(latest!.id);
+        return order > 0 ? candidate : latest;
+      })!;
       const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
       const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
       // Saved attribution identifies the answer, not its drawing position.
@@ -1962,8 +1968,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (!sealedHistoricalInputs.has(question.id) || heardPoints.some(point => point.runId === key.runId))) {
         // Credit names the answer; its first authored event chooses the slot.
         const openingId = requestCommentByRun.get(key.runId) ?? linkedRunMetaById.get(key.runId)?.firstTurnCommentIds?.[0];
-        question = commentsById.get(openingId ?? "") ?? question;
-        for (const point of heardPoints) {
+        // Opening inputs share one heard point. A joint answer belongs after
+        // the last named opening input, not the first request in that batch.
+        const openingIds = new Set([openingId, ...(linkedRunMetaById.get(key.runId)?.firstTurnCommentIds ?? [])]);
+        question = questions.filter(candidate => openingIds.has(candidate!.id) ||
+          (candidate!.consumedByRunId === key.runId && !candidate!.steeredIntoRunId))
+          .reduce((latest, candidate) => toMs(candidate!.createdAt) > toMs(latest!.createdAt) ||
+            (toMs(candidate!.createdAt) === toMs(latest!.createdAt) && candidate!.id > latest!.id) ? candidate : latest,
+          commentsById.get(openingId ?? "") ?? question)!;
+        const orderedHeardPoints = [...heardPoints].sort((a, b) =>
+          (a.afterEventSeq ?? Infinity) - (b.afterEventSeq ?? Infinity) || a.atMs - b.atMs ||
+          toMs(commentsById.get(a.questionId)?.createdAt) - toMs(commentsById.get(b.questionId)?.createdAt) || a.questionId.localeCompare(b.questionId));
+        for (const point of orderedHeardPoints) {
           if (point.runId !== key.runId || authoredBeforeHeard(authoredAtMs, nativeAnswer ? transcriptAuthoredCursor(nativeAnswer) : undefined, point)) continue;
           const heardQuestion = commentsById.get(point.questionId);
           if (heardQuestion && !heardQuestion.deletedAt) question = heardQuestion;
@@ -1973,7 +1989,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
     }
     return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
-  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs]);
+  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
