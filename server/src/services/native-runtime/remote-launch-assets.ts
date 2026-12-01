@@ -15,7 +15,7 @@ type StageAsset = {
 
 const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
-async function runtimeBundleIdentity(root: string) {
+async function runtimeBundleIdentity(root: string, modes = true) {
   const files: { path: string; mode: number; size: number }[] = [];
   async function visit(relative: string): Promise<void> {
     const stat = await lstat(resolve(root, relative));
@@ -27,7 +27,8 @@ async function runtimeBundleIdentity(root: string) {
   await visit("");
   files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   const entries = [];
-  for (const file of files) entries.push([file.path, file.mode, sha256(await readFile(resolve(root, file.path)))]);
+  for (const file of files) entries.push(modes ? [file.path, file.mode, sha256(await readFile(resolve(root, file.path)))]
+    : [file.path, sha256(await readFile(resolve(root, file.path)))]);
   return { digest: sha256(JSON.stringify(entries)), fileCount: files.length, totalBytes: files.reduce((sum, file) => sum + file.size, 0) };
 }
 
@@ -42,25 +43,28 @@ const present = JSON.parse(process.argv[1]).map(asset => {
     function visit(relative) {
       const stat = fs.lstatSync(p.join(asset.targetPath, relative));
       if (stat.isDirectory()) {
-        if (stat.mode & 0o222) throw Error("writable_bundle_directory");
+        if (asset.modes && stat.mode & 0o222) throw Error("writable_bundle_directory");
         for (const name of fs.readdirSync(p.join(asset.targetPath, relative))) visit(relative ? relative + "/" + name : name);
       } else if (stat.isFile()) files.push({ path: relative, mode: stat.mode & 0o7777, size: stat.size });
       else throw Error("unsafe_bundle_entry");
     }
     const root = fs.lstatSync(asset.targetPath);
-    if (!root.isDirectory() || (root.mode & 0o7777) !== asset.mode) return false;
+    if (!root.isDirectory() || (asset.modes && (root.mode & 0o7777) !== asset.mode)) return false;
     visit("");
     if (files.length !== asset.fileCount || files.reduce((sum, file) => sum + file.size, 0) !== asset.totalBytes) return false;
     files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-    return hash(JSON.stringify(files.map(file => [file.path, file.mode, hash(fs.readFileSync(p.join(asset.targetPath, file.path)))]))) === asset.digest;
+    return hash(JSON.stringify(files.map(file => asset.modes ? [file.path, file.mode, hash(fs.readFileSync(p.join(asset.targetPath, file.path)))]
+      : [file.path, hash(fs.readFileSync(p.join(asset.targetPath, file.path)))]))) === asset.digest;
   } catch { return false; }
 });
 process.stdout.write(JSON.stringify(present));
 `;
 
-async function missingRuntimeBundles(runner: CommandManagedRuntimeRunner, assets: StageAsset[]): Promise<StageAsset[]> {
+// modes=false compares paths and bytes only: a provider's own sync-in road writes
+// its own permission bits, so content alone decides there.
+async function missingRuntimeBundles(runner: CommandManagedRuntimeRunner, assets: StageAsset[], modes = true): Promise<StageAsset[]> {
   const identities = [];
-  for (const asset of assets) identities.push({ targetPath: asset.targetPath, mode: asset.mode, ...await runtimeBundleIdentity(asset.sourcePath) });
+  for (const asset of assets) identities.push({ targetPath: asset.targetPath, mode: asset.mode, modes, ...await runtimeBundleIdentity(asset.sourcePath, modes) });
   const result = await runner.execute({ command: "node", args: ["-e", checkRuntimeBundles, JSON.stringify(identities)],
     bypassSession: true, timeoutMs: 30_000 });
   if (result.exitCode !== 0 || result.timedOut) {
@@ -229,7 +233,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         // Sync-in targets (a sandbox provider's own file road) skip the same
         // verified bundles; only the missing ones are synced as before. A check
         // that cannot run there (no node on the box) sends every bundle, as before.
-        const bundlesToStage = await missingRuntimeBundles(input.runner, assets).catch(() => assets);
+        const bundlesToStage = await missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
         const stage = async () => { for (const { sourcePath, targetPath, mode } of bundlesToStage) await input.stageDirectory({ sourcePath, targetPath, mode }); };
         if (input.trace) {
           await input.trace.measure("stage.asset.runtime_context.bundles", stage,
