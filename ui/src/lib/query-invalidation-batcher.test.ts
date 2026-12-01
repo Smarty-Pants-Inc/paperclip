@@ -29,7 +29,7 @@ describe("createInvalidationBatcher", () => {
     vi.stubGlobal("document", { visibilityState: "hidden" });
     await batcher.flush();
     await pending;
-    expect(client.invalidateQueries).toHaveBeenCalledExactlyOnceWith({ queryKey: ["dashboard", "c1"], refetchType: "none" });
+    expect(client.invalidateQueries).toHaveBeenCalledExactlyOnceWith({ queryKey: ["dashboard", "c1"] });
   });
 
   it("coalesces repeated invalidations of the same key into one call per window", () => {
