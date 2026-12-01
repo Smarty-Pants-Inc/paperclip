@@ -6,7 +6,8 @@ import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
 import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
-import { useMemo, type ReactNode } from "react";
+import { useContext, useMemo, type ReactNode } from "react";
+import { TaskTerminalNoticeElection } from "./TaskChatStatusContext";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -379,9 +380,15 @@ export function TaskChatThreadView({
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const answerQuestions = useTaskChatAnswerQuestions();
+  const terminalNoticeElection = useContext(TaskTerminalNoticeElection);
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
   const groupedItems = useMemo(() => {
-    const grouped = groupImageResources(compactedItems);
+    const grouped = groupImageResources(compactedItems).filter(item => {
+      const marker = item.kind === "marker" ? item : retryMarkers.get(item.id);
+      const runId = item.kind === "message" ? item.endStateRunId : marker?.runId ??
+        (marker && /:(failure|terminal-notice)$/.test(marker.id) ? marker.id.replace(/:(failure|terminal-notice)$/, "") : undefined);
+      return !runId || !terminalNoticeElection.has(runId);
+    });
     const owners = new Map<string, TaskChatTurnItem>();
     for (const item of grouped) {
       const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
@@ -403,7 +410,7 @@ export function TaskChatThreadView({
       const decorated = { ...turn, footerNotice: notice, footerRetryMarker: notice.kind === "marker" ? notice : retryMarkers.get(notice.id) };
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
-  }, [compactedItems, retryMarkers, executionNotice]);
+  }, [compactedItems, retryMarkers, executionNotice, terminalNoticeElection]);
   // A run may contain several answer segments. Only its last turn owns
   // the ending; earlier answers still retain their copy/time actions.
   const endStateOwners = useMemo(() => {

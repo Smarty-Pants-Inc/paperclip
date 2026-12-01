@@ -43,6 +43,7 @@ import {
   cloneElement,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -51,6 +52,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   IssueAssigneePausedNotice,
   IssueChatThread,
@@ -159,7 +161,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
-import { isRequestHeld, TaskStatusBoundary, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
+import { isRequestHeld, TaskStatusBoundary, TaskTerminalNoticeElection, TaskTerminalNoticePage, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -4512,7 +4514,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // or the mere presence of an interruption projection. Footer notices keep
   // their run ownership when the renderer moves them beside an answer.
   const { noticeRunIds } = useTaskChatStatus();
+  const pageNotice = useContext(TaskTerminalNoticePage);
+  const electedPageNotice = pageNotice.target ? pageNotice.candidate : null;
+  const terminalNoticeElection = new Map<string, "page" | "notice">();
+  if (electedPageNotice) terminalNoticeElection.set(electedPageNotice.runId, "page");
   const terminalNoticeRunIds = new Set(noticeRunIds);
+  if (electedPageNotice) terminalNoticeRunIds.add(electedPageNotice.runId);
   const drawn = compactAdjacentErrors(threadItems);
   for (const item of drawn.items) {
     const marker = item.kind === "marker" ? item : drawn.retryMarkers.get(item.id);
@@ -4566,9 +4573,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     toMs(latestUserComment.createdAt) <= toMs(linkedRunMetaById.get(latestRun.id)?.finishedAt ?? latestRun.createdAt);
   // The backend's saved-input receipt beats inferred transcript answers and
   // resource-only recovery. It names the exact current-session person message.
+  const latestSavedUserCommentId = latestUserComment?.clientRequestId
+    ? comments.find(comment => comment.clientRequestId === latestUserComment.clientRequestId && !comment.id.startsWith("optimistic-"))?.id ?? latestUserComment.id
+    : latestUserComment?.id;
   const owedMessage = (confirmedRecoveryFailure || issueStatus === "blocked" && observedRunStatus !== "succeeded" &&
     (!props.interruption?.observedRunId || props.interruption.failure)) && props.interruption?.state === "failed" && props.interruption.canRetry &&
-    props.interruption.unansweredCommentId === latestUserComment?.id;
+    props.interruption.unansweredCommentId === latestSavedUserCommentId;
   const blockedChat = conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
     latestUserComment.body.trim() !== "/new" && !requestStopped && (owedMessage || (!requestAnswered && !savedAnswer)) &&
     (owedMessage || (!failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? ""))) &&
@@ -4606,9 +4616,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
         conversationMode={conversationMode} /> } : undefined;
 
-  const failureNotice = refusedReceiptNotice ?? (blockedChatNotice ? { itemId: blockedNoticeItem?.id, content: blockedChatNotice } : undefined);
+  const projectedFailureNotice = refusedReceiptNotice ?? (blockedChatNotice ? { itemId: blockedNoticeItem?.id, content: blockedChatNotice } : undefined);
   const failureFooterRunId = refusedReceiptNotice ? noticeOwnedRunId : blockedNoticeItem?.kind === "marker" ? blockedNoticeItem.runId
     : props.interruption?.observedRunId ?? latestRun?.id;
+  const failureNotice = failureFooterRunId && terminalNoticeElection.has(failureFooterRunId) ? undefined : projectedFailureNotice;
   const failureHasAnswer = failureFooterRunId && threadItems.some(item => {
     const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
     return turn?.standaloneHeader && turn.settled && turn.summary.failed && !turn.summary.personStopped && turn.id.startsWith(`${failureFooterRunId}:turn`);
@@ -4616,6 +4627,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const answerNotice = failureNotice && failureFooterRunId && failureHasAnswer
     ? { runId: failureFooterRunId, content: cloneElement(failureNotice.content, { compact: true }) } : null;
   if (failureNotice && failureFooterRunId) terminalNoticeRunIds.add(failureFooterRunId);
+  // A terminal status cannot precede its explanation. Elect a text presenter
+  // now, then replace it atomically when the richer page receipt arrives.
+  const terminalFallback = statusOwnerRunId && !terminalNoticeRunIds.has(statusOwnerRunId) &&
+    ["failed", "timed_out"].includes(statusFacts.status ?? "")
+    ? { runId: statusOwnerRunId, content: <div role="status" data-testid="task-chat-terminal-notice">Couldn't finish this attempt.</div> } : null;
+  if (terminalFallback) {
+    terminalNoticeElection.set(terminalFallback.runId, "notice");
+    terminalNoticeRunIds.add(terminalFallback.runId);
+  }
+  const electedFailureNotice = terminalFallback ? { content: terminalFallback.content } : failureNotice;
+  const noticeElection = useMemo(() => new Map<string, "page" | "notice">([
+    ...(electedPageNotice ? [[electedPageNotice.runId, "page"] as const] : []),
+    ...(terminalFallback ? [[terminalFallback.runId, "notice"] as const] : []),
+  ]), [electedPageNotice?.runId, terminalFallback?.runId]);
   const status = newestMessageStatus(newestInput, statusFacts);
   const statusAgent = agentMap?.get(status.agentId ?? "") ?? requestAgent;
   // Runless admission failures belong to the saved-message notice, not a run ending.
@@ -5095,6 +5120,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   />;
 
   return (
+    <TaskTerminalNoticeElection.Provider value={noticeElection}>
+    {electedPageNotice && pageNotice.target ? createPortal(electedPageNotice.content, pageNotice.target) : null}
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusHeaderRunId}>
     <TaskChatRequestHistoryContext.Provider value={issueId ?? "unknown"}>
@@ -5199,7 +5226,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
-                        executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
+                        executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : electedFailureNotice}
                         onTryAgainNoLiveExecutionPath={
                           retryAllowed && issueStatus === "blocked" &&
                           !requiresExecutionReconciliation(
@@ -5493,5 +5520,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatRequestHistoryContext.Provider>
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
+    </TaskTerminalNoticeElection.Provider>
   );
 }

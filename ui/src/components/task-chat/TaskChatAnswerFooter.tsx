@@ -9,6 +9,7 @@ import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRel
 import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
+import { TaskTerminalNoticeElection } from "./TaskChatStatusContext";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
@@ -67,7 +68,8 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   // A pending question survives independently; it cannot repaint a failed run.
   if (failed && waiting) state = answerEndState({ failed, duration });
   waiting = waiting && !failed;
-  const showEndState = useContext(TaskChatAnswerEndStateContext);
+  const terminalNoticeElection = useContext(TaskTerminalNoticeElection);
+  const showEndState = useContext(TaskChatAnswerEndStateContext) && !terminalNoticeElection.has(runId ?? "");
   const placeAt = useTaskChatRunItemPlacement(runId, true);
   const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
   const questionId = useContext(FooterQuestion);
