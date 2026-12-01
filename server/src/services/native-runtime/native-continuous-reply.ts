@@ -101,9 +101,10 @@ export async function publishContinuousNativeReply(input: {
         (typeof parseObject(receipt).afterEventSeq !== "number" || Number(parseObject(receipt).afterEventSeq) < input.cursor))
       .sort((a, b) => String(parseObject(a[1]).acknowledgedAt).localeCompare(String(parseObject(b[1]).acknowledgedAt)));
     const wakeId = row.run.contextSnapshot?.wakeCommentId;
-    // Nonempty answers own only the ACKs they name. Otherwise the first final
-    // after an ACK's cursor in the accepting turn owns it, never an earlier
-    // final or one from another turn. Unqualified legacy ACKs are not implied.
+    // Explicit answers (empty included) own only the ACKs they name: a driver
+    // that reports what it heard answered nothing else. Without answers, the
+    // first final after an ACK's cursor in the accepting turn owns it, never an
+    // earlier final or one from another turn. Unqualified legacy ACKs are not implied.
     const sameTurnAcknowledgements = input.event.turnId ? pending
       .filter(([, receipt]) => parseObject(receipt).turnId === input.event.turnId &&
         typeof parseObject(receipt).afterEventSeq === "number")
@@ -135,7 +136,7 @@ export async function publishContinuousNativeReply(input: {
       : [
         ...(!explicitAnswers ? [...impliedInputIds, ...firstInputIds] : []),
         ...(input.event.turnId ? firstInputIds : []),
-        ...sameTurnAcknowledgements,
+        ...(!explicitAnswers ? sameTurnAcknowledgements : []),
       ])];
     if (handback && questionCommentIds.length) {
       const chronological = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
