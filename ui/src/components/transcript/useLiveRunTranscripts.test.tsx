@@ -222,19 +222,22 @@ describe("useLiveRunTranscripts", () => {
     try {
       await act(async () => root.render(<Harness />));
       await act(async () => vi.advanceTimersByTimeAsync(10_000));
-      expect(logMock).not.toHaveBeenCalled();
+      expect(logMock).toHaveBeenCalledTimes(6);
+      expect(logMock).toHaveBeenLastCalledWith("run-1", 42, 256_000, expect.anything());
       expect(socketConstructed).not.toHaveBeenCalled();
       await act(async () => {
         visibility.mockReturnValue("visible");
         document.dispatchEvent(new Event("visibilitychange"));
       });
-      expect(logMock).toHaveBeenCalledTimes(1);
+      expect(logMock).toHaveBeenCalledTimes(7);
+      const activeSignal = logMock.mock.calls.at(-1)?.[3]?.signal;
       await act(async () => {
         visibility.mockReturnValue("hidden");
         document.dispatchEvent(new Event("visibilitychange"));
       });
+      expect(activeSignal?.aborted).toBe(false);
       await act(async () => vi.advanceTimersByTimeAsync(10_000));
-      expect(logMock).toHaveBeenCalledTimes(1);
+      expect(logMock).toHaveBeenCalledTimes(12);
       await act(async () => {
         visibility.mockReturnValue("visible");
         document.dispatchEvent(new Event("visibilitychange"));
