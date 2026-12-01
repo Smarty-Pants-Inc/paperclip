@@ -2970,7 +2970,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // monitor tick) must not pile a new deferred row on every attempt.
       const [held] = executionWaitRequestId ? [] : await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
-          eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.reason, reason),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"), reason === null ? isNull(agentWakeupRequests.reason) : eq(agentWakeupRequests.reason, reason),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
           sql`${agentWakeupRequests.payload}->>'nativeInputRefusalHold' = 'true'`)).limit(1);
       if (!executionWaitRequestId && !held) await db.insert(agentWakeupRequests).values({
