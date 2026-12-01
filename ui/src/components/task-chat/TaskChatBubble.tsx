@@ -90,6 +90,11 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
+/** Live, saved and relocated answers use the same header box. */
+export function TaskChatAnswerIdentity({ children }: { children: ReactNode }) {
+  return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">{children}</div>;
+}
+
 export function TaskChatAgentIdentity({
   agentName,
   agentIcon,
@@ -159,8 +164,8 @@ export function TaskChatBubble(props: TaskChatBubbleProps) {
 function TaskChatBubbleAnswerIdentity({ item }: { item: TaskChatMessageItem }) {
   const target = useTaskChatAnswerTarget(item.id);
   const visible = useTaskChatAnswerIdentity(item.id);
-  return !target && visible && item.authorName ? <TaskChatAgentIdentity
-    agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /> : null;
+  return !target && visible && item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity
+    agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : null;
 }
 
 function TaskChatBubbleContent({
@@ -285,7 +290,7 @@ function TaskChatBubbleContent({
       {!isHuman && item.authorName && !hideAgentIdentity ? <TaskChatBubbleAnswerIdentity item={item} /> : null}
       {bodyText.length > 0 ? (
         <TaskChatPlacedAnswer disabled={isHuman} itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
-          identity={item.authorName ? <TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /> : undefined}>
+          identity={item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : undefined}>
         <div
           data-conversation-text={isHuman ? (isOwnMessage ? "human" : "progress") : item.channel === "progress" ? "progress" : "final"}
           // Stable hook so the TaskChatLab bubble-treatment explorations
