@@ -39,6 +39,7 @@ import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.j
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
+import { DEFERRED_WAKE_PENDING_BOUND_MS } from "./deferred-wake-pending-bound.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
@@ -82,7 +83,6 @@ const UNCHANGED_REFUSAL_CHAIN = 9;
 
 const OPEN_STATUSES = ["todo", "in_progress", "blocked"] as const;
 const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
-const DEFERRED_WAKE_PENDING_BOUND_MS = 5 * 60_000;
 export { PENDING_CONTINUATION_BOUND_MS };
 const NON_TERMINAL_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const NATIVE_PENDING_RECOVERY_STATES = ["awaiting_evidence", "awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"];

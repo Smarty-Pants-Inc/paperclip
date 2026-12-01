@@ -1,22 +1,44 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { ISSUE_RECOVERY_BACKSTOP_MS } from "./issue-recovery-notifications.js";
+import { DEFERRED_WAKE_PENDING_BOUND_MS } from "./recovery/deferred-wake-pending-bound.js";
+import { aliasedRun, queuedRunStalledSql } from "./recovery/stalled-queued-run-sql.js";
+
+/** The sweep's pending-wake clocks, including a claim's creation fallback.
+ * Deferred input waits behind any live run on this task, even an older session.
+ * A receipt linked to a run the dispatcher has stalled is not a second owner. */
+function pendingDeliveryWake(at: Date) {
+  const freshAfter = new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString();
+  return sql`(w.status = 'queued'
+    or (w.status = 'deferred_issue_execution' and (w.created_at > ${freshAfter}::timestamptz
+      or exists (select 1 from heartbeat_runs deferred_run
+        where deferred_run.company_id = w.company_id and deferred_run.agent_id = w.agent_id
+          and coalesce(deferred_run.native_issue_id::text, deferred_run.issue_id::text,
+            deferred_run.context_snapshot->>'issueId') = w.payload->>'issueId'
+          and deferred_run.status in ('queued', 'running', 'scheduled_retry')
+          and not ${queuedRunStalledSql(aliasedRun("deferred_run"), at)})))
+    or (w.status = 'claimed' and (w.run_id is not null
+      or coalesce(w.claimed_at, w.created_at) > ${freshAfter}::timestamptz)))
+    and not exists (select 1 from heartbeat_runs wake_run where wake_run.id = w.run_id
+      and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})`;
+}
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
  * historical completed wake, coalesced action or future recovery check owns it.
  * Qualify outer columns explicitly: Drizzle unqualifies selected SQL columns. */
-function committedDeliveryOwner() {
+function committedDeliveryOwner(at: Date) {
   return sql<boolean>`(
     exists (select 1 from agent_wakeup_requests w
       where w.company_id = issues.company_id and w.agent_id = issues.assignee_agent_id
         and w.payload->>'issueId' = issues.id::text
-        and w.status in ('queued', 'deferred_issue_execution')
+        and w.status in ('queued', 'deferred_issue_execution') and ${pendingDeliveryWake(at)}
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
     or exists (select 1 from heartbeat_runs r
       where r.company_id = issues.company_id and r.agent_id = issues.assignee_agent_id
         and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = issues.id::text
         and r.status in ('queued', 'running', 'scheduled_retry')
+        and not ${queuedRunStalledSql(aliasedRun("r"), at)}
         and (issues.conversation_agent_id is null or r.context_snapshot->>'conversationSessionGeneration' is null
           or r.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text))
     or exists (select 1 from issue_recovery_actions a join heartbeat_runs source
@@ -33,7 +55,7 @@ function committedDeliveryOwner() {
 }
 
 export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, companyId: string, issueId: string) {
-  const [row] = await db.select({ owned: committedDeliveryOwner() }).from(issues)
+  const [row] = await db.select({ owned: committedDeliveryOwner(new Date()) }).from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   return row?.owned === true;
 }
@@ -56,19 +78,22 @@ const namingRun = sql`r.company_id = person.company_id and r.agent_id = issues.a
 
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean; deliveryEnded: boolean }>();
-  const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
+  const at = new Date();
+  const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(at),
     // deliveryEnded: a wake or run that named this comment (a run's first-turn claim
     // included) has ended, or none has named it
     // within NO_RECORD_ON_ITS_WAY_MS. The chat POST enqueues its wake after the comment
     // commits, and the stranded sweep re-delivers within its backstop, so a comment with
     // no record is on its way only for that long; after it, no record is a failed delivery.
+    // Records the sweep no longer considers pending count as absent here too.
     input: sql<{ id: string; createdAt: string; deliveryEnded: boolean } | null>`(select jsonb_build_object('id', person.id, 'createdAt', person.created_at,
       'deliveryEnded', exists (select 1 from agent_wakeup_requests w where ${namingWake}
           and w.status not in ('queued', 'deferred_issue_execution', 'claimed'))
         or exists (select 1 from heartbeat_runs r where ${namingRun}
           and r.status not in ('queued', 'running', 'scheduled_retry'))
-        or (not exists (select 1 from agent_wakeup_requests w where ${namingWake})
-          and not exists (select 1 from heartbeat_runs r where ${namingRun})
+        or (not exists (select 1 from agent_wakeup_requests w where ${namingWake} and ${pendingDeliveryWake(at)})
+          and not exists (select 1 from heartbeat_runs r where ${namingRun}
+            and not ${queuedRunStalledSql(aliasedRun("r"), at)})
           and person.created_at <= now() - interval '${sql.raw(String(NO_RECORD_ON_ITS_WAY_MS))} milliseconds'))
       from (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
