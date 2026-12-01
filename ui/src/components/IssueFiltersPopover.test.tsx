@@ -55,6 +55,13 @@ describe("IssueFiltersPopover", () => {
   it.each(["legacy", "streamlined", "refreshed"] as const)("groups the routine filter under Visibility in %s", presentation => {
     const root = createRoot(container);
     const onChange = vi.fn();
+    for (const iconOnly of [true, false]) {
+      for (const activeFilterCount of [0, 3, 0]) {
+        act(() => root.render(<IssueFiltersPopover presentation={presentation} iconOnly={iconOnly} state={defaultIssueFilterState} onChange={onChange} activeFilterCount={activeFilterCount} />));
+        const trigger = container.querySelector('button');
+        expect(trigger?.getAttribute('aria-label')).toBe(activeFilterCount ? 'Filter, 3 active' : 'Filter');
+      }
+    }
     act(() => root.render(<IssueFiltersPopover enableAgentCreatedVisibilityFilter enableRoutineTasksFilter presentation={presentation} state={{ ...defaultIssueFilterState, routineTasksOnly: true }} onChange={onChange} activeFilterCount={1} />));
     const visibility = container.querySelector('[data-filter-options="visibility"]');
     expect(Array.from(visibility?.querySelectorAll("label") ?? []).map(label => label.textContent)).toEqual([
