@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
+import { ISSUE_RECOVERY_BACKSTOP_MS } from "./issue-recovery-notifications.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -43,22 +44,30 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment before checking its receipts: settling that input
  * must not revive older unmapped comments. */
+/** The stranded sweep's backstop period plus 60 s of margin. */
+const NO_RECORD_ON_ITS_WAY_MS = ISSUE_RECOVERY_BACKSTOP_MS + 60_000;
+const namingWake = sql`w.company_id = person.company_id and w.agent_id = issues.assignee_agent_id
+  and w.payload->>'issueId' = person.issue_id::text
+  and (w.payload->>'commentId' = person.id::text or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) @> jsonb_build_array(person.id::text))`;
+const namingRun = sql`r.company_id = person.company_id and r.agent_id = issues.assignee_agent_id
+  and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = person.issue_id::text
+  and (r.context_snapshot->>'wakeCommentId' = person.id::text or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) @> jsonb_build_array(person.id::text))`;
+
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean; deliveryEnded: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
-    // deliveryEnded: a wake or run that named this comment has ended. The chat POST enqueues
-    // its wake after the comment commits (and the stranded sweep re-delivers), so until a
-    // record ends, the comment is still on its way, not a failed delivery.
+    // deliveryEnded: a wake or run that named this comment has ended, or none has named it
+    // within NO_RECORD_ON_ITS_WAY_MS. The chat POST enqueues its wake after the comment
+    // commits, and the stranded sweep re-delivers within its backstop, so a comment with
+    // no record is on its way only for that long; after it, no record is a failed delivery.
     input: sql<{ id: string; createdAt: string; deliveryEnded: boolean } | null>`(select jsonb_build_object('id', person.id, 'createdAt', person.created_at,
-      'deliveryEnded', exists (select 1 from agent_wakeup_requests w
-        where w.company_id = person.company_id and w.agent_id = issues.assignee_agent_id and w.payload->>'issueId' = person.issue_id::text
-          and (w.payload->>'commentId' = person.id::text or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) @> jsonb_build_array(person.id::text))
+      'deliveryEnded', exists (select 1 from agent_wakeup_requests w where ${namingWake}
           and w.status not in ('queued', 'deferred_issue_execution', 'claimed'))
-        or exists (select 1 from heartbeat_runs r
-        where r.company_id = person.company_id and r.agent_id = issues.assignee_agent_id
-          and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = person.issue_id::text
-          and (r.context_snapshot->>'wakeCommentId' = person.id::text or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) @> jsonb_build_array(person.id::text))
-          and r.status not in ('queued', 'running', 'scheduled_retry')))
+        or exists (select 1 from heartbeat_runs r where ${namingRun}
+          and r.status not in ('queued', 'running', 'scheduled_retry'))
+        or (not exists (select 1 from agent_wakeup_requests w where ${namingWake})
+          and not exists (select 1 from heartbeat_runs r where ${namingRun})
+          and person.created_at <= now() - interval '${sql.raw(String(NO_RECORD_ON_ITS_WAY_MS))} milliseconds'))
       from (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
