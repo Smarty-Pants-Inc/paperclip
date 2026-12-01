@@ -1712,8 +1712,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   ).map(run => run.id)), [transcriptRuns, historyWaitExpired, logsAreInitiallyHydrating,
     nativeEventsAreInitiallyHydrating, hydratedLogRunIds, hydratedNativeRunIds,
     nativeTranscriptByRun, rawTranscriptByRun, nativeTranscriptErrorsByRun, logErrorsByRun]);
-  const deliveryPointsByRun = useMemo(() => new Map([...rawTranscriptByRun]
-    .map(([runId, entries]) => [runId, steeringDeliveryPoints(entries)])), [rawTranscriptByRun]);
+  const deliveryPointsByRun = useMemo(() => new Map(runs.map(run => {
+    const reads = [activeRun?.id === run.id ? activeRun : undefined,
+      liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id)];
+    const start = reads.find(read => read?.startedAt)?.startedAt ?? reads.find(read => read?.createdAt)?.createdAt;
+    return [run.id, steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined)];
+  })), [runs, rawTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
   // A missing ACK/question never suppresses later output, finals or terminal.
   const transcriptByRun = rawTranscriptByRun;
 

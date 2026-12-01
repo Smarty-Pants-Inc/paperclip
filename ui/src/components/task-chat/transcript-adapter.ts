@@ -51,8 +51,11 @@ export function isTerminalRunStatus(
   return status != null && TERMINAL_STATUSES.has(status);
 }
 
+// Runs starting before the first heard-input driver use stored acknowledgement cursors.
+const HEARD_INPUT_DRIVER_START_MS = Date.parse("2026-11-30T21:20:21Z");
+
 /** ACK identifies an input; only a session read can open its output slot. */
-export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
+export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], startedAtMs?: number) {
   type Point = { atMs: number; afterEventSeq?: number };
   type Turn = {
     inputSeen: boolean;
@@ -83,21 +86,10 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
   const seen = new Set<string>();
   let generation = 0;
   let hasInputs = false;
-  // An agent item without an earlier read in its DRIVER turn proves the old
-  // protocol. Tool-only prefixes and command-only turns prove neither protocol.
-  const commandTurns = new Set(entries.flatMap(entry => entry.steeringEvent?.command && entry.steeringEvent.turnId
-    ? [entry.steeringEvent.turnId] : []));
-  const inputTurns = new Set<string>();
-  let hasUnreadAgentTurn = false;
   let opening: Point | undefined;
   for (const entry of entries) {
     const event = entry.steeringEvent;
-    const driverTurn = entry.driverTurnId ?? event?.turnId ??
-      ((entry.kind === "assistant" || entry.kind === "thinking") && entry.itemId?.includes(":") ? entry.itemId.split(":")[0] : undefined);
-    if ((entry.kind === "assistant" || entry.kind === "thinking") && driverTurn &&
-      !inputTurns.has(driverTurn) && !commandTurns.has(driverTurn)) hasUnreadAgentTurn = true;
     if (event?.kind === "input" && event.command) continue;
-    if (event?.kind === "input" && driverTurn) inputTurns.add(driverTurn);
     if (!event || event.kind === "end") {
       // Never hold a suffix waiting for an identity. Once output is drawable,
       // an unnamed read cannot retroactively claim it. A later ACK consumes
@@ -138,14 +130,14 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[]) {
     if (id) { turn.ackHead++; byQuestion.set(id, point); }
     else turn.reads.push({ point, generation });
   }
-  const protocol = hasInputs ? "INPUT_AWARE" : hasUnreadAgentTurn ? "ACK_ONLY" : "UNKNOWN";
+  const protocol = hasInputs ? "INPUT_AWARE" : startedAtMs !== undefined && startedAtMs < HEARD_INPUT_DRIVER_START_MS ? "ACK_ONLY" : "UNKNOWN";
   return { byQuestion, hasInputs, opening, protocol };
 }
 
 export interface HeardPoint { atMs: number; afterEventSeq?: number; identity: string }
 export interface RunHeardPoint extends HeardPoint { runId: string; questionId: string }
 
-/** Input evidence wins; an old driver's agent item must prove ACK-only. */
+/** Input evidence wins; only a pre-floor run can use stored ACK cursors. */
 export function heardDeliveryPoints(
   delivery: ReturnType<typeof steeringDeliveryPoints>,
   acknowledgements?: Record<string, { acknowledgedAt?: string; afterEventSeq?: number }>,

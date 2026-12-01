@@ -8182,8 +8182,9 @@ it("explains a missing provider runtime with an installation repair", () => {
 // Old-driver fixtures carry the same persisted ACK timestamp and inclusive
 // pre-delivery output cursor as their real run receipts. Stream ACKs alone
 // identify the input but cannot supply that stored fact.
+const OLD_DRIVER_STARTED_AT = "2026-01-01T12:00:00.000Z"; // Before the heard-input driver floor.
 function oldDriverSteeringFacts(acknowledgements: Record<string, { acknowledgedAt: string; afterEventSeq: number }>) {
-  return { resultJson: { queuedSteeringAcknowledgements: acknowledgements } };
+  return { startedAt: OLD_DRIVER_STARTED_AT, resultJson: { queuedSteeringAcknowledgements: acknowledgements } };
 }
 
 describe("native opening placement and segment order", () => {
