@@ -161,7 +161,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
-import { isRequestHeld, TaskStatusBoundary, TaskTerminalNoticeElection, TaskTerminalNoticePage, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
+import { isRequestHeld, TaskChatStatusProvider, TaskStatusBoundary, TaskTerminalNoticeElection, TaskTerminalNoticePage, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
@@ -770,6 +770,14 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const { provided } = useTaskChatStatus();
+  return provided ? <TaskChatThreadContent {...props} />
+    : <TaskChatStatusProvider taskId={props.issueId ?? undefined} canRetry={props.interruption?.canRetry === true}>
+        <TaskChatThreadContent {...props} />
+      </TaskChatStatusProvider>;
+}
+
+function TaskChatThreadContent(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
   const historyRecoveryGrace = recoveredAt !== null && Date.now() - recoveredAt < 10_000;
@@ -4521,20 +4529,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const terminalNoticeRunIds = new Set(noticeRunIds);
   if (electedPageNotice) terminalNoticeRunIds.add(electedPageNotice.runId);
   const drawn = compactAdjacentErrors(threadItems);
-  for (const item of drawn.items) {
+  // Rows select a presenter, but only mounted text reports a terminal receipt.
+  // In particular an empty settled turn is not a notice.
+  const hasThreadNotice = drawn.items.some(item => {
     const marker = item.kind === "marker" ? item : drawn.retryMarkers.get(item.id);
     const runId = marker?.runId ?? (marker && /:(failure|terminal-notice)$/.test(marker.id)
       ? marker.id.replace(/:(failure|terminal-notice)$/, "") : undefined);
-    if (runId && marker && (marker.variant === "interrupted" || /:(failure|terminal-notice)$/.test(marker.id)))
-      terminalNoticeRunIds.add(runId);
-    if (item.kind === "message") {
-      const receiptRunId = item.endStateRunId ?? [...failureNoticeIds].find(([, id]) => id === item.id)?.[0];
-      if (receiptRunId) terminalNoticeRunIds.add(receiptRunId);
-    }
-    const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
-    if (turn?.settled && !turn.historical && (turn.summary.failed || turn.summary.personStopped))
-      terminalNoticeRunIds.add(turn.id.split(":turn")[0]!);
-  }
+    return runId === statusOwnerRunId && Boolean(marker?.label.trim()) || item.kind === "message" &&
+      Boolean(item.text.trim()) && (item.endStateRunId ?? [...failureNoticeIds].find(([, id]) => id === item.id)?.[0]) === statusOwnerRunId;
+  });
   const statusFacts = {
     terminalNoticeRunIds,
     sealed: Boolean(newestInput?.sealed) && !retryStartup,
@@ -4579,7 +4582,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const owedMessage = (confirmedRecoveryFailure || issueStatus === "blocked" && observedRunStatus !== "succeeded" &&
     (!props.interruption?.observedRunId || props.interruption.failure)) && props.interruption?.state === "failed" && props.interruption.canRetry &&
     props.interruption.unansweredCommentId === latestSavedUserCommentId;
-  const blockedChat = conversationMode && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
+  const blockedChat = conversationMode && !heldRequestVisible && (issueStatus === "blocked" || (owedMessage && !isTerminalIssueStatus(issueStatus))) && latestUserComment &&
     latestUserComment.body.trim() !== "/new" && !requestStopped && (owedMessage || (!requestAnswered && !savedAnswer)) &&
     (owedMessage || (!failureNoticeIds.has(requestRun?.id ?? "") && !failureNoticeIds.has(latestRun?.id ?? ""))) &&
     !liveRun && !runs.some(run => ["queued", "running", "scheduled_retry"].includes(terminalStatuses.get(run.id) ?? run.status)) &&
@@ -4629,9 +4632,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   if (failureNotice && failureFooterRunId) terminalNoticeRunIds.add(failureFooterRunId);
   // A terminal status cannot precede its explanation. Elect a text presenter
   // now, then replace it atomically when the richer page receipt arrives.
-  const terminalFallback = statusOwnerRunId && !terminalNoticeRunIds.has(statusOwnerRunId) &&
-    ["failed", "timed_out"].includes(statusFacts.status ?? "")
-    ? { runId: statusOwnerRunId, content: <div role="status" data-testid="task-chat-terminal-notice">Couldn't finish this attempt.</div> } : null;
+  const terminalFallback = statusOwnerRunId && !hasThreadNotice && !terminalNoticeRunIds.has(statusOwnerRunId) &&
+    ["failed", "timed_out", "cancelled", "interrupted"].includes(statusFacts.status ?? "") && !statusFacts.stopping && !isUserStop(statusOwnerRunId)
+    ? { runId: statusOwnerRunId, content: <div role="status" data-testid="task-chat-terminal-notice">{
+      ["cancelled", "interrupted"].includes(statusFacts.status!) ? "This attempt was cancelled." : "Couldn't finish this attempt."}</div> } : null;
   if (terminalFallback) {
     terminalNoticeElection.set(terminalFallback.runId, "notice");
     terminalNoticeRunIds.add(terminalFallback.runId);
