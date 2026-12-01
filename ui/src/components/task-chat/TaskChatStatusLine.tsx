@@ -5,6 +5,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
 import { useSecondTick } from "@/hooks/useSecondTick";
+import { useTaskChatCreditSeal } from "./TaskChatAnswerPlacement";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { cn } from "@/lib/utils";
@@ -270,7 +271,7 @@ export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentN
   const label = useChatStatusHeldLabel(state.label) ?? state.label;
   useSecondTick(true);
   const elapsed = startedAtMs == null ? null : Math.max(0, Date.now() - startedAtMs);
-  return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
+  return useTaskChatCreditSeal(clockKey) ? null : <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}

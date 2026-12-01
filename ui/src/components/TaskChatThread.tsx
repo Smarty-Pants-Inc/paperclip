@@ -5,7 +5,7 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
-import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
+import { TaskChatAnswerPlacementProvider, TaskChatCreditSealsContext, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
@@ -1749,8 +1749,70 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       nativeRead: new Set([...(saved?.nativeRead ?? []), ...[...hydratedNativeRunIds].filter(id => !nativeTranscriptErrorsByRun.has(id))]),
       inputAware: new Set([...(saved?.inputAware ?? []), ...[...deliveryPointsByRun].filter(([, delivery]) => delivery.hasInputs).map(([id]) => id)]) };
   }, [issueId, deliveryPointsByRun, hydratedNativeRunIds, nativeTranscriptErrorsByRun]);
-  // A missing ACK/question never suppresses later output, finals or terminal.
-  const transcriptByRun = rawTranscriptByRun;
+  // Native saved keys carry the same question IDs as continuousReplies, even
+  // when the comment query beats the run receipt (or the question's own page).
+  const nativeReplyKeysByCommentId = useMemo(() => {
+    const knownIds = new Set([...commentsById.keys(), ...[...requestCommentByRun.values()].filter((id): id is string => Boolean(id))]);
+    const result = new Map<string, { runId: string; itemId: string; questionIds: string[] }>();
+    for (const comment of comments) {
+      const key = nativeReplyKey(comment, knownIds);
+      if (key) result.set(comment.id, key);
+    }
+    return result;
+  }, [comments, commentsById, requestCommentByRun]);
+
+  // Saved credit also supplies the answer's stable drawing slot. For an
+  // UNKNOWN run with an unread pinned input, wait for that same read before
+  // exposing provisional answer words or sealing the status from a final.
+  // Input-aware runs, opening inputs and runs without a pending input stream.
+  const { transcriptByRun, creditedUnknownRunIds, creditHeldItems } = useMemo(() => {
+    const transcriptByRun = new Map(rawTranscriptByRun);
+    const creditedUnknownRunIds = new Set<string>();
+    const creditHeldItems = new Set<string>();
+    const savedKeys = comments.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
+      comment.presentation?.kind !== "system_notice").flatMap(comment => {
+      const key = nativeReplyKeysByCommentId.get(comment.id);
+      return key ? [{ ...key, atMs: toMs(comment.createdAt) }] : [];
+    });
+    const liveOwners = runs.filter(run => !isTerminalRunStatus(run.status) &&
+      (!issueAssigneeAgentId || linkedRunMetaById.get(run.id)?.agentId === issueAssigneeAgentId))
+      .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+    const queuedTargets = new Map([...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]
+      .map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
+    for (const run of liveOwners) {
+      if (deliveryPointsByRun.get(run.id)?.protocol !== "UNKNOWN") continue;
+      const entries = rawTranscriptByRun.get(run.id) ?? [];
+      const pending = comments.filter(comment => {
+        if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) ||
+            toMs(comment.createdAt) <= toMs(run.createdAt) || requestCommentByRun.get(run.id) === comment.id ||
+            linkedRunMetaById.get(run.id)?.firstTurnCommentIds?.includes(comment.id) ||
+            (comment.consumedByRunId === run.id && !comment.steeredIntoRunId)) return false;
+        const ackOwner = entries.some(entry => entry.steeringEvent?.kind === "ack" && entry.steeringEvent.commentId === comment.id) ? run.id : undefined;
+        const owner = comment.steeredIntoRunId ?? comment.consumedByRunId ?? comment.queueTargetRunId ??
+          queuedTargets.get(comment.id) ?? ackOwner ?? liveOwners.find(candidate => toMs(candidate.createdAt) < toMs(comment.createdAt))?.id;
+        return owner === run.id;
+      });
+      if (!pending.length) continue;
+      const saved = savedKeys.filter(key => key.runId === run.id);
+      transcriptByRun.set(run.id, entries.filter(entry => {
+        // A completed progress item is now known not to be this answer.
+        if (entry.kind !== "assistant" || (entry.channel !== "final" && (!entry.delta || entry.completedAt))) return true;
+        const authoredAt = toMs(entry.firstSeenAt ?? entry.ts);
+        // Previously credited inputs no longer pin subsequent prose. Nor may
+        // a new send retract words authored before that send.
+        if (!pending.some(comment => toMs(comment.createdAt) <= authoredAt && !saved.some(key =>
+          key.atMs < authoredAt && key.itemId !== entry.itemId && key.questionIds.includes(comment.id)))) return true;
+        if (entry.itemId) creditHeldItems.add(`${run.id}:${entry.itemId}`);
+        const ready = saved.some(key => key.itemId === entry.itemId);
+        if (ready && entry.channel === "final" && !entry.delta) creditedUnknownRunIds.add(run.id);
+        // If the saved read wins, its whole canonical comment draws instead
+        // of releasing an incomplete progress/final delta into the old slot.
+        return ready && entry.channel === "final" && !entry.delta;
+      }));
+    }
+    return { transcriptByRun, creditedUnknownRunIds, creditHeldItems };
+  }, [rawTranscriptByRun, deliveryPointsByRun, comments, nativeReplyKeysByCommentId, runs, linkedRunMetaById,
+    issueAssigneeAgentId, queuedMessageQueue, returnedCommentIds, requestCommentByRun]);
 
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
@@ -1868,18 +1930,6 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     return map;
   }, [projectedComments]);
 
-  // Native saved keys carry the same question IDs as continuousReplies, even
-  // when the comment query beats the run receipt (or the question's own page).
-  const nativeReplyKeysByCommentId = useMemo(() => {
-    const knownIds = new Set([...commentsById.keys(), ...[...requestCommentByRun.values()].filter((id): id is string => Boolean(id))]);
-    const result = new Map<string, { runId: string; itemId: string; questionIds: string[] }>();
-    for (const comment of comments) {
-      const key = nativeReplyKey(comment, knownIds);
-      if (key) result.set(comment.id, key);
-    }
-    return result;
-  }, [comments, commentsById, requestCommentByRun]);
-
   // A finished UNKNOWN run has no read boundary to recover. Its saved answer
   // credit chooses drawing order only; it must not invent a heard point.
   const finishedUnknownRunIds = useMemo(() => new Set(runs.filter(run =>
@@ -1988,7 +2038,8 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
         const order = heardOrder || toMs(candidate!.createdAt) - toMs(latest!.createdAt) || candidate!.id.localeCompare(latest!.id);
         return order > 0 ? candidate : latest;
       })!;
-      const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId && entry.channel !== "progress");
+      const nativeAnswer = rawTranscriptByRun.get(key.runId)?.find(entry => entry.kind === "assistant" && entry.itemId === key.itemId &&
+        (entry.channel !== "progress" || creditHeldItems.has(`${key.runId}:${key.itemId}`)));
       const authoredAtMs = nativeAnswer?.kind === "assistant" ? Date.parse(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : undefined;
       // Saved attribution identifies the answer, not its drawing position.
       // Keep the run's own output in authored order even before a later
@@ -2016,11 +2067,11 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
           if (heardQuestion && !heardQuestion.deletedAt) question = heardQuestion;
         }
       }
-      answers.push({ answerId: comment.id, questionId: question.id, chronological, runId: key.runId, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
+      answers.push({ answerId: comment.id, questionId: question.id, chronological, waitForSlot: creditHeldItems.has(`${key.runId}:${key.itemId}`), runId: key.runId, transcriptPrefix: `${key.runId}:msg:${key.itemId}:`, atMs: toMs(comment.createdAt),
         authoredAtMs: Number.isFinite(authoredAtMs) ? authoredAtMs : undefined });
     }
     return answers.sort((a, b) => toMs(commentsById.get(a.answerId)?.createdAt) - toMs(commentsById.get(b.answerId)?.createdAt) || a.answerId.localeCompare(b.answerId));
-  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs]);
+  }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs, creditHeldItems]);
 
   const openingInputsByRun = useMemo(() => {
     const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
@@ -5226,6 +5277,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
+    <TaskChatCreditSealsContext.Provider value={creditedUnknownRunIds}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
       <TaskChatInitialOverflow.Provider value={Boolean(issueId) && historyRevealed && initialOverflowRef.current?.key === historyKey && initialOverflowRef.current?.overflow === true}>
       <TaskChatScrollReady.Provider value={scrollLayoutReady && !scrollTargetPending}>
@@ -5611,6 +5663,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       </TaskChatScrollReady.Provider>
       </TaskChatInitialOverflow.Provider>
     </TaskChatExpansionState.Provider>
+    </TaskChatCreditSealsContext.Provider>
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>
     </McpAppIssueProvider>
