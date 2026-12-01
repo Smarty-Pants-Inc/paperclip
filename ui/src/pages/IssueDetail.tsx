@@ -2877,6 +2877,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedCommentQueue={visibleQueuedCommentQueue}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
+            restoredStoppedCommentIds={restoredStoppedCommentIds}
             hiddenQueuedCommentIds={hiddenQueuedCommentIds}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
