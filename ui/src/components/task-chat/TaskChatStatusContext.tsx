@@ -57,6 +57,17 @@ export function unshownStatusText(source: string, shown: string) {
 
 type Place = "top" | "footer";
 const TaskStatusPlace = createContext<Place>("top");
+export type TerminalNotice = { runId: string; content: ReactNode };
+/** The thread elects once; the page slot and every thread presenter obey it. */
+export const TaskTerminalNoticeElection = createContext<ReadonlyMap<string, "page" | "notice">>(new Map());
+export const TaskTerminalNoticePage = createContext({
+  candidate: null as TerminalNotice | null,
+  target: null as HTMLDivElement | null,
+  mount: (_target: HTMLDivElement | null) => {},
+});
+export function TaskTerminalNoticeSlot() {
+  return <div ref={useContext(TaskTerminalNoticePage).mount} />;
+}
 export const TaskStatusNoticeRun = createContext<string | null>(null);
 const TaskChatStatusContext = createContext({
   text: { top: "", footer: "" }, heldVisible: false, canRetry: undefined as boolean | undefined,
@@ -66,9 +77,11 @@ const TaskChatStatusContext = createContext({
 });
 
 /** Each task owns source strings selected by its mounted status presenters. */
-export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId }: {
-  children: ReactNode; canRetry: boolean; taskId?: string; draftTaskId?: string;
+export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId, terminalNotice = null }: {
+  children: ReactNode; canRetry: boolean; taskId?: string; draftTaskId?: string; terminalNotice?: TerminalNotice | null;
 }) {
+  const [target, mount] = useState<HTMLDivElement | null>(null);
+  const page = useMemo(() => ({ candidate: terminalNotice, target, mount }), [terminalNotice, target]);
   const [copies, setCopies] = useState<Record<string, { place: Place; text: string; runId?: string | null }>>({});
   const [heldOwners, setHeldOwners] = useState<Record<string, boolean>>({});
   const previousTaskId = useRef(taskId);
@@ -102,7 +115,7 @@ export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId
   // Only mounted copy reports ownership; a projection that returned null has none.
   const noticeRunIds = useMemo(() => new Set(Object.values(copies).flatMap(copy => copy.runId ? [copy.runId] : [])), [copies]);
   const value = useMemo(() => ({ text, heldVisible, canRetry, noticeRunIds, report, reportHeld }), [text, heldVisible, canRetry, noticeRunIds, report, reportHeld]);
-  return <TaskChatStatusContext.Provider value={value}>{children}</TaskChatStatusContext.Provider>;
+  return <TaskChatStatusContext.Provider value={value}><TaskTerminalNoticePage.Provider value={page}>{children}</TaskTerminalNoticePage.Provider></TaskChatStatusContext.Provider>;
 }
 
 export const useTaskChatStatus = () => useContext(TaskChatStatusContext);
