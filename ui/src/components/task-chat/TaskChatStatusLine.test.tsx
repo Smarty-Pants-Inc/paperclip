@@ -48,6 +48,7 @@ describe("TaskChatStatusLine avatar", () => {
     render();
     const firstSrc = container.querySelector("img")?.getAttribute("src");
     render("other-agent", false);
+    act(() => vi.advanceTimersByTime(500));
     expect(container.querySelector("img")?.getAttribute("src")).not.toBe(firstSrc);
     expect(container.querySelector('[role="status"]')?.textContent).toBe("Waiting for your answer");
     expect(container.querySelector(".task-chat-status-shimmer")).toBeNull();

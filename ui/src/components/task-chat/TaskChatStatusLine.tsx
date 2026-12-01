@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -12,6 +12,32 @@ import { agentQueueConfigureHref, agentQueueWaitOf } from "@/lib/agent-queue-wai
 import { Link } from "@/lib/router";
 import type { TaskChatItem } from "./task-chat-model";
 import { toolActivityPresentation } from "./tool-taxonomy";
+import { RUN_STARTUP_STAGE_LABELS } from "./run-startup-stage";
+
+/** Chat activity changes immediately after a 500 ms minimum display time.
+ * Startup-stage labels have their own upstream delay and reading-time policy. */
+function useChatStatusHeldLabel(label: string | null): string | null {
+  const minDisplayMs = 500;
+  const [shown, setShown] = useState(label);
+  const shownAtRef = useRef(Date.now());
+  // Once the hold has passed, show the change in this render, not a later one.
+  const holdPassed = label !== shown && Date.now() - shownAtRef.current >= minDisplayMs;
+  useEffect(() => {
+    if (label === shown) return;
+    const remainingMs = minDisplayMs - (Date.now() - shownAtRef.current);
+    const show = () => {
+      shownAtRef.current = Date.now();
+      setShown(label);
+    };
+    if (remainingMs <= 0) {
+      show();
+      return;
+    }
+    const timer = setTimeout(show, remainingMs);
+    return () => clearTimeout(timer);
+  }, [label, shown, minDisplayMs]);
+  return holdPassed ? label : shown;
+}
 
 /** Only this active run's clock moves to the dock. Finished headers stay intact. */
 export const TaskChatStatusContext = createContext<string | null>(null);
@@ -97,22 +123,21 @@ export function taskChatActivityLabel(items: readonly TaskChatItem[]): string | 
 }
 
 const activityLabels: Readonly<Record<string, string>> = {
-  "Starting": "Starting",
-  "Queued": "Starting",
-  "Waiting to start": "Starting",
-  "Preparing run": "Preparing the workspace",
-  "Workspace ready": "Connecting to the model",
-  "Conversation ready": "Connecting to the model",
-  "Sending message": "Connecting to the model",
-  "Message sent": "Connecting to the model",
-  "Preparing your reply": "Resuming your conversation",
+  "Starting": RUN_STARTUP_STAGE_LABELS.getting_ready,
+  "Queued": RUN_STARTUP_STAGE_LABELS.getting_ready,
+  "Waiting to start": RUN_STARTUP_STAGE_LABELS.getting_ready,
+  "Preparing run": RUN_STARTUP_STAGE_LABELS.preparing_workspace,
+  "Workspace ready": RUN_STARTUP_STAGE_LABELS.connecting_tools,
+  "Conversation ready": RUN_STARTUP_STAGE_LABELS.connecting_tools,
+  "Sending message": RUN_STARTUP_STAGE_LABELS.connecting_tools,
+  "Message sent": RUN_STARTUP_STAGE_LABELS.connecting_tools,
+  "Preparing your reply": RUN_STARTUP_STAGE_LABELS.restoring_session,
   "Reasoning": "Thinking",
   "Writing an answer": "Writing the answer",
   "Responding": "Writing the answer",
   "Waiting for you": "Waiting for your answer",
   "Waiting for previous run to stop": "Waiting for the previous run to stop",
-  "Confirming execution": "Reconnecting",
-  "Checking recovery": "Reconnecting",
+  "Reconnecting": "Working",
 };
 
 export interface TaskChatLineState {
@@ -121,8 +146,7 @@ export interface TaskChatLineState {
   agentQueue?: ExecutionAgentQueue;
 }
 
-/** Wording only. The caller uses the existing Stop signal for visibility;
- * this component neither infers a retry nor changes execution authority. */
+/** Wording only; execution recovery and transcript errors are not socket loss. */
 export function taskChatLineState({ status, execution, activityLabel, items, stopping, reconnecting }: {
   status: string;
   execution?: ExecutionProjection | null;
@@ -144,8 +168,64 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   const label = activityLabel === "Running a tool"
     ? parsedLabel ?? "Using a tool"
     : activityLabel ? normalize(activityLabel)
-    : parsedLabel ?? (execution?.phase === "reconnecting" ? "Reconnecting" : status === "queued" ? "Starting" : "Working");
+    : parsedLabel ?? (status === "queued" ? RUN_STARTUP_STAGE_LABELS.getting_ready : "Working");
   return { label, working: !label.startsWith("Waiting") };
+}
+
+export interface NewestChatInput {
+  key: string;
+  commentId?: string;
+  clientRequestId?: string | null;
+  atMs: number;
+  agentId: string | null;
+  sentWhileLive: boolean;
+  sendFailed?: boolean;
+  sealed?: boolean;
+  runId?: string;
+  runStatus?: string;
+  withdrawn?: boolean;
+  runStartedAtMs?: number | null;
+  heardPoint?: { atMs: number; afterEventSeq?: number; identity?: string };
+}
+
+/** One message owns the dock, from local click or saved-comment frame to its
+ * own answer. Missing reads and an ending predecessor are not transitions. */
+export function newestMessageStatus(input: NewestChatInput | null, facts: {
+  sealed: boolean;
+  heard: boolean;
+  runId?: string | null;
+  status?: string;
+  execution?: ExecutionProjection | null;
+  runPhaseLabel?: string | null;
+  activityLabel?: string;
+  items: readonly TaskChatItem[];
+  notice?: string | null;
+  stopping: boolean;
+  socketLost: boolean;
+  withdrawn?: boolean;
+  clockKey: string;
+  startedAtMs: number | null;
+}) {
+  const result = { visible: Boolean(input && !facts.sealed), sealed: facts.sealed,
+    agentId: input?.agentId, runId: facts.runId, clockKey: facts.clockKey,
+    startedAtMs: facts.startedAtMs };
+  let state: TaskChatLineState;
+  if (input?.sendFailed) state = { label: "Couldn't send", working: false };
+  else if (facts.notice) state = { label: facts.notice, working: false };
+  else if (facts.stopping) state = { label: "Stopping", working: true };
+  else if (facts.withdrawn) state = { label: "Message withdrawn", working: false };
+  else if (["cancelled", "interrupted", "failed", "timed_out"].includes(facts.status ?? ""))
+    state = { label: ["cancelled", "interrupted"].includes(facts.status!) ? "Stopped" : "Couldn't finish", working: false };
+  else if (facts.socketLost) state = { label: "Reconnecting", working: true };
+  else if (facts.execution && (facts.execution.cause || agentQueueWaitOf(facts.execution) ||
+    ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(facts.execution.phase))) state = taskChatLineState({ status: facts.status ?? "queued",
+    execution: facts.execution, items: [], stopping: false, reconnecting: false });
+  else if (!facts.heard) state = { label: input?.sentWhileLive ? "Message on its way"
+    : facts.runPhaseLabel ?? RUN_STARTUP_STAGE_LABELS.getting_ready, working: true };
+  else state = taskChatLineState({ status: facts.status ?? "running", execution: facts.execution,
+    activityLabel: facts.activityLabel ?? facts.runPhaseLabel ?? undefined,
+    items: facts.items, stopping: false, reconnecting: false });
+  return { ...result, state };
 }
 
 function StatusLineAvatar({ agent, name }: { agent?: AvatarAgent | null; name?: string | null }) {
@@ -180,14 +260,15 @@ export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentN
   agentName?: string | null;
 }) {
   const runId = useTaskChatStatusLine();
+  const label = useChatStatusHeldLabel(state.label) ?? state.label;
   useSecondTick(true);
   const elapsed = startedAtMs == null ? null : Math.max(0, Date.now() - startedAtMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
-      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
+    <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={label}>
+      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{label}</span>
     </span>
     {state.agentQueue ? <span className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap">
       <span aria-hidden="true">·</span>
