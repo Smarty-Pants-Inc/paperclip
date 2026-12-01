@@ -296,10 +296,9 @@ export function boundNativeExecutionContinuation(
     const createdAt = Date.parse(message.createdAt), updatedAt = Date.parse(message.updatedAt);
     const older = Number.isFinite(lastRunAt) && Number.isFinite(createdAt) && Number.isFinite(updatedAt)
       && createdAt < lastRunAt && updatedAt < lastRunAt;
-    // A person's words stay protected until read; an agent's history may be cut:
-    // its own words at any age, another agent's once older than the last run.
-    if (protectedIds.has(message.id) || !(nativeOmittableAgentMessage(message, readState) || older
-      && (read.has(message.id) || !nativePersonMessage(message)))) continue;
+    // Everything stays protected until read, as before, except the run's OWN agent's words,
+    // which are never unread input to itself and may be cut at any age.
+    if (protectedIds.has(message.id) || !(nativeOmittableAgentMessage(message, readState) || older && read.has(message.id))) continue;
     continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
     continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
     mark(); coverage.omittedMessages! += 1;
@@ -308,8 +307,6 @@ export function boundNativeExecutionContinuation(
   throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
 }
 
-export const nativePersonMessage = (message: { authorType: string; createdByRunId?: string | null }) =>
-  message.authorType === "user" && !message.createdByRunId;
 export const nativeOmittableAgentMessage = (message: { authorType: string; authorId: string | null }, readState?: NativeContinuationReadState) =>
   message.authorType === "agent" && !!readState?.selfAgentId && message.authorId === readState.selfAgentId;
 

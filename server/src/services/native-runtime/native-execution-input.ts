@@ -2,7 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { nativeOmittableAgentMessage, nativePersonMessage, boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
+import { nativeOmittableAgentMessage, boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
@@ -535,8 +535,8 @@ function protectedNativePromptCause(description: string, assignment: string, con
     ...[...(continuation?.humanResponses ?? []).map(answer => answer.result), ...(interactionResponses ?? []).map(answer => answer.response.result)]
       .map(result => part("human_response", JSON.stringify(result) ?? "null")),
     ...(continuation?.messages.filter(message => message === newest || continuation.originCommentIds.includes(message.id)
-      // The same protection the cut applies: a person's unread words and anything new since the last run, never an agent's own history.
-      || !nativeOmittableAgentMessage(message, readState) && ((!read.has(message.id) && nativePersonMessage(message))
+      // The same protection the cut applies: unread or new since the last run, never the run's own agent's history.
+      || !nativeOmittableAgentMessage(message, readState) && (!read.has(message.id)
       || !Number.isFinite(lastRunAt) || !Number.isFinite(Date.parse(message.updatedAt)) || Date.parse(message.updatedAt) >= lastRunAt
       || !Number.isFinite(Date.parse(message.createdAt)) || Date.parse(message.createdAt) >= lastRunAt)).map(message =>
       part(message === newest ? "newest_message" : !read.has(message.id) ? "unread_message" : "protected_input", message.body, !read.has(message.id))) ?? []),

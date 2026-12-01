@@ -133,10 +133,11 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const savedWake = (await readRun(f.runId)).contextSnapshot!.paperclipWake;
     expect(savedWake).toEqual(wake);
     expect(JSON.stringify(savedWake)).not.toBe(JSON.stringify(wake));
-    const readState = { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id) };
+    // The history is the run's OWN agent's ("author"): it is never unread input to itself, so a fresh fallback may cut it.
+    const readState = { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id), selfAgentId: "author" };
     const bounded = budgetNativeFreshFallback(input, savedWake, readState);
     if (chars > 100) {
-      // Old agent history is cut even though its read proof belongs to another generation.
+      // The agent's own old history is cut even though its read proof belongs to another generation.
       expect(input.task.prompt).not.toBe(originalPrompt);
       expect(bounded!.coverage.omitted).toContainEqual({ id: messages[0]!.id, updatedAt: messages[0]!.updatedAt });
       expect(bounded!.coverage.omitted).toEqual(messages.filter(message => !bounded!.messages.some(kept => kept.id === message.id))
