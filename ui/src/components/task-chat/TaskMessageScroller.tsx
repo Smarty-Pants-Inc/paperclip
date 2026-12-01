@@ -320,6 +320,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
+  // History status can insert or remove a row without changing contentKey.
+  // Reconcile that layout in this commit, before the browser paints it.
   useLayoutEffect(() => {
     if (!navigation.ready) return;
     const el = ref.current;
@@ -341,7 +343,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       initialPositionApplied.current = true;
     }
     reconcileContent();
-  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+  }, [contentKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
+    reconcileContent, navigation.key, navigation.hash, navigation.ready]);
 
   return (
     <div className="relative min-h-0 flex-1">
