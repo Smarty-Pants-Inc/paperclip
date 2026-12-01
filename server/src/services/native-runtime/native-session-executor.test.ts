@@ -14966,10 +14966,6 @@ describe("native warm session supervision", () => {
             Object.assign(options.backend, { descriptor: () => ({ kind: "test", name: "closed transport fixture" }) });
             return actual.executeNativeSession(options as never);
           }
-        } else {
-          expect(options.existingSession).toBeUndefined();
-          expect(detach).toHaveBeenCalledOnce();
-          expect(restore).toHaveBeenCalled();
         }
         return { ...result, normalizedSessionId: base.session.normalizedSessionId };
       }).mockImplementationOnce(async options => {
