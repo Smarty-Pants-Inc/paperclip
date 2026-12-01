@@ -558,6 +558,13 @@ impl AcpxSidecarTransport {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn event_source(&self) -> crate::process_supervisor::ProviderEventSource<'_> {
+        self.process
+            .event_source()
+            .with_buffered(!self.buffered_events.is_empty())
+    }
+
     pub fn poll_event(
         &mut self,
         timeout: Duration,
