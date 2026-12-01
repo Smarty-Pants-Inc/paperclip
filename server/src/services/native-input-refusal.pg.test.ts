@@ -6,9 +6,9 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { createHeartbeatQueueTestDependencies } from "../__tests__/helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "./heartbeat/queue.js";
 import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
-import { guardNativeTurnCommands, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { guardNativeTurnCommands, nativeInputRevision, nativePromptCauseFromError } from "./native-runtime/native-turn-budget.js";
 import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
-import { nativeInputRefusalEvidence } from "./native-input-refusal.js";
+import { hasUnchangedNativeInputRefusal, nativeInputRefusalEvidence } from "./native-input-refusal.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -34,10 +34,14 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
     workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
     runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Answer", criteria: [{ id: "answer", requirement: "Answer the request" }] } },
   });
+  // The early start limit is gone: the oversized turn is refused by the final command guard.
   let error: unknown;
-  try { build(run.id, message.body); } catch (caught) { error = caught; }
+  const guarded = { store: { state: { identity: { runId: run.id } } }, queueCommand: async (_type: string, payload: unknown) => payload };
+  guardNativeTurnCommands(guarded as never);
+  try { await guarded.queueCommand("turn.start", { text: JSON.stringify(build(run.id, message.body)) }); } catch (caught) { error = caught; }
   expect(error).toMatchObject({ code: "native_turn_prompt_exceeds_command_bound" });
-  await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", finishedAt: new Date(), resultJson: await nativeInputRefusalEvidence(db, run, error, "native_turn_prompt_exceeds_command_bound") }).where(eq(heartbeatRuns.id, run.id));
+  expect(nativePromptCauseFromError(error)).toMatchObject({ kind: "command", measure: "command" });
+  await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", finishedAt: new Date(), resultJson: { ...await nativeInputRefusalEvidence(db, run, error, "native_turn_prompt_exceeds_command_bound"), nativeTurnPromptRefusalCause: nativePromptCauseFromError(error) } }).where(eq(heartbeatRuns.id, run.id));
   const deps = createHeartbeatQueueTestDependencies(db);
   deps.getAgent.mockResolvedValue(agent); deps.instanceSettings.getExperimental.mockResolvedValue({} as never);
   const queue = createHeartbeatQueue(db, deps);
@@ -66,6 +70,16 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
       and coalesce(native_issue_id::text, issue_id::text, context_snapshot->>'issueId') = ${issue.id}
     order by created_at desc, id desc limit 1`);
   console.info(JSON.stringify({ row: "C5-full-refusal-query-plan", plan: refusalPlan }));
+  // A person's reopen-by-comment wake (source automation) is never held.
+  const reopen = await queue.enqueueWakeup(agent.id, { source: "automation", reason: "issue_reopened_via_comment", requestedByActorType: "user", requestedByActorId: user, payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, wakeReason: "issue_reopened_via_comment" } });
+  expect(reopen).not.toBeNull();
+  await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "operator_cancelled" }).where(eq(heartbeatRuns.id, reopen!.id));
+  // A refusal saved by the removed early start limit no longer holds the task.
+  const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+  expect(await hasUnchangedNativeInputRefusal(db, { companyId: company.id, issueId: issue.id })).toBe(true);
+  await db.update(heartbeatRuns).set({ resultJson: { ...saved.resultJson, nativeTurnPromptRefusalCause: { kind: "unread_messages", bytes: 299_200, count: 176, remedies: [] } } }).where(eq(heartbeatRuns.id, run.id));
+  expect(await hasUnchangedNativeInputRefusal(db, { companyId: company.id, issueId: issue.id })).toBe(false);
+  await db.update(heartbeatRuns).set({ resultJson: saved.resultJson }).where(eq(heartbeatRuns.id, run.id));
   await db.update(issueComments).set({ deletedAt: new Date(), updatedAt: new Date(), deletedByType: "user", deletedByUserId: user }).where(eq(issueComments.id, message.id));
   const [short] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user, body: "Please answer ready." }).returning();
   const next = await queue.enqueueWakeup(agent.id, { source: "on_demand", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: user, payload: { issueId: issue.id, commentId: short.id }, contextSnapshot: { issueId: issue.id, wakeReason: "issue_commented", wakeCommentId: short.id } });
