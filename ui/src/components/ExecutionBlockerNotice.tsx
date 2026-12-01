@@ -144,9 +144,16 @@ function RefusalRemedyActions({ remedies, controls }: { remedies: NativePromptRe
   </div>;
 }
 
+/** An unanswered message is not evidence that an earlier run failed. */
+export function isUnconfirmedRecoveryFailure(presentation: TaskInterruptionPresentation | null | undefined, observedStatus?: string) {
+  return presentation?.state === "failed" && presentation.responsibility === "system" &&
+    (!presentation.observedRunId || !["failed", "cancelled", "timed_out", "interrupted"].includes(observedStatus ?? ""));
+}
+
 /** Ordinary working/resolved projections are not recovery ownership. */
 export function isConversationRecovery(presentation: TaskInterruptionPresentation | null | undefined, observedStatus?: string) {
   return presentation?.responsibility === "system" && ["working", "retry_scheduled", "failed"].includes(presentation.state)
+    && !isUnconfirmedRecoveryFailure(presentation, observedStatus)
     && observedStatus !== "person_stopped" && !presentation.projectAccess && !presentation.setupFailure && !presentation.workspaceFailure
     && presentation.retryWait?.reason !== "dependency_blocked" && presentation.retryAction !== "move_forward"
     && (presentation.state !== "working" || Boolean(presentation.recoveryStep)
@@ -205,6 +212,11 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     || props.presentation?.retryWait?.reason === "workspace_repair_required";
   const stopped = isPersonStoppedRun({ resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
   const refused = isExecutionRetryRefused(props.presentation, props.observedErrorCode ?? props.blocker?.cause, props.observedResultJson);
+  const distinctBlocker = props.savedMessageBlocked || repair || stopped || refused || props.presentation?.failure || props.presentation?.projectAccess
+    || props.presentation?.setupFailure || props.presentation?.workspaceFailure || props.presentation?.retryWait?.reason === "dependency_blocked"
+    || props.presentation?.retryAction === "move_forward";
+  if (isUnconfirmedRecoveryFailure(props.presentation, props.observedStatus) &&
+    (props.observedStatus === "succeeded" || !distinctBlocker)) props = { ...props, presentation: null };
   const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
     && (!stopped || repair && !(props.blocker?.savedMessageCount))
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
