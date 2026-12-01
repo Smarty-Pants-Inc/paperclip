@@ -1023,6 +1023,7 @@ export function transcriptToTaskChatItems(
           if (it.kind === "message") {
             it.text += entry.text;
             it.transcriptIndex = i;
+            if (channel === "final" && !entry.delta) it.completedAtMs = Date.parse(entry.completedAt ?? entry.ts);
           }
         } else {
           finishThinking();
@@ -1035,6 +1036,7 @@ export function transcriptToTaskChatItems(
             text: entry.text,
             channel,
             streaming: running,
+            completedAtMs: channel === "final" && !entry.delta ? atMs : undefined,
             // Explicit final-answer items stream durably. Unclassified text
             // remains transient for backwards compatibility and fail-closed
             // handling of a delta whose start metadata was missed.
