@@ -125,7 +125,7 @@ type ProjectionState = {
   waitingContinuation?: { queuedAt: number; personRequested: boolean };
   recoveryHandedToPerson?: boolean;
   agentBlockerNeedsPerson?: boolean;
-  owedInput?: { commentId: string; createdAt: Date; deliveryOwner: boolean };
+  owedInput?: { commentId: string; createdAt: Date; deliveryOwner: boolean; deliveryEnded?: boolean };
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
   failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
@@ -250,7 +250,8 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
       && presentation?.responsibility !== "user" && !input.paused && !input.approval && !input.question
       && input.agent?.status !== "paused" && !input.project?.pausedAt && input.company?.status !== "paused") {
     const owner = owed.deliveryOwner || Boolean(input.run?.nativeResumeAt) || input.run?.nativeFinalizationRetryPending === true;
-    if (owner) {
+    // No record of its delivery has ended yet (it may not be written yet): still on its way.
+    if (owner || owed.deliveryEnded === false) {
       // The saved input already has a delivery receipt: never invite a duplicate Retry.
       presentation = { ...(presentation ?? { intentId: null, responsibility: "system", userAction: null,
         sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null, nextRetryAt: null }),

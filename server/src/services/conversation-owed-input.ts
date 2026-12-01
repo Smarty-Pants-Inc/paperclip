@@ -44,9 +44,21 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * eligible person comment before checking its receipts: settling that input
  * must not revive older unmapped comments. */
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
-  if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+  if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean; deliveryEnded: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
-    input: sql<{ id: string; createdAt: string } | null>`(select jsonb_build_object('id', person.id, 'createdAt', person.created_at)
+    // deliveryEnded: a wake or run that named this comment has ended. The chat POST enqueues
+    // its wake after the comment commits (and the stranded sweep re-delivers), so until a
+    // record ends, the comment is still on its way, not a failed delivery.
+    input: sql<{ id: string; createdAt: string; deliveryEnded: boolean } | null>`(select jsonb_build_object('id', person.id, 'createdAt', person.created_at,
+      'deliveryEnded', exists (select 1 from agent_wakeup_requests w
+        where w.company_id = person.company_id and w.agent_id = issues.assignee_agent_id and w.payload->>'issueId' = person.issue_id::text
+          and (w.payload->>'commentId' = person.id::text or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) @> jsonb_build_array(person.id::text))
+          and w.status not in ('queued', 'deferred_issue_execution', 'claimed'))
+        or exists (select 1 from heartbeat_runs r
+        where r.company_id = person.company_id and r.agent_id = issues.assignee_agent_id
+          and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = person.issue_id::text
+          and (r.context_snapshot->>'wakeCommentId' = person.id::text or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) @> jsonb_build_array(person.id::text))
+          and r.status not in ('queued', 'running', 'scheduled_retry')))
       from (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
@@ -84,5 +96,5 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     sql`${issues.conversationAgentId} is not null`, sql`${issues.status} not in ('done', 'cancelled')`,
   ));
   return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id,
-    createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner }]] : []));
+    createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner, deliveryEnded: row.input.deliveryEnded === true }]] : []));
 }
