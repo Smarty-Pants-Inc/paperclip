@@ -2016,7 +2016,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       inputs.set(run.id, {
         atMs,
         placementMs: atMs,
-        questionIds: new Set([requestCommentByRun.get(run.id), ...(meta?.firstTurnCommentIds ?? [])]
+        questionIds: new Set([requestCommentByRun.get(run.id), ...(meta?.wakeCommentIds ?? []), ...(meta?.firstTurnCommentIds ?? [])]
           .filter((id): id is string => Boolean(id))),
       });
     }
@@ -2042,8 +2042,17 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     const acknowledged = new Set(inputHeardPoints.keys());
     const answered = new Set([...nativeReplyKeysByCommentId.values()].flatMap(reply => reply.questionIds));
     const liveOwners = runs.filter(run => !isTerminalRunStatus(run.status) &&
-      (!issueAssigneeAgentId || linkedRunMetaById.get(run.id)?.agentId === issueAssigneeAgentId))
+      (!issueAssigneeAgentId || (linkedRunMetaById.get(run.id)?.agentId ??
+        (activeRun?.id === run.id ? activeRun.agentId : liveRuns?.find(live => live.id === run.id)?.agentId)) === issueAssigneeAgentId))
       .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+    // A carried message belongs to the run naming it, even if sent before admission.
+    const wakeOwners = new Map<string, string>();
+    for (const run of [...liveOwners, ...runs.filter(run => isTerminalRunStatus(run.status))]) {
+      const meta = linkedRunMetaById.get(run.id);
+      if (issueAssigneeAgentId && meta?.agentId && meta.agentId !== issueAssigneeAgentId) continue;
+      for (const id of [requestCommentByRun.get(run.id), ...(meta?.wakeCommentIds ?? []), meta?.contextCommentId, meta?.wakeCommentId])
+        if (id && !wakeOwners.has(id)) wakeOwners.set(id, run.id);
+    }
     const queuedTargets = new Map([
       ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
     ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
@@ -2053,8 +2062,16 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || answered.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
-      const runId = comment.steeredIntoRunId ?? comment.consumedByRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id) ??
+      const runId = comment.steeredIntoRunId ?? comment.consumedByRunId ?? comment.queueTargetRunId ?? wakeOwners.get(comment.id) ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id) ??
         liveOwners.find(run => toMs(run.createdAt) < toMs(comment.createdAt))?.id;
+      // A closing queue target never heard the carried input. Hold its fade
+      // through admission until a run's own record names it (including failure).
+      if (queuedTargets.has(comment.id) && !wakeOwners.has(comment.id)) {
+        pinned.add(comment.id);
+        unheard.add(comment.id);
+        olderUnheard = true;
+        continue;
+      }
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       if (runId && finishedUnknownRunIds.has(runId)) continue;
@@ -2066,7 +2083,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       const opening = run && openingInputsByRun.get(run.id)?.questionIds.has(comment.id);
       // Starting-input attribution is ownership, not hearing. Keep its opening
       // position, but fade it until a read, agent item, named reply or run end.
-      if (opening && !isTerminalRunStatus(run.status) && toMs(comment.createdAt) > toMs(run.createdAt) &&
+      if (opening && !isTerminalRunStatus(run.status) &&
           !deliveryPointsByRun.get(run.id)?.opening &&
           !(rawTranscriptByRun.get(run.id) ?? []).some(entry =>
             ["assistant", "thinking", "tool_call"].includes(entry.kind) && toMs(entry.firstSeenAt ?? entry.ts) >= toMs(comment.createdAt)))
@@ -2082,7 +2099,7 @@ function TaskChatThreadContent(props: TaskChatThreadProps) {
       }
     }
     return { pinnedInputIds: pinned, unheardInputIds: unheard };
-  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds, rawTranscriptByRun, nativeReplyKeysByCommentId, issueAssigneeAgentId, linkedRunMetaById]);
+  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds, rawTranscriptByRun, nativeReplyKeysByCommentId, issueAssigneeAgentId, linkedRunMetaById, requestCommentByRun, activeRun, liveRuns]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
