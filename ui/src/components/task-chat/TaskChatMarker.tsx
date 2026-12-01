@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { useReportTaskStatus } from "./TaskChatStatusContext";
 import { cn } from "@/lib/utils";
 import { ChevronDown, CircleDot, FoldVertical, OctagonX, Info, Flag, KeyRound } from "lucide-react";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -36,6 +37,8 @@ export function TaskChatMarker({
   const interrupted = item.variant === "interrupted" && item.tone !== "neutral";
   const relative = item.createdAtIso ? timeAgo(item.createdAtIso) : undefined;
   const label = useProviderLimitMessage(item.label);
+  const noticeRunId = item.runId ?? (/:(failure|terminal-notice)$/.test(item.id) ? item.id.replace(/:(failure|terminal-notice)$/, "") : undefined);
+  useReportTaskStatus(interrupted ? label : "", "footer", noticeRunId);
   const detail = useProviderLimitMessage(item.detail ?? "", !item.collapsible || open);
   const handleTryAgain = () => {
     void Promise.resolve()
