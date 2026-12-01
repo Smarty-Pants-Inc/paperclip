@@ -42,7 +42,7 @@ describe("TaskChatRunnerTurn", () => {
 
   const render = (
     items: TaskChatItem[],
-    status = "running",
+    status: string | { status: string; finishedAtMs: number | null } = "running",
     runId: string | null = "run-1",
     onRuntimeRequestDecision?: (
       item: TaskChatRuntimeRequestItem,
@@ -62,7 +62,8 @@ describe("TaskChatRunnerTurn", () => {
               runId={runId}
               agentName="Runner"
               items={items}
-              status={status}
+              status={typeof status === "string" ? status : status.status}
+              finishedAtMs={typeof status === "string" ? undefined : status.finishedAtMs}
               execution={execution}
               preparationLabel={preparationLabel}
               startedAtMs={runId ? Date.now() - 2_000 : null}
@@ -136,7 +137,7 @@ describe("TaskChatRunnerTurn", () => {
   // Keep reason: a transcript yield alone cannot identify who owes a response.
   it("does not name a person from a transcript-only yield without an addressee", () => {
     render([{ id: "yield", kind: "protocol", surface: "run_result", disposition: "yielded", summary: "Choose a region.",
-      objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [] }], "succeeded");
+      objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [] }], { status: "succeeded", finishedAtMs: Date.now() });
     expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toBe("Worked for 2s");
     expect(container.textContent).not.toContain("Waiting for your answer.");
     expect(container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')).toHaveLength(1);
@@ -1443,7 +1444,7 @@ describe("TaskChatRunnerTurn", () => {
           streaming: true,
         },
       ],
-      "succeeded",
+      { status: "succeeded", finishedAtMs: Date.now() },
     );
     expect(
       container.querySelector('[data-testid="task-chat-final-response"]')
@@ -1664,7 +1665,7 @@ describe("TaskChatRunnerTurn", () => {
           transcriptIndex: 1,
         },
       ],
-      "succeeded",
+      { status: "succeeded", finishedAtMs: Date.now() },
     );
     expect(
       container.querySelector('[data-testid="task-chat-live-narration"]'),
@@ -1955,7 +1956,7 @@ describe("TaskChatRunnerTurn", () => {
           channel: "final",
         },
       ],
-      "succeeded",
+      { status: "succeeded", finishedAtMs: Date.now() },
     );
 
     const timeline = container.querySelector(
@@ -2079,10 +2080,12 @@ describe("TaskChatRunnerTurn", () => {
       '[data-testid="task-chat-activity-phase-toggle"]',
     );
     expect(settled?.getAttribute("aria-expanded")).toBe("true");
-    expect(
-      container.querySelector('[data-testid="task-chat-answer-end-state"]')
-        ?.textContent,
-    ).toContain("Worked for");
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent ?? "").toBe("");
+    render(
+      [{ ...items[0], kind: "tool", status: "completed" } as TaskChatItem],
+      { status: "succeeded", finishedAtMs: Date.now() },
+    );
+    expect(container.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Worked for");
   });
 
   it("resets phase disclosure state when a different run takes over", () => {

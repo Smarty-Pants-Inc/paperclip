@@ -411,18 +411,18 @@ export function TaskChatRunnerTurn({
     });
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim()) || Boolean(savedResponses?.length);
-  // A terminal status can beat its answer/end receipt. Wall time is only a
-  // live clock: using it here invents a longer duration that drops on hydration.
-  const endedAtMs = finishedAtMs ?? final?.atMs;
-  const duration = formatCompactDuration(startedAtMs == null || (terminal && endedAtMs == null)
-    ? null : (endedAtMs ?? Date.now()) - startedAtMs);
+  // The parent supplies answer completion, or the stored terminal run end
+  // only when no final exists. First draw and wall time never end the clock.
+  const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
+    ? null : finishedAtMs - startedAtMs);
   // Only a successful answer owns its completion footer. Other terminal
   // notices belong after the run's work, even when its saved prose moves.
   const footerWithAnswer = Boolean(final) && status === "succeeded" && !waitingForContinuation;
   const footer = (terminal || pendingWait) && (hasContent || showHeader || failed || footerNotice) ? <TaskChatAnswerFooter runId={runId} placedWithAnswer={footerWithAnswer} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
-    state={pendingWait ?? answerEndState({ duration, failed, personStopped,
-      waitingLabel: waitingForContinuation ? continuationLabel : null })}
+    state={pendingWait ?? (status === "succeeded" && !waitingForContinuation && finishedAtMs == null
+      ? "" : answerEndState({ duration, failed, personStopped,
+        waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;

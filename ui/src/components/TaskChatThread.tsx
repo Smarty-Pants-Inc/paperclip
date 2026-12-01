@@ -435,6 +435,16 @@ function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined
   return comment?.runId ?? comment?.createdByRunId ?? comment?.derivedCreatedByRunId;
 }
 
+// Without a completed-final receipt, only a terminal run's own saved reply
+// can supply its end. A matching body or inferred run association is not proof.
+function savedReplyEndMs(runId: string, status: string, comment: TaskChatThreadProps["comments"][number] | undefined): number | undefined {
+  if (!isTerminalRunStatus(status) || !comment || comment.deletedAt || comment.authorType !== "agent" ||
+      comment.presentation?.kind === "system_notice" ||
+      !(comment.createdByRunId === runId || comment.clientRequestId?.startsWith(`native-final:${runId}:`))) return;
+  const endMs = toMs(comment.createdAt);
+  return endMs > 0 ? endMs : undefined;
+}
+
 function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownIds: ReadonlySet<string>) {
   const runId = replyRunId(comment);
   const key = comment.clientRequestId;
@@ -3018,12 +3028,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (isNativePaperclipRunnerRun(source) || (source.status === "cancelled" && isUserStop(source.id))) &&
           sourceAllowSummaryFallback
         ) {
-          const startedAtMs = toMs(meta?.startedAt ?? meta?.createdAt);
+          const startedAtMs = toMs(sourceIsPaperclipRunner ? meta?.startedAt : meta?.startedAt ?? meta?.createdAt);
           const finishedAtMs = toMs(source.status === "succeeded" && sourcePresentationItem?.createdAtIso
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
+          const replyEndMs = sourceIsPaperclipRunner && source.status === "succeeded"
+            ? sourceHasPresentationComment
+              ? savedReplyEndMs(source.id, source.status, projectedComments.find(comment => comment.id === sourcePresentationCommentId))
+              : isTerminalRunStatus(source.status) ? finishedAtMs : undefined
+            : finishedAtMs;
           const durationMs =
-            startedAtMs > 0 && finishedAtMs > 0
-              ? Math.max(0, finishedAtMs - startedAtMs)
+            startedAtMs > 0 && replyEndMs !== undefined && replyEndMs > 0
+              ? Math.max(0, replyEndMs - startedAtMs)
               : undefined;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || isUserStop(source.id));
           const turnId = isNativePaperclipRunnerRun(source) ? `${source.id}:turn:0` : `${source.id}:turn`;
@@ -3257,7 +3272,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
         if (final || timelineAnchors.length > 0 || openSegments) {
           const segment = segments[segmentIndex]!;
-          // Persistence may lag the next question; pair repeated answers in transcript order.
+          // Persistence may lag the next question; match repeated answers in transcript order.
           const sameText = (text: string) => normalizedMessageText(text) === normalizedMessageText(final?.text ?? "");
           const occurrence = final ? finalOccurrences[segmentIndex]! : 0;
           const reply = (final ? repliesByText.get(normalizedMessageText(final.text)) ?? [] : sourceReplies).filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
@@ -3297,17 +3312,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const completedSegmentFinals = segments.map((segment, index) =>
         messageItemsById.has(segmentFinalResponses[index]?.id ?? "") ||
         segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta));
-      let answerStartIndex = 0;
-      const answerStartTimes = segments.map((_, index) => {
-        // The opening input may arrive long after admission. The first answer
-        // keeps the run-start clock already shown live; later answers retain
-        // their own steering/answer boundary in a continuous legacy run.
-        const startMs = sourceIsPaperclipRunner && answerStartIndex === 0
-          ? toMs(meta?.startedAt ?? source.createdAt) || segments[0]!.startMs
-          : segments[answerStartIndex]!.startMs;
-        if (completedSegmentFinals[index]) answerStartIndex = index + 1;
-        return startMs;
-      });
+      // Question/read boundaries place answers; they never start the run clock.
+      // Admission is not execution. Without startedAt there is no duration yet.
+      const runStartedAtMs = meta?.startedAt ? toMs(meta.startedAt)
+        : source.id === liveRun?.id && liveRun.startedAt ? toMs(liveRun.startedAt) : NaN;
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
@@ -3345,14 +3353,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const answerComplete = finalResponse && !finalStreaming;
         // A successful answer owns its end. A failed/stopped run ends only
         // after its remaining items, not at an earlier saved answer's clock.
-        const segmentFinishedMs = (segmented && answerComplete && !failed
-          ? (finalEntry?.kind === "assistant" && !finalEntry.delta ? toMs(finalEntry.completedAt ?? finalEntry.ts) : undefined)
-            ?? (savedFinal && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
-            ?? finalResponse.atMs
-          : undefined) ?? (Number.isFinite(segment.endMs)
-          ? segment.endMs
-          : finished);
-        const answerStartMs = sourceIsPaperclipRunner ? answerStartTimes[segmentIndex]! : segment.startMs;
+        const segmentFinishedMs = sourceIsPaperclipRunner && !failed
+          // Prefer the completed authored item. Only an ended run's own saved
+          // reply can stand in when that receipt is unavailable.
+          ? !answerComplete
+            ? !finalResponse && isTerminalRunStatus(source.status) ? toMs(meta?.finishedAt) || NaN : NaN
+            : finalEntry?.kind === "assistant" && !finalEntry.delta
+            ? toMs(finalEntry.completedAt ?? finalEntry.ts)
+            : savedReplyEndMs(source.id, source.status, projectedComments.find(comment => comment.id === finalResponse.id)) ?? NaN
+          : (segmented && answerComplete && !failed
+            ? (finalEntry?.kind === "assistant" && !finalEntry.delta ? toMs(finalEntry.completedAt ?? finalEntry.ts) : undefined)
+              ?? (savedFinal && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
+              ?? finalResponse.atMs
+            : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : finished);
+        const answerStartMs = sourceIsPaperclipRunner ? runStartedAtMs : segment.startMs;
         const segmentDurationMs =
           Number.isFinite(answerStartMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - answerStartMs)
@@ -3769,9 +3783,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !messageItemsById.has(runnerSegmentsById.get(runnerSegmentId(tailRunId ?? "", tailSegmentIndex - 1))?.finalResponse?.id ?? "") &&
     !tailSegments[tailSegmentIndex - 1]?.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
   const tailSegmentKey = paperclipRunnerTail ? runnerSegmentId(tailRunId ?? "", tailSegmentIndex) : tailRunId;
-  const tailAnswerStartMs = tailSegments[tailSegments.slice(0, tailSegmentIndex).findLastIndex(({ entries }, index) =>
-    messageItemsById.has(runnerSegmentsById.get(runnerSegmentId(tailRunId ?? "", index))?.finalResponse?.id ?? "") ||
-    entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta)) + 1]!.startMs;
   // A reply that has ended (its terminal event is in) is finishing, not stoppable.
   // The interruption projection can still say "working" for a run whose end the page
   // already has (its status event or its terminal entry); that run is not starting again.
@@ -3858,8 +3869,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : isTerminalIssueStatus(issueStatus) ? (issueStatus === "cancelled" ? "cancelled" : "succeeded")
     : (runs.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded"));
   // Admission is not execution, and a pending send must not inherit the last run's clock.
-  const tailStartedAtMs = !tailRunId ? null : paperclipRunnerTail && tailTimelineAnchors.length > 0
-    ? Number.isFinite(tailAnswerStartMs) ? tailAnswerStartMs : null :
+  const tailStartedAtMs = !tailRunId ? null :
     (liveRun
       ? (liveRun.startedAt ? toMs(liveRun.startedAt) : null)
       : (settlingRun?.startedAtMs ?? null));
@@ -3996,9 +4006,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     tailTerminal?.runState ?? (tailHasFinalResponse ? "succeeded" : tailRunStatus);
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailCompletedAnswer = tailEntries.findLast(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
-  const tailFinishedAtMs = (tailStatus === "succeeded" && tailHasFinalResponse
-    ? (tailCompletedAnswer ? toMs(tailCompletedAnswer.completedAt ?? tailCompletedAnswer.ts) : undefined) ?? tailFinalRef.current.item?.atMs : undefined)
-    ?? tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : tailFinalRef.current.item?.atMs ?? null);
+  const tailFinishedAtMs = tailStatus === "succeeded"
+    ? !tailHasFinalResponse
+      ? !tailFinalResponse && !tailFinalRef.current.item && isTerminalRunStatus(tailRunStatus) ? tailRunFinishedAtMs : null
+      : tailCompletedAnswer ? toMs(tailCompletedAnswer.completedAt ?? tailCompletedAnswer.ts)
+      : savedReplyEndMs(tailRunId ?? "", tailRunStatus, projectedComments.find(comment =>
+        comment.id === (tailReadReceipt?.id ?? tailFinalRef.current.item?.id))) ?? null
+    : tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : null);
   const latestUserComment = useMemo(() => comments
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
