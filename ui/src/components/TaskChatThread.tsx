@@ -136,7 +136,7 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
-import { embedTaskHandoffsAtCreateBoundaries, orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
+import { embedTaskHandoffsAtCreateBoundaries, orderTaskCreationItems, taskCreationSourceRunId, type TaskCreationAnchors } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
@@ -2606,9 +2606,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // heavy assembly memo doesn't recompute on every parent render.
   const hasBrief = Boolean(issueBrief);
 
-  const creationHistory = useRef<{ scope: string; records: Map<string, RecordedTaskHandoff>; observed: Set<string> }>({ scope: "", records: new Map(), observed: new Set() });
+  const creationHistory = useRef<{ scope: string; records: Map<string, RecordedTaskHandoff>; observed: Set<string>; anchors: TaskCreationAnchors }>({ scope: "", records: new Map(), observed: new Set(), anchors: new Map() });
   const creationScope = `${companyId}:${currentUserId}:${issueId}`;
-  if (creationHistory.current.scope !== creationScope) creationHistory.current = { scope: creationScope, records: new Map(), observed: new Set() };
+  if (creationHistory.current.scope !== creationScope) creationHistory.current = { scope: creationScope, records: new Map(), observed: new Set(), anchors: new Map() };
   const taskHandoffItems = useMemo(() => {
     if (!conversationMode) return [];
     const records = creationHistory.current.records;
@@ -3198,7 +3198,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // its own result (or the run ending) settles that lifecycle.
           running: openSegments,
         }).map(item => index !== activeSegmentIndex && (item.kind === "thinking" || item.kind === "message")
-          ? { ...item, streaming: false } : item), segment.entries, runtimeRequests, openSegments)), handoffs);
+          ? { ...item, streaming: false } : item), segment.entries, runtimeRequests, openSegments)), handoffs, creationHistory.current.anchors);
       handoffs.forEach(item => embeddedHandoffIds.add(item.id));
       const projectedSegments = segments.map((segment, index) => {
         const parsedTranscript = parsedSegments[index]!;
@@ -3974,6 +3974,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         tailSegments.map((segment, index) => index === tailSegmentIndex || !paperclipRunnerTail
           ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, running: false })),
         taskHandoffItems.filter(item => item.handoff.sourceRunId === tailRunId),
+        creationHistory.current.anchors,
       );
       const withCards = cardSegments[paperclipRunnerTail ? tailSegmentIndex : 0] ?? parsed;
       return [...history, ...(tailPlanItem
