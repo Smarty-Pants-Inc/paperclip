@@ -1,5 +1,5 @@
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
+import { stageRemoteRunnerDirectory, stageRemoteRunnerFile } from "./native-session-executor.js";
 import { prepareIsolatedCodexHome, releaseMaterializedNativeRuntimeSkills, resolveRunnerdCodexSkillInputs } from "../../vendor/paperclip-runner/testing.js";
 
 function deferred() {
@@ -194,6 +195,113 @@ it.each(["missing", "routing"] as const)("removes stale remote authentication wh
 });
 
 describe("remote launch asset staging", () => {
+  it("hashes retained bundles once, skips matching bytes and publishes context only after success", async () => {
+    const f = fixture();
+    f.input.persistenceDirectories = [];
+    f.input.caBundleMapping = null;
+    const context = f.input.runtimeContext!;
+    context.filesystemRoot = join(f.root, "box with 'quotes'");
+    writeFileSync(join(f.root, "runtime-context.json"), "context");
+    function bundle(name: string, content: string) {
+      const files = [{ path: "entry.md", sha256: createHash("sha256").update(content).digest("hex"), mode: 0o444, size: Buffer.byteLength(content) }];
+      const digest = createHash("sha256").update(JSON.stringify(files)).digest("hex");
+      const manifest = JSON.stringify({ schema: "paperclip.runtime-asset-manifest.v1", digest, files, fileCount: 1, totalBytes: files[0]!.size }) + "\n";
+      const rootPath = join(f.root, "assets", "bundles", digest);
+      mkdirSync(rootPath, { recursive: true });
+      writeFileSync(join(rootPath, "entry.md"), content, { mode: 0o444 });
+      chmodSync(rootPath, 0o555);
+      const source = { ...context.source.instructions.bundle, rootPath, digest,
+        manifestDigest: createHash("sha256").update(manifest).digest("hex"), totalBytes: files[0]!.size };
+      return { source, target: { ...source, rootPath: join(context.filesystemRoot, name) } };
+    }
+    const instructions = bundle("instructions with 'quotes'", "instructions");
+    const skill = bundle("skill", "first skill");
+    context.source.instructions.bundle = instructions.source;
+    context.target.instructions.bundle = instructions.target;
+    context.source.skills[0]!.bundle = skill.source;
+    context.target.skills[0]!.bundle = skill.target;
+    const presenceReads: string[][] = [];
+    const execute = vi.fn(async (command: { command: string; args?: string[]; stdin?: string }) => {
+      let args = command.args;
+      if (command.command === "node") {
+        // Audit real target content reads, without replacing the actual fs/tar work.
+        const audit = `const auditFs=require("node:fs"),read=auditFs.readFileSync; auditFs.readFileSync=function(path,...args){console.error("READ:"+path);return read.call(this,path,...args);};\n`;
+        args = ["-e", audit + args![1], args![2]!];
+      }
+      const result = spawnSync(command.command, args, { input: command.stdin, encoding: "utf8" });
+      if (command.command === "node") presenceReads.push(result.stderr.toString().split("\n").filter(line => line.startsWith("READ:")));
+      return { exitCode: result.status, timedOut: false, stdout: result.stdout, stderr: result.stderr };
+    });
+    const runner = { execute } as unknown as typeof f.input.runner;
+    const target = { kind: "remote", transport: "ssh", remoteCwd: f.root } as never;
+    f.input.runner = runner;
+    f.input.stageDirectory = asset => stageRemoteRunnerDirectory({ target, runner, ...asset });
+    f.input.stageFile = asset => stageRemoteRunnerFile({ target, runner, ...asset });
+    f.input.stageRuntimeBundle = asset => stageRemoteRunnerDirectory({ target, runner, ...asset, runtimeBundle: true });
+    await stageRemoteLaunchAssets(f.input);
+    expect(execute.mock.calls.filter(([command]) => command.stdin).length).toBe(3); // Two bundles, then context.
+    expect(readFileSync(join(skill.target.rootPath, "entry.md"), "utf8")).toBe("first skill");
+    expect(statSync(instructions.target.rootPath).mode & 0o777).toBe(0o555);
+    execute.mockClear();
+    await stageRemoteLaunchAssets(f.input);
+    expect(execute.mock.calls).toHaveLength(2); // One presence command, then context JSON; no bundle bytes.
+    expect(execute.mock.calls[0]![0].stdin).toBeUndefined();
+    expect(execute.mock.calls[1]![0].stdin).toBe(Buffer.from("context").toString("base64"));
+    expect(presenceReads[0]).toEqual([]); // Absent targets are never read.
+    expect(presenceReads.at(-1)).toHaveLength(2);
+    expect(statSync(join(skill.target.rootPath, "entry.md")).mode & 0o777).toBe(0o444);
+    const changed = bundle("changed-skill", "changed skill");
+    context.source.skills[0]!.bundle = changed.source;
+    context.target.skills[0]!.bundle = changed.target;
+    const instructionMtime = statSync(join(instructions.target.rootPath, "entry.md")).mtimeMs;
+    execute.mockClear();
+    await stageRemoteLaunchAssets(f.input);
+    expect(execute.mock.calls).toHaveLength(3);
+    expect(execute.mock.calls[1]![0].args![1]).toContain(changed.target.rootPath.replaceAll("'", "'\\''"));
+    expect(execute.mock.calls[1]![0].args![1]).not.toContain(instructions.target.rootPath.replaceAll("'", "'\\''"));
+    expect(statSync(join(instructions.target.rootPath, "entry.md")).mtimeMs).toBe(instructionMtime);
+    expect(readFileSync(join(changed.target.rootPath, "entry.md"), "utf8")).toBe("changed skill");
+    // Matching metadata or an attacker-written manifest cannot hide same-size edits.
+    const entry = join(changed.target.rootPath, "entry.md");
+    writeFileSync(`${changed.target.rootPath}.manifest.json`, JSON.stringify(changed.source));
+    chmodSync(entry, 0o644);
+    writeFileSync(entry, "changed Skill");
+    chmodSync(entry, 0o444);
+    execute.mockClear();
+    await stageRemoteLaunchAssets(f.input);
+    expect(execute.mock.calls).toHaveLength(3);
+    expect(presenceReads.at(-1)).toHaveLength(2);
+    expect(readFileSync(entry, "utf8")).toBe("changed skill");
+    // Mode changes alone also miss the content digest.
+    chmodSync(entry, 0o400);
+    execute.mockClear();
+    await stageRemoteLaunchAssets(f.input);
+    expect(execute.mock.calls).toHaveLength(3);
+    expect(statSync(entry).mode & 0o777).toBe(0o444);
+    // Count/size mismatches fail fast, before reading any bytes of that bundle.
+    for (const damage of ["extra", "larger", "missing"]) {
+      chmodSync(changed.target.rootPath, 0o755);
+      if (damage === "extra") writeFileSync(join(changed.target.rootPath, "extra"), "extra");
+      else if (damage === "missing") rmSync(entry);
+      else { chmodSync(entry, 0o644); writeFileSync(entry, "wrong byte size"); chmodSync(entry, 0o444); }
+      chmodSync(changed.target.rootPath, 0o555);
+      execute.mockClear();
+      await stageRemoteLaunchAssets(f.input);
+      expect(execute.mock.calls).toHaveLength(3);
+      expect(presenceReads.at(-1)).toEqual([`READ:${join(instructions.target.rootPath, "entry.md")}`]);
+      expect(readdirSync(changed.target.rootPath)).toEqual(["entry.md"]);
+      expect(readFileSync(entry, "utf8")).toBe("changed skill");
+    }
+    // A redirected target fails staging; the previously published context survives.
+    chmodSync(changed.target.rootPath, 0o755);
+    rmSync(changed.target.rootPath, { recursive: true });
+    symlinkSync(instructions.target.rootPath, changed.target.rootPath);
+    writeFileSync(join(f.root, "runtime-context.json"), "must not publish");
+    execute.mockClear();
+    await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("runner_remote_directory_staging_failed");
+    expect(readFileSync(join(context.filesystemRoot, "runtime-context.json"), "utf8")).toBe("context");
+    expect(execute.mock.calls).toHaveLength(2);
+  });
   it("delivers the selected Codex skills to the same discoverable path used by explicit turn input", async () => {
     const f = await filesystemFixture();
     await stageRemoteLaunchAssets(f.input);

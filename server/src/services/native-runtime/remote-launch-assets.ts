@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
@@ -11,6 +12,66 @@ type StageAsset = {
   targetPath: string;
   mode: number;
 };
+
+const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+
+async function runtimeBundleIdentity(root: string) {
+  const files: { path: string; mode: number; size: number }[] = [];
+  async function visit(relative: string): Promise<void> {
+    const stat = await lstat(resolve(root, relative));
+    if (stat.isDirectory()) {
+      for (const name of await readdir(resolve(root, relative))) await visit(relative ? `${relative}/${name}` : name);
+    } else if (stat.isFile()) files.push({ path: relative, mode: stat.mode & 0o7777, size: stat.size });
+    else throw new Error("runner_remote_bundle_source_invalid");
+  }
+  await visit("");
+  files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  const entries = [];
+  for (const file of files) entries.push([file.path, file.mode, sha256(await readFile(resolve(root, file.path)))]);
+  return { digest: sha256(JSON.stringify(entries)), fileCount: files.length, totalBytes: files.reduce((sum, file) => sum + file.size, 0) };
+}
+
+// Walk metadata first: a missing or partially hydrated target must not force
+// downloads by reading file contents before its count and byte size match.
+const checkRuntimeBundles = `
+const fs = require("node:fs"), p = require("node:path"), crypto = require("node:crypto");
+const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+const present = JSON.parse(process.argv[1]).map(asset => {
+  try {
+    const files = [];
+    function visit(relative) {
+      const stat = fs.lstatSync(p.join(asset.targetPath, relative));
+      if (stat.isDirectory()) {
+        if (stat.mode & 0o222) throw Error("writable_bundle_directory");
+        for (const name of fs.readdirSync(p.join(asset.targetPath, relative))) visit(relative ? relative + "/" + name : name);
+      } else if (stat.isFile()) files.push({ path: relative, mode: stat.mode & 0o7777, size: stat.size });
+      else throw Error("unsafe_bundle_entry");
+    }
+    const root = fs.lstatSync(asset.targetPath);
+    if (!root.isDirectory() || (root.mode & 0o7777) !== asset.mode) return false;
+    visit("");
+    if (files.length !== asset.fileCount || files.reduce((sum, file) => sum + file.size, 0) !== asset.totalBytes) return false;
+    files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    return hash(JSON.stringify(files.map(file => [file.path, file.mode, hash(fs.readFileSync(p.join(asset.targetPath, file.path)))]))) === asset.digest;
+  } catch { return false; }
+});
+process.stdout.write(JSON.stringify(present));
+`;
+
+async function missingRuntimeBundles(runner: CommandManagedRuntimeRunner, assets: StageAsset[]): Promise<StageAsset[]> {
+  const identities = [];
+  for (const asset of assets) identities.push({ targetPath: asset.targetPath, mode: asset.mode, ...await runtimeBundleIdentity(asset.sourcePath) });
+  const result = await runner.execute({ command: "node", args: ["-e", checkRuntimeBundles, JSON.stringify(identities)],
+    bypassSession: true, timeoutMs: 30_000 });
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
+  }
+  const present: unknown = JSON.parse(result.stdout);
+  if (!Array.isArray(present) || present.length !== assets.length || present.some(value => typeof value !== "boolean")) {
+    throw new Error("runner_remote_directory_presence_invalid");
+  }
+  return assets.filter((_, index) => !present[index]);
+}
 
 type LaunchAssetsInput = {
   scope?: "launch" | "recovery";
@@ -30,6 +91,7 @@ type LaunchAssetsInput = {
   caBundleMapping: { sourcePath: string; targetPath: string } | null;
   stageFile: (input: StageAsset) => Promise<void>;
   stageDirectory: (input: StageAsset) => Promise<void>;
+  stageRuntimeBundle?: (input: StageAsset) => Promise<void>;
   isolatedCodexSkills?: { workspaceRoot: string };
   trace?: NativeRunTrace;
 };
@@ -148,17 +210,20 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     const context = input.runtimeContext;
     if (!context) return;
     await measure("stage.asset.runtime_context", async () => {
-      await input.stageDirectory({
-        sourcePath: context.source.instructions.bundle.rootPath,
-        targetPath: context.target.instructions.bundle.rootPath,
-        mode: 0o555,
-      });
-      for (let index = 0; index < context.source.skills.length; index += 1) {
-        await input.stageDirectory({
-          sourcePath: context.source.skills[index]!.bundle.rootPath,
-          targetPath: context.target.skills[index]!.bundle.rootPath,
-          mode: 0o555,
-        });
+      const sources = [context.source.instructions.bundle, ...context.source.skills.map((skill: NativeRuntimeContextSnapshot["skills"][number]) => skill.bundle)];
+      const targets = [context.target.instructions.bundle, ...context.target.skills.map((skill: NativeRuntimeContextSnapshot["skills"][number]) => skill.bundle)];
+      const assets = sources.map((bundle, index) => ({ sourcePath: bundle.rootPath,
+        targetPath: targets[index]!.rootPath, mode: 0o555 }));
+      if (input.stageRuntimeBundle && !input.runner.syncIn) {
+        const bundlesToStage = await missingRuntimeBundles(input.runner, assets);
+        const stage = async () => { for (const bundle of bundlesToStage) await input.stageRuntimeBundle!(bundle); };
+        if (input.trace) {
+          await input.trace.measure("stage.asset.runtime_context.bundles", stage,
+            { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
+        } else await stage();
+      } else {
+        // Keep native sync-in and callers without runtime-bundle staging unchanged.
+        for (const { sourcePath, targetPath, mode } of assets) await input.stageDirectory({ sourcePath, targetPath, mode });
       }
       await input.stageFile({
         sourcePath: resolve(input.root, "runtime-context.json"),
