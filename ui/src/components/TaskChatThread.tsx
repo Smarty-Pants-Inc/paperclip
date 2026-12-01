@@ -1891,8 +1891,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const delivery = deliveryPointsByRun.get(run.id) ?? steeringDeliveryPoints([]);
       if (delivery.hasInputs) for (const [id, point] of safe)
         if (point.runId === run.id && point.identity.startsWith("ack:")) safe.delete(id);
-      const receipts = linkedRunMetaById.get(run.id)?.resultJson?.queuedSteeringAcknowledgements as
-        Record<string, { acknowledgedAt?: string; afterEventSeq?: number }> | undefined;
+      // Status-only live reads must not erase receipts carried by another read.
+      // Merge by input identity, never by the ACK event's own sequence number.
+      const receipts: Record<string, { acknowledgedAt?: string; afterEventSeq?: number }> = {};
+      for (const read of [linkedRunMetaById.get(run.id), ...(liveRuns ?? []).filter(live => live.id === run.id),
+        ...(activeRun?.id === run.id ? [activeRun] : [])]) {
+        const acknowledgements = read?.resultJson?.queuedSteeringAcknowledgements as typeof receipts | undefined;
+        for (const [id, receipt] of Object.entries(acknowledgements ?? {}))
+          if (receipt) receipts[id] = { ...receipts[id], ...receipt };
+      }
       for (const id of Object.keys(receipts ?? {})) owners.set(id, run.id);
       for (const [questionId, point] of heardDeliveryPoints(delivery, preHeardDrivers.get(run.id), receipts))
         safe.set(`${run.id}:${questionId}`, { ...point, runId: run.id, questionId });
