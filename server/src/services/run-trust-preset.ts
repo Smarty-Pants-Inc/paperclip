@@ -45,10 +45,14 @@ export async function resolveAndRetainRunTrustPreset(
     });
     if (trustPreset.kind === "denied" && trustPreset.reason === "missing_low_trust_boundary_scope") {
       const issueId = run.contextSnapshot?.issueId;
+      // Plain read, no row lock: this transaction already holds the run row, and
+      // every other writer (a person's Stop, the review claim) locks the task row
+      // before the run row. Locking the task here would invert that order and let
+      // a reviewer start deadlock with a Stop.
       const [issue] = typeof issueId === "string" ? await tx.select({ id: issues.id }).from(issues).where(and(
         eq(issues.id, issueId), eq(issues.companyId, input.companyId),
         eq(issues.executionRunId, input.runId),
-      )).for("update") : [];
+      )) : [];
       if (issue && await getNativeReviewAssignment(tx as unknown as Db, {
         companyId: input.companyId, issueId: issue.id, agentId: input.agentId,
         contextSnapshot: run.contextSnapshot,
