@@ -57,9 +57,11 @@ export function unshownStatusText(source: string, shown: string) {
 
 type Place = "top" | "footer";
 const TaskStatusPlace = createContext<Place>("top");
+export const TaskStatusNoticeRun = createContext<string | null>(null);
 const TaskChatStatusContext = createContext({
   text: { top: "", footer: "" }, heldVisible: false, canRetry: undefined as boolean | undefined,
-  report: (_place: Place, _owner: string, _text: string) => {},
+  noticeRunIds: new Set<string>() as ReadonlySet<string>,
+  report: (_place: Place, _owner: string, _text: string, _runId?: string | null) => {},
   reportHeld: (_owner: string, _visible: boolean) => {},
 });
 
@@ -67,7 +69,7 @@ const TaskChatStatusContext = createContext({
 export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId }: {
   children: ReactNode; canRetry: boolean; taskId?: string; draftTaskId?: string;
 }) {
-  const [copies, setCopies] = useState<Record<string, { place: Place; text: string }>>({});
+  const [copies, setCopies] = useState<Record<string, { place: Place; text: string; runId?: string | null }>>({});
   const [heldOwners, setHeldOwners] = useState<Record<string, boolean>>({});
   const previousTaskId = useRef(taskId);
   const [reportEpoch, setReportEpoch] = useState(0);
@@ -85,11 +87,11 @@ export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId
   const reportHeld = useCallback((owner: string, visible: boolean) => {
     setHeldOwners(current => Boolean(current[owner]) === visible ? current : { ...current, [owner]: visible });
   }, [reportEpoch]);
-  const report = useCallback((place: Place, owner: string, text: string) => {
+  const report = useCallback((place: Place, owner: string, text: string, runId?: string | null) => {
     setCopies(current => {
-      if (current[owner]?.text === text && current[owner]?.place === place || !text && !current[owner]) return current;
+      if (current[owner]?.text === text && current[owner]?.place === place && current[owner]?.runId === runId || !text && !current[owner]) return current;
       const next = { ...current };
-      if (text) next[owner] = { place, text }; else delete next[owner];
+      if (text) next[owner] = { place, text, runId }; else delete next[owner];
       return next;
     });
   }, [reportEpoch]);
@@ -97,7 +99,9 @@ export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId
     top: Object.values(copies).filter(copy => copy.place === "top").map(copy => copy.text).join(" "),
     footer: Object.values(copies).filter(copy => copy.place === "footer").map(copy => copy.text).join(" "),
   }), [copies]);
-  const value = useMemo(() => ({ text, heldVisible, canRetry, report, reportHeld }), [text, heldVisible, canRetry, report, reportHeld]);
+  // Only mounted copy reports ownership; a projection that returned null has none.
+  const noticeRunIds = useMemo(() => new Set(Object.values(copies).flatMap(copy => copy.runId ? [copy.runId] : [])), [copies]);
+  const value = useMemo(() => ({ text, heldVisible, canRetry, noticeRunIds, report, reportHeld }), [text, heldVisible, canRetry, noticeRunIds, report, reportHeld]);
   return <TaskChatStatusContext.Provider value={value}>{children}</TaskChatStatusContext.Provider>;
 }
 
@@ -107,7 +111,8 @@ export const useTaskChatStatus = () => useContext(TaskChatStatusContext);
 export function useReportTaskStatus(text: string, place: Place) {
   const { report } = useTaskChatStatus();
   const owner = useId();
-  useLayoutEffect(() => { report(place, owner, text); }, [text, place, owner, report]);
+  const runId = useContext(TaskStatusNoticeRun);
+  useLayoutEffect(() => { report(place, owner, text, runId); }, [text, place, owner, report, runId]);
   useLayoutEffect(() => () => report(place, owner, ""), [place, owner, report]);
 }
 

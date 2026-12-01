@@ -1,5 +1,5 @@
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
+import { retryInstructionText, statusSentences, TaskStatusCopy, TaskStatusNoticeRun, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
 import type { ExecutionBlocker, IssueQueuedCommentQueue, IssueRelationIssueSummary, TaskInterruptionPresentation } from "@paperclipai/shared";
@@ -210,11 +210,11 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
   const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
-  return <><ExecutionBlockerNoticeContent {...props} error={error} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
+  return <TaskStatusNoticeRun.Provider value={props.presentation?.observedRunId ?? null}><ExecutionBlockerNoticeContent {...props} error={error} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
     {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
       <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
       {retainSlowRetry ? <Button variant="outline" size="sm" onClick={props.onRetry} data-testid="task-execution-retry">Retry</Button> : null}
-    </div> : null}</>;
+    </div> : null}</TaskStatusNoticeRun.Provider>;
 }
 
 function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
@@ -481,7 +481,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       </div>
     </div>
   );
-  if (!optimistic && presentation?.userAction === "unblock") return (
+  if (!optimistic && presentation?.userAction === "unblock") return statusCopy(`The agent stopped and needs your help to continue. Read its last comment, do what it asks${canRetry && presentation.canRetry ? ", then Retry." : "."}`,
     <div className={cn("pt-4", className)}>
       <div role="status" aria-label="Task status" data-testid="task-execution-waiting"
         className="flex items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
