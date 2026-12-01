@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
@@ -27,7 +27,7 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
       .for("update", { of: heartbeatRuns });
-    if (!issue || !row || !["failed", "cancelled", "timed_out", "interrupted"].includes(row.run.status) ||
+    if (!issue || !row || !["failed", "cancelled", "timed_out", "interrupted", "succeeded"].includes(row.run.status) ||
         row.config.provider !== "pi_rpc") return;
     const result = parseObject(row.run.resultJson);
     const contextSnapshot = parseObject(row.run.contextSnapshot);
@@ -71,6 +71,17 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
         .map(([id]) => id),
       ...inheritedIds,
     ])].filter(id => !answered.has(id));
+    // Pi can end a run (agent_end) with an accepted steer still in its queue: in a succeeded run an ACK'd
+    // steer with no heard item ('<turn>:input:<commentId>') was never read; it is the next run's. Only a run
+    // whose driver marks what Pi heard (it has at least one input item, the opening's too) can show that.
+    if (row.run.status === "succeeded" && ids.length) {
+      const acked = new Set(Object.keys(parseObject(result.queuedSteeringAcknowledgements)));
+      const inputs = (await tx.select({ itemId: sql<string>`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId'` })
+        .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, scope.companyId), eq(heartbeatRunEvents.runId, scope.id),
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:%'`))).map(event => String(event.itemId).split(":input:").pop());
+      const heard = new Set(inputs);
+      ids = inputs.length ? ids.filter(id => acked.has(id) && !heard.has(id)) : [];
+    }
     if (preDispatch) {
       const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload })
         .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
@@ -124,9 +135,9 @@ export async function requeueContinuousUnanswered(db: Db, scope: { id: string; c
       // but never make these follow-ups dispatchable.
       status: outputWithoutResult ? "failed" : "deferred_issue_execution",
       ...(outputWithoutResult ? { finishedAt: new Date(), error: "native_provider_output_without_result" } : {}),
-      // This is a pending input receipt, not another automatic start. Only the
-      // existing bounded retry scheduler (or the person's next message/Retry)
-      // may start a successor; its first turn claims these saved inputs.
+      // A pending input receipt. The release that called this (run-control's
+      // releaseIssueExecutionAndPromote) drains it like any deferred wake, so it can
+      // become the next run; that run's first turn claims these saved inputs.
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
         ...(preDispatch ? { preDispatchInputOnly: true, preDispatchSourceRunId: scope.id } : {}) }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
