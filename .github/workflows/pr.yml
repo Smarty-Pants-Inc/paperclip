@@ -23,9 +23,9 @@ permissions:
 jobs:
   ci:
     if: github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')
-    # Master requires CODEOWNERS review for .github/**, including this workflow.
-    # The AWS runner group permits pr-trusted.yml@refs/heads/master.
-    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+    # Fork-only CI test selection also applies to direct Node test commands.
+    # Keep the existing runner routing in the reusable workflow.
+    uses: Smarty-Pants-Inc/paperclip/.github/workflows/pr-trusted.yml@master
 
   pi_rpc_closure:
     name: Native Pi RPC closure
