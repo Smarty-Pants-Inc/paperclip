@@ -73,7 +73,6 @@ import { registerToolReviewExpiryWork } from "../services/tool-review-expiry-wor
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 vi.mock("../services/github-app-credentials.js", async original => ({
   ...await original<typeof import("../services/github-app-credentials.js")>(),
   resolveGitHubAppCredential: vi.fn(async (_db, connection) => ({ token: `app-token-${connection.id}`, expiresAt: Date.now() + 3_600_000 })),
@@ -81,12 +80,6 @@ vi.mock("../services/github-app-credentials.js", async original => ({
     account: { login: connection.config.methodConfig.repositories.trim().split("/")[0] }, repository_selection: "all",
   })),
 }));
-const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TOOL_REVIEW_TEST_DATABASE_URL");
-const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-const testToolActionSigningSecret = "test-tool-action-signing-secret";
-type ToolGatewayServiceOptions = NonNullable<Parameters<typeof createToolGatewayService>[1]>;
-=======
 import {
   createRemoteMcpToolFixture,
   createRunFixture,
@@ -100,7 +93,6 @@ import {
   testToolActionSigningSecret,
   type ToolGatewayServiceOptions,
 } from "./helpers/tool-gateway-service-harness.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
   const h = createToolGatewayDbHarness();
@@ -1743,7 +1735,6 @@ describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
       await settle(); await expectExpired(pending.id, pending.invocationId); await quiet();
     });
   });
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 
   it("gates write tools with an action request and executes only stored reviewed arguments once", async () => {
     const { company, agent, run } = await createRunFixture(db);
@@ -3923,6 +3914,4 @@ describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
     expect(serialized).not.toContain("sk-secret-value");
     expect(serialized).toContain("***REDACTED***");
   });
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 });

@@ -14,7 +14,6 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { issueService } from "../issues.js";
 import * as nativeResponseNotifications from "../native-response-presentation-notifications.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { publishContinuousNativeReply } from "./native-continuous-reply.js";
 import { answeredContinuousHeldRun, readContinuousSessionInput } from "./continuous-session-input.js";
 import { requeueContinuousUnanswered } from "./native-continuous-unanswered.js";
@@ -28,9 +27,7 @@ import { questionResponseDeliveryService, type QuestionResponseDeliveryServiceOp
 import { deliverConversationComments } from "../agent-conversations.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
-=======
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 const heldSteering = vi.hoisted(() => ({ available: false, reject: false, sent: [] as string[], ack: undefined as Promise<void> | undefined,
   onSend: undefined as ((commentId: string) => Promise<void>) | undefined,

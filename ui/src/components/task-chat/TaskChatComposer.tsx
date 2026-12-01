@@ -7,11 +7,7 @@ import {
   useEffect,
   useLayoutEffect,
   useId,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   useImperativeHandle,
-=======
-  useLayoutEffect,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   useRef,
   useState,
   type ChangeEvent,
@@ -679,10 +675,7 @@ export function TaskChatComposer({
   const phoneRow = mobile && !creation && !queuedEdit;
   const effectivePlaceholder = queuedEdit
     ? "Edit queued message…"
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     : (placeholder ?? (phoneRow && pendingMode === "standard" ? "Message…" : modePlaceholder(pendingMode, assigneeName, mobile)));
-=======
-    : (placeholder ?? modePlaceholder(pendingMode, assigneeName, mobile));
   const planCommandOption: ActionCommandOption = {
     id: "action:plan",
     kind: "action",
@@ -691,7 +684,6 @@ export function TaskChatComposer({
     description: "Plan before acting. Nothing changes until you accept the plan.",
     aliases: ["plan", "planning"],
   };
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   const goalUnavailable = runnerGoalCapability?.availability !== "available";
   const goalCommandOption: ActionCommandOption = {
     id: "action:goal",
@@ -1180,9 +1172,10 @@ export function TaskChatComposer({
         changeBody(bodyRef.current);
       }
       sentModeChoice.current = { attemptId, generation: submittedModeGeneration };
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       try {
-        if (runSettings) {
+        if (swarmCommand) {
+          await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
+        } else if (runSettings) {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
         } else {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
@@ -1193,14 +1186,6 @@ export function TaskChatComposer({
         const confirmed = (mountedTaskKey.current === draftKey && confirmedSubmissionIdsRef.current?.has(attemptId)) ||
           settledSubmissionIds.current.has(JSON.stringify([draftKey, attemptId]));
         if (!confirmed) throw error;
-=======
-      if (swarmCommand) {
-        await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
-      } else if (runSettings) {
-        await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
-      } else {
-        await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       }
       // Navigation does not invalidate the server receipt. Settle the captured
       // task before checking whether this composer is still on screen.
@@ -1406,11 +1391,13 @@ export function TaskChatComposer({
         }
         readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
         mentions={mentions}
-        actionCommands={creation ? [] : conversationMode ? [{
+        actionCommands={conversationMode ? [{
           id: "action:new", kind: "action", command: "new", name: "New session",
           description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
           disabled,
-        }] : [goalCommandOption]}
+        }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
+          // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
+          : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
         onSubmit={() => void submit()}
         submitKey={submitKey}
         fileDropTarget="parent"
@@ -1606,41 +1593,7 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
           {!phoneRow ? composerInput : null}
-=======
-          <div data-testid="task-chat-composer-input">
-            <MarkdownEditor
-              ref={editorRef}
-              value={body}
-              onChange={changeBody}
-              placeholder={
-                disabled
-                  ? (disabledReason ?? "Composer disabled")
-                  : effectivePlaceholder
-              }
-              readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
-              mentions={mentions}
-              actionCommands={conversationMode ? [{
-                id: "action:new", kind: "action", command: "new", name: "New session",
-                description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
-                disabled,
-              }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
-                // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-                : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
-              onSubmit={() => void submit()}
-              submitKey={submitKey}
-              fileDropTarget="parent"
-              bordered={false}
-              className={cn(disabled && "opacity-60")}
-              contentClassName={
-                mobile
-                  ? "max-h-(--tc-composer-editor-max-height) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-base scrollbar-auto-hide"
-                  : "max-h-(--sz-28dvh) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-sm scrollbar-auto-hide"
-              }
-            />
-          </div>
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
           {actionError ? (
             <div className="flex items-start gap-1 px-1">

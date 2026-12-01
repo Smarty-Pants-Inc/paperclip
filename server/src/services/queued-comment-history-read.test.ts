@@ -6,11 +6,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
 import { PaperclipRunnerToolAuthority } from "./native-runtime/paperclip-runner-tool-authority.js";
 import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { PaperclipRunnerSemanticAuthority } from "./native-runtime/runner-semantic-authority.js";
-=======
 import { uniqueIssuePrefix } from "../__tests__/helpers/issue-prefix.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 const support = await getEmbeddedPostgresTestSupport();
 const USER = "history-read-user";

@@ -134,9 +134,7 @@ export interface InstanceExperimentalSettings {
    * flipping it later does not change an existing first task.
    */
   enableFirstTaskPlanProposal: boolean;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   enableQueuedMessageSteerCountdown: boolean;
-=======
   /**
    * Experimental Paperclip Cloud onboarding starter inference: provides a
    * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
@@ -144,7 +142,6 @@ export interface InstanceExperimentalSettings {
    * then prompts to connect their own subscription when exhausted.
    */
   enableCloudTrialInference: boolean;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   autoRestartDevServerWhenIdle: boolean;
   enableWorkspaceBranchReconcileForward: boolean;
   enableWorkspaceDirtyQuarantineRepair: boolean;

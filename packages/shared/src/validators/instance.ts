@@ -94,11 +94,8 @@ export const instanceExperimentalSettingsSchema = z.object({
   enablePaperclipDeveloperMode: z.boolean().default(false),
   enableSimplifiedEnglishInteractions: z.boolean().default(false),
   enableFirstTaskPlanProposal: z.boolean().default(false),
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   enableQueuedMessageSteerCountdown: z.boolean().default(false),
-=======
   enableCloudTrialInference: z.boolean().default(false),
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   autoRestartDevServerWhenIdle: z.boolean().default(false),
   enableWorkspaceBranchReconcileForward: z.boolean().default(true),
   enableWorkspaceDirtyQuarantineRepair: z.boolean().default(true),

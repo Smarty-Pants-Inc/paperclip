@@ -602,17 +602,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             )}
           >
             <StandaloneBrowserControls mobile={isMobile} />
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
             <BreadcrumbBar showPropertiesToggle={chatOpen} toolbarAction={<>{chatListCollapsed ? <AgentConversationsSidebar compact /> : null}{chatListToggle}</>} />
-            {isMobile && isCompanySettingsRoute ? (
-              <div className="border-b border-border px-4 pb-3">
-                <CompanySettingsNav />
-              </div>
-            ) : null}
-=======
-            <BreadcrumbBar showPropertiesToggle={isAgentChatRoute} toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined} />
             {mobileContextualNav}
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
           </div>
           <div className={cn(
             "app-content-row",

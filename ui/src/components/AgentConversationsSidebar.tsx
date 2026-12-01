@@ -16,11 +16,7 @@ import { AgentChatPin, agentChatPinKey, useAgentChatPins } from "./AgentChatPin"
 const EMPTY_AGENTS: Agent[] = [];
 
 /** Account- and company-scoped data for the secondary chat navigation. */
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-export function AgentConversationsSidebar({ compact = false, detailed = false }: { compact?: boolean; detailed?: boolean } = {}) {
-=======
-export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+export function AgentConversationsSidebar({ compact = false, detailed = false, mobileSwitcher = false }: { compact?: boolean; detailed?: boolean; mobileSwitcher?: boolean } = {}) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const agentChatPins = useAgentChatPins();
   const unreadMessageCounts = useMemo(() => new Map((chats.data ?? [])
@@ -73,29 +69,13 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   }, [chats.data, activeId]);
   const unreadAgentIds = useMemo(() => (chats.data ?? [])
     .flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : []), [chats.data]);
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-  const conversations = (chats.data ?? []).flatMap(chat => {
-    const agent = chat.conversationAgentId ? byId.get(chat.conversationAgentId) : undefined;
-    return agent ? [agent] : [];
-  });
-  if (active && !conversations.some(agent => agent.id === active.id)) conversations.unshift(active);
-  // Everyone you can chat with is listed, not only agents you've already
-  // talked to: conversations first by recent activity, then the rest of the
-  // roster alphabetically. Same eligibility rule as the Agents nav section —
-  // terminated agents and agents you've left are omitted.
-  const listedIds = new Set(conversations.map(agent => agent.id));
-  const teammates = roster
-    .filter(agent => !listedIds.has(agent.id) && agent.status !== "terminated"
-      && (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left"))
-    .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
   // Prefer the latest visible message; chats without messages retain their title/role fallback.
-  const listed = detailed ? chats.data ?? [] : [];
-  const previews = Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview || chat.title]));
-  const chatActivity = Object.fromEntries(listed.map(chat => [chat.conversationAgentId!, { at: chat.updatedAt }]));
-=======
-  const previews = useMemo(() => Object.fromEntries((chats.data ?? []).filter(chat => chat.conversationState === "active")
-    .map(chat => [chat.conversationAgentId!, "Working…"])), [chats.data]);
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+  const previews = useMemo(() => {
+    const listed = detailed ? chats.data ?? [] : [];
+    return Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview || chat.title]));
+  }, [chats.data, detailed]);
+  const chatActivity = useMemo(() => Object.fromEntries((detailed ? chats.data ?? [] : [])
+    .map(chat => [chat.conversationAgentId!, { at: chat.updatedAt }])), [chats.data, detailed]);
   const pinnedAgentIds = useMemo(() => {
     const prefix = `agent-chat:${companyId}:`;
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
@@ -104,13 +84,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     compact={compact}
     mobileSwitcher={mobileSwitcher}
     existingChatAgentIds={existingChatAgentIds}
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    activeId={active?.id} previews={previews} chatActivity={chatActivity}
-=======
     activeId={active?.id}
     activeAgent={active}
     previews={previews}
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+    chatActivity={chatActivity}
     unreadAgentIds={unreadAgentIds}
     unreadMessageCounts={unreadMessageCounts}
     pinnedAgentIds={pinnedAgentIds}

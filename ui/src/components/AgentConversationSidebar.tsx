@@ -18,11 +18,8 @@ export interface AgentConversationSidebarProps {
   existingChatAgentIds?: readonly string[];
   availableAgents?: Agent[];
   activeId?: string;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-  /** Per agent: server-projected plain text, up to two lines; the agent's role when absent. */
-=======
   activeAgent?: Agent;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+  /** Per agent: server-projected plain text, up to two lines; the agent's role when absent. */
   previews?: Record<string, string>;
   /** Per agent with a chat: when it last changed, not whether a turn is running. */
   chatActivity?: Record<string, { at: Date | string }>;
@@ -48,11 +45,7 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-export function AgentConversationSidebar({ agents, compact = false, existingChatAgentIds, availableAgents = agents, activeId, previews = {}, chatActivity, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
-=======
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, chatActivity, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState(initialSearch);

@@ -1,4 +1,3 @@
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
@@ -10,12 +9,8 @@ import { buildNativeModelEnvelope } from "@paperclipai/paperclip-runner";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-=======
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
 import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import { renderNativeSessionHandoff } from "./native-session-handoff.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
 const modelFacingHistorySources = [
   "../../../../packages/shared/src/types/execution-continuation.ts",
@@ -32,7 +27,6 @@ describe("model-facing history run ids", () => {
     expect([...names].filter((name) => !MODEL_HIDDEN_RUN_ID_KEYS.has(name)).sort()).toEqual([]);
   });
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   it("bounds whole handoffs by keeping the newest messages whole and naming every omission", () => {
     const entries = Array.from({ length: 6 }, (_, i) => ({ kind: "message", id: String(i), body: `${i}:` + "🦖".repeat(45_000) }));
     const rendered = renderNativeSessionHandoff({ issueId: "task", generation: 1, mode: "whole", entries, omittedEntriesAtLeast: 0 });
@@ -172,13 +166,13 @@ describe("model-facing history run ids", () => {
     expect("task" in resumed && resumed.task.prompt).not.toContain("original goal");
     // The runtime uses the same full envelope if actual recovery fails.
     expect(buildNativeModelEnvelope(input).task.prompt).toContain("Lead with the answer");
-=======
+  });
+
   it("hides the reviewer run of a child review outcome", () => {
     const outcome = { id: "interaction-1", kind: "request_confirmation", status: "accepted",
       result: { sourceRunId: "run-a", reviewerRunId: "run-b", decision: "approved", resolvedAt: null } };
     expect(withoutModelHiddenRunIds(outcome)).toEqual({ id: "interaction-1", kind: "request_confirmation", status: "accepted",
       result: { decision: "approved", resolvedAt: null } });
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   });
 });
 
@@ -186,6 +180,66 @@ const swarmRunId = "5a1d0c2e-7f3b-4c41-9b0a-0d3c8e9f1a21";
 const reply = "Both requested files have been created in the task folder and verified.";
 
 describe("renderNativeSessionHandoff", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), boundaryId = randomUUID(), requestId = randomUUID();
+  const workflowDocumentId = randomUUID(), workflowRevisionId = randomUUID();
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-native-handoff-");
+    db = createDb(database.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Handoff", issuePrefix: "HAND" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Dickens", role: "general", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
+      conversationAgentId: agentId, conversationUserId: "user", conversationState: "active", conversationSessionGeneration: 2 });
+    await db.insert(issueComments).values([
+      { companyId, issueId, body: "OLD TOPIC", authorUserId: "user", createdAt: new Date(1_000) },
+      { id: boundaryId, companyId, issueId, body: "/new", authorUserId: "user", createdAt: new Date(2_000) },
+      { id: requestId, companyId, issueId, body: "Build a GitHub PR review bot\n" + "x".repeat(6_000) + "\nFinal constraint: require a team review", authorUserId: "user", createdAt: new Date(3_000) },
+      { companyId, issueId, body: "Deleted private message", authorUserId: "user", createdAt: new Date(4_000), deletedAt: new Date(5_000) },
+      { companyId, issueId, body: "UNTRUSTED BODY", authorAgentId: agentId, createdAt: new Date(5_000),
+        sourceTrust: { preset: "low_trust_review", disposition: "quarantined", sourceIssueId: issueId } },
+      { companyId, issueId, body: "FUTURE MESSAGE", authorUserId: "user", createdAt: new Date(30_000) },
+      { companyId, issueId, body: "I’ll check the review request.", authorAgentId: agentId, origin: "fast_response", createdAt: new Date(4_500) },
+    ]);
+    const { eq } = await import("drizzle-orm");
+    await db.update(issues).set({ conversationBoundaryCommentId: boundaryId }).where(eq(issues.id, issueId));
+    await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "answered",
+      createdByAgentId: agentId, createdAt: new Date(6_000), resolvedAt: new Date(7_000),
+      payload: { version: 1, questions: [] }, result: { version: 1, summaryMarkdown: "Use CODEOWNERS and publish a Storybook per PR" },
+    });
+    // An activity can start before the wake while its answer arrives later.
+    // The answer timestamp, not just the activity's start, fences replay.
+    await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "answered",
+      createdByAgentId: agentId, createdAt: new Date(2_500), resolvedAt: new Date(3_500),
+      payload: { version: 1, questions: [] }, result: { version: 1, summaryMarkdown: "LATER CUTOFF DECISION" },
+    });
+    const laterAnswerRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: laterAnswerRunId, companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "succeeded",
+      nativeIssueId: issueId, contextSnapshot: { issueId, conversationSessionGeneration: 2 }, createdAt: new Date(2_500), finishedAt: new Date(3_600),
+      runnerProfileJson: { sessionCheckpoint: { semanticResult: { summary: "LATER CUTOFF RUN SUMMARY" } } } });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: laterAnswerRunId, seq: 1, eventType: "item.completed", createdAt: new Date(3_500),
+      payload: { prpEvent: { payload: { kind: "agentMessage", channel: "final", text: "LATER CUTOFF REPLY" } } } });
+    const runId = randomUUID(), documentId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "succeeded",
+      nativeIssueId: issueId, contextSnapshot: { issueId, conversationSessionGeneration: 2 }, createdAt: new Date(8_000), finishedAt: new Date(9_500),
+      runnerProfileJson: { sessionCheckpoint: { semanticResult: { summary: "Waiting for GitHub access before configuring PR checks" } } } });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "item.completed", createdAt: new Date(9_000),
+      payload: { prpEvent: { payload: { kind: "agentMessage", channel: "final", text: "Repository research complete; next configure PR checks" } } } });
+    await db.insert(documents).values({ id: documentId, companyId, latestBody: "Saved plan: review changed files by CODEOWNERS", updatedAt: new Date(10_000) });
+    await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: "plan", createdAt: new Date(10_000) });
+    await db.insert(documents).values({ id: workflowDocumentId, companyId, title: "Workflow",
+      latestBody: "WORKFLOW_BODY_CANARY: triage then implementation then verification.\n".repeat(100),
+      latestRevisionId: workflowRevisionId, updatedAt: new Date(11_000) });
+    await db.insert(issueDocuments).values({ companyId, issueId, documentId: workflowDocumentId, key: "workflow", createdAt: new Date(11_000) });
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId, status: "succeeded", runtimeMode: "legacy", contextSnapshot: { issueId, conversationSessionGeneration: 2 },
+        resultJson: { summary: "Legacy answer: repository selection is complete" }, createdAt: new Date(12_000), finishedAt: new Date(13_000) },
+      { companyId, agentId, status: "succeeded", runtimeMode: "legacy", contextSnapshot: { issueId: randomUUID(), conversationSessionGeneration: 2 },
+        resultJson: { summary: "UNRELATED TASK ANSWER" }, createdAt: new Date(14_000), finishedAt: new Date(15_000) },
+    ]);
+  });
+  afterAll(async () => database?.cleanup());
+
   it("keeps retrievable source ids and names no run ids", () => {
     const packet = renderNativeSessionHandoff({
       issueId: "issue-48",
@@ -226,17 +280,12 @@ describe("renderNativeSessionHandoff", () => {
         { kind: "message", id: "c-own", body: "OWN REPLY", author: "agent", authorAgentId: "agent-self" },
       ],
     });
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    const fresh = buildNativeModelEnvelope(input);
-    expect(fresh.task.prompt).toContain(workflowRevisionId);
-    expect(fresh.task.prompt).not.toContain("WORKFLOW_BODY_CANARY");
-    const resumed = buildNativeModelEnvelope(input, { resumedSession: true });
-    expect("task" in resumed && resumed.task.prompt).not.toContain(workflowRevisionId);
-    // A failed provider resume uses the same cached history and full envelope.
-    expect(await load()).toBe(history);
-    const fallback = buildNativeModelEnvelope(input);
-    expect(fallback.task.prompt).toContain(`/api/issues/${issueId}/documents/workflow`);
-    expect(fallback.task.prompt).not.toContain("WORKFLOW_BODY_CANARY");
+    const entries = JSON.parse(packet.split("\n").at(-1)!).entries as Array<Record<string, unknown>>;
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "c-user", author: "user", body: "Plan the launch" }),
+      expect.objectContaining({ id: "c-peer", author: "other_agent", authorAgentId: "agent-peer", body: "PEER NOTE" }),
+      expect.objectContaining({ id: "c-own", author: "agent", authorAgentId: "agent-self", body: "OWN REPLY" }),
+    ]));
   });
 
   it("keeps whole comments and unmatched finals chronological beyond every stock cap, with stock form/document context", async () => {
@@ -442,13 +491,5 @@ describe("renderNativeSessionHandoff", () => {
     expect(result).not.toContain("QUARANTINED RUN SUMMARY");
     expect(result).toContain("Quarantined low-trust output omitted");
     expect(result).toContain(runId);
-=======
-    const entries = JSON.parse(packet.split("\n").at(-1)!).entries as Array<Record<string, unknown>>;
-    expect(entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: "c-user", author: "user", body: "Plan the launch" }),
-      expect.objectContaining({ id: "c-peer", author: "other_agent", authorAgentId: "agent-peer", body: "PEER NOTE" }),
-      expect.objectContaining({ id: "c-own", author: "agent", authorAgentId: "agent-self", body: "OWN REPLY" }),
-    ]));
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   });
 });

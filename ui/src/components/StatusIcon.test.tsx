@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { StatusIcon } from "./StatusIcon";
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 /**
  * StatusIcon renders the unified {@link StatusGlyph} (one shape per status) at
  * every standalone status surface. These tests lock the glyph rendering, the
@@ -96,7 +96,8 @@ describe("StatusIcon", () => {
     expect(html).toContain('<button type="button"');
     expect(html).toContain('aria-label="Change status (current: Todo)"');
   });
-=======
+});
+
 it.each(["in_review", "in_progress"])("animates only the current in-progress glyph when picking a status from %s", async (status) => {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
@@ -104,7 +105,6 @@ it.each(["in_review", "in_progress"])("animates only the current in-progress gly
     await act(async () => root.render(<StatusIcon status={status} onChange={vi.fn()} />));
     const trigger = host.querySelector("button")!;
     await act(async () => trigger.click());
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 
     const option = document.querySelector('[role="dialog"] svg[aria-label="In Progress"]');
     expect(option).toBeTruthy();

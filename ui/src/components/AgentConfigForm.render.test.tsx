@@ -1,20 +1,31 @@
 // @vitest-environment jsdom
+import { sampleHarnesses } from "@/test-support/harness-availability";
+
+import { useState } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, Environment } from "@paperclipai/shared";
+import type { Agent, Environment, UserSecretDefinition } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider } from "../context/ToastContext";
-import { OnboardingSignInMark } from "./AdapterLoginChrome";
-import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
+import { AgentConfigForm, AdapterLoginPanel, ModelDropdown, subtractPersistedOverlay, type AdapterLoginDescriptor } from "./AgentConfigForm";
+import { AgentLifecycleStatus, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
+import { queryKeys } from "../lib/queryKeys";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
+import { defaultCreateValues } from "./agent-config-defaults";
+import { buildNewAgentHirePayload } from "../lib/new-agent-hire-payload";
 import { ApiError } from "../api/client";
+import { aiConnectionsApi } from "../api/ai-connections";
+import * as ConnectionField from "./ai-connections/AiConnectionField";
 import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
 import type { AdapterConfigFieldsProps } from "../adapters/types";
-import { createAppQueryClient } from "../lib/query-client";
-import type { ConnectivityStore } from "../lib/connectivity";
+import { buildClaudeLocalConfig } from "@paperclipai/adapter-claude-local/ui";
+import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
+import { ConfigurationTab } from "../pages/AgentDetail";
+import { ConfigurationTab as ClassicConfigurationTab } from "../pages/AgentDetail.production";
 
 const mockAgentsApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -37,6 +48,18 @@ const mockAgentsApi = vi.hoisted(() => ({
   getClaudeOAuthTokenStatus: vi.fn(),
 }));
 
+// The default resume read for a test that does not exercise resume: no active
+// session for the caller.
+function noActiveSession() {
+  return Promise.reject(
+    new ApiError("Adapter login session not found", 404, { error: "Adapter login session not found" }),
+  );
+}
+
+const mockClipboard = vi.hoisted(() => ({
+  copyTextToClipboard: vi.fn(),
+}));
+
 const mockEnvironmentsApi = vi.hoisted(() => ({
   list: vi.fn(),
   capabilities: vi.fn(),
@@ -55,19 +78,35 @@ const mockSecretsApi = vi.hoisted(() => ({
   listUserSecretDefinitions: vi.fn(async () => [] as unknown[]),
 }));
 
-const mockAdaptersApi = vi.hoisted(() => ({
-  list: vi.fn(async () => [{ type: "codex_local", supportedRunners: ["legacy", "paperclip"], defaultRunner: "legacy" }]),
+vi.mock("../api/agents", () => ({
+  agentsApi: mockAgentsApi,
 }));
 
-vi.mock("../api/agents", () => ({ agentsApi: mockAgentsApi }));
 vi.mock("../api/grokBot", () => ({
-  grokBotApi: { connection: async () => ({ enabled: true, canConfigureConnection: true, binding: null }) },
+  grokBotApi: {
+    connection: async () => ({ enabled: true, canConfigureConnection: true, binding: null }),
+  },
 }));
+
+const mockAdaptersApi = vi.hoisted(() => ({ list: vi.fn(async () => [{ type: "codex_local", supportedRunners: ["legacy", "paperclip"], defaultRunner: "legacy" }]) }));
 vi.mock("../api/adapters", () => ({ adaptersApi: mockAdaptersApi }));
-vi.mock("../api/environments", () => ({ environmentsApi: mockEnvironmentsApi }));
-vi.mock("../api/instanceSettings", () => ({ instanceSettingsApi: mockInstanceSettingsApi }));
-vi.mock("../api/secrets", () => ({ secretsApi: mockSecretsApi }));
-vi.mock("../lib/clipboard", () => ({ copyTextToClipboard: vi.fn() }));
+
+vi.mock("../api/environments", () => ({
+  environmentsApi: mockEnvironmentsApi,
+}));
+
+vi.mock("../api/instanceSettings", () => ({
+  instanceSettingsApi: mockInstanceSettingsApi,
+}));
+
+vi.mock("../api/secrets", () => ({
+  secretsApi: mockSecretsApi,
+}));
+
+vi.mock("../lib/clipboard", () => ({
+  copyTextToClipboard: mockClipboard.copyTextToClipboard,
+}));
+
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({
     companies: [{ id: "company-1", name: "Paperclip", issuePrefix: "CO" }],
@@ -81,35 +120,99 @@ vi.mock("../context/CompanyContext", () => ({
     createCompany: vi.fn(),
   }),
 }));
+
 vi.mock("../adapters", () => ({
   getUIAdapter: (type: string) => ({
     type,
-    label: "Codex",
-    ConfigFields: (props: AdapterConfigFieldsProps) =>
-      type === "paperclip_runner" ? <CodexLocalConfigFields {...props} /> : <div data-testid="adapter-config-fields" />,
-    buildAdapterConfig: (values: { model?: string }) => ({ model: values.model || undefined }),
+    label: type === "hermes_gateway" ? "Hermes Gateway" : "Codex",
+    // The stand-in also records the two gates the form resolves for every
+    // adapter, so a test can assert the plumbing without rendering a real
+    // adapter's fields.
+    ConfigFields: (props: AdapterConfigFieldsProps) => {
+      if (type === "paperclip_runner") return <CodexLocalConfigFields {...props} />;
+      const { adapterType, hideInstructionsFile, managedSandboxOnly } = props;
+      return adapterType === "hermes_gateway"
+        ? <div data-testid="hermes-gateway-config-fields">Hermes Gateway fields</div>
+        : (
+          <div
+            data-testid="adapter-config-fields"
+            data-hide-instructions-file={String(hideInstructionsFile === true)}
+            data-managed-sandbox-only={String(managedSandboxOnly === true)}
+          />
+        );
+    },
+    buildAdapterConfig: (values: { model?: string }) => ({
+      model: values.model || undefined,
+    }),
     parseStdoutLine: () => [],
   }),
 }));
+
+// The projected login capability per adapter type. The server projects these
+// safe scalar fields. `codex_local` drives the displayed-code panel; `claude_local`
+// drives the submitted-browser-code panel. A test overrides this map to add a
+// third adapter with a projected login capability.
+const mockLoginProjections = vi.hoisted(
+  () =>
+    new Map<string, { panelMode: string; timeoutPolicy: string }>([
+      ["codex_local", { panelMode: "displayed_code", timeoutPolicy: "caller_bounded" }],
+      ["grok_local", { panelMode: "displayed_code", timeoutPolicy: "caller_bounded" }],
+      ["claude_local", { panelMode: "submitted_browser_code", timeoutPolicy: "fixed" }],
+      // A third adapter, not a built-in, with a projected displayed-code login.
+      ["vendor_local", { panelMode: "displayed_code", timeoutPolicy: "caller_bounded" }],
+      // A non-built-in adapter with a submitted-browser-code login. Every login
+      // runs on a real pseudo-terminal, so the gate requires the provider pty
+      // capability from the login capability, not the adapter name.
+      ["pty_vendor_local", { panelMode: "submitted_browser_code", timeoutPolicy: "fixed" }],
+    ]),
+);
+
 vi.mock("../adapters/use-adapter-capabilities", () => ({
-  useAdapterCapabilities: () => (type: string) => ({
-    supportsInstructionsBundle: true,
-    supportsSkills: true,
-    supportsLocalAgentJwt: true,
-    requiresMaterializedRuntimeSkills: false,
-    supportsAcp: true,
-    login: {
-      panelMode: type === "claude_local" ? "submitted_browser_code" : "displayed_code",
-      timeoutPolicy: "caller_bounded",
-    },
-  }),
+  useAdapterCapabilities: () => (adapterType: string) => {
+    const login = mockLoginProjections.get(adapterType);
+    return adapterType === "hermes_gateway"
+      ? {
+          supportsInstructionsBundle: false,
+          supportsSkills: false,
+          supportsLocalAgentJwt: false,
+          requiresMaterializedRuntimeSkills: false,
+          supportsAcp: false,
+        }
+      : {
+          supportsInstructionsBundle: true,
+          supportsSkills: true,
+          supportsLocalAgentJwt: true,
+          requiresMaterializedRuntimeSkills: false,
+          supportsAcp: true,
+          ...(login ? { login } : {}),
+        };
+  },
 }));
-vi.mock("../adapters/use-disabled-adapters", () => ({ useDisabledAdaptersSync: () => [] }));
+
+vi.mock("../adapters/use-disabled-adapters", () => ({
+  useDisabledAdaptersSync: () => [],
+}));
+
 vi.mock("./MarkdownEditor", () => ({
-  MarkdownEditor: ({ value, onChange, placeholder }: { value: string; onChange: (value: string) => void; placeholder?: string }) => (
-    <textarea aria-label={placeholder ?? "Markdown"} value={value} onChange={(event) => onChange(event.currentTarget.value)} />
+  MarkdownEditor: ({
+    value,
+    onChange,
+    placeholder,
+  }: {
+    value: string;
+    onChange: (value: string) => void;
+    placeholder?: string;
+  }) => (
+    <textarea
+      aria-label={placeholder ?? "Markdown"}
+      value={value}
+      onChange={(event) => onChange(event.currentTarget.value)}
+    />
   ),
 }));
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 async function act(callback: () => void | Promise<void>) {
   let result: void | Promise<void> = undefined;
@@ -171,7 +274,6 @@ function makeEnvironment(overrides: Partial<Environment>): Environment {
   };
 }
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 function setInputValue(input: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
   setter?.call(input, value);
@@ -305,37 +407,257 @@ async function renderCreateForm(
   return { container, root, onChange };
 }
 
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 const AUTH_MISSING_RESULT = {
   adapterType: "codex_local",
   status: "fail",
-  checks: [{ code: "adapter_auth_missing", level: "error", message: "The sandbox has no ready authentication." }],
+  checks: [
+    {
+      code: "adapter_auth_missing",
+      level: "error",
+      message: "The sandbox has no ready authentication.",
+    },
+  ],
   testedAt: new Date(0).toISOString(),
 };
 
+const VENDOR_AUTH_MISSING_RESULT = {
+  adapterType: "vendor_local",
+  status: "fail",
+  checks: [
+    {
+      code: "adapter_auth_missing",
+      level: "error",
+      message: "The sandbox has no ready authentication.",
+    },
+  ],
+  testedAt: new Date(0).toISOString(),
+};
+
+const GROK_AUTH_MISSING_RESULT = {
+  adapterType: "grok_local",
+  status: "warn",
+  checks: [
+    {
+      code: "grok_hello_probe_auth_required",
+      level: "warn",
+      message: "Grok CLI could not answer the hello probe because authentication is missing.",
+    },
+    {
+      code: "adapter_auth_missing",
+      level: "warn",
+      message: "This environment has no ready authentication for this adapter.",
+    },
+  ],
+  testedAt: new Date(0).toISOString(),
+};
+
+const PTY_VENDOR_AUTH_MISSING_RESULT = {
+  adapterType: "pty_vendor_local",
+  status: "fail",
+  checks: [
+    {
+      code: "adapter_auth_missing",
+      level: "error",
+      message: "The sandbox has no ready authentication.",
+    },
+  ],
+  testedAt: new Date(0).toISOString(),
+};
+
+const CLAUDE_AUTH_MISSING_RESULT = {
+  adapterType: "claude_local",
+  status: "warn",
+  checks: [
+    {
+      code: "claude_hello_probe_auth_required",
+      level: "warn",
+      message: "Claude CLI is installed, but login is required.",
+    },
+    {
+      code: "adapter_auth_missing",
+      level: "warn",
+      message: "The sandbox has no ready authentication for this adapter.",
+    },
+  ],
+  testedAt: new Date(0).toISOString(),
+};
+
+// The provider capabilities the form fetches. Daytona advertises the
+// setup-token login capability; E2B does not. The Claude login panel shows only
+// for a provider with the capability.
 const SANDBOX_CAPABILITIES = getEnvironmentCapabilities(["claude_local", "codex_local"], {
-  sandboxProviders: { daytona: { supportsLoginPty: true, displayName: "Daytona" } },
+  sandboxProviders: {
+    daytona: { supportsLoginPty: true, displayName: "Daytona" },
+    e2b: { supportsLoginPty: false, displayName: "E2B" },
+  },
 });
 
-function noActiveSession() {
-  return Promise.reject(
-    new ApiError("Adapter login session not found", 404, { error: "Adapter login session not found" }),
+function findButton(container: HTMLElement, label: string) {
+  return Array.from(container.querySelectorAll("button")).find(
+    (button) => button.textContent?.trim() === label,
   );
 }
 
+function findByAriaLabel(container: HTMLElement, label: string) {
+  return container.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+}
+
+async function renderCodexSandbox(agentOverrides: Partial<Agent> = {}) {
+  return renderForm(
+    daytonaEnvironments(),
+    { defaultEnvironmentId: "sandbox-1", ...agentOverrides },
+    { showAdapterTestEnvironmentButton: true },
+  );
+}
+
+// A third adapter, not a built-in, in a sandbox environment. Its projected login
+// capability drives the login affordance and the displayed-code panel. The
+// provider advertises the login pseudo-terminal capability the login needs.
+async function renderVendorSandbox(agentOverrides: Partial<Agent> = {}) {
+  return renderForm(
+    daytonaEnvironments(),
+    { adapterType: "vendor_local", defaultEnvironmentId: "sandbox-1", ...agentOverrides },
+    { showAdapterTestEnvironmentButton: true },
+  );
+}
+
+// A Grok agent in a sandbox environment. Its projected login capability
+// drives the login affordance and the displayed-code panel, the same as
+// Codex. The provider advertises the login pseudo-terminal capability the
+// login needs.
+async function renderGrokSandbox(agentOverrides: Partial<Agent> = {}) {
+  return renderForm(
+    daytonaEnvironments(),
+    { adapterType: "grok_local", defaultEnvironmentId: "sandbox-1", ...agentOverrides },
+    { showAdapterTestEnvironmentButton: true },
+  );
+}
+
+async function renderClaudeSandbox(agentOverrides: Partial<Agent> = {}) {
+  return renderForm(
+    daytonaEnvironments(),
+    { adapterType: "claude_local", defaultEnvironmentId: "sandbox-1", ...agentOverrides },
+    { showAdapterTestEnvironmentButton: true },
+  );
+}
+
+async function renderCreateClaudeSandbox(
+  valueOverrides: Partial<typeof defaultCreateValues> = {},
+) {
+  return renderCreateForm(
+    daytonaEnvironments(),
+    { adapterType: "claude_local", defaultEnvironmentId: "sandbox-1", ...valueOverrides },
+    { showAdapterTestEnvironmentButton: true },
+  );
+}
+
+// A create-mode harness that holds the form values in React state. A value
+// patch from the form (a login claim, an environment change) updates the props,
+// so the form re-runs its effects against the new state. The fixed-values
+// `renderCreateForm` harness cannot show the environment-change reset, because
+// its `values` prop never changes. `valuesRef` exposes the current merged
+// values to the test.
+async function renderStatefulCreateClaudeSandbox(environments: Environment[]) {
+  mockEnvironmentsApi.list.mockResolvedValue(environments);
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const queryClient = createFormQueryClient();
+
+  const valuesRef: { current: typeof defaultCreateValues } = {
+    current: {
+      ...defaultCreateValues,
+      adapterType: "claude_local",
+      defaultEnvironmentId: "sandbox-1",
+    },
+  };
+
+  function Harness() {
+    const [values, setValues] = useState(valuesRef.current);
+    valuesRef.current = values;
+    return (
+      <AgentConfigForm
+        mode="create"
+        values={values}
+        onChange={(patch) => setValues((prev) => ({ ...prev, ...patch }))}
+        hidePromptTemplate
+        showAdapterTypeField={false}
+        showAdapterTestEnvironmentButton
+      />
+    );
+  }
+
+  await act(async () => {
+    renderFormView(root, queryClient, <Harness />);
+  });
+
+  await flushReact();
+  return { container, root, valuesRef };
+}
+
+async function environmentOptions(container: HTMLElement) {
+  const picker = container.querySelector('[aria-label="Environment override"]');
+  expect(picker).not.toBeNull();
+  await clickElement(picker);
+  const options = document.body.querySelector('[role="listbox"][aria-label="Environment override"]');
+  expect(options).not.toBeNull();
+  return options!;
+}
+
+async function selectEnvironment(container: HTMLElement, environmentId: string) {
+  const options = await environmentOptions(container);
+  const option = options.querySelector(`[role="option"][data-value="${environmentId}"]`);
+  expect(option).not.toBeNull();
+  await clickElement(option);
+}
+
 async function clickByText(container: HTMLElement, label: string) {
-  const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === label);
+  const button = findButton(container, label);
   await act(async () => {
     button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
   await flushReact();
 }
 
+async function clickElement(element: Element | null | undefined) {
+  await act(async () => {
+    element?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await flushReact();
+}
+
+async function runTest(container: HTMLElement) {
+  await clickByText(container, "Test");
+}
+
+async function startLogin(container: HTMLElement) {
+  await clickByText(container, "Sign in");
+  await flushReact();
+}
+
+// Flush React effects and pending promises until a condition holds. The Claude
+// login chains a start, a status poll, and a completion read, so a single flush
+// does not settle every state transition.
+async function flushUntil(check: () => boolean, timeoutMs = 4000) {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeoutMs) break;
+    await flushReact();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await flushReact();
+}
+
+
+import { AdapterTypeDropdown } from "./AgentConfigForm";
+import { OnboardingSignInMark } from "./AdapterLoginChrome";
+import { createAppQueryClient } from "../lib/query-client";
+import type { ConnectivityStore } from "../lib/connectivity";
+
 describe("AgentConfigForm session replay masking", () => {
   let roots: Root[] = [];
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   it.each(["paperclip", "legacy"] as const)("uses the resolved %s Claude form to preserve the correct turn limit", async defaultRunner => {
     mockAdaptersApi.list.mockResolvedValue([{ type: "claude_local", supportedRunners: defaultRunner === "paperclip" ? ["paperclip", "legacy"] : ["legacy"], defaultRunner }]);
     try {
@@ -893,23 +1215,28 @@ describe("AgentConfigForm session replay masking", () => {
     expect(result.onSave).toHaveBeenCalledWith({ name: "Renamed native agent" });
   });
 
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   beforeEach(() => {
-    mockEnvironmentsApi.list.mockResolvedValue([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-      makeEnvironment({ id: "sandbox-1", name: "Daytona", driver: "sandbox", config: { provider: "daytona" } }),
-    ]);
-    mockEnvironmentsApi.capabilities.mockResolvedValue(SANDBOX_CAPABILITIES);
+    mockEnvironmentsApi.list.mockResolvedValue(daytonaEnvironments());
+    mockEnvironmentsApi.probe.mockReset();
+    mockAgentsApi.qualifyRunner.mockReset();
+    mockAdaptersApi.list.mockReset().mockResolvedValue([{ type: "codex_local", supportedRunners: ["legacy", "paperclip"], defaultRunner: "legacy" }]);
     mockAgentsApi.adapterModels.mockResolvedValue([]);
     mockAgentsApi.detectModel.mockResolvedValue(null);
     mockAgentsApi.list.mockResolvedValue([]);
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
+    mockAgentsApi.testEnvironment.mockResolvedValue({
+      adapterType: "codex_local",
+      status: "pass",
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    });
     mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableEnvironments: true });
     mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "any" });
+    mockEnvironmentsApi.capabilities.mockResolvedValue(SANDBOX_CAPABILITIES);
     mockSecretsApi.list.mockResolvedValue([]);
     mockSecretsApi.listProposals.mockResolvedValue([]);
+    // Default: the caller has no active session. A resume test overrides this
+    // with a resolved session body.
     mockAgentsApi.getActiveAdapterAuthLoginSession.mockImplementation(noActiveSession);
     mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockImplementation(noActiveSession);
     mockAgentsApi.startAdapterAuthLogin.mockResolvedValue({
@@ -927,6 +1254,48 @@ describe("AgentConfigForm session replay masking", () => {
       failure: null,
       prompt: { url: "https://auth.example.test/device", code: "WXYZ-1234" },
     });
+    mockAgentsApi.cancelAdapterAuthLogin.mockResolvedValue({
+      sessionId: "session-1",
+      environmentId: "sandbox-1",
+      status: "cancelled",
+      expiresAt: null,
+      failure: null,
+      prompt: null,
+    });
+    mockClipboard.copyTextToClipboard.mockResolvedValue(undefined);
+    mockAgentsApi.startClaudeSetupTokenLogin.mockResolvedValue({
+      sessionId: "claude-session-1",
+      environmentId: "sandbox-1",
+      status: "starting",
+      expiresAt: null,
+      failure: null,
+      panelMode: "submitted_browser_code",
+      prompt: null,
+    });
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue({
+      sessionId: "claude-session-1",
+      environmentId: "sandbox-1",
+      status: "waiting_for_user",
+      expiresAt: null,
+      failure: null,
+    });
+    mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockResolvedValue({
+      authorizationUrl: "https://claude.example.test/authorize",
+    });
+    mockAgentsApi.submitClaudeSetupTokenBrowserCode.mockResolvedValue({
+      sessionId: "claude-session-1",
+      environmentId: "sandbox-1",
+      status: "authenticated",
+      expiresAt: null,
+      failure: null,
+    });
+    mockAgentsApi.completeClaudeSetupTokenLogin.mockResolvedValue({
+      storedSessionId: "stored-session-1",
+    });
+    mockAgentsApi.cancelClaudeSetupTokenLogin.mockResolvedValue(undefined);
+    // Default: the owner has no stored Claude login. A test that needs a stored
+    // value overrides this with a status body.
+    mockAgentsApi.getClaudeOAuthTokenStatus.mockResolvedValue(null);
   });
 
   afterEach(async () => {
@@ -938,7 +1307,6 @@ describe("AgentConfigForm session replay masking", () => {
     vi.clearAllMocks();
   });
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   it.each([false, true])("uses Grok connection verification without native controls (compact: %s)", async compactTestFeedback => {
     const result = await renderForm([], {
       adapterType: "paperclip_runner",
@@ -1434,13 +1802,9 @@ describe("AgentConfigForm session replay masking", () => {
     { variant: "classic", adapterType: "claude_local" },
   ])("shows saved $adapterType environment credentials on the $variant agent Secrets page", async ({ variant, adapterType }) => {
     mockEnvironmentsApi.list.mockResolvedValue([]);
-=======
-  it("shows expiry for an ended OpenAI session after its code deadline", async () => {
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     const container = document.createElement("div");
     const root = createRoot(container);
     roots.push(root);
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     const agent = { ...makeAgent({ adapterType, adapterConfig: {
       provider: "acpx", acpxAgent: "claude",
       env: { RELEASE_WEBHOOK: { type: "plain", value: "***REDACTED***" } },
@@ -2240,9 +2604,29 @@ describe("AgentConfigForm session replay masking", () => {
 
   it("shows the loading state while the session starts and the prompt is not ready", async () => {
     mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-=======
+    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
+      sessionId: "session-1",
+      environmentId: "sandbox-1",
+      status: "starting",
+      expiresAt: null,
+      failure: null,
+      prompt: null,
+    });
+    const result = await renderCodexSandbox();
+    roots.push(result.root);
+
+    await runTest(result.container);
+    await startLogin(result.container);
+
+    expect(result.container.textContent).toContain("Preparing...");
+    expect(result.container.textContent).not.toContain("https://");
+  });
+
+  it("shows expiry for an ended OpenAI session after its code deadline", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    roots.push(root);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
       sessionId: "session-1", environmentId: "sandbox-1", status: "waiting_for_user",
       expiresAt: new Date(Date.now() - 1).toISOString(),
@@ -2301,6 +2685,7 @@ describe("AgentConfigForm session replay masking", () => {
   }, 15_000);
 
   it("blocks the displayed login code from session replay", async () => {
+    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);

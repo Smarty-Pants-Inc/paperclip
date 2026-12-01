@@ -471,11 +471,7 @@ export function countActiveIssueFilters(
   if (state.liveOnly) count += 1;
   if (state.routineTasksOnly) count += 1;
   if (state.externalObjectStatuses.length > 0) count += 1;
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-  if (enableAgentCreatedVisibilityFilter && !state.showAgentCreatedTasks) count += 1;
-=======
   if (state.updatedWithin) count += 1;
-  if (enableAgentCreatedVisibilityFilter && state.showAgentCreatedTasks) count += 1;
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+  if (enableAgentCreatedVisibilityFilter && !state.showAgentCreatedTasks) count += 1;
   return count;
 }

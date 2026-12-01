@@ -237,11 +237,7 @@
     "packages/shared/src/connector-availability.ts": "7797798bc989b774e8b6e62748ad689f66ab4193",
     "packages/shared/src/connector-identity.test.ts": "d58357707faefa7c98bb906cdaeb4db39d31081a",
     "packages/shared/src/connector-identity.ts": "5ede83c9c5225dbe8af9cf3a49c74e477ef5b955",
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    "packages/shared/src/constants.ts": "5a0e371794e80eb015bc2414d0dfa9bec989940f",
-=======
     "packages/shared/src/constants.ts": "de3d7da2b991efaf7f3eb5775af252e4f20d273f",
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     "packages/shared/src/crash-point-registry.ts": "3cbf2d290bc111061376b43020848623e493737c",
     "packages/shared/src/crash-points.test.ts": "3564a1f62d22f54a3c2fb0a72b3a6cde17c957d2",
     "packages/shared/src/crash-points.ts": "c15259f39610e352eac5423a491548ec1bae94fe",
@@ -447,11 +443,7 @@
     "packages/shared/src/types/index.ts": "f8eedd126cf46462eed07976d2f9480ad9194428",
     "packages/shared/src/types/instance.ts": "406736718fa7e8f788d4e963291943d38c16a368",
     "packages/shared/src/types/issue-tree-control.ts": "75489fffd491b8350b05caf57d7796419797d9df",
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-    "packages/shared/src/types/issue.ts": "f68dd2e4347e0eecf7d131dc4351770f4e18acfd",
-=======
-    "packages/shared/src/types/issue.ts": "84699de7b12622743914b66ce6d6d2c91220a64a",
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+    "packages/shared/src/types/issue.ts": "3185e84a9575b508f75901bdaaa8be04e37ed820",
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
     "packages/shared/src/types/plugin.ts": "af85e6aa845c2ef6956d0151ff11332947bf3949",

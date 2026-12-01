@@ -613,15 +613,10 @@
   --tc-composer-bottom: var(--sz-calc-8);
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--mobile-nav-bottom));
-=======
-  --mobile-nav-height: 4rem;
-  --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
-  --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
+  --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--mobile-nav-bottom));
   --mobile-nav-overlay-max-h: calc(100dvh - var(--mobile-nav-overlay-bottom) - var(--spacing) * 4);
 
   /* Dashboard Board (experimental Responsibilities). Every card is this one
@@ -990,7 +985,6 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 }
 .dark { --mobile-nav-glass: color-mix(in srgb, var(--muted) 82%, transparent); }
 @media (max-width: 767px) {
-  html:root { --selection-bar-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--mobile-nav-bottom) - env(safe-area-inset-bottom, 0px)); }
   .mobile-bottom-nav {
     left: var(--mobile-nav-inset);
     right: var(--mobile-nav-inset);
@@ -5765,7 +5759,7 @@ html:not(.dark) .coordinator-sidebar {
 }
 @media (width < 48rem) {
   .agent-selection-bar {
-    --selection-bar-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3);
+    --selection-bar-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--mobile-nav-bottom) - env(safe-area-inset-bottom, 0px));
   }
 }
 .agent-identity-chip { background: var(--agent-identity-chip-bg); color: var(--foreground); }

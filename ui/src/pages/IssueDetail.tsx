@@ -2837,14 +2837,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               ) : null
             }
             issueBrief={issueBrief}
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
             comments={classicTaskInterfaceEnabled ? commentsForThread.filter(comment => !hiddenThreadCommentIds.has(comment.id)) : commentsForThread}
-            interactions={interactions}
-=======
-            comments={commentsForThread}
             interactions={presentedInteractions}
             {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
             documents={documents}
             workProducts={workProducts}
             attachments={attachments}
@@ -2860,13 +2855,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             timelineEvents={timelineEvents}
             workModeChanges={workModeChanges}
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-            liveRuns={freshLiveRuns}
-            activeRun={freshActiveRun}
-=======
-            liveRuns={welcomeRunId ? resolvedLiveRuns.filter(run => run.id !== welcomeRunId) : resolvedLiveRuns}
-            activeRun={welcomeRunId && resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun}
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
+            liveRuns={welcomeRunId ? freshLiveRuns.filter(run => run.id !== welcomeRunId) : freshLiveRuns}
+            activeRun={welcomeRunId && freshActiveRun?.id === welcomeRunId ? null : freshActiveRun}
             issueId={issueId}
             blockedBy={blockedBy ?? []}
             liveIssueIds={liveIssueIds}
@@ -7293,16 +7283,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       runSettings?: ComposerRunSettings,
       nativeCommand?: "swarm",
     ) => {
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
       if (!body.trim() && !attachmentIds?.length)
         throw new Error("Write a message or attach a file before sending.");
-=======
       // A swarm request always uses the comments endpoint, which checks it.
       if (nativeCommand) {
         await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand });
         return;
       }
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
       if (!issue?.conversationAgentId && (reassignment || runSettings)) {
         await addCommentAndReassign.mutateAsync({
           body,
@@ -8635,7 +8622,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
           {resolvedDetailTab === "chat" && !(failureNoticeRunId && failureNoticeRunId === interruptionRunId && (
             !issue.executionBlocker?.workspaceRepairRequired && !issue.executionBlocker?.savedMessageCount &&
             queuedMessageWait?.reason !== "workspace_repair_required" &&
@@ -8647,12 +8633,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               queuedMessageWait={queuedMessageWait}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
-=======
-          {resolvedDetailTab === "chat" && (
-            <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
               hideQuestionReminder={issue.originKind === "onboarding_chat" && (interactionsLoading ||
                 interactions.some(interaction => interaction.status === "pending" && isOnboardingWelcomeChoice(interaction)))}
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}

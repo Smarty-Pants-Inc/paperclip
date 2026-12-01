@@ -1,13 +1,9 @@
 import { randomUUID } from "node:crypto";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { buildNativeExecutionInput, budgetNativeFreshFallback } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
-import { eq } from "drizzle-orm";
-=======
 import { eq, sql } from "drizzle-orm";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, assets, authUsers, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueAttachments,
@@ -21,12 +17,8 @@ import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.j
 import { undeliveredLegacyUserCommentIds } from "../explicit-native-continuation.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import {
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-  claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt, firstTurnClaimedCommentIds, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput, renderFirstTurnQueuedInput,
-=======
-  claimFirstTurnQueuedInput, deferredWakeJoinsFirstTurn, firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnTakesAllQueuedComments,
+  claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt, deferredWakeJoinsFirstTurn, firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnTakesAllQueuedComments, renderFirstTurnQueuedInput,
   firstTurnWakeColumns, firstTurnWakeContextFields, firstTurnWakePayloadFields, runAcceptsFirstTurnQueuedInput,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 } from "./first-turn-queued-input.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
@@ -120,7 +112,6 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     companyId: f.companyId, runId, agentId: f.agentId, eventType: "turn.accepted", stream: "system", level: "info", message: "turn accepted" });
   const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   it.each([[100, false], [900000, false], [900000, true]] as const)("budgets failed resume after the saved contextSnapshot makes a real JSONB round trip (%s, Unicode keys %s)", async (chars, unicodeKeys) => {
     const f = await seed();
     const body = "Person's exact words: $& $' $` $$ END";
@@ -163,7 +154,8 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     console.info(JSON.stringify({ jsonbFallback: "fresh-cut", chars, unicodeKeys,
       ...(unicodeKeys ? { inputKeys: Object.keys(continuation.completedActions![0]!.result as object), savedKeys: Object.keys((savedWake as typeof wake).executionContinuation.completedActions![0]!.result as object) } : {}),
       knownBytes: commandEnvelopeBytes(buildNativeModelEnvelope(input)), retainedMessages: bounded!.messages.length }));
-=======
+  });
+
   it("takes no queued message into a swarm run, whose only instruction is the recorded request", async () => {
     const f = await seed();
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, antigravitySwarmCommentId: randomUUID() } }).where(eq(heartbeatRuns.id, f.runId));
@@ -190,7 +182,6 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
       _paperclipWakeContext: { ...(wake!.payload!._paperclipWakeContext as object), antigravitySwarmCommentId: ordinary } } }).where(eq(agentWakeupRequests.id, wake!.id));
     expect(await view()).toEqual([]);
     expect(await claimFirstTurnQueuedInput(db, binding(f, f.runId))).toBeNull();
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   });
 
   it("gives a message that arrived during preparation to the first turn, without a stop", async () => {

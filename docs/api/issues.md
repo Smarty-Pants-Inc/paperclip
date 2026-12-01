@@ -245,8 +245,6 @@ An agent can call this endpoint only when a board user granted it `tasks:retry` 
 
 The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
-=======
 ## Check Now
 
 ```
@@ -263,7 +261,6 @@ Refusals:
 - `403` or `404`: the caller cannot start work on this task. A private task that the caller cannot see answers `404`.
 - `409` with `details.code: "issue_monitor_check_deferred"`: the check did not start. `error` gives the reason in plain words, for example that nothing waits to be checked anymore or that the task changed. Refresh the task.
 
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 ## Comments
 
 ### List Comments

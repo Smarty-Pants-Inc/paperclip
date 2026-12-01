@@ -1433,11 +1433,8 @@ export type {
   HeartbeatRun,
   HeartbeatRunEvent,
   HeartbeatRunStatusPhase,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   RunModel,
-=======
   HeartbeatRunStartupStageEvent,
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   ProviderTraceDebugRequest,
   ProviderTraceDirection,
   ProviderTraceDisposition,
@@ -3175,11 +3172,8 @@ export { readBoardBootstrap } from "./board-bootstrap.js";
 export * from "./provider-rate-limits.js";
 export * from "./agent-interaction-permissions.js";
 export * from "./run-failure-cause.js";
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 export * from "./unrecovered-files-notice.js";
-=======
 export * from "./run-diagnostics.js";
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,

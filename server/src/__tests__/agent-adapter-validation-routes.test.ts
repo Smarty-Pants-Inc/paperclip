@@ -1077,7 +1077,6 @@ describe("agent routes adapter validation", () => {
     expect(response.status).toBe(422);
     expect(response.body.details).toMatchObject({ code: "paperclip_runner_rollout_disabled" });
   });
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
 
   it("allows a new paperclip_runner selection while the rollout flag is on", async () => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true });
@@ -1787,8 +1786,6 @@ describe("agent routes adapter validation", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockAgentService.update).toHaveBeenCalledOnce();
   });
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {

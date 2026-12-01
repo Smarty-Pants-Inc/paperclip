@@ -17,11 +17,8 @@ import {
   activityLog,
   agents,
   agentWakeupRequests,
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
   agentRuntimeState,
   agentTaskSessions,
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
   authUsers,
   companies,
   companyMemberships,
@@ -1271,7 +1268,6 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
       expect(await retryRunStatus(f)).toBe("scheduled_retry");
     });
 
-<<<<<<< 75249ccb2638a4a4f5556a49d00b2acfa172fdd1
     it("refuses a connected-chat task even when the agent holds a tasks:retry grant", async () => {
       const f = await seedIssueWithRetry();
       await grant(f, "board-user");
@@ -1283,8 +1279,6 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
       expect(await retryRunStatus(f)).toBe("scheduled_retry");
     });
 
-=======
->>>>>>> 6678554a5acc0ff9a0c4b412acbab1c5586afec5
     it("caps an agent's Retries on one task per day", async () => {
       const f = await seedIssueWithRetry();
       await grant(f, "board-user");
