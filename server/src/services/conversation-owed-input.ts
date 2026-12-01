@@ -51,12 +51,14 @@ const namingWake = sql`w.company_id = person.company_id and w.agent_id = issues.
   and (w.payload->>'commentId' = person.id::text or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) @> jsonb_build_array(person.id::text))`;
 const namingRun = sql`r.company_id = person.company_id and r.agent_id = issues.assignee_agent_id
   and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = person.issue_id::text
-  and (r.context_snapshot->>'wakeCommentId' = person.id::text or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) @> jsonb_build_array(person.id::text))`;
+  and (r.context_snapshot->>'wakeCommentId' = person.id::text or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) @> jsonb_build_array(person.id::text)
+    or coalesce(r.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb) @> jsonb_build_array(person.id::text))`;
 
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean; deliveryEnded: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
-    // deliveryEnded: a wake or run that named this comment has ended, or none has named it
+    // deliveryEnded: a wake or run that named this comment (a run's first-turn claim
+    // included) has ended, or none has named it
     // within NO_RECORD_ON_ITS_WAY_MS. The chat POST enqueues its wake after the comment
     // commits, and the stranded sweep re-delivers within its backstop, so a comment with
     // no record is on its way only for that long; after it, no record is a failed delivery.
