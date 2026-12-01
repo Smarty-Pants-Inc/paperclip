@@ -1,31 +1,30 @@
-// Select once per PR head using the same conservative policy as pnpm verify.
+// Select once per PR head. Local pnpm verify keeps its conservative policy.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ciAlwaysFiles } from "./unit-gate.mjs";
-import { planVerification } from "../local-verify/plan.mjs";
+import { selectDirectTests } from "./direct-unit-tests.mjs";
 import { mergeDiff } from "../../.github/scripts/ci-diff.mjs";
 
-export async function selectUnitGate({ head, changed, root = process.cwd(), planner = planVerification }) {
-  // Discovery must see even the tests that no longer run on every change.
-  const previous = process.env.PAPERCLIP_CI_UNIT_GATE;
-  process.env.PAPERCLIP_CI_UNIT_GATE = "off";
+export async function selectUnitGate({ head, changed, root = process.cwd(), planner = selectDirectTests }) {
   let affected;
   try {
-    affected = await planner({ root, env: { ...process.env }, diff: { head, changed } });
+    affected = await planner({ root, changed });
   } catch (error) {
     affected = { kind: "broad", reason: error.message };
-  } finally {
-    if (previous === undefined) delete process.env.PAPERCLIP_CI_UNIT_GATE;
-    else process.env.PAPERCLIP_CI_UNIT_GATE = previous;
   }
   const always = ciAlwaysFiles();
-  const broad = affected.kind !== "selected";
+  const candidates = [...new Set(affected.selectedFiles ?? [])].sort();
+  const capped = candidates.length > 150;
+  const broad = affected.kind !== "selected" || capped;
   return { version: 1, head, changed, mode: broad ? "always-only" : "always+affected",
-    reason: broad ? `Broader verification: ${affected.reason}; running ALWAYS only. The nightly covers the full unit suite.` : affected.reason ?? "Conservative affected selection",
-    always: always.size, affected: broad ? 0 : affected.selectedFiles.length,
-    files: [...new Set([...always, ...(broad ? [] : affected.selectedFiles)])].sort() };
+    reason: capped ? "affected set too large: covered by the nightly run; running ALWAYS only."
+      : broad ? `Broader verification: ${affected.reason}; running ALWAYS only. The nightly covers the full unit suite.`
+      : affected.reason ?? "Direct affected selection",
+    always: always.size, affected: broad ? 0 : candidates.length,
+    directCandidates: candidates.length, affectedCap: 150, capped,
+    files: [...new Set([...always, ...(broad ? [] : candidates)])].sort() };
 }
 
 // Keep ownership, but do not pay for the old full-suite shard count. The stable
@@ -69,7 +68,7 @@ async function main() {
   mkdirSync(".ci-unit-gate", { recursive: true });
   writeFileSync(".ci-unit-gate/selection.json", JSON.stringify(result, null, 2) + "\n");
   if (process.env.GITHUB_OUTPUT) for (const [key, value] of Object.entries(unitMatrices(result.files))) appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${JSON.stringify(value)}\n`);
-  const summary = `### Per-change unit selection\n\n${result.mode}: ${result.files.length} files (${result.always} ALWAYS; ${result.affected} affected before deduplication).\n\n${result.reason}\n\nNo test is deleted. Non-selected files run in the full nightly suite.\n`;
+  const summary = `### Per-change unit selection\n\n${result.mode}: ${result.files.length} files (${result.always} ALWAYS; ${result.affected} affected before deduplication).\n\nDirect candidates before the cap: ${result.directCandidates}; cap: ${result.affectedCap}.\n\n${result.reason}\n\nNo test is deleted. Non-selected files run in the full nightly suite.\n`;
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
 }
