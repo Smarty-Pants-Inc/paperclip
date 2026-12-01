@@ -782,8 +782,6 @@ type WarmNativeSession = {
   pluginTaskId?: string;
   /** The sandbox that holds this owner's Runner, when it runs in one. */
   providerLeaseId?: string;
-  /** The provider process-loss event already observed by this owner generation. */
-  sandboxProcessRestartKey?: string;
   sandboxLeaseDb?: Db;
   sandboxRunner?: { runner: CommandManagedRuntimeRunner; remoteCwd: string };
   closeFailureEvidenceLogged?: boolean;
@@ -11419,32 +11417,6 @@ async function executePaperclipNativeSessionAttempt(
   }
   const replayPortablePreparation = portablePreparationLeaseId !== undefined;
   const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation;
-  // A provider reboot preserves the conversation but invalidates the cached
-  // process on this same allocation. Different-task released owners go through
-  // the scoped released-owner branch below, including its stop-proof check.
-  // Retire only this idle owner, locally; never suspend the dead box.
-  const restartedTarget = input.runnerExecutionTarget;
-  const restartedOwnerScope = nativeSessionScopeKey(input.execution);
-  const restartedOwner = warmNativeSessions.get(restartedOwnerScope);
-  if (restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
-    && sandboxProcessRestartKey(restartedTarget) !== undefined
-    && restartedOwner && restartedOwner.sandboxProcessRestartKey !== sandboxProcessRestartKey(restartedTarget)
-    && restartedOwner.companyId === input.execution.binding.companyId
-    && restartedOwner.environmentId === restartedTarget.environmentId
-    && restartedOwner.providerLeaseId === restartedTarget.sandboxLeaseAcquisition?.providerLeaseId) {
-    const ownInstructionPreparation = restartedOwner.instructionPreparationRunId === input.execution.binding.runId
-      && input.instructionWorkingCopy?.runId === input.execution.binding.runId;
-    if ((restartedOwner.busy && !ownInstructionPreparation)
-      || restartedOwner.preparingRunId && restartedOwner.preparingRunId !== input.execution.binding.runId
-      || restartedOwner.instructionPreparationRunId && !ownInstructionPreparation
-      || restartedOwner.closeOnReleaseReason) {
-      throw new Error("native_session_supervisor_busy");
-    }
-    if (restartedOwner.idleTimer !== null) clearTimeout(restartedOwner.idleTimer);
-    await closingWarmNativeSessions.get(restartedOwnerScope);
-    try { await detachReleasedWarmNativeSession(restartedOwner); }
-    finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
-  }
   if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
     replayPortablePreparation ? { ...input, restartRecovery: undefined } : input));
   const identityRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY);
@@ -11577,8 +11549,7 @@ async function executePaperclipNativeSessionAttempt(
     const target = input.runnerExecutionTarget;
     const source = portableSource ?? (proof && { taskId: proof.taskId, identity: proof.source });
     if (source && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId
-      && (portableSource || target.sandboxLeaseAcquisition?.outcome === "created"
-        || sandboxProcessRestartKey(target) !== undefined)
+      && (portableSource || target.sandboxLeaseAcquisition?.outcome === "created")
       && source.taskId !== target.sandboxLeaseAcquisition?.providerLeaseId) {
       const ownInstructionPreparation = cachedReleasedOwner.instructionPreparationRunId === input.execution.binding.runId
         && input.instructionWorkingCopy?.runId === input.execution.binding.runId;
@@ -13577,7 +13548,6 @@ async function executePaperclipNativeSessionAttempt(
                     pluginTaskId: usesPluginTask && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
                       ? input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId : undefined,
                     providerLeaseId: sandboxProviderLeaseId(input.runnerExecutionTarget) ?? undefined,
-                    sandboxProcessRestartKey: sandboxProcessRestartKey(input.runnerExecutionTarget),
                     sandboxLeaseDb: input.db,
                     sandboxRunner: warmSandboxRunner(input.runnerExecutionTarget),
                     runId: input.execution.binding.runId,
