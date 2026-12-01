@@ -1592,7 +1592,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Read cursors and output share native sequence numbers. A newer log
       // watermark must not replace that layout, including on settled reloads.
       // A failed native read still permits the durable log fallback below.
-      const hasReadLayout = steeringDeliveryPoints(nativeTranscript).byQuestion.size > 0;
+      const nativeDelivery = steeringDeliveryPoints(nativeTranscript);
+      const hasReadLayout = nativeDelivery.byQuestion.size > 0 ||
+        (freshness === 0 && nativeDelivery.hasInputs && containsPickerContent(nativeTranscript, logTranscript));
       // Derived only from this memo's output after commit (or that output's
       // retained paint through a read gap); this is the previous drawn source.
       const drawn = drawnByRunRef.current.get(run.id);
@@ -1712,12 +1714,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   ).map(run => run.id)), [transcriptRuns, historyWaitExpired, logsAreInitiallyHydrating,
     nativeEventsAreInitiallyHydrating, hydratedLogRunIds, hydratedNativeRunIds,
     nativeTranscriptByRun, rawTranscriptByRun, nativeTranscriptErrorsByRun, logErrorsByRun]);
+  const heardProtocols = useRef<{ issueId: typeof issueId; inputAware: Set<string> }>({ issueId, inputAware: new Set() });
   const deliveryPointsByRun = useMemo(() => new Map(runs.map(run => {
     const reads = [activeRun?.id === run.id ? activeRun : undefined,
       liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id)];
     const start = reads.find(read => read?.startedAt)?.startedAt ?? reads.find(read => read?.createdAt)?.createdAt;
-    return [run.id, steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined)];
-  })), [runs, rawTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
+    const delivery = steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined);
+    // Input evidence belongs to the run, not whichever content source wins.
+    const hasInputs = delivery.hasInputs || steeringDeliveryPoints(nativeTranscriptByRun.get(run.id) ?? []).hasInputs ||
+      steeringDeliveryPoints(logTranscriptByRun.get(run.id) ?? []).hasInputs ||
+      (heardProtocols.current.issueId === issueId && heardProtocols.current.inputAware.has(run.id));
+    const pending = run.runtimeMode === "native" &&
+      (!hydratedNativeRunIds.has(run.id) || nativeTranscriptErrorsByRun.has(run.id));
+    return [run.id, { ...delivery, hasInputs, protocol: hasInputs ? "INPUT_AWARE" : pending ? "PENDING" : delivery.protocol }];
+  })), [issueId, runs, rawTranscriptByRun, activeRun, liveRuns, linkedRunMetaById,
+    nativeTranscriptByRun, logTranscriptByRun, hydratedNativeRunIds, nativeTranscriptErrorsByRun]);
+  useLayoutEffect(() => {
+    heardProtocols.current = { issueId, inputAware: new Set([...(heardProtocols.current.issueId === issueId ? heardProtocols.current.inputAware : []),
+      ...[...deliveryPointsByRun].filter(([, delivery]) => delivery.hasInputs).map(([id]) => id)]) };
+  }, [issueId, deliveryPointsByRun]);
   // A missing ACK/question never suppresses later output, finals or terminal.
   const transcriptByRun = rawTranscriptByRun;
 
@@ -1854,7 +1869,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const finishedUnknownRunIds = useMemo(() => new Set(runs.filter(run =>
     isTerminalRunStatus(run.status) && activeRun?.id !== run.id &&
     !liveRuns?.some(live => live.id === run.id) &&
-    (deliveryPointsByRun.get(run.id)?.protocol ?? "UNKNOWN") === "UNKNOWN",
+    deliveryPointsByRun.get(run.id)?.protocol === "UNKNOWN",
   ).map(run => run.id)), [runs, activeRun, liveRuns, deliveryPointsByRun]);
 
   // A saved reply naming an UNKNOWN input answers it immediately, even live.
@@ -1863,7 +1878,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const ids = new Set<string>();
     for (const key of nativeReplyKeysByCommentId.values()) {
       const run = linkedRunMetaById.get(key.runId);
-      if ((deliveryPointsByRun.get(key.runId)?.protocol ?? "UNKNOWN") === "UNKNOWN") {
+      if (deliveryPointsByRun.get(key.runId)?.protocol === "UNKNOWN") {
         for (const id of key.questionIds) ids.add(id);
       } else if (run && isTerminalRunStatus(run.status) && activeRun?.id !== key.runId &&
           !liveRuns?.some(live => live.id === key.runId) && (linkedRuns ?? []).some(later => later.agentId === run.agentId && toMs(later.createdAt) > toMs(run.createdAt)))
