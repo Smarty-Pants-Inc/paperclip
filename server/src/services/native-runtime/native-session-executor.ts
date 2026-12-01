@@ -15564,6 +15564,9 @@ export async function stageRemoteRunnerDirectory(input: {
   targetPath: string;
   mode: number;
   excludeEntries?: readonly string[];
+  // Runtime bundles need exact modes for their content digest and replacement
+  // of damaged/extra files, without writing through retained read-only inodes.
+  runtimeBundle?: boolean;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
   if (input.runner.syncIn) {
@@ -15615,18 +15618,25 @@ export async function stageRemoteRunnerDirectory(input: {
     },
   );
   const escapedTarget = input.targetPath.replaceAll("'", "'\\''");
-  const compareImmutable = `const fs=require("node:fs"),p=require("node:path");function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&511)!==(y.mode&511))return false;if(x.isDirectory())return y.isDirectory()&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
+  const compareImmutable = `const fs=require("node:fs"),p=require("node:path"),mask=process.argv[3]==="exact"?4095:511;function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&mask)!==(y.mode&mask))return false;if(x.isDirectory())return y.isDirectory()&&(process.argv[3]!=="exact"||fs.readdirSync(a).length===fs.readdirSync(b).length)&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
+  const stagingTemplate = input.runtimeBundle ? `'${posix.dirname(input.targetPath).replaceAll("'", "'\\''")}/.paperclip-runtime-bundle.XXXXXX'` : "";
+  const restorePrevious = input.runtimeBundle
+    ? `if [ -d "$staging/previous" ] && [ ! -e "$bundle_target" ] && [ ! -L "$bundle_target" ]; then mv "$staging/previous" "$bundle_target"; fi; ` +
+      `if [ -d "$bundle_target" ] && [ ! -L "$bundle_target" ]; then chmod ${input.mode.toString(8)} "$bundle_target"; fi; ` : "";
   const immutableStage = (input.mode & 0o222) === 0
-    ? `staging=$(mktemp -d) && mkdir "$staging/compare" || exit 1; ` +
-      `trap 'find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
+    ? `bundle_target='${escapedTarget}'; staging=$(mktemp -d ${stagingTemplate}) && mkdir "$staging/compare" || exit 1; ` +
+      `trap '${restorePrevious}find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
       `base64 -d > "$staging/archive" && ` +
       `tar "$@" -xzf "$staging/archive" -C "$staging/compare" && ` +
       `chmod ${input.mode.toString(8)} "$staging/compare" || exit 1; ` +
-      `if node -e '${compareImmutable}' "$staging/compare" '${escapedTarget}'; then exit 0; fi; ` +
-      `tar "$@" -xzf "$staging/archive" -C '${escapedTarget}'`
+      `if node -e '${compareImmutable}' "$staging/compare" '${escapedTarget}' ${input.runtimeBundle ? "exact" : ""}; then exit 0; fi; ` +
+      (input.runtimeBundle
+        ? `chmod u+w "$bundle_target" "$staging/compare" && mv -- "$bundle_target" "$staging/previous" && mv -- "$staging/compare" "$bundle_target"`
+        : `tar "$@" -xzf "$staging/archive" -C '${escapedTarget}'`)
     : `base64 -d | tar "$@" -xzf - -C '${escapedTarget}'`;
   const script =
     `case "$(tar --version 2>/dev/null)" in *"GNU tar"*) set -- --delay-directory-restore ;; *) set -- ;; esac; ` +
+    (input.runtimeBundle ? `set -- "$@" -p; ` : "") +
     `umask 077; test ! -L '${escapedTarget}' && mkdir -p '${escapedTarget}' && ` +
     `{ ${immutableStage}; } && chmod ${input.mode.toString(8)} '${escapedTarget}'`;
   const result = await input.runner.execute({
@@ -19106,6 +19116,7 @@ async function createRunnerdBackendWithinSessionClaim(
             caBundleMapping: remoteCaBundleMapping,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
             stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
+            stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true }),
             isolatedCodexSkills: input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
               ? { workspaceRoot: remoteTarget.remoteCwd } : undefined,
