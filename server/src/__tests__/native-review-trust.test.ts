@@ -112,13 +112,17 @@ const support = await getEmbeddedPostgresTestSupport();
       await released;
     });
     await locked;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
         launch(input),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("waited on the task row lock")), 5_000)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("waited on the task row lock")), 5_000);
+        }),
       ]);
       expect(result.trustPreset.kind).toBe("low_trust_review");
     } finally {
+      clearTimeout(timer);
       release();
       await holding;
     }
