@@ -225,8 +225,18 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
           await input.trace.measure("stage.asset.runtime_context.bundles", stage,
             { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
         } else await stage();
+      } else if (input.runner.syncIn) {
+        // Sync-in targets (a sandbox provider's own file road) skip the same
+        // verified bundles; only the missing ones are synced as before. A check
+        // that cannot run there (no node on the box) sends every bundle, as before.
+        const bundlesToStage = await missingRuntimeBundles(input.runner, assets).catch(() => assets);
+        const stage = async () => { for (const { sourcePath, targetPath, mode } of bundlesToStage) await input.stageDirectory({ sourcePath, targetPath, mode }); };
+        if (input.trace) {
+          await input.trace.measure("stage.asset.runtime_context.bundles", stage,
+            { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
+        } else await stage();
       } else {
-        // Keep native sync-in and callers without runtime-bundle staging unchanged.
+        // Callers without runtime-bundle staging stay unchanged.
         for (const { sourcePath, targetPath, mode } of assets) await input.stageDirectory({ sourcePath, targetPath, mode });
       }
       await input.stageFile({
