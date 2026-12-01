@@ -17,8 +17,6 @@ export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
 /** Rich recovery notices retain their own wording/actions, but have one owner. */
 export const TaskChatAnswerNoticeContext = createContext<{ runId: string; content: ReactNode } | null>(null);
 const FooterQuestion = createContext<string | undefined>(undefined);
-/** Earlier answer segments retain copy/time actions, but not the run ending. */
-export const TaskChatAnswerEndStateContext = createContext(true);
 
 /** The existing rendered question is a footer destination, not an answer rule. */
 export function TaskChatAnswerFooterScope({ questionId, children }: { questionId?: string; children: ReactNode }) {
@@ -50,9 +48,10 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
     .filter(text => text.trim()).join("\n\n");
 }
 
-/** The last answer owns the run ending; each answer keeps its own actions. */
-export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
+/** A sealed answer or a recovery notice owns its complete ending line. */
+export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
   runId?: string | null;
+  answerId?: string;
   failed?: boolean;
   waiting?: boolean;
   state: string;
@@ -69,7 +68,8 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   if (failed && waiting) state = answerEndState({ failed, duration });
   waiting = waiting && !failed;
   const terminalNoticeElection = useContext(TaskTerminalNoticeElection);
-  const showEndState = useContext(TaskChatAnswerEndStateContext) && !terminalNoticeElection.has(runId ?? "");
+  // The election owns recovery notices, not an answer's already sealed ending.
+  const showEndState = answerId !== undefined || !terminalNoticeElection.has(runId ?? "");
   const placeAt = useTaskChatRunItemPlacement(runId, true);
   const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
   const questionId = useContext(FooterQuestion);
@@ -94,7 +94,9 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed);
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
-  const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer">
+  // No padding-only ending or detached time line while the seal/time is absent.
+  if (!state || (!failed && !waiting && state === "Worked")) return null;
+  const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer" data-answer-id={answerId}>
     <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-baseline" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
       <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
         {showEndState ? <>{override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
@@ -118,5 +120,21 @@ export function TaskChatAnswerFooter({ runId, failed = false, waiting = false, s
   // The answer-order renderer owns prose and work independently. Use its
   // existing chronological boundary for this end-state only, never its identity.
   return placement && !placedWithAnswer ? <TaskChatPlacedGroup header={null} identity={null}
-    parts={[{ key: "answer-footer", placement, content: footer }]} /> : footer;
+    parts={[{ key: "answer-footer", placement, identity: false, content: footer }]} /> : footer;
+}
+
+/** The saved/native final's own seal, never the newest answer in its run. */
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs }: {
+  answer: TaskChatMessageItem;
+  runId?: string | null;
+  startedAtMs: number | null;
+}) {
+  // A terminal run is not this answer's seal. Only its own completion or
+  // durable saved final releases the line; an unknown start gives no number.
+  const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  const duration = formatAnswerDuration(startedAtMs == null || end == null ? null : end - startedAtMs);
+  if (!duration || end == null || !Number.isFinite(end)) return null;
+  return <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+    placedWithAnswer state={answerEndState({ duration })} duration={duration}
+    at={end} timestamp={answer.timestamp} copyText={answer.text} />;
 }
