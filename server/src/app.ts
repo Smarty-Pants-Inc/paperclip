@@ -272,7 +272,6 @@ import { COMPANY_IMPORT_API_PATH } from "./routes/company-import-paths.js";
 import { apiCompression } from "./middleware/api-compression.js";
 import { apiServerTiming } from "./middleware/api-server-timing.js";
 import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js";
-import { instanceWarmSessionRoutes } from "./routes/instance-warm-sessions.js";
 import {
   serverMetricsAgentPreHandler,
   serverMetricsArrival,
@@ -943,7 +942,6 @@ export async function createApp(
     api.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));
   }
   if (serverMetrics) api.use(instanceServerMetricsRoutes(serverMetrics));
-  api.use(instanceWarmSessionRoutes(db));
   const pluginRegistry = pluginRegistryService(db);
   const eventBus = createPluginEventBus();
   setPluginEventBus(eventBus);
