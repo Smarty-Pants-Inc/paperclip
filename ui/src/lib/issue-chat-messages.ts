@@ -49,6 +49,9 @@ export interface IssueChatComment extends IssueComment {
 }
 
 export interface IssueChatLinkedRun {
+  wakeCommentIds?: string[] | null;
+  wakeCommentId?: string | null;
+  contextCommentId?: string | null;
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
