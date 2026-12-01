@@ -252,7 +252,10 @@ function canonicalTranscript(entries: TranscriptEntry[], preserveEventOrder = tr
     }
     let next = first ? { ...entry, ts: first.ts } : entry;
     if ((entry.kind === "assistant" || entry.kind === "thinking") && first?.kind === entry.kind) {
-      next = { ...next, eventSeq: first.eventSeq, firstSeenAt: first.firstSeenAt ?? first.ts,
+      // An empty start has not painted a position. Keep the whole item at
+      // its first visible text, then retain that position for later updates.
+      const position = first.text.trim() ? first : entry;
+      next = { ...next, ts: position.ts, eventSeq: position.eventSeq, firstSeenAt: position.firstSeenAt ?? position.ts,
         text: entry.delta ? first.text + entry.text : entry.text || first.text,
         channel: entry.channel === "unknown" ? first.channel : entry.channel,
         ...(entry.kind === "thinking" && first.kind === "thinking" && first.lifecycle === "completed" ? { lifecycle: "completed" as const } : {}),
