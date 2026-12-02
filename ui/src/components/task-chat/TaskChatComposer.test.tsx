@@ -167,7 +167,8 @@ vi.mock("../../lib/paste-normalization", () => ({
 
 const SLASH_HREF = buildSkillMentionHref("skill-1", "deploy");
 
-vi.mock("../../context/EditorAutocompleteContext", () => ({
+vi.mock("../../context/EditorAutocompleteContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../context/EditorAutocompleteContext")>()),
   useEditorAutocomplete: () => ({
     slashCommands: [
       {
