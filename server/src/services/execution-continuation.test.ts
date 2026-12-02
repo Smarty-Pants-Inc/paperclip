@@ -241,7 +241,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(() => buildNativeExecutionInput({ companyId, runId: refusedRunId, agentId, provider: "pi_rpc",
         normalizedSessionId: sessionId, resumedSession: true, continuationProviderSessionId: providerSessionId,
         issue: { id: taskId, identifier: null, title: "BUGS-20", description: null, workMode: "standard" },
-        taskPrompt: "x".repeat(400000), wakePayload: { executionContinuation: prepared }, boundCommandBytes: true,
+        taskPrompt: "x".repeat(600000), wakePayload: { executionContinuation: prepared }, boundCommandBytes: true,
         continuationReadState: before, workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
         runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64),
           schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } },
@@ -368,7 +368,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const oldAt = new Date("2026-01-01T00:00:00Z"), lastRunAt = "2026-01-02T00:00:00Z";
       await db.insert(issues).values({ id: taskId, companyId, title: "Pre-upgrade large task", status: "in_progress", assigneeAgentId: agentId });
       await db.insert(issueComments).values([
-        { id: oldId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body: "LEGACY_ALREADY_READ " + "x".repeat(400000), createdAt: oldAt, updatedAt: oldAt },
+        { id: oldId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body: "LEGACY_ALREADY_READ " + "x".repeat(600000), createdAt: oldAt, updatedAt: oldAt },
         { id: latestId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body: "Continue this task", createdAt: new Date("2026-01-03T00:00:00Z"), updatedAt: new Date("2026-01-03T00:00:00Z") },
       ]);
       const baseline = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, context: { commentId: latestId }, summary: null, exposeLowTrustRaw: false });

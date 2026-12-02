@@ -204,7 +204,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const f = await seed(), id = await queueMessage(f, "queued person's words ".repeat(1000));
     const error = await claimFirstTurnQueuedInput(db, binding(f, f.runId), text => {
       assertNativeQueuedTurnBound(f.runId, { task: { prompt: "request" } }, text,
-        { attachmentPrompt: "late attachments: " + "a".repeat(490000) });
+        { attachmentPrompt: "late attachments: " + "a".repeat(512240) });
     }).catch(error => error);
     expect(error).toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "queued_input", remedies: ["edit_message", "new_followup_task"] } });
     expect(nativePromptCauseFromError(new Error(String(error)))).toEqual(error.promptCause);
@@ -354,7 +354,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
   it("does not override a measured refusal even with the final guard installed", async () => {
     const f = await seed(), id = await queueMessage(f, "whole words ".repeat(1000));
     await expect(claimFirstTurnQueuedInput(db, binding(f, f.runId), text => assertNativeQueuedTurnBound(f.runId,
-      { task: { prompt: "request" } }, text, { attachmentPrompt: "a".repeat(490000) }), { finalGuardInstalled: true }))
+      { task: { prompt: "request" } }, text, { attachmentPrompt: "a".repeat(512240) }), { finalGuardInstalled: true }))
       .rejects.toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND });
     expect(readFirstTurnQueuedInputReceipt(await readRun(f.runId))).toBeNull();
     expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
@@ -475,7 +475,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const f = await seed(), ids: string[] = [], bodies = [0, 1, 2].map(i => `PERSON ${i} ` + "a".repeat(30000));
     for (const body of bodies) ids.push(await queueMessage(f, body));
     const validate = (text: string | null) => assertNativeQueuedTurnBound(f.runId, { task: { prompt: "request" } }, text,
-      { attachmentPrompt: "a".repeat(420000) });
+      { attachmentPrompt: "a".repeat(442240) });
     const text = await claimFirstTurnQueuedInput(db, binding(f, f.runId), validate);
     expect(text).toContain(bodies[0]); expect(text).toContain(bodies[1]); expect(text).not.toContain("PERSON 2");
     expect([...firstTurnClaimedCommentIds(await readRun(f.runId))]).toEqual(ids.slice(0, 2));

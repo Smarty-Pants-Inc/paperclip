@@ -853,7 +853,7 @@ describe("native serialized-command budget", () => {
     }
   });
   it("attributes a selected delta message to its source, not the equal unsent description", () => {
-    const c = shape(3, 100), body = "n".repeat(400000);
+    const c = shape(3, 100), body = "n".repeat(600000);
     c.messages.at(-1)!.body = body;
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
@@ -867,7 +867,7 @@ describe("native serialized-command budget", () => {
     catch (error) {
       console.info(JSON.stringify({ pairProbe: "F3", descriptionBytes: Buffer.byteLength(body), newestMessageBytes: Buffer.byteLength(body), selectedBytes,
         promptCause: (error as { promptCause?: unknown }).promptCause }));
-      expect(error).toMatchObject({ promptCause: { kind: "newest_message", bytes: 400000 } });
+      expect(error).toMatchObject({ promptCause: { kind: "newest_message", bytes: 600000 } });
     }
   });
   it("admits the pair's exact already-budgeted server prompt (400029 to 44 bytes)", () => {
@@ -959,7 +959,7 @@ describe("native serialized-command budget", () => {
         expect(command.payload.text).toBe(prefix + JSON.stringify({ task: { prompt: expected } }));
         expect(core.store.state.commands).toHaveLength(1);
         // An unrelated bootstrap is still measured, not exempted from the cap.
-        expect(() => core.queueCommand("turn.start", { text, attachment: "a".repeat(500000) }, "oversized"))
+        expect(() => core.queueCommand("turn.start", { text, attachment: "a".repeat(522240) }, "oversized"))
           .toThrow(expect.objectContaining({ promptCause: expect.objectContaining({ kind: "command" }) }));
         expect(core.store.state.commands).toHaveLength(1);
       }
@@ -1040,15 +1040,15 @@ describe("native serialized-command budget", () => {
   });
   it("names the unread SUM when no one message alone would make the turn fit", () => {
     const c = shape(3, 100);
-    for (const message of c.messages) message.body = "u".repeat(250000);
+    for (const message of c.messages) message.body = "u".repeat(300000);
     c.originCommentIds = [];
     expect(() => prepare(c, { continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] } })).toThrow(expect.objectContaining({
-      promptCause: { kind: "unread_messages", bytes: 750000, count: 3, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
+      promptCause: { kind: "unread_messages", bytes: 900000, count: 3, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
     }));
   });
   it("names combined required inputs rather than blaming the largest insufficient part", () => {
-    const c = shape(3, 100); c.messages.at(-1)!.body = "n".repeat(450000);
-    expect(() => prepare(c, { issue: { ...args.issue, description: "d".repeat(450000) }, taskPrompt: "a".repeat(450000) })).toThrow(expect.objectContaining({
+    const c = shape(3, 100); c.messages.at(-1)!.body = "n".repeat(600000);
+    expect(() => prepare(c, { issue: { ...args.issue, description: "d".repeat(600000) }, taskPrompt: "a".repeat(600000) })).toThrow(expect.objectContaining({
       promptCause: { kind: "protected_inputs", bytes: expect.any(Number), measure: "protected_parts", remedies: ["new_followup_task"] },
     }));
   });
@@ -1083,7 +1083,7 @@ describe("native serialized-command budget", () => {
   });
   it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 fresh fallback never cuts old-only input (%s)", generation => {
     const c = shape(3, 100);
-    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(400000);
+    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(600000);
     c.originCommentIds = [c.messages.at(-1)!.id];
     const readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id),
       ...(generation === "legacy" ? {} : { nativeSessionId: generation === "other-native-session" ? "another-session" : "session",
@@ -1098,7 +1098,7 @@ describe("native serialized-command budget", () => {
     const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
     const { input } = prepare(c, { wakePayload, previousTurn: { runId: "previous", task: args.issue }, continuationReadState: readState });
     expect(() => budgetNativeFreshFallback(input, wakePayload, readState)).toThrow(expect.objectContaining({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 400028,
+      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 600028,
         remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
     }));
     expect(input.task.prompt).toContain(c.messages[1]!.body);
@@ -1346,7 +1346,7 @@ describe("native serialized-command budget", () => {
   it("refuses by name rather than shortening an irreducible failed write", () => {
     const c = shape(3, 100);
     c.completedActions = [{ runId: "old-run", receiptId: "failed", operationId: "POST /api/issues/{id}/comments",
-      result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(400000) }, error: "validation" } }];
+      result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(600000) }, error: "validation" } }];
     expect(() => prepare(c)).toThrow(expect.objectContaining({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND }));
   });
   it("preserves small write and unknown receipts and counts only shortened results", () => {

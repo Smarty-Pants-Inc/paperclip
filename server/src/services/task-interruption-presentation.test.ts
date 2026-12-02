@@ -55,7 +55,7 @@ describe("C31 v10 refusal measures and supported exits", () => {
   });
 
   it("reports the whole serialized guard command, not only its payload", () => {
-    const payload = { text: "x".repeat(500_000), lateMetadata: "whole field" };
+    const payload = { text: "x".repeat(522_240), lateMetadata: "whole field" };
     const cause = refusal(() => assertNativeTurnCommandBound("turn.start", payload, "measured-command"));
     const compared = { schema: "paperclip.prp.command.v1", commandId: "measured-command", controllerSeq: Number.MAX_SAFE_INTEGER,
       type: "turn.start", issuedAt: new Date().toISOString(), payload, status: "pending", result: null };
@@ -67,8 +67,11 @@ describe("C31 v10 refusal measures and supported exits", () => {
 
   it.each(["prompt", "envelope"] as const)("names the encoded %s measurement when no handoff room remains", measure => {
     const text = '"'.repeat(140_000);
-    const cause = refusal(() => nativeSessionHandoffMaxBytes(measure === "prompt" ? text : { task: { prompt: text } }));
+    expect(nativeSessionHandoffMaxBytes(measure === "prompt" ? text : { task: { prompt: text } })).toBe(0);
     const bytes = Buffer.byteLength(JSON.stringify(JSON.stringify(measure === "prompt" ? text : { task: { prompt: text } }))) - (measure === "prompt" ? 6 : 2);
+    // Older runs still carry these causes; room allocation itself no longer refuses.
+    const cause = refusal(() => { throw new NativeTurnPromptExceedsCommandBoundError({ kind: "command", bytes, measure,
+      remedies: nativePromptRefusalRemedies("command") }); });
     expect(cause).toEqual({ kind: "command", bytes, measure, remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
     expect(projectCause(cause)?.failure?.detail).toContain(measure === "prompt" ? "encoded prompt" : "encoded envelope");
     expect(projectCause(cause)?.failure?.detail).not.toContain("complete encoded turn");
@@ -84,7 +87,7 @@ describe("C31 v10 refusal measures and supported exits", () => {
   });
 
   it("names the pre-seal whole-command upper bound, including its reserves", () => {
-    const envelope = { task: { prompt: "x".repeat(510_000) } };
+    const envelope = { task: { prompt: "x".repeat(522_240) } };
     const cause = refusal(() => assertNativeQueuedTurnBound("run", envelope, "short queued message"));
     expect(cause).toEqual({ kind: "command", bytes: nativeQueuedTurnUpperBound("run", envelope, "short queued message"), measure: "command_upper_bound", remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
     expect(projectCause(cause)?.failure?.detail).toContain("command upper bound, including reserved room");
