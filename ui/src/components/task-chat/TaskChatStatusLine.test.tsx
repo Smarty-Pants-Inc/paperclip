@@ -57,7 +57,7 @@ describe("TaskChatStatusLine avatar", () => {
     act(() => root.render(<TaskChatStatusLine clockKey="unknown" startedAtMs={null}
       state={{ label: "Starting", working: true }} />));
     expect(container.querySelector('[role="status"]')?.textContent).toBe("Starting");
-    expect(container.querySelector(".task-chat-status-clock")?.textContent).toBe("—");
+    expect(container.querySelector(".task-chat-status-clock")).toBeNull();
     expect(container.querySelector('[data-slot="agent-avatar"]')).toBeNull();
   });
 });
