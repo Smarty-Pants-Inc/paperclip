@@ -15,6 +15,7 @@ import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
+import { runStatusRead, type RunStatusRead } from "@/lib/run-status-read";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -769,6 +770,45 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const [failureReads, setFailureReads] = useState(new Map<string, {
+    active: TaskChatThreadProps["activeRun"];
+    live: NonNullable<TaskChatThreadProps["liveRuns"]>[number] | undefined;
+    linked: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined;
+    interruption: TaskChatThreadProps["interruption"];
+    receipt?: RunStatusRead | null;
+  }>());
+  const failureScope = `${props.companyId}:${props.issueId}`;
+  const failureScopeRef = useRef(failureScope);
+  failureScopeRef.current = failureScope;
+  useLayoutEffect(() => { setFailureReads(current => current.size ? new Map() : current); }, [failureScope]);
+  const { interruption: receivedInterruption, linkedRuns: receivedRuns } = props;
+  useLayoutEffect(() => {
+    setFailureReads(current => {
+      const remaining = new Map([...current].filter(([id, read]) => {
+        if (read.receipt === undefined) return true;
+        if (read.receipt?.interruption) return receivedInterruption === read.interruption;
+        if (read.receipt?.run) return receivedRuns?.find(run => run.runId === id) === read.linked;
+        return false;
+      }));
+      return remaining.size === current.size ? current : remaining;
+    });
+  }, [receivedInterruption, receivedRuns]);
+  // Preserve the last live inputs, not just the absence of an error label.
+  // The socket clears live caches before its invalidated reads return.
+  const pendingFailures = [...failureReads].filter(([, read]) => read.receipt === undefined);
+  const readInterruption = [...failureReads.values()].find(read => read.receipt?.interruption)?.receipt?.interruption;
+  props = failureReads.size ? {
+    ...props,
+    interruption: readInterruption ?? props.interruption,
+    activeRun: pendingFailures.find(([, read]) => read.active)?.[1].active ?? props.activeRun,
+    liveRuns: pendingFailures.length ? [...(props.liveRuns ?? []).filter(run => !failureReads.has(run.id)),
+      ...pendingFailures.flatMap(([, read]) => read.live ? [read.live] : [])] : props.liveRuns,
+    linkedRuns: props.linkedRuns?.map(run => {
+      const read = failureReads.get(run.runId);
+      return read?.receipt === undefined && read?.linked ? read.linked : read?.receipt?.run
+        ? { ...run, ...read.receipt.run } : run;
+    }),
+  } : props;
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
   const historyRecoveryGrace = recoveredAt !== null && Date.now() - recoveredAt < 10_000;
@@ -1731,8 +1771,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
-      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId))
-      setTerminalStatuses((current) => new Map(current).set(runId, status));
+      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId)) {
+      const meta = linkedRunMetaById.get(runId);
+      const recoveryKnown = pendingRunWaitLabel(status, meta?.execution,
+        props.interruption?.observedRunId === runId ? props.interruption : null) ||
+        pendingRunWaitLabel(status, activeRun?.id === runId ? activeRun.execution : null) ||
+        pendingRunWaitLabel(status, liveRuns?.find(run => run.id === runId)?.execution);
+      if (status !== "failed" || recoveryKnown || isTerminalRunStatus(meta?.status ?? "")) {
+        setTerminalStatuses(current => new Map(current).set(runId, status));
+        return;
+      }
+      const snapshot = { active: activeRun?.id === runId ? activeRun : undefined,
+        live: liveRuns?.find(row => row.id === runId), linked: linkedRuns?.find(row => row.runId === runId),
+        interruption: props.interruption };
+      setFailureReads(current => new Map(current).set(runId, snapshot));
+      void runStatusRead(event).then(receipt => {
+        if (failureScopeRef.current !== failureScope) return;
+        setFailureReads(current => {
+          const next = new Map(current);
+          if (receipt) next.set(runId, { ...snapshot, receipt });
+          else next.delete(runId);
+          return next;
+        });
+        setTerminalStatuses(current => new Map(current).set(runId, "failed"));
+      });
+    }
   });
   // The single in-flight run whose turn we stream live (non-terminal).
   const liveRun = useMemo(() => {

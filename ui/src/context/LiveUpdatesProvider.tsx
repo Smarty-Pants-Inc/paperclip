@@ -1,3 +1,4 @@
+import { beginRunStatusReadBatch, deferRunStatusReads, observeRunStatusRead } from "../lib/run-status-read";
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
 import { resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
@@ -2224,6 +2225,12 @@ function handleLiveEvent(
   // changes no cached run state and must not invalidate queries several times a second.
   if (event.type === "heartbeat.run.tool_progress") return;
   const payload = event.payload ?? {};
+  if (event.type === "heartbeat.run.status" && payload.status === "failed") {
+    const visible = resolveVisibleIssueRouteContext(queryClient, pathname);
+    if (visible && runEventMatchesVisibleIssue(visible, payload)) {
+      observeRunStatusRead(queryClient, event, visible.issueRefs);
+    }
+  }
   // Resolve membership before terminal lifecycle patches remove live-run rows.
   const suppressRunToast =
     event.type === "heartbeat.run.status" &&
@@ -2389,7 +2396,10 @@ function createLiveInvalidationBatcher(
   ambientSpacingMs: number = AMBIENT_INVALIDATION_SPACING_MS,
 ): InvalidationBatcher {
   return createLaneRoutingBatcher(
-    createInvalidationBatcher(queryClient),
+    createInvalidationBatcher({ invalidateQueries: (filters) => {
+      beginRunStatusReadBatch(queryClient);
+      return queryClient.invalidateQueries(filters);
+    } }),
     createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs }),
     (queryKey) => isAmbientCompanyQueryKey(companyId, queryKey),
   );
@@ -2549,7 +2559,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     [queryClient, liveCompanyId],
   );
   const coalescingClient = useMemo(
-    () => createCoalescingQueryClient(queryClient, invalidationBatcher),
+    () => deferRunStatusReads(createCoalescingQueryClient(queryClient, invalidationBatcher)),
     [queryClient, invalidationBatcher],
   );
   useEffect(() => () => invalidationBatcher.dispose(), [invalidationBatcher]);
