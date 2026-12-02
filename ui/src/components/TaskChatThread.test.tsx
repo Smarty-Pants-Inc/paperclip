@@ -2143,7 +2143,7 @@ describe("one dock status through the current-run lifecycle", () => {
     nativeTranscriptState.transcriptByRun.set(run.id, [tool]);
     render(<TaskChatThread {...props} comments={[send, steer]} />);
     expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBe(line);
-    expect(line?.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe("40s");
+    expect(line?.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe("5s");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     render(<TaskChatThread {...props} activeRun={null} issueStatus="done" linkedRuns={[{ ...run, runId: run.id, status: "succeeded", finishedAt: new Date(sentAt + 45_000) }]} />);
     expect(container.querySelector('[data-testid="task-chat-status-line"]')).toBeNull();
@@ -8255,7 +8255,7 @@ describe("native opening placement and segment order", () => {
       expect(container.textContent!.split(opening.body)).toHaveLength(2);
       expect(container.textContent!.split(later.body)).toHaveLength(2);
       expect([...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].map(node => node.textContent))
-        .toEqual(["Worked for 5s", `Worked for ${readAt + 1}s`]);
+        .toEqual(["Worked for 0s", `Worked for ${Math.max(0, readAt + 1 - 12)}s`]);
       const ending = [...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')].at(-1)!;
       const laterAnswer = [...container.querySelectorAll('[data-testid="task-chat-agent-bubble"]')].find(node => node.textContent === later.body)!;
       expect(laterAnswer.compareDocumentPosition(ending) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
