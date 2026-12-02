@@ -2397,12 +2397,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
+    const sessionBoundaries = new Map<number, (typeof visibleComments)[number]>();
+    for (const comment of visibleComments) {
+      const generation = comment.conversationSessionGeneration;
+      if (generation != null && (!sessionBoundaries.has(generation) ||
+        (comment.authorType === "system" && sessionBoundaries.get(generation)!.authorType !== "system"))) sessionBoundaries.set(generation, comment);
+    }
     visibleComments.forEach((comment, index) => {
       // Run membership does not mean a turn draws this reply: a resumed run's
       // transcript may contain only its newest turn. Dedupe after assembling
       // the turns, by the saved replies actually selected as their finals.
       const item = commentItems[index];
       if (!item || (queuedCommentIds.has(comment.id) && (returnedCommentIds.has(comment.id) || !steeringAnchorByCommentId.has(comment.id)))) return;
+      const isSessionBoundary = comment.conversationSessionGeneration != null && sessionBoundaries.get(comment.conversationSessionGeneration)?.id === comment.id;
+      if (item.kind === "marker" && item.variant === "session_start" && !isSessionBoundary) return;
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
       entries.push({
         // Steering input keeps send order. Session reads split output only.
@@ -2423,7 +2431,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
       // /new remains the person's message. Its receipt adds a divider below;
       // it must not replace an already-drawn bubble with a different row kind.
-      if (comment.authorType === "user" && comment.conversationSessionGeneration != null) {
+      if (comment.authorType === "user" && isSessionBoundary) {
         const marker = commentsToTaskChatItems([comment])[0];
         if (marker) entries.push({ ms: toMs(comment.createdAt), order: 1.5,
           id: `${comment.id}:session-start`, item: { ...marker, id: `${comment.id}:session-start` } });
