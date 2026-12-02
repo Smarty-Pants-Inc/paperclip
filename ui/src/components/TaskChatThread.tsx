@@ -5317,9 +5317,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
                         tail={
-                          tailRunId ||
-                          optimisticRunnerStartup || requestPending ||
-                          bottomBlockerLinks ? (
+                          (tailRunId && !tailSegmentSettled && !recoveryOwnsStatus &&
+                            (!tailUsesRunner || taskChatRunHasContent(paperclipRunnerTimelineItems(tailItems)) ||
+                              tailPendingWait || tailActivityUnavailable && statusLineRun?.id !== tailRunId ||
+                              isTerminalRunStatus(tailStatus) && tailStatus !== "succeeded")) ||
+                          tailSuggestionItems.length > 0 || bottomBlockerLinks ? (
                             <>
                               {!tailSegmentSettled && !recoveryOwnsStatus && tailRunId ? (
                                 <div data-testid="task-chat-live-transcript">
