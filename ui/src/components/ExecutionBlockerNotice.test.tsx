@@ -406,8 +406,9 @@ describe("ordinary task interruption", () => {
       // authorized Retry only as a named alternative, never as a requirement.
       const retryTime = !row.optimistic && row.presentation?.nextRetryAt
         ? `Trying again at ${new Date(row.presentation.nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Preparing your reply…";
-      const primary = waiting ? expectedCopy.replace(" Press Retry to continue.", "") : expectedCopy;
-      expect(notice.querySelector(":scope > span")?.textContent).toBe(primary + (waiting ? retryTime + repairRetrySentence.trimStart() : ""));
+      const primary = waiting ? retryTime : expectedCopy;
+      const detail = waiting ? expectedCopy.replace(" Press Retry to continue.", "").replace(pausedConversation, "").trim() : "";
+      expect(notice.querySelector(":scope > span")?.textContent).toBe(primary + (waiting ? detail + repairRetrySentence.trimStart() : ""));
       if (retryAllowed && !row.optimistic) {
         await act(async () => notice.querySelector<HTMLButtonElement>("button")!.click());
         expect(retry).toHaveBeenCalledOnce();
@@ -417,8 +418,8 @@ describe("ordinary task interruption", () => {
     await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state: "retry_scheduled", nextRetryAt }}
       observedStatus="failed" blocker={{ ...recoveredBlocker, canContinue: true, canRetry: true }} canRetry onRetry={retry} />));
     const notice = container.querySelector('[role="status"][aria-label="Task status"]')!;
-    expect(notice.querySelector(":scope > span")?.textContent).toBe(recoveredBlocker.nextAction + (nextRetryAt
-      ? `Trying again at ${new Date(nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Preparing your reply…") + repairRetrySentence.trimStart());
+    expect(notice.querySelector(":scope > span")?.textContent).toBe((nextRetryAt
+      ? `Trying again at ${new Date(nextRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Preparing your reply…") + recoveredBlocker.nextAction + repairRetrySentence.trimStart());
     expect(notice.className).toBe("flex items-center gap-3 text-sm text-muted-foreground");
     expect(notice.querySelector("svg")).toBeNull();
     expect(notice.querySelector("button")?.textContent).toBe("Retry");
@@ -800,7 +801,8 @@ describe("ordinary task interruption", () => {
       await act(async () => root.render(<ExecutionBlockerNotice presentation={{ ...failed, state, canRetry: row.canRetry,
         recoveryStep: "saving_previous_files", providerFailure, retryWait }} observedStatus="failed" conversationMode={conversationMode}
         blocker={{ ...recoveredBlocker, ...row, savedMessageCount: 2 }} canRetry onRetry={retry} />));
-      expect(container.textContent).toContain(row.expected);
+      expect(container.querySelector('[role="status"] > span')?.firstChild?.textContent).toBe("Preparing your reply…");
+      expect(container.textContent).toContain(row.expected.replace(`${pausedConversation} `, ""));
       expect(container.textContent).toContain("OpenAI: Provider at capacity.");
       expect(container.textContent).toContain(providerFailure.message);
       expect(container.textContent).toContain(retryWait.message);
