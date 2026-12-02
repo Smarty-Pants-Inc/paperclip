@@ -6,7 +6,8 @@ import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
-import type { IssueChatComment } from "@/lib/issue-chat-messages";
+import { formatAnswerDuration } from "./TaskChatAnswerFooter";
+import { taskChatAnswerElapsed } from "./answer-clock";
 import { cn } from "@/lib/utils";
 import { agentQueueConfigureHref, agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { Link } from "@/lib/router";
@@ -16,69 +17,6 @@ import { toolActivityPresentation } from "./tool-taxonomy";
 /** Only this active run's clock moves to the dock. Finished headers stay intact. */
 export const TaskChatStatusContext = createContext<string | null>(null);
 export const useTaskChatStatusLine = () => useContext(TaskChatStatusContext);
-
-/** The approved run-clock format, independent of the current step. */
-export function formatTaskRunDuration(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1_000));
-  const h = Math.floor(seconds / 3_600);
-  const m = Math.floor(seconds % 3_600 / 60);
-  const s = seconds % 60;
-  return h ? `${h}h ${m}m ${s}s` : m ? `${m}m ${s}s` : `${s}s`;
-}
-
-/** Use saved provenance, never the latest bubble or a mount-local stopwatch.
- * Steering and queued follow-ups cannot replace the original send time. */
-export function taskChatRunStartedAt(
-  run: { id: string; startedAt?: Date | string | null; createdAt: Date | string },
-  comments: readonly IssueChatComment[],
-  requestCommentId?: string | null,
-): number | null {
-  let sentAt: number | null = null;
-  for (const comment of comments) {
-    if (comment.authorType !== "user" || comment.steeredIntoRunId ||
-      (comment.id !== requestCommentId && comment.consumedByRunId !== run.id)) continue;
-    const at = new Date(comment.createdAt).getTime();
-    if (Number.isFinite(at) && (sentAt == null || at < sentAt)) sentAt = at;
-  }
-  if (sentAt != null) return sentAt;
-  const startedAt = new Date(run.startedAt ?? run.createdAt).getTime();
-  return Number.isFinite(startedAt) ? startedAt : null;
-}
-
-/** The current turn of an open run: a person's send after the run's last
- * answer starts a new turn (clock + label reset); a send before any answer
- * since the turn began is a steer and keeps both. */
-export function taskChatTurnStart(
-  run: { id: string; startedAt?: Date | string | null; createdAt: Date | string },
-  comments: readonly IssueChatComment[],
-  requestCommentId: string | null | undefined,
-  transcript: readonly { kind: string; ts: string; channel?: string; delta?: boolean }[],
-): { startedAtMs: number | null; newTurn: boolean } {
-  const first = taskChatRunStartedAt(run, comments, requestCommentId);
-  if (first == null) return { startedAtMs: null, newTurn: false };
-  const answers = [
-    ...transcript
-      .filter((entry) => entry.kind === "assistant" && entry.channel === "final" && !entry.delta)
-      .map((entry) => new Date(entry.ts).getTime()),
-    ...comments.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
-      comment.presentation?.kind !== "system_notice" && comment.body.trim() &&
-      comment.clientRequestId?.startsWith(`native-final:${run.id}:`) &&
-      (comment.createdByRunId ?? comment.runId ?? comment.derivedCreatedByRunId) === run.id)
-      .map(comment => new Date(comment.createdAt).getTime()),
-  ].filter(Number.isFinite);
-  const sends = comments
-    .filter((comment) => comment.authorType === "user" && (
-      comment.id === requestCommentId || comment.consumedByRunId === run.id || comment.steeredIntoRunId === run.id ||
-      (!comment.consumedByRunId && !comment.steeredIntoRunId)))
-    .map((comment) => new Date(comment.createdAt).getTime())
-    .filter((at) => Number.isFinite(at) && at > first)
-    .sort((a, b) => a - b);
-  let turnStart = first;
-  for (const at of sends) {
-    if (answers.some((answerAt) => answerAt > turnStart && answerAt < at)) turnStart = at;
-  }
-  return { startedAtMs: turnStart, newTurn: turnStart !== first };
-}
 
 /** Reuse the page's tool taxonomy; command/file details remain in the thread. */
 export function taskChatActivityLabel(items: readonly TaskChatItem[]): string | undefined {
@@ -171,17 +109,18 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, startedAtMs, finishedAtMs, agent, agentName }: {
   state: TaskChatLineState;
   clockKey: string;
   startedAtMs: number | null;
+  finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */
   agent?: AvatarAgent | null;
   agentName?: string | null;
 }) {
   const runId = useTaskChatStatusLine();
-  useSecondTick(true);
-  const elapsed = startedAtMs == null ? null : Math.max(0, Date.now() - startedAtMs);
+  useSecondTick(startedAtMs != null && finishedAtMs == null);
+  const duration = formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null }));
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
@@ -197,10 +136,9 @@ export function TaskChatStatusLine({ state, clockKey, startedAtMs, agent, agentN
         Configure
       </Link>
     </span> : null}
-    <span className="task-chat-status-clock ml-auto shrink-0 pl-2 text-muted-foreground tabular-nums"
-      title={elapsed == null ? "Saved send or start time unavailable" : undefined}
-      aria-label={elapsed == null ? "Duration unavailable" : "Elapsed run time"}>
-      {elapsed == null ? "—" : formatTaskRunDuration(elapsed)}
-    </span>
+    {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 text-muted-foreground tabular-nums"
+      aria-label="Elapsed run time">
+      {duration}
+    </span> : null}
   </div>;
 }
