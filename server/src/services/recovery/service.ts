@@ -107,7 +107,7 @@ import {
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
-import { hasUnchangedNativeInputRefusal, isNativeInputSizeRefusal } from "../native-input-refusal.js";
+import { hasUnchangedNativeInputRefusal } from "../native-input-refusal.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -4982,8 +4982,7 @@ export function recoveryService(
       let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
       // Waiting for the input owner, not a continuation-exhaustion escalation.
       // In particular, never write a Press Retry notice for this refusal.
-      if (isNativeInputSizeRefusal(latestRun?.errorCode)
-        && await hasUnchangedNativeInputRefusal(db, { companyId: issue.companyId, issueId: issue.id })) {
+      if (await hasUnchangedNativeInputRefusal(db, { companyId: issue.companyId, issueId: issue.id })) {
         result.skipped += 1;
         continue;
       }

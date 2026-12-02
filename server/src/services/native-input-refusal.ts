@@ -1,6 +1,10 @@
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { readTaskRetryIntent } from "./task-retry.js";
+import { isPersonOwnWake } from "./person-own-wake.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { deriveCommentId } from "../modules/run-dispatch/domain/wake-context.js";
 
 type Scope = { companyId: string; issueId: string };
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
@@ -32,34 +36,123 @@ export async function nativeInputRefusalEvidence(db: Db, run: { companyId: strin
     ? error.inputRevision : carriedRevision ?? (typeof issueId === "string" ? await currentInputRevision(db, { companyId: run.companyId, issueId }) : null);
   return revision ? { nativeTurnPromptRefusalInput: revision } : {};
 }
-/** Cheap latest-terminal classification before the full refusal/revision read.
- * Keep coalesce precedence while exposing each existing task index to the planner. */
-export async function latestTaskRunIsNativeInputSizeRefusal(db: Db, scope: Scope): Promise<boolean> {
-  const [run] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, scope.companyId),
-    inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "interrupted"]),
-    or(eq(heartbeatRuns.nativeIssueId, scope.issueId),
-      and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, scope.issueId)),
-      and(isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.issueId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`)),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return isNativeInputSizeRefusal(run?.errorCode);
+// Preserve native/legacy/context precedence and the existing task indexes.
+const taskRuns = (scope: Scope) => and(eq(heartbeatRuns.companyId, scope.companyId),
+  or(eq(heartbeatRuns.nativeIssueId, scope.issueId),
+    and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, scope.issueId)),
+    and(isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`)));
+async function latestSizeRefusal(db: Db, scope: Scope) {
+  const [run] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
+    refusedAt: sql<Date>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt})`.mapWith(heartbeatRuns.createdAt) })
+    .from(heartbeatRuns).where(and(taskRuns(scope), eq(heartbeatRuns.status, "failed"),
+      inArray(heartbeatRuns.errorCode, ["native_turn_prompt_exceeds_command_bound", "command_payload_too_large"])))
+    .orderBy(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) desc`, desc(heartbeatRuns.id)).limit(1);
+  return run;
 }
-/** All automatic admissions consult the same durable source revision. User
- * wakes bypass this check: an edit/new request is an explicit attempt. Old
- * refusals without revision evidence fail closed until that person acts. */
+/** Batched candidate read only; acceptance still belongs to the exact hold. */
+export async function nativeInputSizeRefusalTaskIds(db: Db, companyId: string, issueIds: string[]): Promise<Set<string>> {
+  if (!issueIds.length) return new Set();
+  const key = sql<string>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+    ${heartbeatRuns.contextSnapshot}->>'issueId')`;
+  const rows = await db.selectDistinct({ issueId: key }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "failed"), inArray(key, issueIds),
+    inArray(heartbeatRuns.errorCode, ["native_turn_prompt_exceeds_command_bound", "command_payload_too_large"])));
+  return new Set(rows.map(row => row.issueId));
+}
+/** Compatibility name: both existing askers now ask the same lifecycle question. */
+export const latestTaskRunIsNativeInputSizeRefusal = hasUnchangedNativeInputRefusal;
+/** A comment changes input, not the stop. Only witnessed task work after the
+ * refusal clears it; a pre-turn failure (of any kind) cannot erase it. */
 export async function hasUnchangedNativeInputRefusal(db: Db, scope: Scope): Promise<boolean> {
-  const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
-    resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, scope.companyId),
-    // Pending or cancelled queued work did not consume the refused input.
-    inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "interrupted"]),
-    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-      ${heartbeatRuns.contextSnapshot}->>'issueId') = ${scope.issueId}`,
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (!run || run.status !== "failed" || !isNativeInputSizeRefusal(run.errorCode)) return false;
-  const saved = object(object(run.resultJson).nativeTurnPromptRefusalInput).fingerprint;
-  if (typeof saved !== "string" || !/^[a-f0-9]{64}$/.test(saved)) return true;
-  const current = await currentInputRevision(db, scope);
-  return current === null || current.fingerprint === saved;
+  const refusal = await latestSizeRefusal(db, scope);
+  if (!refusal) return false;
+  const rows = await db.select({ event: heartbeatRunEvents, runId: heartbeatRuns.id,
+    sessionId: heartbeatRuns.nativeSessionId, sourceId: heartbeatRuns.runnerInstanceId, cursors: heartbeatRuns.nativeSourceCursors,
+    context: heartbeatRuns.contextSnapshot, profile: heartbeatRuns.runnerProfileJson })
+    .from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId),
+      eq(heartbeatRuns.companyId, heartbeatRunEvents.companyId))).where(and(taskRuns(scope),
+      gt(heartbeatRuns.createdAt, refusal.createdAt),
+      inArray(heartbeatRunEvents.eventType, ["turn.submitted", "turn.accepted", "turn.started"])))
+    .orderBy(asc(heartbeatRunEvents.runId), asc(heartbeatRunEvents.seq));
+  const submissions = new Map<string, { turnId: unknown; task: boolean }>();
+  for (const row of rows) {
+    const event = object(object(row.event.payload).prpEvent), payload = object(event.payload);
+    if (!row.sourceId || !row.sessionId || event.runId !== row.runId || event.normalizedSessionId !== row.sessionId ||
+        event.sourceKind !== "runner" || event.sourceInstanceId !== row.sourceId || row.event.sourceInstanceId !== row.sourceId ||
+        !row.event.sourceSeq || Number(row.cursors?.[row.sourceId] ?? 0) < row.event.sourceSeq) continue;
+    const key = `${row.runId}:${row.sourceId}`;
+    if (row.event.eventType === "turn.submitted") {
+      let envelope: Record<string, unknown> = {};
+      try { envelope = object(JSON.parse(String(payload.text))); } catch { /* Unknown input never clears a stop. */ }
+      const prompt = object(envelope.task).prompt;
+      const task = (typeof prompt === "string" && /^paperclip\.native-model-envelope\.v[123]$/.test(String(envelope.schema)) &&
+        !prompt.startsWith("Paperclip semantic-result recovery for a prior completed provider turn.")) ||
+        (envelope.schema === "paperclip.native-continuation.v1" && typeof envelope.events === "string");
+      submissions.set(key, { turnId: event.turnId, task });
+      continue;
+    }
+    const submitted = submissions.get(key), context = object(row.context);
+    const checkpoint = object(object(row.profile).sessionCheckpoint);
+    if (!submitted?.task || typeof event.turnId !== "string" || !event.turnId ||
+        (submitted.turnId != null && submitted.turnId !== event.turnId) ||
+        context.contextCompactionRequestId || context.runnerGoalControl ||
+        checkpoint.dispositionOnlyRecoveryTurnId === event.turnId) continue;
+    // Use the source time, not replay/persistence time; older accepted work
+    // cannot clear a later refusal even if it is projected after the refusal.
+    if (Date.parse(String(event.emittedAt)) > refusal.refusedAt.getTime()) return false;
+  }
+  return true;
+}
+/** The queue bypass belongs only to a NEW person's own act, never to delivery
+ * time of saved input, system-rewritten receipts, or an agent's comment. */
+export async function nativeInputRefusalAllowsPersonWake(db: Db, scope: Scope, input: {
+  actorType?: string | null; actorId?: string | null; commentId?: string | null; retryRequestId?: string | null;
+  idempotencyKey?: string | null; payload: unknown;
+}): Promise<boolean> {
+  if (!input.actorId || !isPersonOwnWake({ id: "", companyId: scope.companyId,
+    requestedByActorType: input.actorType ?? null, idempotencyKey: input.idempotencyKey ?? null, payload: input.payload })) return false;
+  const refusal = await latestSizeRefusal(db, scope);
+  if (!refusal) return true;
+  // Called under the task's existing admission/promotion lock: all messages
+  // already waiting when the last attempt was admitted share that attempt.
+  const [attempt] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(taskRuns(scope)).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  const after = Math.max(refusal.refusedAt.getTime(), attempt?.createdAt.getTime() ?? 0);
+  if (input.retryRequestId) {
+    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
+      eq(agentWakeupRequests.id, input.retryRequestId), eq(agentWakeupRequests.requestedByActorId, input.actorId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`));
+    return !!wake && isPersonOwnWake(wake) && !!readTaskRetryIntent(wake.payload) &&
+      wake.createdAt.getTime() > after;
+  }
+  if (!input.commentId) return false;
+  const [comment] = await db.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
+    eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId), eq(issueComments.id, input.commentId),
+    eq(issueComments.authorUserId, input.actorId), isNull(issueComments.authorAgentId)));
+  return !!comment && comment.createdAt.getTime() > after;
+}
+/** Promotion already owns the task lock. Read the original receipt before its
+ * reason/status is rewritten; delivery never manufactures a new person's act. */
+export async function nativeInputRefusalHoldsDeferredWake(db: Db, companyId: string, wakeId: string): Promise<boolean> {
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wakeId)));
+  const issueId = object(wake?.payload).issueId;
+  if (!wake || typeof issueId !== "string" || !await hasUnchangedNativeInputRefusal(db, { companyId, issueId })) return false;
+  const sourceCommentId = deriveCommentId(object(object(wake.payload)._paperclipWakeContext), object(wake.payload));
+  const commentIds = [...new Set([...queuedCommentIdsFromWakePayload(wake.payload), ...(sourceCommentId ? [sourceCommentId] : [])])];
+  const retryRequestId = readTaskRetryIntent(wake.payload) ? wake.id : undefined;
+  for (const commentId of commentIds.length ? commentIds : [null]) {
+    if (await nativeInputRefusalAllowsPersonWake(db, { companyId, issueId }, {
+      actorType: wake.requestedByActorType ?? undefined, actorId: wake.requestedByActorId ?? undefined,
+      commentId, retryRequestId, idempotencyKey: wake.idempotencyKey ?? undefined, payload: wake.payload,
+    })) return false;
+  }
+  return true;
+}
+export async function saveNativeInputRefusalWake(db: Db, wake: typeof agentWakeupRequests.$inferInsert,
+  existingRequestId?: string) {
+  if (!existingRequestId) await db.insert(agentWakeupRequests).values({ ...wake, status: "deferred_issue_execution",
+    payload: { ...object(wake.payload), nativeInputRefusalHold: true } }).onConflictDoNothing();
+  return { kind: "deferred" as const };
 }
