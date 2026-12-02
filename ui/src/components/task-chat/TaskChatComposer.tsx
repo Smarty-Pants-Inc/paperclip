@@ -1758,6 +1758,25 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
+            {!showStop && !queuedEdit && onStop ? (
+              <button
+                type="button"
+                onClick={() => void stopControl.stop()}
+                disabled={disabled || stopControl.stopping}
+                title={stopControl.stopping ? "Stopping…" : "Stop response"}
+                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
+                aria-busy={stopControl.stopping}
+                className="flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                data-testid="task-chat-composer-stop"
+                data-slot="icon-button"
+              >
+                {stopControl.stopping ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Square className="h-4 w-4 fill-current" aria-hidden />
+                )}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}
