@@ -193,6 +193,102 @@ it.each(["missing", "routing"] as const)("removes stale remote authentication wh
   expect(readFileSync(join(f.remote, "config.toml"), "utf8")).toBe(readFileSync(join(f.root, "codex-home", "config.toml"), "utf8"));
 });
 
+describe("sync-in runtime bundles", () => {
+  async function syncFixture() {
+    const f = await filesystemFixture();
+    f.input.isolatedCodexSkills = undefined;
+    f.input.persistenceDirectories = [];
+    f.input.caBundleMapping = null;
+    const context = f.input.runtimeContext!;
+    context.target.instructions.bundle.rootPath = join(f.root, "target-instructions");
+    context.target.skills[0]!.bundle.rootPath = join(f.root, "target-skill");
+    const assets = [context.source.instructions.bundle, context.source.skills[0]!.bundle].map((bundle, index) => ({
+      sourcePath: bundle.rootPath,
+      targetPath: [context.target.instructions.bundle, context.target.skills[0]!.bundle][index]!.rootPath,
+      mode: 0o555,
+    }));
+    const syncIn = vi.fn<NonNullable<typeof f.input.runner.syncIn>>(async operations => {
+      for (const operation of operations) for (const file of operation.files) cpSync(file.sourcePath, file.targetPath, { recursive: true });
+      return { operations: operations.map(({ operationId }) => ({ operationId, filesTransferred: 1, bytesTransferred: 1 })) };
+    });
+    f.input.runner.syncIn = syncIn;
+    const publish = vi.fn(async () => {});
+    f.input.stageFile = publish;
+    return { ...f, assets, syncIn, publish, directory: vi.mocked(f.input.stageDirectory) };
+  }
+
+  it.each([[], [0], [1], [0, 1]].map(present => ({ present })))("batches only missing bundles in one call (present: $present)", async ({ present }) => {
+    const f = await syncFixture();
+    for (const index of present) cpSync(f.assets[index]!.sourcePath, f.assets[index]!.targetPath, { recursive: true });
+    const missing = f.assets.filter((_, index) => !present.includes(index));
+    await stageRemoteLaunchAssets(f.input);
+    expect(f.syncIn).toHaveBeenCalledTimes(missing.length ? 1 : 0);
+    if (missing.length) {
+      const [operations, options] = f.syncIn.mock.calls[0]!;
+      expect(operations.map(operation => operation.files)).toEqual(missing.map(asset => [{ ...asset, kind: "directory" }]));
+      expect(new Set(operations.map(operation => operation.operationId)).size).toBe(missing.length);
+      expect(options).toEqual({ minimumTimeoutMs: 60_000 });
+    }
+    expect(f.directory).not.toHaveBeenCalled();
+    for (const [index, asset] of f.assets.entries()) {
+      const file = index === 0 ? "AGENTS.md" : "SKILL.md";
+      expect(readFileSync(join(asset.targetPath, file), "utf8")).toBe(readFileSync(join(asset.sourcePath, file), "utf8"));
+    }
+    expect(f.publish).toHaveBeenCalledWith(expect.objectContaining({ targetPath: "/session/filesystem/runtime-context.json" }));
+  });
+
+  it("stages a new task's twelve bundles in one sync-in call", async () => {
+    const f = await syncFixture();
+    const context = f.input.runtimeContext!;
+    for (let index = 1; index < 11; index++) {
+      const skill = context.source.skills[0]!;
+      context.source.skills.push({ ...skill, key: `test-${index}`, runtimeName: `test-${index}` });
+      context.target.skills.push({ ...skill, bundle: { ...skill.bundle, rootPath: join(f.root, `target-skill-${index}`) } });
+    }
+    await stageRemoteLaunchAssets(f.input);
+    expect(f.syncIn).toHaveBeenCalledOnce();
+    expect(f.syncIn.mock.calls[0]![0]).toHaveLength(12);
+    expect(f.directory).not.toHaveBeenCalled();
+  });
+
+  it.each(["throw", "missing", "duplicate", "wrong-id"] as const)("replays every missing bundle after a partial batch: %s", async failure => {
+    const f = await syncFixture();
+    f.syncIn.mockImplementationOnce(async operations => {
+      const first = operations[0]!.files[0]!;
+      cpSync(first.sourcePath, first.targetPath, { recursive: true });
+      if (failure === "throw") throw new Error("second bundle failed");
+      const receipt = { operationId: operations[0]!.operationId, filesTransferred: 1, bytesTransferred: 1 };
+      return { operations: failure === "missing" ? [receipt] : [receipt, { ...receipt,
+        operationId: failure === "duplicate" ? receipt.operationId : "unexpected-operation" }] };
+    });
+    await stageRemoteLaunchAssets(f.input);
+    expect(f.syncIn).toHaveBeenCalledOnce();
+    expect(f.directory.mock.calls.map(([asset]) => asset)).toEqual(f.assets);
+    expect(readFileSync(join(f.assets[1]!.targetPath, "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+    expect(f.publish).toHaveBeenCalledWith(expect.objectContaining({ targetPath: "/session/filesystem/runtime-context.json" }));
+  });
+
+  it("does not publish a partial context when per-bundle fallback fails", async () => {
+    const f = await syncFixture();
+    f.syncIn.mockRejectedValueOnce(new Error("batch failed"));
+    f.directory.mockImplementationOnce(f.directory.getMockImplementation()!).mockRejectedValueOnce(new Error("fallback failed"));
+    await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow("fallback failed");
+    expect(f.syncIn).toHaveBeenCalledOnce();
+    expect(f.directory).toHaveBeenCalledTimes(2);
+    expect(existsSync(join(f.assets[0]!.targetPath, "AGENTS.md"))).toBe(true);
+    expect(f.publish).not.toHaveBeenCalled();
+  });
+
+  it("batches all bundles when the presence check is unavailable", async () => {
+    const f = await syncFixture();
+    f.input.runner.execute = vi.fn(async () => { throw new Error("node unavailable"); });
+    await stageRemoteLaunchAssets(f.input);
+    expect(f.syncIn).toHaveBeenCalledOnce();
+    expect(f.syncIn.mock.calls[0]![0]).toHaveLength(f.assets.length);
+    expect(f.directory).not.toHaveBeenCalled();
+  });
+});
+
 describe("remote launch asset staging", () => {
   it("delivers the selected Codex skills to the same discoverable path used by explicit turn input", async () => {
     const f = await filesystemFixture();
