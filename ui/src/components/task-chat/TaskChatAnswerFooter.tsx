@@ -82,13 +82,13 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
   const marker = notice?.kind === "marker" ? notice : undefined;
   const humanized = message ? humanizeSystemNotice({ body: message.text, presentation: message.presentation }) : undefined;
   const noticeLabel = marker?.label ?? humanized?.title;
-  const label = useProviderLimitMessage(waiting ? state : noticeLabel && failed && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
+  const label = useProviderLimitMessage(waiting ? state : noticeLabel && failed && duration && !marker?.statusUnconfirmed ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
   const detail = useProviderLimitMessage(marker?.detail ?? message?.text ?? "", open);
   const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
   const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
   const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
   const wrap = failed || waiting;
-  const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed);
+  const errorTone = !marker?.statusUnconfirmed && (waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed));
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
   // No padding-only ending or detached time line while the seal/time is absent.

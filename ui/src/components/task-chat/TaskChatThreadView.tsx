@@ -393,7 +393,7 @@ export function TaskChatThreadView({
       const marker = item.kind === "marker" ? item : retryMarkers.get(item.id);
       const runId = item.kind === "message" ? item.endStateRunId ?? marker?.runId : marker?.runId;
       const owner = runId ? owners.get(runId) : undefined;
-      if (owner && (item.kind === "message" || (item.kind === "marker" && item.variant === "interrupted" && item.tone !== "neutral" && !item.credentialAccess))) notices.set(owner, item);
+      if (owner && (item.kind === "message" || (item.kind === "marker" && item.variant === "interrupted" && (item.tone !== "neutral" || item.statusUnconfirmed) && !item.credentialAccess))) notices.set(owner, item);
     }
     const moved = new Set(notices.values());
     return grouped.filter(item => !moved.has(item)).map(item => {
