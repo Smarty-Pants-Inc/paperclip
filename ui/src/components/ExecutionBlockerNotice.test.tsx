@@ -600,7 +600,7 @@ describe("ordinary task interruption", () => {
   });
   it("offers one Retry without delegating infrastructure chores", async () => {
     await render();
-    expect(container.textContent).toContain("Couldn’t finish this attempt. Your message is saved.");
+    expect(container.textContent).toContain("This conversation paused after a problem on our side. Press Retry to continue.");
     expect(container.querySelectorAll("button")).toHaveLength(1);
     // A stable handle for the task's own Retry, the supported path after
     // automatic recovery stops.
@@ -651,13 +651,14 @@ describe("ordinary task interruption", () => {
     expect(notice?.textContent).not.toContain("Couldn’t finish this attempt");
   });
 
-  it("shows persisted backoff with a usable Retry", async () => {
+  it("shows the persisted local retry time without offering a second Retry", async () => {
     vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-20T00:00:00Z"));
     await render({ ...failed, state: "retry_scheduled", nextRetryAt: "2026-10-20T00:00:30Z" });
-    expect(container.textContent).toContain("Trying again in 30s");
+    const retryTime = new Date("2026-10-20T00:00:30Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(container.textContent).toContain(`Trying again at ${retryTime}`);
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-    expect(container.textContent).toContain("Trying again in 25s");
-    expect(container.querySelector("button")?.textContent).toBe("Retry");
+    expect(container.textContent).toContain(`Trying again at ${retryTime}`);
+    expect(container.querySelector("button")).toBeNull();
   });
   it.each(["working", "resolved"] as const)("does not duplicate the thread indicator for %s", async state => {
     await render({ ...failed, state }); expect(container.textContent).toBe("");
@@ -718,23 +719,23 @@ describe("ordinary task interruption", () => {
     expect(container.querySelector("[data-testid='retry-waiting-on'] a")?.getAttribute("href")).toContain("CHA-9");
     expect(container.textContent).toContain("Saving its files");
   });
-  it("names the saved-work recovery step instead of a bare queue", async () => {
+  it("keeps active saved-work recovery neutral", async () => {
     await render({ ...failed, state: "working", canRetry: false, recoveryStep: "saving_previous_files" });
-    expect(container.textContent).toBe("Saving files from the previous attempt…");
+    expect(container.textContent).toBe("Preparing your reply…");
     expect(container.querySelector("button")).toBeNull();
   });
-  it("names the step a scheduled recovery will retry", async () => {
+  it("names the local deadline of scheduled recovery without inviting interruption", async () => {
     vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-20T00:00:00Z"));
     await render({ ...failed, state: "retry_scheduled", nextRetryAt: "2026-10-20T00:00:30Z", recoveryStep: "checking_previous_run" });
-    expect(container.textContent).toContain("Checking that the previous attempt stopped. Trying again in 30s…");
-    expect(container.querySelector("button")?.textContent).toBe("Retry");
+    expect(container.textContent).toContain(`Trying again at ${new Date("2026-10-20T00:00:30Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
+    expect(container.querySelector("button")).toBeNull();
   });
   it("names the recovery step inside a provider failure notice", async () => {
     vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-20T00:00:00Z"));
     await render({ ...failed, state: "retry_scheduled", nextRetryAt: "2026-10-20T00:00:30Z", recoveryStep: "checking_previous_run",
       providerFailure: { schema: "paperclip.provider-failure.v1", provider: "openai", phase: "startup", category: "overloaded",
         retryability: "unknown", message: "Try later." } });
-    expect(container.textContent).toContain("Checking that the previous attempt stopped. Trying again in 30s…");
+    expect(container.textContent).toContain("Checking that the previous attempt stopped…");
     expect(container.textContent).not.toContain("Paperclip will retry automatically.");
   });
   it("leaves genuine user decisions to their specific action surface", async () => {
@@ -744,8 +745,8 @@ describe("ordinary task interruption", () => {
   it("does not give read-only users a mutation", async () => {
     await render(failed, { canRetry: false }); expect(container.querySelector("button")).toBeNull();
   });
-  it("removes the stale failure immediately while admission is pending", async () => {
-    await render(failed, { optimistic: true }); expect(container.textContent).toBe("");
+  it("replaces the stale failure with neutral preparation while admission is pending", async () => {
+    await render(failed, { optimistic: true }); expect(container.textContent).toBe("Preparing your reply…");
     await render(failed, { optimistic: true, takingLonger: true });
     expect(container.textContent).toContain("Taking longer than usual…");
   });
