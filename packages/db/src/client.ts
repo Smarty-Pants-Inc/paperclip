@@ -622,11 +622,37 @@ export function createDb(url: string, options?: DatabaseClientOptions) {
 }
 
 function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet) {
-  const sql = postgres(url, postgresJsOptions(resolved));
+  // PROBE ROW5 (net-lead / paperclip-lead 12-02; never shipped): on the MAIN pool only, log each query sent (connection id) and,
+  // at call time, every main-pool query issued while the caller is inside an open transaction (holding a connection), with a short stack.
+  // holding = openTransactions.getStore()?.active: set true at runInOpenTransaction's `const open = { active: true }` (upstream line 375),
+  // entered by openTransactions.run(open, ...) around db.transaction's callback (line 378), cleared in its finally (line 379); db.transaction
+  // is wrapped by markOpenTransactions (line 399, called at 638). Queries on the tx handle use the reserved connection's own sql (not wrapped);
+  // only queries through this GLOBAL sql while holding are logged as holding=true. If DATABASE_PREPARED_STATEMENTS=true, installPreparedQueries
+  // has already replaced sql.unsafe and this wrap sits on top of it (it calls through to it unchanged).
+  const probeRow5 = process.env.PAPERCLIP_PROBE_ROW5 === "1" && !owner && !dedicatedSet;
+  const probeWrite = (line: string) => { process.stderr.write(`PROBE-ROW5 ${new Date().toISOString()} ${line}\n`); };
+  const sql = postgres(url, { ...postgresJsOptions(resolved), ...(probeRow5 ? {
+    debug: (connection: unknown, query: string) => probeWrite(`sent conn=${String(connection)} q=${String(query).slice(0, 100).replace(/\s+/g, " ")}`),
+  } : {}) });
   const preparedState = resolved.prepare === true
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
     : undefined;
   if (preparedState) installPreparedQueries(sql, preparedState);
+  if (probeRow5) {
+    const probeUnsafe = sql.unsafe.bind(sql) as (...args: unknown[]) => unknown;
+    const probeBegin = sql.begin.bind(sql) as (...args: unknown[]) => unknown;
+    let probeCall = 0;
+    const probeStack = () => (new Error().stack ?? "").split("\n").slice(2).map(s => s.trim()).filter(s => !s.includes("node:internal")).slice(0, 30).join(" | ");
+    (sql as unknown as { unsafe: unknown }).unsafe = (query: unknown, ...rest: unknown[]) => {
+      const open = openTransactions.getStore();
+      if (open?.active) probeWrite(`call n=${++probeCall} holding=true q=${String(query).slice(0, 120).replace(/\s+/g, " ")} stack=${probeStack()}`);
+      return probeUnsafe(query, ...rest);
+    };
+    (sql as unknown as { begin: unknown }).begin = (...args: unknown[]) => {
+      probeWrite(`begin n=${++probeCall} holding=${Boolean(openTransactions.getStore()?.active)} stack=${probeStack()}`);
+      return probeBegin(...args);
+    };
+  }
   const key = hostPortKeyOrNull(url);
   if (key) registerClient(key, sql);
   // A disconnect can lose the response after a statement has committed.
