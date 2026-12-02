@@ -4643,7 +4643,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
     state={{ label: "Message on its way", working: true }}
   /> : null;
-  const statusLine = visibleRunStatusLine ?? (admittedStatusPending ? <TaskChatStatusLine
+  // A successor discovered before its input is not a new Send frame. Do not
+  // let it reopen the already answered input's strip while that row catches up.
+  const statusLine = (!statusInputSealed || runnerSubmissionPending ? visibleRunStatusLine : null) ?? (admittedStatusPending ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={toMs(latestUserComment!.createdAt)}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
@@ -5214,6 +5216,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               isMobile && !historyRevealed && "task-chat-history-pending",
             )}
             data-testid="task-chat-thread"
+            data-status-active={Boolean(statusLine)}
             ref={historyShellRef}
           >
             {!historyRevealed ? (
