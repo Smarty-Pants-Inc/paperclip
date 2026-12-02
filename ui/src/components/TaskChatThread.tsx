@@ -4199,7 +4199,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusLineKey = `${statusLineRun?.id}:${runnerSubmissionPending
     ? `send:${submissionStartedAtMs}` : statusLineFollowup?.id ?? "opening"}`;
   const statusLineFinalRef = useRef<string | null>(null);
-  const statusLineAnswerEnded = statusLineEntries.some(entry =>
+  // An automatic opening answer has no person question IDs. Its saved run
+  // ownership must close the line even before transcript/terminal reads arrive.
+  const statusLineAnswerEnded = (!runnerSubmissionPending && !statusLineFollowup && statusLineRun != null &&
+    hasVisibleRunAnswer(replyCommentsByRun.get(statusLineRun.id) ?? [], statusLineRun.id,
+      linkedRunMetaById.get(statusLineRun.id)?.resultJson)) || statusLineEntries.some(entry =>
     entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
     (statusLineFollowup || runnerSubmissionPending ? statusLineHeard != null &&
       toMs(entry.firstSeenAt ?? entry.ts) >= statusLineHeard.atMs : true)) ||
