@@ -4643,7 +4643,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
     state={{ label: "Message on its way", working: true }}
   /> : null;
-  const statusLine = visibleRunStatusLine ?? (admittedStatusPending ? <TaskChatStatusLine
+  // An answered input can close its own run's strip, or a successor already
+  // present at its answer while the next input catches up. A later automatic
+  // run has no new person input, but must still show its working status.
+  const statusInputSegmentIndex = statusInputOpening ? 0 : statusComment && statusInputRunId
+    ? steeringSlotByQuestionId.get(`${statusInputRunId}:${statusComment.id}`) : undefined;
+  const statusInputAnswerAt = statusInputRunId && statusInputSegmentIndex != null
+    ? answerClocksByRun.get(statusInputRunId)?.[statusInputSegmentIndex]?.finishedAtMs : null;
+  const answeredInputOwnsStatus = statusInputSealed && !runnerSubmissionPending && statusLineRun &&
+    (statusLineRun.id === statusInputRunId ||
+      (statusInputAnswerAt != null && toMs(statusLineRun.createdAt) <= statusInputAnswerAt));
+  const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={toMs(latestUserComment!.createdAt)}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
@@ -5214,6 +5224,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               isMobile && !historyRevealed && "task-chat-history-pending",
             )}
             data-testid="task-chat-thread"
+            data-status-active={Boolean(statusLine)}
             ref={historyShellRef}
           >
             {!historyRevealed ? (

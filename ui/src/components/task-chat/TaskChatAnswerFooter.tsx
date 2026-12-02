@@ -11,6 +11,7 @@ import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 import { taskChatAnswerElapsed } from "./answer-clock";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
 
@@ -127,10 +128,12 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs }: {
 }) {
   // A terminal run is not this answer's seal. Only its own completion or
   // durable saved final releases the line; an unknown start gives no number.
+  const currentRunId = useTaskChatSessionRun();
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
   const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
   const sealed = duration != null && end != null && Number.isFinite(end);
-  return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot">
+  return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
+    data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
       placedWithAnswer state={answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}

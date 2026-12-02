@@ -901,13 +901,14 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 
 /* An answer owns its ending row from its first text, including touch actions. */
 .task-chat-answer-footer-slot {
+  --task-chat-answer-footer-height: calc(var(--spacing) * 9);
   width: 100%;
-  min-height: calc(var(--spacing) * 9);
+  min-height: var(--task-chat-answer-footer-height);
 }
 
 @media (pointer: coarse) {
   .task-chat-answer-footer-slot {
-    min-height: calc(var(--spacing) * 13);
+    --task-chat-answer-footer-height: calc(var(--spacing) * 13);
   }
 
   /* iOS Safari zooms when focusing text smaller than 16px. Floor the small
@@ -1937,13 +1938,26 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 
+/* One temporary space moves from Send's band to the answer's reserved ending
+   in the same render. Idle conversations have no strip. */
+[data-testid="task-chat-thread"] {
+  --task-chat-status-height: calc(var(--spacing) * 8);
+  --task-chat-status-space: 0px;
+}
+[data-testid="task-chat-thread"][data-status-active="true"] {
+  --task-chat-status-space: var(--task-chat-status-height);
+}
+.task-chat-answer-footer-slot[data-status-pending="true"] {
+  min-height: calc(var(--task-chat-answer-footer-height) - var(--task-chat-status-space, 0px));
+}
+
 /* Approved status line: one 32px row immediately above the composer. */
 .task-chat-status-line {
   display: flex;
   align-items: center;
   gap: calc(var(--spacing) * 2);
-  height: calc(var(--spacing) * 8);
-  min-height: calc(var(--spacing) * 8);
+  height: var(--task-chat-status-height, calc(var(--spacing) * 8));
+  min-height: var(--task-chat-status-height, calc(var(--spacing) * 8));
   min-width: 0;
   padding-inline: calc(var(--spacing) * 4);
   font-size: var(--text-sm);
@@ -5426,10 +5440,10 @@ html:not(.dark) .coordinator-sidebar {
   .coordinator-workspace [data-testid="task-chat-thread"] { position: relative; }
   .coordinator-workspace .task-chat-composer-dock { position: absolute; inset-inline: 0; bottom: 0; }
   .coordinator-workspace [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
-    padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 4);
+    padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--task-chat-status-space, 0px) + var(--spacing) * 4);
   }
   .coordinator-workspace [data-testid="task-chat-scroller"] ~ button {
-    bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
+    bottom: calc(var(--task-composer-dock-height, 0px) + var(--task-chat-status-space, 0px) + var(--spacing) * 3);
   }
 }
 .coordinator-workspace .task-chat-composer-dock > :last-child { border-radius: var(--coordinator-card-radius); }
