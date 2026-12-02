@@ -129,8 +129,10 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs }: {
   // durable saved final releases the line; an unknown start gives no number.
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
   const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
-  if (!duration || end == null || !Number.isFinite(end)) return null;
-  return <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-    placedWithAnswer state={answerEndState({ duration })} duration={duration}
-    at={end} timestamp={answer.timestamp} copyText={answer.text} />;
+  const sealed = duration != null && end != null && Number.isFinite(end);
+  return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot">
+    {sealed ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+      placedWithAnswer state={answerEndState({ duration })} duration={duration}
+      at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
+  </div>;
 }

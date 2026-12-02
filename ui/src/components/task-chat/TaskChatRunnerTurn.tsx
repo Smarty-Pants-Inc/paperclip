@@ -326,9 +326,15 @@ export function TaskChatRunnerTurn({
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
+  // The latest streaming prose may acquire its final channel only at seal.
+  // Give it the answer's shell now instead of replacing a timeline paragraph.
+  const latestItem = timelineItems.at(-1);
+  const streamingProse = latestItem?.kind === "message" && latestItem.author === "agent" &&
+    latestItem.streaming && latestItem.text.trim() && !waitingForContinuation ? latestItem : undefined;
+  const response = final ?? streamingProse;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, final?.text),
+    omitProgressRepeatedByResponse(timelineItems, response?.text),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
@@ -349,12 +355,12 @@ export function TaskChatRunnerTurn({
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
       : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null}
   </div>;
-  const finalId = final ? readReceipt?.id ?? final.id : undefined;
+  const finalId = response ? readReceipt?.id ?? response.id : undefined;
   const parts: (AnswerGroupPart & { authoredAtMs?: number })[] = [];
   // A newer native final can advance the segment clock while an earlier saved
   // reply still owns this renderer. Its first-authored position stays fixed.
   const finalAuthoredAt = (finalId ? answerFor(finalId)?.authoredAtMs : undefined) ??
-    (final ? taskChatAuthoredAt(final) : undefined);
+    (response ? taskChatAuthoredAt(response) : undefined);
   const showActivityUnavailable = activityUnavailable && !(dockRunId && dockRunId === runId);
   if (mcpStartupFailures.length || showActivityUnavailable) parts.push({ key: "health", content: <>
     <TaskChatRunHealthBanner failures={mcpStartupFailures} />
@@ -412,15 +418,15 @@ export function TaskChatRunnerTurn({
       </div>,
     });
   }
-  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(final?.text.trim()) || Boolean(savedResponses?.length);
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length);
   // The parent supplies answer completion, or the stored terminal run end
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
   // The answer's seal is independent of the next tool/answer or run terminal.
   // Recovery notices retain their one owner after the remaining work.
-  const answerFooter = final
-    ? <TaskChatSealedAnswerFooter answer={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso }}
+  const answerFooter = response
+    ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
         runId={runId} startedAtMs={startedAtMs} /> : null;
   const footer = (terminal || pendingWait) && (failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
@@ -430,16 +436,16 @@ export function TaskChatRunnerTurn({
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
-  if (final) {
+  if (response) {
     // Saving changes the answer's identity, not where its prose was authored.
     // Insert before later source work even while no saved answer exists yet.
     const laterIndex = finalAuthoredAt === undefined ? -1 : parts.findIndex(part =>
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
-    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: finalId!, answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <div className="w-full" data-testid="task-chat-final-response">
+    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <div className="w-full" data-testid="task-chat-final-response">
     <TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
-      item={{ ...final, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? final.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: final.timestamp ?? formatTaskChatTimestamp(final.atMs) }}
+      item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: response.timestamp ?? formatTaskChatTimestamp(response.atMs) }}
       // Until this exact answer seals, there is no ending or loose clock.
       animateEntry={false} hideAgentIdentity footer={answerFooter}
     />
