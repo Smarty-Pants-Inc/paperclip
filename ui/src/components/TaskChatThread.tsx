@@ -4140,8 +4140,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Use placement's actual heard record, without creating a segment or treating
   // send time as a receipt. While that receipt is missing, newly authored output
   // can still describe live work; an earlier answer cannot own this send's line.
+  // A remote run can arrive before its opening comment. An older send is not
+  // a follow-up unless it explicitly belongs to this run.
   const statusLineFollowup = statusLineRun && latestUserComment &&
-    !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id)
+    !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id) &&
+    (latestUserComment.consumedByRunId === statusLineRun.id ||
+      latestUserComment.steeredIntoRunId === statusLineRun.id ||
+      toMs(latestUserComment.createdAt) >= toMs(statusLineRun.createdAt))
     ? latestUserComment : null;
   const statusLineSegmentIndex = statusLineFollowup
     ? steeringSlotByQuestionId.get(`${statusLineRun!.id}:${statusLineFollowup.id}`) : 0;
