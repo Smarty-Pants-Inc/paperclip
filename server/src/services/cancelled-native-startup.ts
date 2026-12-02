@@ -1,3 +1,4 @@
+import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isRetainedWorkspaceWorkerStopProof } from "./native-runtime/native-workspace-platform-proof.js";
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { createHash } from "node:crypto";
@@ -48,7 +49,10 @@ export async function isFailedNativePreparationRetryAncestor(db: Db, run: Run, c
 async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinator | undefined, historicalRetryAncestor: boolean) {
   if (!historicalRetryAncestor && !coordinator && await isInterruptedNativePreparation(db, run)) return true;
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
-  const preparationFailure = run.errorCode === "setup_failed" || historicalRetryAncestor && run.errorCode === "adapter_failed";
+  // Size is its own failure, never a setup_failed alias. The same stopped
+  // preparation proofs below still apply before a person's next attempt.
+  const sizeRefusal = run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
+  const preparationFailure = run.errorCode === "setup_failed" || sizeRefusal || historicalRetryAncestor && run.errorCode === "adapter_failed";
   if (run.status !== "failed" || !run.finishedAt || run.runtimeMode !== "legacy" || run.runtimeModeResolvedAt
     || !preparationFailure || run.executionStage !== "preparing"
     || claimedAdapterType(run) !== "paperclip_runner" || coordinator
@@ -64,6 +68,7 @@ async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinato
     eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id),
   )).limit(1);
   if (result || await nativeStartupHasExecutionEvidence(db, run)) return false;
+  if (sizeRefusal && holdsPreparedFiles(run) && !await hasVerifiedWorkspaceRepair(db, run)) return false;
   if (!leases.length && run.runnerProfileJson?.remoteWorkspace == null) return !historicalRetryAncestor;
   const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId;
   return typeof issueId === "string" && leases.length > 0 && leases.every(lease => lease.issueId === issueId
@@ -114,8 +119,10 @@ async function hasSettledFailedPreparationEvidence(db: Db, run: Run, historicalR
     || Object.keys(run.resultJson).some(key => !["stopReason", "timeoutFired", "timeoutSource", "executionRecovery",
       "timeoutConfigured", "effectiveTimeoutSec", "systemRecoveryAdoption", "workspaceRestoreFailure",
       // A bounded diagnostic code; it carries no execution or replay authority.
-      "workspaceRestoreRecovery", "failureCause"].includes(key))) return false;
-  return Boolean(await readFailedPreparationSettlement(db, { ...run, agentId: source.agentId }, historicalRetryAncestor));
+      "workspaceRestoreRecovery", "failureCause", ...(run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
+        ? ["nativeTurnPromptRefusalCause", "nativeTurnPromptRefusalInput"] : [])].includes(key))) return false;
+  return Boolean(await readFailedPreparationSettlement(db, { ...run, agentId: source.agentId },
+    historicalRetryAncestor || run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND));
 }
 
 function hasOnlyPreparationAccountingContext(usage: unknown, issueId: unknown): boolean {
