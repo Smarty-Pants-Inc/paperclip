@@ -195,6 +195,8 @@ import { TaskChatPresentationProvider } from "@/components/task-chat/presentatio
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
+// The query cache outlives a thread mount; failure reads must not reuse its keys.
+let attemptReadGeneration = 0;
 const EMPTY_BROWSERS: TaskBrowser[] = [];
 const COMPACT_RUN_LOG_READ_LIMIT_BYTES = 32_000;
 
@@ -1761,10 +1763,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const { runId, status } = event.payload;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
       typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId)) {
-      if (["failed", "timed_out"].includes(status) && !["succeeded", "cancelled", "interrupted"].includes(terminalStatuses.get(runId) ?? ""))
+      if (["failed", "timed_out"].includes(status) && !["succeeded", "cancelled", "interrupted"].includes(terminalStatuses.get(runId) ?? "")) {
+        const generation = ++attemptReadGeneration;
         setAttemptReads(current => new Map(current).set(runId, {
-          generation: (current.get(runId)?.generation ?? 0) + 1, before: linkedRunMetaById.get(runId),
+          generation, before: linkedRunMetaById.get(runId),
         }));
+      }
       setTerminalStatuses((current) => ["succeeded", "cancelled", "interrupted"].includes(current.get(runId) ?? "")
         ? current : new Map(current).set(runId, status));
     }
