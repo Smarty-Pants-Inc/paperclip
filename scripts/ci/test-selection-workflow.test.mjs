@@ -56,7 +56,7 @@ test("a published selection controls the matrix and the required aggregate", () 
 
 test("only a successful uploaded selection admits dependent jobs and downloads never ignore failures", () => {
   const selection = block("test_selection");
-  assert.match(selection, /fetch-depth: 2/);
+  assert.match(selection, /fetch-depth: 0/);
   assert.ok(selection.indexOf("Select unit files") < selection.indexOf("Upload validated unit selection"));
   assert.match(selection, /timeout-minutes: 10/);
   assert.match(selection, /if-no-files-found: error/);
