@@ -256,6 +256,7 @@ test("Stop then queued /new resets unpause the conversation without losing histo
 test("Coordinator agent switching preserves drafts and opens one conversation only on send", async ({ page, request }) => {
   const f = await setup(request);
   try {
+    await page.addInitScript(() => localStorage.setItem("paperclip:chat-list-beside", "true"));
     await page.goto(f.route);
     await expect(page.getByRole("navigation", { name: "Workspace navigation" })).toBeVisible();
     const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
@@ -265,7 +266,7 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
       await contact.click();
       await expect(contact).toHaveAttribute("aria-current", "page");
     };
-    await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "breadcrumb" }).getByRole("link", { name: "All chats", exact: true })).toBeVisible();
     await expect(contacts.getByRole("button", { name: "Add chat", exact: true })).toHaveCount(0);
     await editor.fill("Unsent Coordinator draft for Alpha");
     await switchTo("Beta");
@@ -303,9 +304,12 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     await json(await request.patch("/api/instance/settings/experimental", {
       data: { enableStreamlinedUi: true },
     }));
+    await page.addInitScript(() => localStorage.setItem("paperclip:chat-list-beside", "true"));
     await page.goto(`/${f.company.issuePrefix}/dashboard`);
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
-    // With no recent conversation, Chat opens the first human-created primary.
+    await expect(page).toHaveURL(/\/chats$/);
+    await page.getByRole("navigation", { name: "Agent conversations" }).getByRole("link", { name: /^Alpha/ }).click();
+    // Chat is the list page; opening Alpha does not create a conversation.
     // Navigation alone must not create a conversation or start execution.
     expect(await json(await request.get(`/api/companies/${f.company.id}/primary-agent/me`))).toMatchObject({
       primaryAgentId: f.agents[0].id, initialized: true,
@@ -362,6 +366,8 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     await expect(nav.getByRole("link")).toHaveCount(6);
 
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
+    await expect(page).toHaveURL(/\/chats$/);
+    await alphaLink.click();
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
     await expect(editor).toContainText("Unsent draft for Alpha");
     expect(await sidebar.boundingBox()).toEqual(landingBounds);
@@ -375,6 +381,8 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     }));
     await idle(request, betaPath);
     await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
+    await expect(page).toHaveURL(/\/chats$/);
+    await alphaLink.click();
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
     await betaLink.click();
     await expect(betaLink).toHaveAttribute("aria-current", "page");
