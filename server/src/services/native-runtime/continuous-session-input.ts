@@ -6,6 +6,7 @@ import { hasRetainedSandboxBindingRefusal, resolveSessionContinuity } from "./co
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { queuedInteractionId, unansweredResolvedInteractionIds } from "../queued-interaction-response.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { hasUnchangedNativeInputRefusal } from "../native-input-refusal.js";
 
 type Scope = { companyId: string; issueId: string; runId: string; agentId?: string };
 type Evidence = { sessionId: string; commentIds: string[] };
@@ -167,6 +168,7 @@ export async function answeredContinuousHeldRun(db: Db, scope: Scope): Promise<b
  * retained-binding refusal. This only gates automatic recovery; a person's
  * Retry/comment uses normal admission. No provider I/O or historical-error inference. */
 export async function retainedChatSessionRecoveryBlocked(db: Db, scope: Scope): Promise<boolean> {
+  if (await hasUnchangedNativeInputRefusal(db, scope)) return true;
   const [row] = await db.select({ run: heartbeatRuns, config: agents.adapterConfig, adapterType: agents.adapterType,
     overrides: issues.assigneeAdapterOverrides }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))

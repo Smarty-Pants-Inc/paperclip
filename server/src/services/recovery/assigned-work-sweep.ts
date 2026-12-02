@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { hasUnchangedNativeInputRefusal, isNativeInputSizeRefusal } from "../native-input-refusal.js";
+import { hasUnchangedNativeInputRefusal, nativeInputSizeRefusalTaskIds } from "../native-input-refusal.js";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
@@ -393,6 +393,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
     const onboardingIds = new Set(onboardingRows.map(row => row.id));
     const latestByIssue = new Map(rowsOf<RunRow>(latestRuns).map(row => [row.issueId, row]));
+    const sizeRefusalTaskIds = await nativeInputSizeRefusalTaskIds(database, companyId, ids);
     const succeededRunIds = rowsOf<RunRow>(latestRuns).filter(run => run.status === "succeeded").map(run => run.id);
     // Batch only the cheap candidate check; the exact receipt helper remains authoritative.
     const boardWaitRunIds = new Set((succeededRunIds.length ? await database.select({ runId: nativeRunFinalizations.runId })
@@ -463,7 +464,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
             || (latest.status === "succeeded" && json(latest.resultJson).personStop != null)),
         } : null,
-        inputChangeRequired: isNativeInputSizeRefusal(latest?.errorCode)
+        inputChangeRequired: sizeRefusalTaskIds.has(issue.id)
           && await hasUnchangedNativeInputRefusal(database, { companyId, issueId: issue.id }),
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

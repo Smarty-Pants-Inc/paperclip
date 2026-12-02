@@ -390,7 +390,10 @@ async function runReleaseDrain(
 
     const promoted = await promoteDeferredWake(ports, run, issue, workingCandidate, deferredAgent, pauseHold, postCommitEffects, input,
       bindingOnlyCommentIds);
-    if (!promoted) continue;
+    if (!promoted) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
     return promoted;
   }
 

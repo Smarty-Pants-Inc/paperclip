@@ -1,4 +1,4 @@
-import { hasUnchangedNativeInputRefusal, latestTaskRunIsNativeInputSizeRefusal } from "../native-input-refusal.js";
+import { hasUnchangedNativeInputRefusal, latestTaskRunIsNativeInputSizeRefusal, nativeInputRefusalAllowsPersonWake, saveNativeInputRefusalWake } from "../native-input-refusal.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -2959,9 +2959,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     let agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
-    if (issueId && (source === "automation" || opts.requestedByActorType !== "user")
-      && await latestTaskRunIsNativeInputSizeRefusal(db, { companyId: agent.companyId, issueId })
-      && await hasUnchangedNativeInputRefusal(db, { companyId: agent.companyId, issueId })) {
+    if (issueId && await latestTaskRunIsNativeInputSizeRefusal(db, { companyId: agent.companyId, issueId })
+      && await hasUnchangedNativeInputRefusal(db, { companyId: agent.companyId, issueId })
+      && !await nativeInputRefusalAllowsPersonWake(db, { companyId: agent.companyId, issueId }, {
+        actorType: opts.requestedByActorType, actorId: opts.requestedByActorId, commentId: wakeCommentId,
+        retryRequestId: opts.taskRetryRequestId, idempotencyKey: opts.idempotencyKey, payload,
+      })) {
       // Keep wake-only child/routine/agent context, not just task comments.
       // The hold refuses admission, never consumes the saved work request.
       if (!executionWaitRequestId) await db.insert(agentWakeupRequests).values({
@@ -3912,6 +3915,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          if (await hasUnchangedNativeInputRefusal(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) &&
+              !await nativeInputRefusalAllowsPersonWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }, {
+                actorType: opts.requestedByActorType, actorId: opts.requestedByActorId, commentId: wakeCommentId,
+                retryRequestId: opts.taskRetryRequestId, idempotencyKey: opts.idempotencyKey, payload,
+              })) return saveNativeInputRefusalWake(tx as unknown as Db, { companyId: issue.companyId, agentId, source, triggerDetail,
+                reason, payload, requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
+                idempotencyKey: opts.idempotencyKey }, executionWaitRequestId);
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (isWaitingConversation(issue) && !hasIndependentConversationWakeCause()) {
