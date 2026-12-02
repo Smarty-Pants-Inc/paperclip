@@ -297,7 +297,7 @@ function TaskChatBubbleContent({
           // (PAP-501) can scope background/border overrides to the agent
           // bubble body without touching the live thread.
           data-testid={
-            isHuman ? "task-chat-human-bubble" : "task-chat-agent-bubble"
+            isHuman ? "task-chat-human-bubble" : item.channel === "progress" && item.streaming ? "task-chat-phase-interstitial" : "task-chat-agent-bubble"
           }
           data-delivery-state={isOwnMessage && unheard ? "unheard" : undefined}
           aria-description={isOwnMessage && unheard ? "Recorded; not yet heard by the agent." : undefined}
