@@ -9,7 +9,7 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatLiveRunPill } from "./TaskChatLiveRunPill";
 import { TaskChatBubble } from "./TaskChatBubble";
-import { TaskChatStatusContext, TaskChatStatusLine, taskChatLineState, taskChatRunStartedAt } from "./TaskChatStatusLine";
+import { TaskChatStatusContext, TaskChatStatusLine, taskChatLineState } from "./TaskChatStatusLine";
 import { TaskChatSessionLogContext, TaskChatRunStatusScope, taskChatRunHasContent } from "./TaskChatSessionLog";
 import { pendingAskUserQuestionsInteraction, pendingRequestConfirmationInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
@@ -18,6 +18,7 @@ import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import type { TaskChatItem, TaskChatProviderActivityItem } from "./task-chat-model";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
+import { taskChatAnswerClock, taskChatAnswerElapsed } from "./answer-clock";
 
 vi.mock("@/context/CompanyContext", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/context/CompanyContext")>(),
@@ -192,7 +193,12 @@ describe("one current-run status surface", () => {
       { id: "send", authorType: "user", consumedByRunId: run.id, createdAt: new Date(start) },
       { id: "steer", authorType: "user", steeredIntoRunId: run.id, createdAt: new Date(start + 40_000) },
     ] as IssueChatComment[];
-    expect(taskChatRunStartedAt(run, comments, "steer")).toBe(start);
+    expect(taskChatAnswerClock(comments[0]!.createdAt.getTime(), run.startedAt.getTime()).startedAtMs).toBe(start);
+    const later = taskChatAnswerClock(comments[1]!.createdAt.getTime(), run.startedAt.getTime(), start + 73_600);
+    expect(later.startedAtMs).toBe(start + 40_000);
+    expect(taskChatAnswerElapsed(later, start + 74_000)).toBe(33_600);
+    expect(taskChatAnswerElapsed(later, start + 104_000)).toBe(33_600);
+    expect(taskChatAnswerClock(null, run.startedAt.getTime()).startedAtMs).toBe(start + 3_000);
   });
 
   it("retains provider explanations and tool/checklist content without active log indicators", () => {

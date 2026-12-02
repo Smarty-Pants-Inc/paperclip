@@ -10,6 +10,7 @@ import { Link } from "@/lib/router";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
+import { taskChatAnswerElapsed } from "./answer-clock";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
 
@@ -127,7 +128,7 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs }: {
   // A terminal run is not this answer's seal. Only its own completion or
   // durable saved final releases the line; an unknown start gives no number.
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const duration = formatAnswerDuration(startedAtMs == null || end == null ? null : end - startedAtMs);
+  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
   if (!duration || end == null || !Number.isFinite(end)) return null;
   return <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
     placedWithAnswer state={answerEndState({ duration })} duration={duration}
