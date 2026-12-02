@@ -84,8 +84,8 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
       await page.goto(action === "inbox_retry" ? `/${company.issuePrefix}/inbox/all` : taskUrl);
       if (action === "task_retry") {
         const notice = page.getByRole("status", { name: "Task status" });
-        await expect(notice).toContainText("Couldn’t finish this attempt. Your message is saved.");
-        await expect(page.getByText("Automatic recovery stopped.", { exact: true })).toHaveCount(0);
+        await expect(notice).toContainText("Automatic recovery stopped. A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.");
+        await expect(notice).not.toContainText("Your message is saved.");
         await expect(notice.getByRole("link", { name: "Inspect run" })).toHaveCount(0);
         await expect(notice.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
         await test.info().attach("task-retry", { body: await notice.screenshot(), contentType: "image/png" });

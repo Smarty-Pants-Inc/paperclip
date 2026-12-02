@@ -80,7 +80,7 @@ console.log(identity);
     ...(homeMode === "prepared" ? { PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: join(home, ".claude") } : {}),
   };
   const sandbox = await prepareAcpxRuntimeSandbox({ binding, agent: "claude", environment });
-  const commands = "git ls-remote https://github.com/example/fixture; gh api user";
+  const commands = "git ls-remote https://github.com/example/fixture; gh api repos/example/fixture";
   for (const currentIdentity of ["first", "second", null] as const) {
     identity = currentIdentity;
     const result = await execute("/bin/bash", ["-c", commands], { cwd: workspace, env: sandbox.launchEnvironment, timeout: 10_000 });

@@ -53,7 +53,7 @@ describe("Paperclip HTTP server runner transport", () => {
     const origin = resolveLocalRuntimeApiUrl();
     const authority = await registerRunnerPrpAuthority({
       companyId: "company-1", runId,
-      authority: { handleUpgrade } as unknown as DurablePrpControlPlane,
+      authority: { handleUpgrade, queueCommand: vi.fn() } as unknown as DurablePrpControlPlane,
     });
     expect(authority.connectUrl).toBe(`${origin.replace("http:", "ws:")}/api/runner/v1/connect/${runId}`);
     await authority.release();
@@ -199,7 +199,7 @@ describe("Paperclip HTTP server runner transport", () => {
       second.listen(0, "127.0.0.1");
       await once(second, "listening");
       expect(() => resolveLocalRuntimeApiUrl()).toThrow("local_runtime_api_listener_ambiguous");
-      await expect(registerRunnerPrpAuthority({ companyId: "company-1", runId: "00000000-0000-4000-8000-000000000781", authority: {} as DurablePrpControlPlane }))
+      await expect(registerRunnerPrpAuthority({ companyId: "company-1", runId: "00000000-0000-4000-8000-000000000781", authority: { queueCommand: vi.fn() } as unknown as DurablePrpControlPlane }))
         .rejects.toThrow("local_runtime_api_listener_ambiguous");
     } finally {
       await Promise.all([first, second].map(server => new Promise<void>(resolve => server.close(() => resolve()))));

@@ -62,7 +62,7 @@ describe("native runtime context files", () => {
 
   it("requires semantic completion before the final assistant response", () => {
     const constraints = nativeTaskConstraints(
-      {} as unknown as NativeExecutionInput,
+      { provider: { kind: "codex", model: null, approvalPolicy: "never" } } as unknown as NativeExecutionInput,
     ).join("\n");
 
     expect(constraints).toContain(
@@ -137,6 +137,7 @@ describe("native runtime context files", () => {
       },
     };
     const answered = {
+      provider: { kind: "codex", model: null, approvalPolicy: "never" },
       interactionResponses: [
         pendingQuestion,
         answeredConfirmation,
@@ -253,6 +254,7 @@ describe("native runtime context files", () => {
     ]) {
       expect(
         nativeTaskConstraints({
+          provider: { kind: "codex", model: null, approvalPolicy: "never" },
           interactionResponses,
         } as unknown as NativeExecutionInput).join("\n"),
       ).not.toContain("already authoritatively answered");

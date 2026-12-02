@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import test from "node:test";
 import { planTasks } from "../../.github/scripts/ci-plan.mjs";
+import { ciAlwaysFiles } from "./unit-gate.mjs";
 
 const workflow = readFileSync(".github/workflows/pr-trusted.yml", "utf8");
 const block = (job) => workflow.split(`\n  ${job}:\n`)[1].split(/\n  [a-z0-9_]+:\n/)[0];
@@ -15,87 +16,81 @@ const evaluate = (expression, needs, cancelled = false) => vm.runInNewContext(ex
   needs, fromJSON: JSON.parse, toJSON: JSON.stringify, always: () => true, cancelled: () => cancelled,
 });
 
-test("failed, timed-out, skipped and unavailable selectors leave the original matrix runnable", () => {
+test("failed, timed-out, skipped and unavailable selectors fail closed instead of restoring the full suite", () => {
   for (const result of ["failure", "cancelled", "skipped", "success"]) {
     const needs = { gate: { result: "success", outputs: { full_ci: "true", plan: JSON.stringify(plan) } },
-      test_selection: { result, outputs: { plan: "" } } };
-    const job = block("general_tests");
-    const condition = job.match(/if: \$\{\{ (.*) \}\}/)[1];
-    const matrix = job.match(/matrix: \$\{\{ (.*) \}\}/)[1];
-    assert.equal(evaluate(condition, needs), true, result);
-    assert.deepEqual(JSON.parse(JSON.stringify(evaluate(matrix, needs))), plan.jobs.general_tests.matrix);
-    assert.equal(evaluate(condition, needs, true), false, "cancellation must not start more runners");
+      test_selection: { result, outputs: {} } };
+    for (const name of ["general_tests", "verify_serialized_server", "verify_paperclip_runner", "verify_runner_e2e_support", "sandbox_provider_tests", "unit_extra"]) {
+      const condition = block(name).match(/if: \$\{\{ (.*) \}\}/)[1];
+      assert.equal(evaluate(condition, needs), result === "success", `${name}: ${result}`);
+      assert.equal(evaluate(condition, needs, true), false, "cancellation must not start more runners");
+    }
   }
 });
 
 test("a published selection controls the matrix and the required aggregate", () => {
-  const selected = structuredClone(plan);
-  selected.testSelection = { version: 1, hash: "test" };
-  selected.jobs.general_tests.matrix.include = [selected.jobs.general_tests.matrix.include[0]];
-  selected.jobs.general_tests.selected = 1;
-  const needs = { gate: { result: "success", outputs: { full_ci: "true", plan: JSON.stringify(plan) } },
-    test_selection: { result: "success", outputs: { plan: JSON.stringify(selected) } } };
+  const compact = { include: [plan.jobs.general_tests.matrix.include[0]] };
+  const needs = { gate: { result: "success", outputs: { full_ci: "false", plan: JSON.stringify(plan) } },
+    test_selection: { result: "success", outputs: { general_matrix: JSON.stringify(compact) } } };
   const matrix = block("general_tests").match(/matrix: \$\{\{ (.*) \}\}/)[1];
   assert.equal(evaluate(matrix, needs).include.length, 1);
   const aggregate = block("verify");
   const names = aggregate.match(/needs: \[([^\]]+)\]/)[1].split(", ");
   const code = aggregate.split("          node --input-type=module <<'NODE'\n")[1].split("\n          NODE")[0]
     .split("\n").map((line) => line.slice(10)).join("\n");
-  const results = Object.fromEntries(names.map((name) => [name, { result:
-    ["gate", "policy", "test_selection"].includes(name) || selected.jobs[name]?.run ? "success" : "skipped" }]));
+  const required = ["general_tests", "verify_serialized_server", "verify_paperclip_runner", "verify_runner_e2e_support", "sandbox_provider_tests", "unit_extra"];
+  const results = Object.fromEntries(names.map(name => [name, { result:
+    ["gate", "policy", "test_selection", ...required].includes(name) ? "success" : "skipped" }]));
   const run = () => spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8",
-    env: { ...process.env, FULL_CI: "true", CI_PLAN: JSON.stringify(selected), CI_RESULTS: JSON.stringify(results) } });
+    env: { ...process.env, FULL_CI: "false", CI_PLAN: JSON.stringify(plan), CI_RESULTS: JSON.stringify(results) } });
   assert.equal(run().status, 0);
-  for (const job of ["general_tests", "test_selection"]) {
+  for (const job of ["test_selection", ...required]) {
     for (const result of ["failure", "cancelled", "skipped"]) {
       results[job].result = result;
       assert.notEqual(run().status, 0, `${job}: ${result}`);
     }
     results[job].result = "success";
   }
-  selected.jobs.general_tests.run = false;
-  results.general_tests.result = "skipped";
-  assert.equal(run().status, 0, "an explicitly empty selected lane may be skipped");
   assert.ok(aggregate.includes("needs.test_selection.outputs.plan || needs.gate.outputs.plan"));
 });
 
-test("publication follows successful upload and manifests are downloaded without ignoring failures", () => {
+test("only a successful uploaded selection admits dependent jobs and downloads never ignore failures", () => {
   const selection = block("test_selection");
-  assert.match(selection, /fetch-depth: 2/);
-  assert.ok(selection.indexOf("Upload validated selection") < selection.indexOf("Publish the executable plan"));
-  assert.match(selection, /timeout-minutes: 5/);
-  assert.match(selection, /vars.CI_VITEST_SELECTION == '' \|\| vars.CI_VITEST_SELECTION == 'enabled'/);
+  assert.match(selection, /fetch-depth: 0/);
+  assert.ok(selection.indexOf("Select unit files") < selection.indexOf("Upload validated unit selection"));
+  assert.match(selection, /timeout-minutes: 10/);
+  assert.match(selection, /if-no-files-found: error/);
+  assert.doesNotMatch(selection, /CI_VITEST_SELECTION|continue-on-error/);
   for (const job of ["general_tests", "verify_serialized_server"]) {
-    assert.match(block(job), /PAPERCLIP_CI_SELECTION_HASH:.*testSelection.hash/);
-    assert.match(block(job), /Download selected test files\n        if: matrix.selection\n        uses: actions\/download-artifact@/);
-    assert.doesNotMatch(block(job), /continue-on-error: true\n.*download-artifact/);
+    assert.match(block(job), /needs.test_selection.result == 'success'/);
+    assert.match(block(job), /uses: \.\/\.github\/actions\/setup-ci-dependencies/);
   }
+  const setup = readFileSync(".github/actions/setup-ci-dependencies/action.yml", "utf8");
+  const download = setup.split("    - name: Download this head's per-change unit selection")[1].split("    - name:")[0];
+  assert.match(download, /uses: actions\/download-artifact@/);
+  assert.doesNotMatch(download, /continue-on-error/);
 });
 
-test("failed-job retries use the original selector artifact, not the retry attempt", (t) => {
+test("failed-job retries use the original same-head selector artifact and reject stale or incomplete manifests", t => {
   const directory = mkdtempSync(path.join(tmpdir(), "ci-retry-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  mkdirSync(path.join(directory, ".ci-test-selection"));
-  const output = path.join(directory, "output");
-  const publication = block("test_selection").split("      - name: Publish the executable plan")[1];
-  assert.match(publication, /ARTIFACT_ID: \$\{\{ steps.upload_selection.outputs.artifact-id \}\}/);
-  const code = publication.split("          node --input-type=module <<'NODE'\n")[1].split("\n          NODE")[0]
-    .split("\n").map((line) => line.slice(10)).join("\n");
-  const selected = { ...plan, testSelection: { version: 1, hash: "test" } };
-  const run = (value, artifactId) => {
-    writeFileSync(path.join(directory, ".ci-test-selection/plan.json"), JSON.stringify(value));
-    writeFileSync(output, "");
-    return spawnSync(process.execPath, ["--input-type=module", "-e", code], {
-      cwd: directory, encoding: "utf8", env: { ...process.env, ARTIFACT_ID: artifactId, GITHUB_OUTPUT: output },
+  const artifact = path.join(directory, "selection.json");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const valid = { version: 1, head, files: [...ciAlwaysFiles()] };
+  const run = value => {
+    writeFileSync(artifact, JSON.stringify(value));
+    return spawnSync(process.execPath, ["--input-type=module", "-e", "import { ciSelectedFiles } from './scripts/ci/unit-gate.mjs'; ciSelectedFiles();"], {
+      encoding: "utf8", env: { ...process.env, CI: "true", PAPERCLIP_CI_UNIT_SELECTION: artifact },
     });
   };
-  assert.equal(run(selected, "12345").status, 0);
-  const savedPlan = readFileSync(output, "utf8").trim().slice("plan=".length);
-  for (const job of ["general_tests", "verify_serialized_server"]) {
-    const expression = block(job).match(/artifact-ids: \$\{\{ (.*) \}\}/)[1];
-    assert.equal(vm.runInNewContext(expression, { fromJSON: JSON.parse, github: { run_attempt: 2 },
-      needs: { test_selection: { outputs: { plan: savedPlan } } } }), "12345");
+  assert.equal(run(valid).status, 0);
+  assert.notEqual(run({ ...valid, head: "0".repeat(40) }).status, 0);
+  assert.notEqual(run({ ...valid, files: valid.files.slice(1) }).status, 0);
+  const selection = block("test_selection");
+  assert.match(selection, /name: unit-selection\n/);
+  assert.match(selection, /overwrite: true/);
+  for (const download of [block("policy"), readFileSync(".github/actions/setup-ci-dependencies/action.yml", "utf8")]) {
+    assert.match(download, /name: unit-selection\n/);
+    assert.doesNotMatch(download, /unit-selection-\$\{\{ github.run_attempt/);
   }
-  assert.notEqual(run(selected, "").status, 0, "a selection cannot be published without its uploaded artifact");
-  assert.equal(run(plan, "").status, 0, "fallback plans need no selection artifact");
 });

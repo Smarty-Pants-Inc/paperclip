@@ -63,17 +63,18 @@ describe.skipIf(!support.supported)("run accounting writers under concurrent run
     const observed = new Proxy(db, { get(target, key) {
       if (key !== "transaction") return Reflect.get(target, key);
       return (callback: Parameters<Db["transaction"]>[0], options: Parameters<Db["transaction"]>[1]) => {
-        // Only accounting transactions (which name an isolation level). A plain
-        // transaction can already hold the run lock where it reads companies.
-        let first = Boolean(options?.isolationLevel);
+        // Accounting reads companies first, before locking the run. Ownership
+        // also names an isolation level, but can read companies after the run lock.
+        let first = true;
         return target.transaction(tx => callback(new Proxy(tx, { get(transaction, property) {
           if (property !== "select") return Reflect.get(transaction, property);
           return (...fields: Parameters<Db["select"]>) => {
             const builder = transaction.select(...fields), from = builder.from.bind(builder);
             builder.from = ((...args: Parameters<typeof from>) => {
               const query = from(...args);
-              if (args[0] === companies && first) {
-                first = false;
+              const firstTable = first;
+              first = false;
+              if (args[0] === companies && firstTable && options?.isolationLevel) {
                 const execute = query.execute.bind(query);
                 query.execute = async (...executeArgs: Parameters<typeof execute>) => {
                   const rows = await execute(...executeArgs);
