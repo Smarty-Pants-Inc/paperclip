@@ -59,11 +59,13 @@ export async function hasUnchangedNativeInputRefusal(db: Db, scope: Scope): Prom
       ${heartbeatRuns.contextSnapshot}->>'issueId') = ${scope.issueId}`,
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!run || run.status !== "failed" || !isNativeInputSizeRefusal(run.errorCode)) return false;
-  // A refusal saved before the early start limit was removed (no build mark)
-  // may now be answered: it holds nothing. Every refusal this build makes does.
-  if (object(run.resultJson).nativeInputRefusalBuild !== "final-bound") return false;
-  const saved = object(object(run.resultJson).nativeTurnPromptRefusalInput).fingerprint;
-  if (typeof saved !== "string" || !/^[a-f0-9]{64}$/.test(saved)) return true;
+  // A refusal saved before the early start limit was removed (its cause, no
+  // build mark) may now be answered: it holds nothing. Every refusal this build
+  // makes holds, and so does one whose road saved neither (fail closed).
+  const saved = object(run.resultJson);
+  if (saved.nativeInputRefusalBuild !== "final-bound" && saved.nativeTurnPromptRefusalCause !== undefined) return false;
+  const fingerprint = object(saved.nativeTurnPromptRefusalInput).fingerprint;
+  if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) return true;
   const current = await currentInputRevision(db, scope);
-  return current === null || current.fingerprint === saved;
+  return current === null || current.fingerprint === fingerprint;
 }
