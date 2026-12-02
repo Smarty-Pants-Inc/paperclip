@@ -4182,7 +4182,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : isUserStop(tailRunId ?? "") ? tailRunFinishedAtMs
     : tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : null);
   const latestUserComment = useMemo(() => comments
-    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
+    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId && comment.body.trim() !== "/new")
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
       !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
   // Submission may settle as soon as the comment is saved, while the preceding
@@ -4554,7 +4554,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
-      setStatusSend({ scope: historyKey, clientRequestId: args[4], atMs: Date.now(), sending: true,
+      if (args[0].trim() !== "/new") setStatusSend({ scope: historyKey, clientRequestId: args[4], atMs: Date.now(), sending: true,
         agentId: args[2] ? args[2].assigneeAgentId : issueAssigneeAgentId, runIds: new Set(runs.map(run => run.id)) });
       const attempt = beginSubmission(args[4], args[2] ? {
         agentId: args[2].assigneeAgentId,
