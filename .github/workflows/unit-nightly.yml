@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
+            pnpm --filter @paperclipai/paperclip-runner run build:typescript
             pnpm --filter @paperclipai/paperclip-runner run build:rust
           } 2>&1 | tee unit-results/preparation.log
       - name: Run the full unit lane
