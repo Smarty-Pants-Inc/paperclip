@@ -109,6 +109,7 @@ function SortableQueuedMessage({
   agentStarting, stopPending, waitingForRun,
   conversationMode,
   entry,
+  bodyHidden,
   queue,
   busy,
   queueMutationDisabled,
@@ -123,6 +124,7 @@ function SortableQueuedMessage({
   agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean;
   conversationMode?: boolean;
   entry: IssueQueuedCommentEntry;
+  bodyHidden?: boolean;
   queue: IssueQueuedCommentQueue;
   busy: boolean;
   queueMutationDisabled: boolean;
@@ -185,7 +187,7 @@ function SortableQueuedMessage({
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
-      <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
+      {!bodyHidden && <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
         {label ? <MarkdownBody
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
@@ -198,7 +200,7 @@ function SortableQueuedMessage({
           />)}
           {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
         </div> : null}
-      </div>
+      </div>}
 
       {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
@@ -331,7 +333,8 @@ function TaskChatQueuedMessageQueue({
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
 }: TaskChatQueuedMessagesProps) {
-  const [entries, setEntries] = useState(() => queue.entries.filter(entry => !hiddenCommentIds?.has(entry.comment.id)));
+  // Placement hides only the duplicate body, never the queued input's actions.
+  const [entries, setEntries] = useState(() => queue.entries);
   // Keep the server wait for admission/actions; only its presentation changes.
   const waitingForRun = queue.executionWait?.reason === "first_turn_pending" ||
     (queue.state === "deferred" && queue.executionWait?.reason === "execution_recovery" && !executionRecoveryPending);
@@ -379,9 +382,9 @@ function TaskChatQueuedMessageQueue({
     // Remove delivered rows before paint, when the thread draws their bubbles.
     // Polling can return the old queue while delivery is still in flight.
     setEntries(queue.entries.filter(
-      (entry) => !optimisticDeliveryIds.current.has(entry.comment.id) && !hiddenCommentIds?.has(entry.comment.id),
+      (entry) => !optimisticDeliveryIds.current.has(entry.comment.id),
     ));
-  }, [queue.entries, queue.revision, hiddenCommentIds]);
+  }, [queue.entries, queue.revision]);
 
   useEffect(() => {
     setDeferredStatus(current => {
@@ -532,7 +535,7 @@ function TaskChatQueuedMessageQueue({
         const updatedQueue = await onInterrupt?.();
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
-          setEntries(updatedQueue.entries.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id) && !hiddenCommentIds?.has(entry.comment.id)));
+          setEntries(updatedQueue.entries.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id)));
           setDeferredStatus({ queueId: updatedQueue.queueId, message: updatedQueue.executionWait?.message ?? "Messages are still queued. They will send when the task is ready." });
           setAnnouncement("Messages are still queued.");
           return;
@@ -565,7 +568,7 @@ function TaskChatQueuedMessageQueue({
       for (const id of deliveredIds) optimisticDeliveryIds.current.delete(id);
       if (deliveredIds.length) {
         setEntries(latestQueue.current.entries.filter(
-          (entry) => !optimisticDeliveryIds.current.has(entry.comment.id) && !hiddenCommentIds?.has(entry.comment.id),
+          (entry) => !optimisticDeliveryIds.current.has(entry.comment.id),
         ));
       }
       setAnnouncement("");
@@ -630,6 +633,7 @@ function TaskChatQueuedMessageQueue({
                 conversationMode={conversationMode}
                 key={entry.comment.id}
                 entry={entry}
+                bodyHidden={hiddenCommentIds?.has(entry.comment.id)}
                 queue={queue}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
