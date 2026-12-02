@@ -1,4 +1,5 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { shouldKeepExplicitFreshSessionForRetry } from "../explicit-fresh-session-retry.js";
 import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
@@ -846,8 +847,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
-    // A person's fresh-session choice was for the run it admitted, not for automatic retries.
-    delete retryContextSnapshot.explicitFreshSession;
+    // Carry only an unfulfilled fresh start; once started, resume its new session.
+    if (!(await shouldKeepExplicitFreshSessionForRetry(db, run))) delete retryContextSnapshot.explicitFreshSession;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,

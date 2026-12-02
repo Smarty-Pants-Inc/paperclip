@@ -13,6 +13,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATI
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
+import { shouldKeepExplicitFreshSessionForRetry } from "../explicit-fresh-session-retry.js";
 
 type NativeRetryTarget = {
   tx: Db;
@@ -118,10 +119,8 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     issueId: input.issueId,
     taskId: input.issueId,
     forceFreshSession: true,
-    // A predecessor started by an earlier explicit-fresh retry carries the
-    // flag in its context; never inherit it, so the next lane retry keeps a
-    // continuous Pi session instead of starting fresh again.
-    explicitFreshSession: false,
+    // The same wake's choice survives only until its source starts a session.
+    explicitFreshSession: await shouldKeepExplicitFreshSessionForRetry(input.tx, run),
     retryOfRunId: run.id,
     retryReason: lane.reason,
     wakeReason: lane.reason,
