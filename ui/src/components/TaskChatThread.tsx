@@ -4189,7 +4189,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // run is still closing. Keep the send's identity independently of that run.
   const [statusSend, setStatusSend] = useState<{
     scope: typeof historyKey; clientRequestId: string; atMs: number; agentId: string | null;
-    runIds: Set<string>; failed?: boolean;
+    runIds: Set<string>; failed?: boolean; sending?: boolean;
   } | null>(null);
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
@@ -4554,7 +4554,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
-      setStatusSend({ scope: historyKey, clientRequestId: args[4], atMs: Date.now(),
+      setStatusSend({ scope: historyKey, clientRequestId: args[4], atMs: Date.now(), sending: true,
         agentId: args[2] ? args[2].assigneeAgentId : issueAssigneeAgentId, runIds: new Set(runs.map(run => run.id)) });
       const attempt = beginSubmission(args[4], args[2] ? {
         agentId: args[2].assigneeAgentId,
@@ -4575,6 +4575,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         setStatusSend(current => current && current.clientRequestId === args[4] ? { ...current, failed: true } : current);
         rejectSubmission(attempt, error);
         throw error;
+      } finally {
+        setStatusSend(current => current && current.clientRequestId === args[4] ? { ...current, sending: false } : current);
       }
     },
     [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, historyKey, issueAssigneeAgentId, runs],
@@ -4653,6 +4655,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Another device has no local submission. Only the server's admission for
   // this person's exact saved message can own the runless line. A comment by
   // itself is not a promise to start, and a named hold owns its notice instead.
+  const queuePredecessor = linkedRunMetaById.get(queuedMessageQueue?.targetRunId ?? newestLinkedRun?.runId ?? "");
+  const liveMessageQueue = queuedMessageQueue && ["queued", "deferred", "first_turn_pending"].includes(queuedMessageQueue.state ?? "") &&
+    !queuedMessageQueue.executionWait && !isUserStop(queuePredecessor?.runId ?? "") &&
+    queuePredecessor?.execution?.phase !== "recovery_needed" && !HELD_BY_RECOVERY_REASONS.has(queuePredecessor?.execution?.cause ?? "") &&
+    !(props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status));
   const admittedStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
     currentUserId != null && latestUserComment.authorUserId === currentUserId &&
     hasAgentAssignee && !startupBlocked && !requestAnswered &&
@@ -4704,11 +4711,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       : runs.some(run => toMs(run.createdAt) < statusInput.atMs)) && !retryStartup &&
     statusInput.agentId && !startupBlocked && !composerPause && !heldRequestVisible &&
     issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus);
-  const inputStatusLine = inputStatusPending ? <TaskChatStatusLine
-    clockKey={`send:${statusInput.key}`} startedAtMs={statusInput.atMs}
-    agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
-    state={{ label: "Message on its way", working: true }}
-  /> : null;
+  const inputCanStillBeTaken = runs.some(run => !isTerminalRunStatus(terminalStatuses.get(run.id) ?? linkedRunMetaById.get(run.id)?.status ?? run.status)) ||
+    (localStatusSend?.sending && statusInput?.key === localStatusSend.clientRequestId && localStatusSend.runIds.size > 0) ||
+    (statusComment && liveMessageQueue && (queuedMessageQueue.entries.some(entry => entry.comment.id === statusComment.id) ||
+      queuedMessageQueue.firstTurnCommentIds?.includes(statusComment.id)));
+  const unheardRetryRunId = !inputCanStillBeTaken && !liveRun && !retryFailedRunId && !props.retryPreparing && retryAllowed && retryFailedRunHandler &&
+    newestLinkedRun && ["failed", "timed_out"].includes(newestLinkedRun.status) ? newestLinkedRun.runId : null;
+  const inputStatusLine = inputStatusPending ? <div className="flex items-center justify-between pr-4">
+    <TaskChatStatusLine clockKey={`send:${statusInput.key}`} startedAtMs={inputCanStillBeTaken ? statusInput.atMs : null}
+      agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
+      state={{ label: inputCanStillBeTaken ? "Message on its way" : "Not heard yet", working: !!inputCanStillBeTaken }} />
+    {unheardRetryRunId ? <Button type="button" variant="ghost" size="xs" className="shrink-0"
+      onClick={() => { void Promise.resolve().then(() => retryFailedRunHandler?.(unheardRetryRunId)).catch(() => undefined); }}>Try again</Button> : null}
+  </div> : null;
   // An answered input can close its own run's strip, or a successor already
   // present at its answer while the next input catches up. A later automatic
   // run has no new person input, but must still show its working status.
@@ -4721,9 +4736,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (statusInputAnswerAt != null && toMs(statusLineRun.createdAt) <= statusInputAnswerAt));
   const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
-    startedAtMs={toMs(latestUserComment!.createdAt)}
+    startedAtMs={liveMessageQueue ? toMs(latestUserComment!.createdAt) : null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
+    state={{ label: !liveMessageQueue ? "Not heard yet" : queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: !!liveMessageQueue }}
   /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={requestStartedAtMs}
