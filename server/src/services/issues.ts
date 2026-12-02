@@ -10648,8 +10648,10 @@ export function issueService(db: Db) {
       // A prompt prefix is not a task identity: distinct requests can share it.
       const deduplicateByTitle = allowDuplicate === false && !titleNeedsGeneration;
       issueData.title = resolvedTitle;
+      // Inside a caller's transaction, read on that same connection: a read from
+      // the shared pool while holding one can wait for ever when the pool is full.
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await (dbOrTx === db ? instanceSettings.getExperimental() : instanceSettings.getExperimentalReadOnly(dbOrTx))
       ).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
         delete issueData.executionWorkspaceId;
@@ -10660,7 +10662,7 @@ export function issueService(db: Db) {
         throw unprocessable("Issue can only have one assignee");
       }
       if (data.assigneeAgentId) {
-        await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
+        await assertAssignableAgent(dbOrTx as Db, companyId, data.assigneeAgentId, {
           kind: "work",
         });
       }
