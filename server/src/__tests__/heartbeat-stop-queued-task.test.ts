@@ -188,7 +188,8 @@ describeEmbeddedPostgres("Stop on a task whose run is still waiting in line", ()
     } finally { release(); await stop; }
     const result = await failure;
     expect(result.updated).toBe(true);
-    expect(result.run).toMatchObject({ status: "failed", resultJson: { ...receipt, setupDetail: "keep",
+    expect(result.run?.resultJson?.setupDetail).toBeUndefined();
+    expect(result.run).toMatchObject({ status: "failed", resultJson: { ...receipt,
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     console.info("STOP_RECEIPT_PROOF", JSON.stringify({ case: "stop_then_failure", runtimeMode, runId: run.id,
       status: result.run?.status, personStop: result.run?.resultJson?.personStop, startupCancellation: result.run?.resultJson?.startupCancellation }));
