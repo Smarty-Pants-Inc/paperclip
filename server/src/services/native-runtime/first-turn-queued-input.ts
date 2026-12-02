@@ -279,7 +279,7 @@ export async function claimFirstTurnQueuedInput(
   db: Db,
   binding: { companyId: string; runId: string; issueId: string; agentId: string },
   validateTurnInput?: ValidateFirstTurnInput,
-  options: { finalGuardInstalled?: boolean } = {},
+  options: { finalGuardInstalled?: boolean; deferOversizedInput?: boolean } = {},
 ): Promise<string | null> {
   await reconcileContinuousSessionInput(db, binding);
   return db.transaction(async (tx) => {
@@ -355,7 +355,17 @@ export async function claimFirstTurnQueuedInput(
     const takenInteractions = interactions.filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     const candidates = await redact([...taken, ...takenInteractions]);
     const validate: ValidateFirstTurnInput = text => {
-      const result = validateTurnInput?.(text);
+      let result: void | false;
+      try { result = validateTurnInput?.(text); } catch (error) {
+        const cause = error instanceof NativeTurnPromptExceedsCommandBoundError ? error.promptCause : null;
+        // Only independent ordinary wakes can defer a measured size decline.
+        // This return bypasses the UNKNOWN-composition final-guard override;
+        // the person's indivisible 96 KiB limit and nondeferrable routes stay.
+        if (!options.deferOversizedInput || handback || takenInteractions.length > 0 ||
+          !cause || !(cause.kind === "queued_input" || (cause.kind === "command" && cause.measure === "command_upper_bound")) ||
+          commandTextBytes(text ?? "") > FIRST_TURN_QUEUED_INPUT_MAX_BYTES) throw error;
+        return false;
+      }
       // Only a positive signal from the backend that installed the final
       // command guard permits whole-message admission without an estimate.
       // Measured refusals still throw; the renderer still enforces its limit.

@@ -13200,18 +13200,22 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         let turnBudgetBackend: NativeSessionBackend | undefined;
-        let turnAttachmentPrompt = "", turnHandoff = "";
-        const runExecution = async () =>
-          executeNativeSession({
+        const runExecution = async () => {
+          let turnAttachmentPrompt = "", turnHandoff = "", freshTurn = false;
+          const turnExecution = runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
+            ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
+            : runnerExecution;
+          return executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
             // Runtime requests history before attachments and the queued-input delivery commit.
             // Count the entire known envelope (including planning context); reserve the later additions.
-            getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
+            getFreshSessionHandoff: async () => {
+              freshTurn = true; // Runner asks only when its provider session did not recover.
+              turnHandoff = await input.getFreshSessionHandoff?.(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(turnExecution))) ?? "";
               return turnHandoff;
-            } : undefined,
+            },
             // A failed seal commits nothing: the messages stay queued for the
             // turn boundary instead of failing this run before its turn.
             prepareWakeAttachmentPrompt: input.prepareAttachmentPrompt ? async () => {
@@ -13255,9 +13259,9 @@ async function executePaperclipNativeSessionAttempt(
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               return claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
                 if (queuedInput === null) return;
-                const freshEnvelope = buildNativeModelEnvelope(runnerExecution);
-                const selectedEnvelope = persistedWarmSession
-                  ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : freshEnvelope;
+                const freshEnvelope = buildNativeModelEnvelope(turnExecution);
+                const selectedEnvelope = freshTurn ? freshEnvelope
+                  : buildNativeModelEnvelope(turnExecution, { resumedSession: true });
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
                 return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
                   ...stockAdditions,
@@ -13272,7 +13276,7 @@ async function executePaperclipNativeSessionAttempt(
                   // require the separate positive final-guard signal below.
                   unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(runnerExecution.provider.kind, runnerExecution.schema, stockAdditions),
                 });
-              }, { finalGuardInstalled: (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true }).catch((error) => {
+              }, { deferOversizedInput: true, finalGuardInstalled: (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true }).catch((error) => {
                 if (error instanceof NativeTurnPromptExceedsCommandBoundError) throw error;
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
                 return null;
@@ -13305,9 +13309,7 @@ async function executePaperclipNativeSessionAttempt(
             },
             // Resolve the actual state source before Runner parses/copies the
             // input. A recovered provider ID alone does not prove turn coverage.
-            input: runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
-              ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
-              : runnerExecution,
+            input: turnExecution,
             startup: executionContext && (!usesPluginTask || executionContext.pluginSupported) ? executionContext : undefined,
             remoteCleanupScope: remoteCleanupLease ? remoteLeaseCleanupScope(remoteCleanupLease) : undefined,
             retainedRunnerReattachment: input.restartRecovery?.kind === "reattach_remote_runner"
@@ -13810,6 +13812,7 @@ async function executePaperclipNativeSessionAttempt(
               }
             },
           });
+        };
         let result: Awaited<ReturnType<typeof runExecution>>;
         try {
           result = await trace.run(runnerSessionStartupScope, runExecution);
