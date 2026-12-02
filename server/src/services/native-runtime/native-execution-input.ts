@@ -580,12 +580,8 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   readState = nativeContinuationReadState(readState, null);
   const wake = wakePayload && typeof wakePayload === "object" ? wakePayload as Record<string, unknown> : {};
   const continuation = wake.executionContinuation as ExecutionContinuationEnvelope | undefined;
-  if (continuation?.version !== 1) {
-    if (commandEnvelopeBytes(buildNativeModelEnvelope(execution)) > NATIVE_TURN_KNOWN_MAX_BYTES) throw new NativeTurnPromptExceedsCommandBoundError(
-      protectedNativePromptCause(execution.task.description ?? "", execution.task.prompt, undefined, readState, execution.interactionResponses,
-        commandEnvelopeBytes(buildNativeModelEnvelope(execution)), JSON.stringify(buildNativeModelEnvelope(execution))));
-    return null;
-  }
+  // Nothing to cut: the final command guard decides on the whole input.
+  if (continuation?.version !== 1) return null;
   // A previously budgeted snapshot may already lack old-session-only input.
   // Without its bodies we cannot restore it; refuse instead of forwarding a
   // superficially small bootstrap whose omission receipts belong elsewhere.
@@ -611,11 +607,19 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   const cause = () => protectedNativePromptCause(execution.task.description ?? "", originalWake ? originalPrompt.replace(originalWake, "") : originalPrompt,
     continuation, readState, execution.interactionResponses, commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES,
     JSON.stringify(buildNativeModelEnvelope(execution)));
-  const bounded = boundNativeExecutionContinuation(continuation, value => {
-    if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
-    execution.task.prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
-    return commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES;
-  }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation);
+  let bounded: ExecutionContinuationEnvelope;
+  try {
+    bounded = boundNativeExecutionContinuation(continuation, value => {
+      if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
+      execution.task.prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
+      return commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES;
+    }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation);
+  } catch (error) {
+    // Even the cut cannot fit: send the whole fallback; the final guard decides.
+    if (!(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+    execution.task.prompt = originalPrompt;
+    return null;
+  }
   if ("completionSources" in execution) delete execution.completionSources;
   if ("continuationPrompt" in execution) execution.continuationPrompt = null;
   return bounded;
