@@ -98,6 +98,8 @@ export function taskChatActivityLabel(items: readonly TaskChatItem[]): string | 
 
 const activityLabels: Readonly<Record<string, string>> = {
   "Starting": "Starting",
+  "Confirming execution": "Working",
+  "Checking recovery": "Working",
   "Queued": "Starting",
   "Waiting to start": "Starting",
   "Preparing run": "Preparing the workspace",

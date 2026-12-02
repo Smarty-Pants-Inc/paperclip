@@ -8069,7 +8069,7 @@ describe("TaskChatThread status surface ownership", () => {
     await settleThreadLayout();
     expect(container.textContent).toContain("Some task history could not be loaded.");
     expect(container.querySelector('[data-testid="task-chat-activity-unavailable"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Reconnecting");
+    expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toContain("Starting");
   });
 
   it("shows the answer footer when a final answer leaves the run open without a status line", async () => {
