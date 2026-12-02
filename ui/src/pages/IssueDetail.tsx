@@ -1719,6 +1719,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ...polled,
           status: run.status,
           finishedAt: run.finishedAt,
+          errorCode: run.errorCode,
+          resultJson: run.resultJson,
+          execution: run.execution,
         });
       }
     }

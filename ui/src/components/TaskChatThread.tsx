@@ -1244,8 +1244,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const map = new Map<string, RunMeta>((linkedRuns ?? []).map(run => [run.runId, run]));
     for (const result of readResults) {
       const status = terminalStatuses.get(result.id);
-      if (["succeeded", "cancelled", "interrupted"].includes(status ?? "") ||
-          ["succeeded", "cancelled", "interrupted"].includes(map.get(result.id)?.status ?? "")) continue;
+      if (!["succeeded", "cancelled"].includes(status ?? "") && (["succeeded", "cancelled", "interrupted"].includes(status ?? "") ||
+          ["succeeded", "cancelled", "interrupted"].includes(map.get(result.id)?.status ?? ""))) continue;
       const row = result.row ?? attemptReads.get(result.id)?.before;
       if (row) map.set(result.id, row); else map.delete(result.id);
     }
@@ -1444,9 +1444,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [linkedRunMetaById, stoppedRunIds]);
   // Untagged or older in-flight reads cannot decide this socket receipt.
   const attemptReadPending = useCallback((id: string) => !isUserStop(id) &&
-    ["failed", "timed_out"].includes(terminalStatuses.get(id) ?? "") && attemptReads.has(id) &&
+    ["failed", "timed_out", "succeeded", "cancelled"].includes(terminalStatuses.get(id) ?? "") && attemptReads.has(id) &&
     !readResults.some(result => result.id === id && result.row) &&
-    !["succeeded", "cancelled", "interrupted"].includes(linkedRunMetaById.get(id)?.status ?? "") &&
+    (["succeeded", "cancelled"].includes(terminalStatuses.get(id) ?? "") || !["succeeded", "cancelled", "interrupted"].includes(linkedRunMetaById.get(id)?.status ?? "")) &&
     !["retry_scheduled", "reconnecting"].includes(attemptReads.get(id)?.before?.execution?.phase ?? ""),
   [isUserStop, terminalStatuses, linkedRunMetaById, attemptReads, readResults]);
   // Retries of one request join runs; session continuity across new messages does not.
@@ -1763,7 +1763,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const { runId, status } = event.payload;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
       typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId)) {
-      if (["failed", "timed_out"].includes(status) && !["succeeded", "cancelled", "interrupted"].includes(terminalStatuses.get(runId) ?? "")) {
+      if (["failed", "timed_out", "succeeded", "cancelled"].includes(status) && !["succeeded", "cancelled", "interrupted"].includes(terminalStatuses.get(runId) ?? "")) {
         const generation = ++attemptReadGeneration;
         setAttemptReads(current => new Map(current).set(runId, {
           generation, before: linkedRunMetaById.get(runId),
@@ -2940,7 +2940,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         label: readError ? "Status unavailable" : "Attempt failed",
         detail: readError ? "This run's status couldn't be loaded." : "Whether it will be retried isn't confirmed yet.",
       } : null;
-      const sourcePendingWait = uncertain ? null : ["failed", "timed_out"].includes(source.status) && meta?.execution?.phase === "reconnecting" ? meta.execution.label : pendingRunWaitLabel(source.status, meta?.execution,
+      const sourcePendingWait = uncertain ? ["succeeded", "cancelled"].includes(source.status) ? readError ? "Status unavailable" : "Confirming outcome" : null : ["failed", "timed_out"].includes(source.status) && meta?.execution?.phase === "reconnecting" ? meta.execution.label : pendingRunWaitLabel(source.status, meta?.execution,
         props.interruption?.observedRunId === source.id ? props.interruption : null);
       const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
@@ -3908,7 +3908,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.status === "pending",
       )),
   );
-  const tailPendingWait = tailRunId && attemptReadPending(tailRunId) ? null : pendingRunWaitLabel(tailRunSource?.status ?? "", tailRunId ? linkedRunMetaById.get(tailRunId)?.execution : null,
+  const tailPendingWait = tailRunId && attemptReadPending(tailRunId) ? ["succeeded", "cancelled"].includes(terminalStatuses.get(tailRunId) ?? "") ? readResults.some(result => result.id === tailRunId && result.error) ? "Status unavailable" : "Confirming outcome" : null : pendingRunWaitLabel(tailRunSource?.status ?? "", tailRunId ? linkedRunMetaById.get(tailRunId)?.execution : null,
     props.interruption?.observedRunId === tailRunId ? props.interruption : null);
   const tailContinuationLabel = tailRunId ? runWaitLabel(
     acceptedSemanticResult(linkedRunMetaById.get(tailRunId)?.resultJson),

@@ -413,7 +413,7 @@ export function TaskChatRunnerTurn({
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={
-            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
+            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped || pendingWaitLabel === "Confirming outcome" || pendingWaitLabel === "Status unavailable"} />
           } />
       </div>,
     });
@@ -427,7 +427,7 @@ export function TaskChatRunnerTurn({
   // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped} /> : null;
+        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped || pendingWaitLabel === "Confirming outcome" || pendingWaitLabel === "Status unavailable"} /> : null;
   const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
