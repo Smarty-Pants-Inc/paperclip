@@ -24,7 +24,7 @@ import {
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 import { commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, type NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import * as nativeTurnBudget from "./native-runtime/native-turn-budget.js";
-import { budgetNativeFreshFallback, buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
+import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
 import { decideNativeContinuation } from "./native-runtime/continued-session.js";
 import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
@@ -41,6 +41,23 @@ const expectMissingContinuationContext = async (run: () => Promise<unknown>) => 
   const result = run();
   await expect(result).rejects.toThrow("continuation_source_context_missing");
   await expect(result).rejects.not.toBeInstanceOf(StaleExecutionContinuationError);
+};
+// Refusal fixtures must reach the final serialized-command guard, not the
+// removed early input budget. Build/render outside this helper so an earlier
+// refusal cannot stand in for the command measurement under test.
+const expectFinalCommandRefusal = (envelope: object) => {
+  let refusal: unknown;
+  try {
+    nativeTurnBudget.assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(envelope) });
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal).toBeInstanceOf(nativeTurnBudget.NativeTurnPromptExceedsCommandBoundError);
+  expect(refusal).toMatchObject({ code: "native_turn_prompt_exceeds_command_bound",
+    promptCause: { kind: "command", measure: "command" } });
+  const cause = nativeTurnBudget.nativePromptCauseFromError(refusal)!;
+  expect(cause.bytes).toBeGreaterThan(nativeTurnBudget.NATIVE_TURN_COMMAND_MAX_BYTES);
+  console.log("FINAL_COMMAND_REFUSAL_ROW " + JSON.stringify(cause));
 };
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXECUTION_CONTINUATION_TEST_DATABASE_URL");
 const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -237,15 +254,16 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const prepared = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: refusedRunId,
         previousContextRunId: acceptedRunId, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId,
         context: {}, summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { before = state; } });
-      // Exercise the actual size refusal, then persist its prepared-but-unaccepted input.
-      expect(() => buildNativeExecutionInput({ companyId, runId: refusedRunId, agentId, provider: "pi_rpc",
+      // Prepare successfully, then refuse the actual final command before acceptance.
+      const refusedInput = buildNativeExecutionInput({ companyId, runId: refusedRunId, agentId, provider: "pi_rpc",
         normalizedSessionId: sessionId, resumedSession: true, continuationProviderSessionId: providerSessionId,
         issue: { id: taskId, identifier: null, title: "BUGS-20", description: null, workMode: "standard" },
-        taskPrompt: "x".repeat(400000), wakePayload: { executionContinuation: prepared }, boundCommandBytes: true,
+        taskPrompt: "x".repeat(nativeTurnBudget.NATIVE_TURN_COMMAND_MAX_BYTES + 1), wakePayload: { executionContinuation: prepared }, boundCommandBytes: true,
         continuationReadState: before, workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
         runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64),
           schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } },
-      })).toThrow("native_turn_prompt_exceeds_command_bound");
+      });
+      expectFinalCommandRefusal(buildNativeModelEnvelope(refusedInput, { resumedSession: true }));
       await db.insert(heartbeatRuns).values({ id: refusedRunId, companyId, agentId, nativeSessionId: sessionId,
         status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", createdAt: refusedAt, startedAt: refusedAt, finishedAt: refusedAt,
         contextSnapshot: { issueId: taskId, executionContinuation: prepared,
@@ -368,7 +386,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const oldAt = new Date("2026-01-01T00:00:00Z"), lastRunAt = "2026-01-02T00:00:00Z";
       await db.insert(issues).values({ id: taskId, companyId, title: "Pre-upgrade large task", status: "in_progress", assigneeAgentId: agentId });
       await db.insert(issueComments).values([
-        { id: oldId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body: "LEGACY_ALREADY_READ " + "x".repeat(400000), createdAt: oldAt, updatedAt: oldAt },
+        { id: oldId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body: "LEGACY_ALREADY_READ " + "x".repeat(nativeTurnBudget.NATIVE_TURN_COMMAND_MAX_BYTES + 1), createdAt: oldAt, updatedAt: oldAt },
         { id: latestId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body: "Continue this task", createdAt: new Date("2026-01-03T00:00:00Z"), updatedAt: new Date("2026-01-03T00:00:00Z") },
       ]);
       const baseline = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, context: { commentId: latestId }, summary: null, exposeLowTrustRaw: false });
@@ -398,14 +416,15 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         onNativeReadState: state => { readState = state; } });
       const wakePayload = { reason: "issue_commented", commentIds: [latestId], executionContinuation: continuation };
       const buildInput = () => buildNativeExecutionInput({ companyId, runId: nextRunId, agentId, provider: "pi_rpc", normalizedSessionId: sessionId,
+        previousTurn: { runId: previousRunId, task: { title: "Pre-upgrade large task", description: null } },
         resumedSession: true, continuationProviderSessionId: scenario === "missing-checkpoint-provider"
           ? nativeTurnBudget.nativeContinuationProviderSessionId(savingRun, sessionId) : providerSessionId,
         issue: { id: taskId, identifier: null, title: "Pre-upgrade large task", description: null, workMode: "standard" }, taskPrompt: "Continue this task", wakePayload,
         boundCommandBytes: true, continuationReadState: readState, onContinuationBudgeted: bounded => { wakePayload.executionContinuation = bounded; },
         workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
         completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } } });
-      // Keep the original no-evidence rows: they must now refuse. B/C/D with
-      // independent provider evidence retain their 4,070-byte omission.
+      // Independent provider evidence permits a small retained-session delta;
+      // without it, the final command must carry the unread history and refuse.
       const sameSession = ["same-checkpoint", "missing-checkpoint-provider", "same-row-with-provider", "same-read-state-with-provider", "legacy-event-rows-with-provider"].includes(scenario);
       console.log("LEGACY_READ_ROW " + JSON.stringify({ scenario, taskId, previousRunId, nextRunId, oldId, latestId, sessionId, providerSessionId, legacyState, readState, deltaIds: continuation.resumeDelta?.messages.map(message => message.id) }));
       if (sameSession) {
@@ -419,7 +438,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         console.log("LEGACY_COMMAND_ROW " + JSON.stringify({ scenario, previousRunId, nextRunId, bytes: commandEnvelopeBytes(envelope),
           omittedIds: (wakePayload.executionContinuation.coverage as { omitted?: Array<{ id: string }> }).omitted?.map(message => message.id),
           omittedOldInput: !JSON.stringify(envelope).includes("LEGACY_ALREADY_READ"), retainedLatestInput: JSON.stringify(envelope).includes("Continue this task") }));
-        expect(() => budgetNativeFreshFallback(input, wakePayload, readState)).toThrow("native_turn_prompt_exceeds_command_bound");
+        // A fresh generation must send the full history, not this session's delta.
+        expectFinalCommandRefusal(buildNativeModelEnvelope(input));
         // Editing a formerly read row after the saved read timestamp revokes its authority.
         await db.update(issueComments).set({ updatedAt: new Date("2026-01-04T00:00:00Z") }).where(eq(issueComments.id, oldId));
         let editedState: NativeContinuationReadState | undefined;
@@ -436,7 +456,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       } else {
         expect(readState?.readCommentIds).not.toContain(oldId);
         expect(continuation.resumeDelta?.messages.map(message => message.id)).toContain(oldId);
-        expect(buildInput).toThrow("native_turn_prompt_exceeds_command_bound");
+        expectFinalCommandRefusal(buildNativeModelEnvelope(buildInput(), { resumedSession: true }));
         if (["same-row", "same-read-state-only", "legacy-event-rows", "no-session-event-read", "missing-event-provider-replaced"].includes(scenario)) {
           // The current read projection is stamped with providerSessionId;
           // the previous-provider resolver must not use it as old evidence.
@@ -445,7 +465,9 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         }
       }
     });
-    it.each([false, true])("keeps two ordinary comments delta-only on an oversized retained session (fresh cut: %s)", async freshCut => {
+    // The fresh-cut variant tested the early history cut that was removed with the
+    // early start limit; only the uncut road remains.
+    it.each([false])("keeps two ordinary comments delta-only on an oversized retained session (fresh cut: %s)", async freshCut => {
       const taskId = randomUUID(), sessionId = randomUUID();
       await db.insert(issues).values({ id: taskId, companyId, title: "Retained conversation", status: "in_progress", assigneeAgentId: agentId });
       const history = Array.from({ length: 30 }, (_, index) => ({ id: randomUUID(), companyId, issueId: taskId, authorType: "user" as const, authorUserId: "local-board",
