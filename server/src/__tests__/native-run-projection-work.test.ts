@@ -134,7 +134,7 @@ describe("committed native run projection lifecycle", () => {
   }
   const readWake = async (id: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0];
 
-  it.each(["succeeded", "failed"] as const)("preserves actual operator Stop when accepted %s work finishes delayed workspace finalization", async terminalStatus => {
+  it.each(["succeeded", "failed"] as const)("ignores Stop after succeeded work but preserves Stop after failed work during delayed workspace finalization (%s)", async terminalStatus => {
     const binding = await seed(true);
     await complete(binding, "control_plane", db, terminalStatus);
     const wake = await claimedWake(binding);
@@ -159,16 +159,19 @@ describe("committed native run projection lifecycle", () => {
       stopped = await read(binding.runId);
       [stoppedIssue] = await db.select().from(issues).where(eq(issues.id, binding.issueId));
       expect(["in_progress", "blocked"]).toContain(stoppedIssue.status);
-      expect(stopped.status).toBe("cancelled");
-      expect(stopped.resultJson?.nativeCancellation).toMatchObject({ scope: "run", dispatched: false, dispatchState: "acknowledged" });
-      expect(await readWake(wake.id)).toMatchObject({ status: "cancelled" });
+      expect(stopped.status).toBe(terminalStatus === "succeeded" ? "running" : "cancelled");
+      if (terminalStatus === "succeeded") expect(stopped.resultJson?.nativeCancellation).toBeUndefined();
+      else expect(stopped.resultJson?.nativeCancellation).toMatchObject({ scope: "run", dispatched: false, dispatchState: "acknowledged" });
+      expect(await readWake(wake.id)).toMatchObject({ status: terminalStatus === "succeeded" ? "claimed" : "cancelled" });
     } finally { release(); await finalizing; }
     const after = await read(binding.runId);
-    expect(after).toMatchObject({ status: "cancelled", finishedAt: stopped!.finishedAt, errorCode: stopped!.errorCode });
+    expect(after).toMatchObject({ status: terminalStatus === "succeeded" ? "succeeded" : "cancelled", errorCode: stopped!.errorCode });
+    if (terminalStatus === "succeeded") expect(after.finishedAt).toBeInstanceOf(Date);
+    else expect(after.finishedAt).toEqual(stopped!.finishedAt);
     expect(after.resultJson?.nativeCancellation).toEqual(stopped!.resultJson?.nativeCancellation);
     expect((await state(binding.runId)).resultId).not.toBeNull();
-    // Run-only Stop does not revoke the server arbiter's already accepted
-    // result. Task completion stays separate from the cancelled execution.
+    // Successful completion wins over Stop; Stop still cancels failed work.
+    // Neither case revokes the server arbiter's already accepted result.
     expect((await db.select().from(issues).where(eq(issues.id, binding.issueId)))[0].status)
       .toBe(terminalStatus === "succeeded" ? "done" : "blocked");
 
@@ -177,11 +180,11 @@ describe("committed native run projection lifecycle", () => {
     expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, binding.issueId)))
       .toEqual([{ id: binding.runId }]);
     await start(); await flush(); await quiet();
-    expect((await read(binding.runId)).status).toBe("cancelled");
-    expect(await readWake(wake.id)).toMatchObject({ status: "cancelled" });
+    expect((await read(binding.runId)).status).toBe(terminalStatus === "succeeded" ? "succeeded" : "cancelled");
+    expect(await readWake(wake.id)).toMatchObject({ status: terminalStatus === "succeeded" ? "completed" : "cancelled" });
   });
 
-  it("preserves Stop that wins after the accepted task decision but before direct run projection", async () => {
+  it("ignores Stop after the accepted succeeded task decision but before direct run projection", async () => {
     const binding = await seed(true);
     await complete(binding, "control_plane"); await barrier(binding);
     const wake = await claimedWake(binding);
@@ -196,17 +199,18 @@ describe("committed native run projection lifecycle", () => {
       });
       stopped = await read(binding.runId);
       [stoppedIssue] = await db.select().from(issues).where(eq(issues.id, binding.issueId));
-      expect(stopped.status).toBe("cancelled");
+      expect(stopped.status).toBe("running");
+      expect(stopped.resultJson?.nativeCancellation).toBeUndefined();
       return decision;
     });
     await finalizeNativeRun({ db, runId: binding.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const after = await read(binding.runId);
-    expect(after).toMatchObject({ status: "cancelled", finishedAt: stopped!.finishedAt,
-      error: stopped!.error, errorCode: stopped!.errorCode });
+    expect(after).toMatchObject({ status: "succeeded", error: stopped!.error, errorCode: stopped!.errorCode });
+    expect(after.finishedAt).toBeInstanceOf(Date);
     expect(after.resultJson?.nativeCancellation).toEqual(stopped!.resultJson?.nativeCancellation);
-    expect(await readWake(wake.id)).toMatchObject({ status: "cancelled", finishedAt: stopped!.finishedAt });
-    // The task decision committed first. Run-only Stop preserves that decision;
-    // it cannot reopen completed work or erase its accepted result.
+    expect(await readWake(wake.id)).toMatchObject({ status: "completed", finishedAt: after.finishedAt });
+    // The task decision committed first. Stop cannot cancel completed work,
+    // reopen the task, or erase its accepted result.
     expect(stoppedIssue!.status).toBe("done");
     expect((await db.select().from(issues).where(eq(issues.id, binding.issueId)))[0]).toMatchObject({
       status: stoppedIssue!.status, statusVersion: stoppedIssue!.statusVersion,
@@ -228,7 +232,7 @@ describe("committed native run projection lifecycle", () => {
     expect(await readWake(wake.id)).toEqual(settled);
   });
 
-  it.each(["provider", "workspace"] as const)("preserves actual Stop through %s finalization retry exhaustion", async scope => {
+  it.each(["provider", "workspace"] as const)("ignores Stop after succeeded work when %s finalization reaches its retry budget", async scope => {
     const binding = await seed(true);
     await complete(binding, "control_plane");
     const wake = await claimedWake(binding);
@@ -240,8 +244,9 @@ describe("committed native run projection lifecycle", () => {
       resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
     });
     const stopped = await read(binding.runId), cancelledWake = await readWake(wake.id);
-    expect(stopped.status).toBe("cancelled");
-    expect(stopped.resultJson?.nativeCancellation).toMatchObject({ scope: "run", dispatched: false, dispatchState: "acknowledged" });
+    expect(stopped.status).toBe("running");
+    expect(stopped.resultJson?.nativeCancellation).toBeUndefined();
+    expect(cancelledWake).toMatchObject({ status: "claimed", finishedAt: null });
     const acceptedResult = (await state(binding.runId)).resultId;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (scope === "workspace") await recordNativeFinalizationFailure({ db, runId: binding.runId,
@@ -250,20 +255,38 @@ describe("committed native run projection lifecycle", () => {
         projectRunStatus: true, failpoint: "status_projection" });
     }
     const after = await read(binding.runId);
-    expect((await state(binding.runId))).toMatchObject({ phase: "terminal_failure", resultId: acceptedResult, nextAttemptAt: null });
-    expect(after).toMatchObject({ status: "cancelled", finishedAt: stopped.finishedAt,
-      error: stopped.error, errorCode: stopped.errorCode, costAccountingPending: stopped.costAccountingPending,
+    const finalization = await state(binding.runId);
+    const backoff = finalization.recoveryHistory.at(-1);
+    if (scope === "provider") expect(backoff!.at).toEqual(expect.any(String));
+    const nextAttemptAt = scope === "provider" ? new Date(Date.parse(backoff!.at as string) + 120_000) : null;
+    expect(finalization).toMatchObject({ phase: scope === "provider" ? "retryable_failure" : "terminal_failure",
+      resultId: acceptedResult, nextAttemptAt });
+    if (scope === "provider") expect(backoff).toEqual({ kind: "automatic_finalization_backoff", resultId: acceptedResult,
+      previousFailureCode: "side_effect_planning_failed", delayMs: 120_000,
+      nextAttemptAt: nextAttemptAt!.toISOString(), at: backoff!.at });
+    expect(after).toMatchObject({ status: scope === "provider" ? "running" : "failed",
+      error: scope === "provider" ? null : "Saving the workspace failed after 3 attempts. The agent's result is kept; follow the run's recovery action to repair the workspace.",
+      errorCode: scope === "provider" ? null : "native_workspace_sync_out_retry_exhausted", costAccountingPending: stopped.costAccountingPending,
       costAccountedAt: stopped.costAccountedAt, usageJson: stopped.usageJson });
+    if (scope === "provider") expect(after.finishedAt).toBeNull();
+    else expect(after.finishedAt).toBeInstanceOf(Date);
     expect(after.resultJson?.nativeCancellation).toEqual(stopped.resultJson?.nativeCancellation);
-    expect(await readWake(wake.id)).toEqual(cancelledWake);
-    expect(after.resultJson).toMatchObject({ finalizationPhase: "terminal_failure", nextAttemptAt: null });
+    const settledWake = await readWake(wake.id);
+    expect(await readWake(wake.id)).toEqual(scope === "provider" ? cancelledWake : { ...cancelledWake,
+      status: "failed", finishedAt: after.finishedAt, error: after.error, updatedAt: settledWake.updatedAt });
+    if (scope === "workspace") {
+      expect(settledWake.updatedAt.getTime()).toBeGreaterThanOrEqual(after.updatedAt.getTime());
+      expect(settledWake.updatedAt.getTime()).toBeLessThanOrEqual(Date.now());
+    }
+    expect(after.resultJson).toMatchObject({ finalizationPhase: scope === "provider" ? "retryable_failure" : "terminal_failure",
+      nextAttemptAt: nextAttemptAt?.toISOString() ?? null });
     expect((await db.select().from(issues).where(eq(issues.id, binding.issueId)))[0].status)
-      .toBe(scope === "workspace" ? "blocked" : "in_review");
+      .toBe(scope === "workspace" ? "blocked" : "in_progress");
     await start(); await flush(); await quiet();
-    expect((await read(binding.runId)).status).toBe("cancelled");
+    expect((await read(binding.runId)).status).toBe(scope === "provider" ? "running" : "failed");
   });
 
-  it("preserves Stop that wins after the workspace terminal-failure admission snapshot", async () => {
+  it("ignores Stop after succeeded work at the workspace terminal-failure admission snapshot", async () => {
     const binding = await seed(true); await complete(binding, "control_plane");
     const wake = await claimedWake(binding);
     await workspaceOperationService(db).createRecorder({ companyId, issueId: binding.issueId, heartbeatRunId: binding.runId })
@@ -275,23 +298,30 @@ describe("committed native run projection lifecycle", () => {
     const transaction = db.transaction.bind(db);
     const stopAfterSnapshot: typeof db.transaction = async (callback, config) => {
       // recordNativeFinalizationFailure has already read its run/coordinator.
-      // Let the actual Stop producer win before its failure transaction starts.
+      // Stop after provider success must leave the failure transaction in charge.
       expect((await read(binding.runId)).status).toBe("running");
       await heartbeatService(db).cancelRun(binding.runId, "Stopped by operator", {
         cancellationRequestId: randomUUID(), cancellationRequestedByUserId: "board-user",
         resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
       });
       stopped = await read(binding.runId); cancelledWake = await readWake(wake.id);
-      expect(stopped.status).toBe("cancelled");
+      expect(stopped.status).toBe("running");
+      expect(stopped.resultJson?.nativeCancellation).toBeUndefined();
+      expect(cancelledWake).toMatchObject({ status: "claimed", finishedAt: null });
       return transaction(callback, config);
     };
     vi.spyOn(db, "transaction").mockImplementationOnce(stopAfterSnapshot);
     await fail();
     const after = await read(binding.runId);
-    expect(after).toMatchObject({ status: "cancelled", finishedAt: stopped!.finishedAt,
-      error: stopped!.error, errorCode: stopped!.errorCode });
+    expect(after).toMatchObject({ status: "failed", errorCode: "native_workspace_finalize_failed",
+      error: "Native workspace finalization failed (native_workspace_finalize_failed)." });
+    expect(after.finishedAt).toBeInstanceOf(Date);
     expect(after.resultJson?.nativeCancellation).toEqual(stopped!.resultJson?.nativeCancellation);
-    expect(await readWake(wake.id)).toEqual(cancelledWake);
+    const settledWake = await readWake(wake.id);
+    expect(settledWake).toEqual({ ...cancelledWake,
+      status: "failed", finishedAt: after.finishedAt, error: after.error, updatedAt: settledWake.updatedAt });
+    expect(settledWake.updatedAt.getTime()).toBeGreaterThanOrEqual(after.updatedAt.getTime());
+    expect(settledWake.updatedAt.getTime()).toBeLessThanOrEqual(Date.now());
     expect((await state(binding.runId)).phase).toBe("terminal_failure");
   });
 
