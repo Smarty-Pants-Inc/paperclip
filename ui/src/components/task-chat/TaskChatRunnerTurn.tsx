@@ -423,14 +423,14 @@ export function TaskChatRunnerTurn({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  // The answer's seal is independent of the next tool/answer or run terminal.
-  // Recovery notices retain their one owner after the remaining work.
+  // A person's Stop has one run ending, even if the provider seals its answer
+  // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} /> : null;
-  const footer = (terminal || pendingWait) && (failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped} /> : null;
+  const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
-    state={pendingWait ?? (status === "succeeded" && !waitingForContinuation && finishedAtMs == null
+    state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
       ? "" : answerEndState({ duration, failed, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
