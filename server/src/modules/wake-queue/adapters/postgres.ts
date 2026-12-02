@@ -25,6 +25,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
+import { nativeInputRefusalHoldsDeferredWake } from "../../../services/native-input-refusal.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
@@ -613,6 +614,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async claimDeferredWakeForPromotion({ companyId, wakeId, now }) {
+      if (await nativeInputRefusalHoldsDeferredWake(tx, companyId, wakeId)) return false;
       const claimed = await tx
         .update(agentWakeupRequests)
         .set({
