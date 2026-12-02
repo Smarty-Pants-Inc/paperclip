@@ -13,7 +13,7 @@ import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState, taskChatTurnStart } from "@/components/task-chat/TaskChatStatusLine";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
-import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
+import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -4177,6 +4177,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : tailHasFinalResponse || statusLineFinalRef.current === statusLineKey;
   const statusLineFreshTurn = Boolean(statusLineDeferred && !statusLineHeard) ||
     (!statusLineRead && (statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn) && statusLineItems.length === 0);
+  const statusSocketConnected = useHasCompanyLiveConnection(companyId);
+  const openedStatusSocket = useRef<string | null>(null);
+  if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
+  else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
@@ -4189,7 +4193,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? nativeActivityLabelByRun.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
-      reconnecting: tailActivityUnavailable,
+      reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
     })}
   /> : null;
 
