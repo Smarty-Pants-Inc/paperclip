@@ -182,7 +182,9 @@ describe.skipIf(!support.supported)("heartbeat native pre-dispatch failure retry
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
       createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
-    await db.update(agents).set({ status: "idle", adapterConfig: { provider } }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ status: "idle", adapterConfig: {
+      provider, ...(provider === "pi_rpc" ? { model: "paperclip/gpt-6.1-sol" } : {}),
+    } }).where(eq(agents.id, agentId));
     await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
     const [issue] = await db.insert(issues).values({ companyId, title: "Survive a database fault", status,
       assigneeAgentId: agentId, responsibleUserId: userId, conversationAgentId: agentId, conversationUserId: userId,
@@ -718,7 +720,7 @@ describe.skipIf(!support.supported)("heartbeat native pre-dispatch failure retry
       expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.retryOfRunId, runId)))).toHaveLength(1);
       const [settled] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(await taskInterruptionPresentation(db, settled!)).toMatchObject({ state: "resolved", canRetry: false });
+      expect(await taskInterruptionPresentation(db, settled!)).toBeNull();
     } finally {
       warn.mockRestore();
       await heartbeat.drainActiveRunExecutions();
