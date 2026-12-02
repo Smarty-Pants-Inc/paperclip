@@ -46,6 +46,7 @@ import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
+  CornerDownRight,
   RotateCw,
   Square,
   ChevronDown,
@@ -122,6 +123,7 @@ interface TaskChatComposerProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    interrupt?: boolean,
   ) => Promise<void> | void;
   /** New tasks share the editor and controls, but retain their draft until creation succeeds. */
   creation?: {
@@ -147,6 +149,7 @@ interface TaskChatComposerProps {
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
   onStop?: () => Promise<void>;
+  canInterrupt?: boolean;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -406,6 +409,7 @@ export function TaskChatComposer({
   onRetainedSubmissionChange,
   onRestoreReady,
   onStop,
+  canInterrupt = false,
   confirmedStoppedRunIds,
   stopPending = false,
   workMode,
@@ -951,7 +955,8 @@ export function TaskChatComposer({
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
-  async function submit() {
+  async function submit(interrupt?: true) {
+    if (interrupt && (!canInterrupt || queuedEdit || creation || stopControl.stopping)) return;
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       if (submittingRef.current || uploadPending || uploadFailed || creation.submitDisabled || (!bodyRef.current.trim() && !creation.canSubmitWithoutBody)) return;
@@ -1140,6 +1145,7 @@ export function TaskChatComposer({
       // an outage can resend it with the same ID instead of losing it.
       request = {
         body: fullBody,
+        ...(interrupt ? { interrupt } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(reassignment ? { reassignment } : {}),
         ...(attachmentIds.length ? { attachmentIds } : {}),
@@ -1153,7 +1159,9 @@ export function TaskChatComposer({
       }
       sentModeChoice.current = { attemptId, generation: submittedModeGeneration };
       try {
-        if (runSettings) {
+        if (interrupt) {
+          await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings ?? undefined, true);
+        } else if (runSettings) {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
         } else {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
@@ -1263,7 +1271,8 @@ export function TaskChatComposer({
       submission.attemptId,
     ] as const;
     try {
-      if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
+      if (request.interrupt) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings | undefined, true);
+      else if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
       else await onAdd(...args);
     } catch (error) {
       if (!isCurrentAccount()) return "pending";
@@ -1775,6 +1784,20 @@ export function TaskChatComposer({
                 ) : (
                   <Square className="h-4 w-4 fill-current" aria-hidden />
                 )}
+              </button>
+            ) : null}
+            {!showStop && !queuedEdit && !creation && canInterrupt && (body.trim().length > 0 || draftAttachments.length > 0) ? (
+              <button
+                type="button"
+                onClick={() => void submit(true)}
+                disabled={disabled || Boolean(pause) || stopControl.stopping || submitting || !!uncertainSubmission || uploadPending || uploadFailed || (body.trim().length === 0 && attachedRefs.length === 0)}
+                title="Interrupt and send"
+                aria-label="Interrupt and send"
+                className="flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                data-testid="task-chat-composer-interrupt"
+                data-slot="icon-button"
+              >
+                <CornerDownRight className="h-4 w-4" aria-hidden />
               </button>
             ) : null}
             <button

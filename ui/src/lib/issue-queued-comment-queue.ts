@@ -7,6 +7,16 @@ import type {
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
 
+/** The queue row and draft use the same protocol/capability choice. */
+export function prefersQueuedInterrupt(
+  queue: Pick<IssueQueuedCommentQueue, "protocol" | "steeringDisposition">,
+  hasInterrupt: boolean,
+  requiresFreshSession = false,
+): boolean {
+  return queue.protocol === "legacy" || requiresFreshSession ||
+    (queue.steeringDisposition !== "available" && hasInterrupt);
+}
+
 /** Presentation only. Admission has accepted these inputs, but has not consumed them. */
 export function startingQueuedCommentIds(
   queue: IssueQueuedCommentQueue | null | undefined,

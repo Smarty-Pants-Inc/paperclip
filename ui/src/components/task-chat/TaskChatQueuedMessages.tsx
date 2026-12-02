@@ -38,7 +38,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, prefersQueuedInterrupt, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -233,8 +233,7 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-        (queue.steeringDisposition !== "available" && onInterrupt) ? (
+      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || prefersQueuedInterrupt(queue, Boolean(onInterrupt), entry.source?.requiresFreshSession) ? (
         <button
           type="button"
           onClick={onInterrupt}

@@ -645,6 +645,7 @@ interface IssueChatThreadProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    interrupt?: boolean,
   ) => Promise<void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;

@@ -184,6 +184,8 @@ describe("replayable comment requests", () => {
     expect(replayableRequest(stored, "user-1")).toEqual({ body: "Sent during the outage" });
     expect(replayableRequest(stored, "user-2")).toBeUndefined();
     expect(replayableRequest(stored, undefined)).toBeUndefined();
+    saveDraftSubmission(key, { attemptId: id, reviewed: false, request: { body: "Interrupt during the outage", interrupt: true }, requestOwner: "user-1" });
+    expect(replayableRequest(loadDraftSubmission(key), "user-1")).toEqual({ body: "Interrupt during the outage", interrupt: true });
   });
 
   it.each([

@@ -4,6 +4,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { prefersQueuedInterrupt } from "@/lib/issue-queued-comment-queue";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
@@ -5400,6 +5401,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
+                          canInterrupt={Boolean(liveRun && !tailEnded && !tailHasFinalResponse &&
+                            onInterruptQueued && !stopPending && !stoppingReply && !composerPause &&
+                            !queuedMessageQueue?.executionWait &&
+                            !(conversationMode && queuedMessageQueue?.steeringDisposition === "temporarily_unavailable") &&
+                            prefersQueuedInterrupt(queuedMessageQueue ?? {
+                              protocol: liveRun.adapterType === "paperclip_runner" ? "paperclip_runner_v1" : "legacy",
+                              steeringDisposition: "temporarily_unavailable",
+                            }, true))}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>

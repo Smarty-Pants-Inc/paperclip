@@ -7218,6 +7218,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds?: string[],
       clientRequestId?: string,
       runSettings?: ComposerRunSettings,
+      interrupt?: boolean,
     ) => {
       if (!body.trim() && !attachmentIds?.length)
         throw new Error("Write a message or attach a file before sending.");
@@ -7229,10 +7230,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           attachmentIds,
           clientRequestId,
           runSettings,
+          ...(interrupt ? { interrupt } : {}),
         });
         return;
       }
-      await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
+      await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings, ...(interrupt ? { interrupt } : {}) });
     },
     [addComment, addCommentAndReassign, issue?.conversationAgentId],
   );

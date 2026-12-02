@@ -3805,7 +3805,8 @@ describe("composer Stop", () => {
   it("switches Stop to Send with text, whitespace back to Stop, without interrupting on keyboard submit", async () => {
     const onStop = vi.fn(async () => {});
     const onAdd = vi.fn(async () => {});
-    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" />);
+    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" canInterrupt />);
+    expect(container.querySelector('[data-testid="task-chat-composer-interrupt"]')).toBeNull();
     expect(stopButton()?.title).toBe("Stop response");
     pressKey("Enter", { metaKey: true });
     expect(onStop).not.toHaveBeenCalled();
@@ -3821,6 +3822,14 @@ describe("composer Stop", () => {
     await flushAsync();
     expect(onAdd).toHaveBeenCalledWith("Check mobile too.", undefined, undefined, undefined, expect.any(String));
     expect(onStop).toHaveBeenCalledOnce();
+    typeText("Interrupt with this message.");
+    const interrupt = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-interrupt"]')!;
+    expect(interrupt.disabled).toBe(false);
+    flushSync(() => { interrupt.click(); interrupt.click(); });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(onAdd).toHaveBeenLastCalledWith("Interrupt with this message.", undefined, undefined, undefined, expect.any(String), undefined, true);
+    expect(editable().textContent).toBe("");
     typeText(" \n ");
     expect(stopButton()?.disabled).toBe(false);
   });
@@ -3857,12 +3866,15 @@ describe("composer Stop", () => {
     render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} />);
     expect(stopButton()).toBeNull();
     expect(sendButton().disabled).toBe(true);
+    typeText("No live run.");
+    expect(container.querySelector('[data-testid="task-chat-composer-interrupt"]')).toBeNull();
     render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} disabled />);
     expect(stopButton()?.disabled).toBe(true);
   });
 
   it("never turns a queued edit's save action into Stop", () => {
-    render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} queuedEdit={{ commentId: "queued", body: "" }} onSaveQueuedEdit={vi.fn()} />);
+    render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} queuedEdit={{ commentId: "queued", body: "" }} onSaveQueuedEdit={vi.fn()} canInterrupt />);
+    expect(container.querySelector('[data-testid="task-chat-composer-interrupt"]')).toBeNull();
     expect(stopButton()).toBeNull();
     expect(sendButton().getAttribute("aria-label")).toBe("Save queued message");
   });

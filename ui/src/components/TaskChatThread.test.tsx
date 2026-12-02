@@ -8141,7 +8141,18 @@ describe("TaskChatThread composer execution controls", () => {
       runModel: null, invocationSource: "issue", triggerDetail: null, startedAt: "2026-09-09T12:00:00Z", finishedAt: null,
       createdAt: "2026-09-09T12:00:00Z", agentId: "agent-1", agentName: "Alex", adapterType,
     };
-    render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="in_progress" activeRun={run} onCancelRun={onStop} stopScope="subtree" />);
+    const onAdd = vi.fn(async () => {});
+    const queue: IssueQueuedCommentQueue = { issueId: "issue", queueId: null, targetRunId: null, state: null,
+      revision: "empty", protocol: adapterType === "process" ? "legacy" : "paperclip_runner_v1", steeringDisposition: "available", entries: [] };
+    render(<TaskChatThread comments={[]} onAdd={onAdd} issueStatus="in_progress" activeRun={run} onCancelRun={onStop} stopScope="subtree"
+      onInterruptQueued={async () => {}} queuedCommentQueue={queue} />);
+    flushSync(() => editorCallbacks.change("New direction."));
+    const interrupt = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-interrupt"]');
+    expect(Boolean(interrupt)).toBe(adapterType === "process");
+    if (interrupt) {
+      await act(async () => { interrupt.click(); });
+      expect(onAdd).toHaveBeenCalledExactlyOnceWith("New direction.", undefined, undefined, undefined, expect.any(String), undefined, true);
+    }
     const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!;
     expect(button.title).toBe("Stop response");
     await act(async () => { button.click(); });
@@ -8162,6 +8173,8 @@ describe("TaskChatThread composer execution controls", () => {
   it("does not offer Stop for settled work even when a callback is available", () => {
     render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="todo" onCancelRun={vi.fn()} />);
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    flushSync(() => editorCallbacks.change("No live run."));
+    expect(container.querySelector('[data-testid="task-chat-composer-interrupt"]')).toBeNull();
   });
 });
 

@@ -194,6 +194,7 @@ export function clearDraft(draftKey: string, attemptId?: string) {
  */
 export interface ComposerSendRequest {
   body: string;
+  interrupt?: boolean;
   reopen?: boolean;
   reassignment?: { assigneeAgentId: string | null; assigneeUserId: string | null };
   attachmentIds?: string[];
@@ -233,9 +234,10 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "interrupt", "reopen", "reassignment", "attachmentIds", "runSettings"].includes(key))) return false;
   if (typeof row.body !== "string") return false;
   if (row.reopen !== undefined && typeof row.reopen !== "boolean") return false;
+  if (row.interrupt !== undefined && typeof row.interrupt !== "boolean") return false;
   if (row.reassignment !== undefined) {
     const reassignment = row.reassignment as Record<string, unknown> | null;
     if (
