@@ -558,6 +558,12 @@ jobs:
             pnpm install --frozen-lockfile
           fi
 
+      # Fork server guards import Runner dist files directly; dependency setup
+      # only certifies shared/plugin builds, not the Runner TypeScript output.
+      - name: Build Runner TypeScript for server test fixtures
+        if: matrix.group == 'general-server-without-chat'
+        run: pnpm --filter @paperclipai/paperclip-runner run build:typescript
+
       - name: Run grouped general test suites through Turbo
         if: hashFiles('turbo.json', '.github/actions/run-ci-task/action.yml') != ''
         uses: ./.github/actions/run-ci-task
