@@ -309,7 +309,7 @@ import {
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import type { CaseExecutionContext } from "../case-context.js";
 import { budgetNativeFreshFallback } from "./native-execution-input.js";
-import { assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, clearNativeFreshFallback, registerNativeFreshFallback, guardNativeTurnCommands, nativeContinuationReadState, NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, observeNativeTurnBudgetSession, type NativeQueuedTurnAdditions } from "./native-turn-budget.js";
+import { NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, clearNativeFreshFallback, registerNativeFreshFallback, guardNativeTurnCommands, nativeContinuationReadState, NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, observeNativeTurnBudgetSession, type NativeQueuedTurnAdditions } from "./native-turn-budget.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
@@ -13207,9 +13207,10 @@ async function executePaperclipNativeSessionAttempt(
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
             // Runtime requests history before attachments and the queued-input delivery commit.
-            // Count the entire known envelope (including planning context); reserve the later additions.
+            // Size history to send room; its omission note spends existing late-data reserve.
             getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
+              turnHandoff = await input.getFreshSessionHandoff!(Math.max(NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES,
+                nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution)))) ?? "";
               return turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the
