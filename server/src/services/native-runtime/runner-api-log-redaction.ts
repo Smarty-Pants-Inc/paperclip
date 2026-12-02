@@ -8,6 +8,10 @@ const CASE_OPERATIONS = new Set(["create_case", "read_case", "update_case", "rea
 const API_TOOLS = new Set(["call_api", "save_api_response"]);
 const SCHEMA_DENIAL_STRINGS = ["provider", "operationId", "callId", "message", "inputSchemaGuidance"];
 const SCHEMA_DENIAL_FIELDS = new Set([...SCHEMA_DENIAL_STRINGS, "code", "paperclipExecuted"]);
+// The runner's receipt-limit stop note (provider_backend.rs begin_receipt_limit_stop) names the call it stopped at but
+// carries no API request or result; the finalizer reads its code (native-tool-receipt-limit.ts).
+const RECEIPT_LIMIT_STRINGS = ["provider", "operationId", "callId", "message"];
+const RECEIPT_LIMIT_FIELDS = new Set([...RECEIPT_LIMIT_STRINGS, "code", "paperclipExecuted"]);
 
 /** Only use after the PRP event's run and source bindings have been checked. */
 export function redactRunnerApiEvent<T extends { eventType: string; sourceKind: string; payload: unknown }>(event: T): T {
@@ -18,6 +22,13 @@ export function redactRunnerApiEvent<T extends { eventType: string; sourceKind: 
     && payload.code === "semantic_tool_denied" && payload.paperclipExecuted === false
     && Object.keys(payload).every(key => SCHEMA_DENIAL_FIELDS.has(key))
     && SCHEMA_DENIAL_STRINGS.every(key => typeof payload[key] === "string"
+      && payload[key].length > 0 && payload[key].length <= 512 && /^[\x20-\x7e]+$/.test(payload[key]))) {
+    return { ...redactRunnerApiPayloads(event), payload: event.payload };
+  }
+  if (event.sourceKind === "runner" && event.eventType === "harness.diagnostic"
+    && payload.code === "semantic_tool_turn_receipt_limit" && payload.paperclipExecuted === false
+    && Object.keys(payload).every(key => RECEIPT_LIMIT_FIELDS.has(key))
+    && RECEIPT_LIMIT_STRINGS.every(key => typeof payload[key] === "string"
       && payload[key].length > 0 && payload[key].length <= 512 && /^[\x20-\x7e]+$/.test(payload[key]))) {
     return { ...redactRunnerApiPayloads(event), payload: event.payload };
   }
