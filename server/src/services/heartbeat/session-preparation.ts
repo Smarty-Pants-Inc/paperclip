@@ -375,7 +375,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
   if (decideNativeContinuation({
     provider: runtimeConfig.provider, sessionContinuity: runtimeConfig.sessionContinuity, hasSession: taskSession != null || warmRecoveryRetainSessionId != null, wakeReset: true,
+    // TEST ONLY (gate 6, arm R): honour a wake's forced fresh session as the pin does.
     resetRequired: warmRecoveryResetRequired || context.explicitFreshSession === true || context.conversationReset === true ||
+      context.forceFreshSession === true ||
       (context.workspaceSelectionChanged === true && (agent.adapterType !== "paperclip_runner" || runtimeConfig.provider !== "pi_rpc")) ||
       hasRequiredSmartyConfigReset(continuableConfigChange, taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
         sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
