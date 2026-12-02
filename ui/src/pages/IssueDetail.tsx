@@ -43,6 +43,9 @@ import { EmailThreadProvider } from "../components/EmailMessageCard";
 import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
 import { EmailTaskActivity } from "../components/EmailTaskActivity";
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
+import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
+import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import {
   lazy,
   memo,
@@ -260,6 +263,7 @@ import {
 } from "../lib/issue-output";
 import { IssueSiblingNavigation } from "../components/IssueSiblingNavigation";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
+import { StandaloneSchemaBlockList } from "../components/SchemaBlockCard";
 import { IssuesList } from "../components/IssuesList";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
 import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
@@ -4026,6 +4030,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: !!issueId,
   });
+  const cloudTrial = useCloudTrialStatus(issue?.companyId ?? selectedCompanyId);
   // Experimental Cases: linkify `PAP-C7` chips in this issue's comment bodies.
   const casesChipsEnabled = instanceExperimentalSettings?.enableCases === true;
   const feedbackDataSharingPreference =
@@ -8492,30 +8497,37 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       />
 
       {taskChatShellEnabled ? null : (
-        <InlineEditor
-          value={issue.description ?? ""}
-          onSave={(description) => updateIssue.mutateAsync({ description })}
-          draftKey={`issue:${issue.id}:description`}
-          readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
-          as="p"
-          className="text-sm leading-7 text-foreground"
-          placeholder="Add a description..."
-          multiline
-          foldable
-          mentions={mentionOptions}
-          externalReferences={
-            externalObjectsState.isEnabled
-              ? externalObjectsState.markdownReferences
-              : undefined
-          }
-          imageUploadHandler={async (file) => {
-            const attachment = await uploadAttachment.mutateAsync(file);
-            return attachment.contentPath;
-          }}
-          onDropFile={async (file) => {
-            await uploadAttachment.mutateAsync(file);
-          }}
-        />
+        <>
+          <InlineEditor
+            value={issue.description ?? ""}
+            onSave={(description) => updateIssue.mutateAsync({ description })}
+            draftKey={`issue:${issue.id}:description`}
+            readCurrentValue={async () => (await issuesApi.getCore(issue.id, { cache: "no-store", fresh: true })).description ?? ""}
+            as="p"
+            className="text-sm leading-7 text-foreground"
+            placeholder="Add a description..."
+            multiline
+            foldable
+            replayContent="work"
+            mentions={mentionOptions}
+            externalReferences={
+              externalObjectsState.isEnabled
+                ? externalObjectsState.markdownReferences
+                : undefined
+            }
+            imageUploadHandler={async (file) => {
+              const attachment = await uploadAttachment.mutateAsync(file);
+              return attachment.contentPath;
+            }}
+            onDropFile={async (file) => {
+              await uploadAttachment.mutateAsync(file);
+            }}
+          />
+          <StandaloneSchemaBlockList
+            markdown={issue.description}
+            schemaBlocks={issue.schemaBlocks}
+          />
+        </>
       )}
     </div>
   );
@@ -8998,6 +9010,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           onSave: (description) =>
                             updateIssue.mutateAsync({ description }),
                           mentions: mentionOptions,
+                          schemaBlocks: issue.schemaBlocks,
                           externalReferences: externalObjectsState.isEnabled
                             ? externalObjectsState.markdownReferences
                             : undefined,
@@ -9091,16 +9104,27 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onRefreshLatestComments={refetchLatestComments}
                   composerRef={commentComposerRef}
                   composerAccessory={
-                    hasVisibleMonitorSurface(issue) ? (
-                      <IssueMonitorComposerStrip
-                        issue={issue}
-                        hasActiveRun={hasLiveRuns}
-                        workProducts={workProducts}
-                        checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
-                        onCheckNow={() => checkIssueMonitorNow.mutate()}
-                        checkingNow={checkIssueMonitorNow.isPending}
-                      />
-                    ) : null
+                    <>
+                      {cloudTrial.llmBlocked ? (
+                        <CloudTrialBlockedBanner
+                          gateReason={cloudTrial.gateReason}
+                          heldIssues={cloudTrial.heldIssues}
+                          canMigrate={cloudTrial.status?.canMigrate !== false}
+                          onConnect={requestCloudTrialConnectModal}
+                          className="mb-2"
+                        />
+                      ) : null}
+                      {hasVisibleMonitorSurface(issue) ? (
+                        <IssueMonitorComposerStrip
+                          issue={issue}
+                          hasActiveRun={hasLiveRuns}
+                          workProducts={workProducts}
+                          checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
+                          onCheckNow={() => checkIssueMonitorNow.mutate()}
+                          checkingNow={checkIssueMonitorNow.isPending}
+                        />
+                      ) : null}
+                    </>
                   }
                   footer={
                     !taskChatShellEnabled && siblingNavigation ? (
@@ -9134,7 +9158,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
-                  composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : null}
+                  composerDisabledReason={
+                    issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
+                      ? "Agent Chat is disabled in Experimental settings."
+                      : cloudTrial.llmBlocked
+                        ? "Connect a model provider to send messages."
+                        : treeControlStateError
+                          ? "Couldn’t check whether this task is paused. Refresh to try again."
+                          : null
+                  }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
                   onVote={handleCommentVote}

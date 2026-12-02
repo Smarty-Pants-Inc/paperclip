@@ -1,3 +1,4 @@
+import { useLoginAttemptHost } from "../../lib/agent-computer-login";
 import { healthApi } from "@/api/health";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
@@ -43,16 +44,17 @@ export type ProviderConnection = {
 export function AgentProviderConnection({
   companyId,
   adapterType,
-  environmentId,
-  canLogin,
-  requiresAgent = false,
-  agentId,
-  loginHostPending = false,
+  environmentId: candidateId,
+  canLogin: candidateCanLogin,
+  requiresAgent: candidateRequiresAgent = false,
+  agentId: candidateAgentId,
+  loginHostPending: candidatePending = false,
   localEnvironment = false,
   onConnected,
   onDraftChanged,
   onBack,
   testConnection,
+  testConnectionPending = false,
   testError,
   managedAccount,
   advancedConnection,
@@ -69,6 +71,7 @@ export function AgentProviderConnection({
   onDraftChanged?: () => void;
   onBack: () => void;
   testConnection: (connection: ProviderConnection) => Promise<boolean>;
+  testConnectionPending?: boolean;
   testError?: string | null;
   advancedConnection?: { content: ReactNode; value?: AiConnectionBinding };
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
@@ -131,8 +134,6 @@ export function AgentProviderConnection({
   // Connections already selected the provider before showing this step.
   const [opened, setOpened] = useState(Boolean(advancedConnection || managedAccount));
   const [loginRequested, setLoginRequested] = useState(false);
-  const automaticComputer = requiresAgent && !agentId;
-  const awaitingLoginRequest = automaticComputer && !loginRequested;
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<"preparing" | "ready" | "waiting" | "connecting">("preparing");
   const phaseBeforeSubmit = useRef<"ready" | "waiting">("ready");
@@ -177,6 +178,17 @@ export function AgentProviderConnection({
     (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && !savedSubscription && storedLogin.data))
       ? "subscription" : savedKeys.options.length ? "api" : "subscription"
   );
+  const host = useLoginAttemptHost(
+    JSON.stringify([companyId, adapterType]),
+    opened && !advanced && method === "subscription" && !storedConnection,
+    !savedKeys.loading && !savedSubscription && !storedLogin.data && !managedAccount?.preparingEnvironment &&
+      (!candidateRequiresAgent || Boolean(candidateAgentId) || loginRequested),
+    { environmentId: candidateId, canLogin: candidateCanLogin, requiresAgent: candidateRequiresAgent, agentId: candidateAgentId, ready: !candidatePending },
+  );
+  const { environmentId, canLogin, requiresAgent, agentId } = host;
+  const loginHostPending = !host.ready;
+  const automaticComputer = requiresAgent && !agentId;
+  const awaitingLoginRequest = automaticComputer && !loginRequested;
   const authMethod = method === "api" ? "api_key" : "subscription";
   // Reconnect preserves an account's method. Choosing another method creates
   // an account for the same provider; the task host selects it after sign-in.
@@ -210,7 +222,7 @@ export function AgentProviderConnection({
     enabled: !managedAccount && !advanced && adapterType !== "antigravity_runtime",
   });
   async function connect() {
-    if (busy || managedAccount?.disabled) return;
+    if (busy || testConnectionPending || managedAccount?.disabled) return;
     const run = ++epoch.current;
     setBusy(true);
     setError(null);
@@ -562,6 +574,7 @@ export function AgentProviderConnection({
                 : "Connect"
         }
         primaryDisabled={
+          (needsLogin ? loginHostPending : testConnectionPending) ||
           (inlineLogin && !(localReady && error)) || managedAccount?.disabled ||
           (Boolean(managedAccount) && method === "subscription" && !canLogin && !canUseLocalLogin) ||
           (needsHealth && health.isPending) ||

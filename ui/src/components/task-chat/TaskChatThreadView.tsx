@@ -11,6 +11,7 @@ import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import type {
   TaskChatInteractionItem,
@@ -75,6 +76,13 @@ interface TaskChatThreadViewProps {
    * nothing without it.
    */
   renderBrief?: () => ReactNode;
+  /**
+   * Session replay: mask every header, item and tail row, except the brief
+   * (the task description), which is work content and shows only when the
+   * company holds no Google or Slack data. The live thread sets it because
+   * its own container carries no mask.
+   */
+  replayMask?: boolean;
   /**
    * Renders the copy/👍/👎 action cluster prepended to an agent bubble's footer
    * line (PAP-413). The live thread binds it to the feedback-vote API; harness
@@ -407,6 +415,7 @@ export function TaskChatThreadView({
   onRuntimeRequestDecision,
   renderInteraction,
   renderBrief,
+  replayMask = false,
   renderMessageActions,
   renderQueuedAction,
   renderTurn,
@@ -539,6 +548,9 @@ export function TaskChatThreadView({
       const id = questionGroupEnds.get(item.id);
       return id ? <TaskChatAnswerSlot questionId={id} /> : null;
     };
+    const replayClass = (item: TaskChatItem) => replayMask
+      ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
+      : undefined;
     const renderedItems = streamlined
       ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
           .filter((entry) => entry.content !== null)
@@ -556,9 +568,12 @@ export function TaskChatThreadView({
                   item.kind === "message" ? (item.renderKey ?? item.id) : item.id
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
-                className={taskChatItemSpacingClass(
-                  item,
-                  renderedItems[index - 1]?.item ?? null,
+                className={cn(
+                  taskChatItemSpacingClass(
+                    item,
+                    renderedItems[index - 1]?.item ?? null,
+                  ),
+                  replayClass(item),
                 )}
                 data-thread-item-kind={
                   item.kind === "message" ? item.author : item.kind
@@ -586,6 +601,7 @@ export function TaskChatThreadView({
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
                     "-mt-3",
+                  replayClass(item),
                 )}
               >
                 <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
@@ -603,6 +619,7 @@ export function TaskChatThreadView({
     onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+    replayMask,
   ]);
   const body = (
     <div
@@ -614,7 +631,7 @@ export function TaskChatThreadView({
     >
       {header ? (
         <div
-          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2")}
+          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}
           data-testid="task-chat-thread-header"
         >
           {header}
@@ -622,9 +639,9 @@ export function TaskChatThreadView({
       ) : null}
       <TaskChatQuestionOrder items={visibleItems}>
       {history}
-      {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4")}>{tail}</div></TaskChatQuestionGroup> : null}
-      {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
-      {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={streamlined ? taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null) : undefined}>
+      {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
+      {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
+      {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={cn(streamlined ? taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null) : undefined, replayMask && ANALYTICS_MASK_CLASS)}>
         <TaskChatQuestionGroup questionId={item.id}>
           {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
         </TaskChatQuestionGroup>

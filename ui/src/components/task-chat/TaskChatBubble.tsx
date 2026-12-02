@@ -48,6 +48,8 @@ import {
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
+import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
@@ -305,7 +307,11 @@ function TaskChatBubbleContent({
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
-      {isHuman && !item.isCurrentUser && item.authorName ? (
+      {isHuman && !item.isCurrentUser && item.actorProfileAttribution ? (
+        <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
+          <ActorProfileIdentity attribution={item.actorProfileAttribution} />
+        </span>
+      ) : isHuman && !item.isCurrentUser && item.authorName ? (
         <span className="px-1 text-sm font-semibold text-foreground" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
@@ -348,10 +354,17 @@ function TaskChatBubbleContent({
           >
             {bodyText}
           </MarkdownBody>
+          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
         {/* Only relocated prose takes its footer; retained files stay at source. */}
         {!isHuman && answerTarget ? footer : null}
         </TaskChatPlacedAnswer>
+      ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
+        <div className="w-full px-1 py-1">
+          <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={item.kvLabels} />
+        </div>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div
