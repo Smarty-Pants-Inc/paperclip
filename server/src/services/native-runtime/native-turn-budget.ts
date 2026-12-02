@@ -160,6 +160,7 @@ export class NativeTurnPromptExceedsCommandBoundError extends Error {
   readonly code = NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
   constructor(readonly promptCause?: NativePromptRefusalCause) {
     super(`${NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND}: ${nativePromptRefusalDetail(promptCause)}${promptCause ? ` [native_prompt_cause=${promptCause.kind}:${promptCause.bytes}${promptCause.count === undefined ? "" : `:count=${promptCause.count}`}${promptCause.measure === undefined ? "" : `:measure=${promptCause.measure}`}:remedies=${promptCause.remedies.join(",")}]` : ""}`);
+    console.info("[PROBE-1b] " + JSON.stringify({ site: "refusal", code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, kind: promptCause?.kind ?? null, measure: promptCause?.measure ?? null, bytes: promptCause?.bytes ?? null }));
   }
 }
 
@@ -390,8 +391,10 @@ export function assertNativeTurnCommandBound(type: string, payload: Record<strin
   const command = { schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
     controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null };
   const bytes = Buffer.byteLength(JSON.stringify(command), "utf8");
-  if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES)
+  if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES) {
+    console.info("[PROBE-1b] " + JSON.stringify({ site: "command_guard", type, measure: "command", bytes, limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, parts: { shellWithoutPayloadBytes: Buffer.byteLength(JSON.stringify({ ...command, payload: {} })), payloadFields: Object.fromEntries(Object.entries(payload).map(([key, value]) => [key, Buffer.byteLength(JSON.stringify({ [key]: value })) - 2])), payloadFieldSeparatorsBytes: Math.max(0, Object.keys(payload).length - 1) } }));
     throw new NativeTurnPromptExceedsCommandBoundError(cause ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+  }
 }
 // Stock nativeTaskConstraints: six entries, encoded bytes 55/63/609/405/629/275
 // plus array/property punctuation = 2,084 journal bytes; ceil(2,084 * 1.10).
@@ -489,6 +492,7 @@ export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queu
   // Keep the allocation only as extra room. Measured driver fields and the
   // complete shell are NON-SPENDABLE even when late attachments exhaust it.
   const reserve = Math.max(0, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES - Math.max(0, withoutQueued + shellBytes - NATIVE_TURN_KNOWN_MAX_BYTES));
+  console.info("[PROBE-1b] " + JSON.stringify({ site: "queued_upper_bound", runId, measure: "command_upper_bound", bytes: shellBytes + withoutQueued + reserve + (queuedInput ? commandTextBytes(`\n\n${queuedInput}`) : 0), limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, envelopeChosen: record(selected).schema ?? null, freshFallbackSelected: !!(fallback && additions.freshEnvelope), parts: { shellBytes, knownEnvelopeAndWorkingDirectoryBytes: known, constraintAllowanceBytes: constraintAllowance, supplementsBytes: supplements.reduce((bytes, text) => bytes + commandTextBytes(`\n\n${text}`), 0), reserveBytes: reserve, queuedInputBytes: queuedInput ? commandTextBytes(`\n\n${queuedInput}`) : 0 }, knownDetail: { boundedEnvelopeBytes: Buffer.byteLength(JSON.stringify(bounded.text)) - 2, staleEnvelopeBytes: stale ? Buffer.byteLength(JSON.stringify(stale.text)) - 2 : 0, workingDirectoryBytes: additions.workingDirectory ? commandTextBytes(additions.workingDirectory) : 0 }, selectedEnvelopeFieldsCommandEncodedBytes: Object.fromEntries(Object.entries(selected).map(([key, value]) => [key, commandEnvelopeBytes({ [key]: value }) - commandEnvelopeBytes({})])), selectedTaskFieldsCommandEncodedBytes: Object.fromEntries(Object.entries(record(record(selected).task)).map(([key, value]) => [key, commandEnvelopeBytes({ task: { [key]: value } }) - commandEnvelopeBytes({ task: {} })])) }));
   return shellBytes + withoutQueued + reserve + (queuedInput ? commandTextBytes(`\n\n${queuedInput}`) : 0);
 }
 /** Called inside the queued-input transaction, before any receipt is written.
@@ -502,6 +506,7 @@ export function assertNativeQueuedTurnBound(runId: string, envelope: object, que
   if (!Number.isFinite(bytes)) return false;
   if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES) {
     const queuedAlone = queuedInput && nativeQueuedTurnUpperBound(runId, envelope, null, additions) <= NATIVE_TURN_COMMAND_MAX_BYTES;
+    console.info("[PROBE-1b] " + JSON.stringify({ site: "pre_seal_guard", runId, measure: queuedAlone ? "queued_input" : "command_upper_bound", bytes: queuedAlone ? commandTextBytes(queuedInput!) : bytes, upperBoundBytes: bytes, queuedAlone: !!queuedAlone, limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES }));
     throw new NativeTurnPromptExceedsCommandBoundError(queuedAlone
       ? { kind: "queued_input", bytes: commandTextBytes(queuedInput!), remedies: nativePromptRefusalRemedies("queued_input") }
       : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });

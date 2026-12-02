@@ -13254,10 +13254,12 @@ async function executePaperclipNativeSessionAttempt(
               });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               return claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
+                console.info("[PROBE-1b] " + JSON.stringify({ site: "pre_seal_entry", runId: input.execution.binding.runId, queuedInputIsNull: queuedInput === null, queuedCommentIds: queuedInput === null ? null : [...queuedInput.matchAll(/^\[Message \d+ of \d+ · comment ([0-9a-f-]{36}) · [^\]\n]+\]$/gim)].map(match => match[1]), queuedInteractionIds: queuedInput === null ? null : [...queuedInput.matchAll(/^\[Message \d+ of \d+ · interaction ([0-9a-f-]{36}) · [^\]\n]+\]$/gim)].map(match => match[1]), persistedWarmSession: !!persistedWarmSession }));
                 if (queuedInput === null) return;
                 const freshEnvelope = buildNativeModelEnvelope(runnerExecution);
                 const selectedEnvelope = persistedWarmSession
                   ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : freshEnvelope;
+                console.info("[PROBE-1b] " + JSON.stringify({ site: "pre_seal_envelope", runId: input.execution.binding.runId, persistedWarmSession: !!persistedWarmSession, envelopeChosen: selectedEnvelope.schema, selection: persistedWarmSession ? "resumedSession:true" : "fresh", envelopeJsonBytes: Buffer.byteLength(JSON.stringify(selectedEnvelope)), envelopeCommandEncodedBytes: Buffer.byteLength(JSON.stringify(JSON.stringify(selectedEnvelope))) - 2, freshEnvelopeJsonBytes: Buffer.byteLength(JSON.stringify(freshEnvelope)), taskPromptBytes: Buffer.byteLength(runnerExecution.task.prompt), continuationPromptLength: "continuationPrompt" in runnerExecution ? runnerExecution.continuationPrompt?.length ?? null : null }));
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
                 return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
                   ...stockAdditions,

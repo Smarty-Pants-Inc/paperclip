@@ -501,6 +501,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       }
       // Never replace the saved baseline with a full-snapshot cut on a delta
       // turn: the next delta would resurrect history already in this session.
+      console.info("[PROBE-1b] " + JSON.stringify({ site: "cut", runId: input.runId, resumedSession: input.resumedSession ?? false, usesDelta, continuationPromptLength: execution.continuationPrompt?.length ?? null, continuationPromptBytes: Buffer.byteLength(execution.continuationPrompt ?? ""), targetNativeSessionId: input.normalizedSessionId, targetProviderSessionId: input.continuationProviderSessionId ?? null, readStateNativeSessionId: readState.nativeSessionId ?? null, readStateProviderSessionId: readState.providerSessionId ?? null, originCommentIds: continuation.originCommentIds, targetCommentIds: Array.isArray(wake?.commentIds) ? wake.commentIds : [], omitted: (bounded.coverage as NativeContinuationCoverage).omitted ?? [], omittedMessages: (bounded.coverage as NativeContinuationCoverage).omitted?.length ?? 0, boundedChanged: bounded !== continuation }));
       if (!usesDelta && bounded !== continuation) input.onContinuationBudgeted?.(bounded);
     }
   }
