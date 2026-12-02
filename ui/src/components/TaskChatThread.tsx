@@ -186,7 +186,8 @@ import {
 import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { activityApi } from "@/api/activity";
-import { ApiError } from "@/api/client";
+import { api, ApiError } from "@/api/client";
+import type { RunForIssue } from "@/api/activity";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
@@ -646,6 +647,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onExpandHistory?: () => void;
   initialHistoryPending?: boolean;
   initialHistoryError?: boolean;
+  linkedRunsError?: boolean;
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
@@ -1219,14 +1221,34 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </>
     ) : undefined;
 
+  const [terminalStatuses, setTerminalStatuses] = useState(new Map<string, string>());
+  type RunMeta = NonNullable<TaskChatThreadProps["linkedRuns"]>[number];
+  const [attemptReads, setAttemptReads] = useState(new Map<string, { generation: number; before?: RunMeta }>());
+  const generations = [...attemptReads];
+  const readResults = useQueries({
+    queries: generations.map(([id, { generation }]) => ({
+      queryKey: ["attempt-outcome", companyId, issueId, id, generation],
+      queryFn: () => api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${encodeURIComponent(id)}`,
+        { fresh: true, cache: "no-store" }),
+      enabled: Boolean(issueId), retry: false, staleTime: Infinity,
+    })),
+    combine: results => results.map((result, index) => ({
+      id: generations[index]![0],
+      row: result.data?.find(row => row.runId === generations[index]![0] && isTerminalRunStatus(row.status)),
+      error: result.isError,
+    })),
+  });
   const linkedRunMetaById = useMemo(() => {
-    const map = new Map<
-      string,
-      NonNullable<TaskChatThreadProps["linkedRuns"]>[number]
-    >();
-    for (const run of linkedRuns ?? []) map.set(run.runId, run);
+    const map = new Map<string, RunMeta>((linkedRuns ?? []).map(run => [run.runId, run]));
+    for (const result of readResults) {
+      const status = terminalStatuses.get(result.id);
+      if (["succeeded", "cancelled", "interrupted"].includes(status ?? "") ||
+          ["succeeded", "cancelled", "interrupted"].includes(map.get(result.id)?.status ?? "")) continue;
+      const row = result.row ?? attemptReads.get(result.id)?.before;
+      if (row) map.set(result.id, row); else map.delete(result.id);
+    }
     return map;
-  }, [linkedRuns]);
+  }, [linkedRuns, readResults, attemptReads, terminalStatuses]);
 
   const statusRelevance = useMemo(
     () => taskChatStatusRelevance(issueStatus, [
@@ -1334,7 +1356,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     .filter((item): item is TaskChatMessageItem => item.kind === "message")
     .map(item => [item.id, item])), [commentItems]);
 
-  const [terminalStatuses, setTerminalStatuses] = useState(new Map<string, string>());
   const previousLinkedRunMeta = useRef(linkedRunMetaById);
   useLayoutEffect(() => {
     // A newer polled recovery supersedes the old turn's terminal receipt.
@@ -1382,7 +1403,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return [...map.values()].map((run) => {
       // A stale live snapshot must not restart a settled segment's clock or tail.
-      const status = terminalStatuses.get(run.id) ?? linkedRunMetaById.get(run.id)?.status;
+      const readStatus = linkedRunMetaById.get(run.id)?.status;
+      const status = isTerminalRunStatus(readStatus ?? "") ? readStatus : terminalStatuses.get(run.id) ?? readStatus;
       return status && isTerminalRunStatus(status) ? { ...run, status } : run;
     });
   }, [linkedRuns, liveRuns, activeRun, linkedRunMetaById, terminalStatuses]);
@@ -1418,6 +1440,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const isUserStop = useCallback((id: string) => {
     return stoppedRunIds.has(id) || isPersonStoppedRun(linkedRunMetaById.get(id));
   }, [linkedRunMetaById, stoppedRunIds]);
+  // Untagged or older in-flight reads cannot decide this socket receipt.
+  const attemptReadPending = useCallback((id: string) => !isUserStop(id) &&
+    ["failed", "timed_out"].includes(terminalStatuses.get(id) ?? "") && attemptReads.has(id) &&
+    !readResults.some(result => result.id === id && result.row) &&
+    !["succeeded", "cancelled", "interrupted"].includes(linkedRunMetaById.get(id)?.status ?? "") &&
+    !["retry_scheduled", "reconnecting"].includes(attemptReads.get(id)?.before?.execution?.phase ?? ""),
+  [isUserStop, terminalStatuses, linkedRunMetaById, attemptReads, readResults]);
   // Retries of one request join runs; session continuity across new messages does not.
   const runChainIdsById = useMemo(() => {
     const predecessors = new Map<string, string | null | undefined>();
@@ -1731,8 +1760,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
-      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId))
-      setTerminalStatuses((current) => new Map(current).set(runId, status));
+      typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId)) {
+      if (["failed", "timed_out"].includes(status) && !["succeeded", "cancelled", "interrupted"].includes(terminalStatuses.get(runId) ?? ""))
+        setAttemptReads(current => new Map(current).set(runId, {
+          generation: (current.get(runId)?.generation ?? 0) + 1, before: linkedRunMetaById.get(runId),
+        }));
+      setTerminalStatuses((current) => ["succeeded", "cancelled", "interrupted"].includes(current.get(runId) ?? "")
+        ? current : new Map(current).set(runId, status));
+    }
   });
   // The single in-flight run whose turn we stream live (non-terminal).
   const liveRun = useMemo(() => {
@@ -1742,10 +1777,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     if (activeRun && isCurrentLive(activeRun)) return activeRun;
     const live = (liveRuns ?? []).find(isCurrentLive);
     if (live) return live;
-    const recovering = linkedRuns?.find((r) => !["succeeded", "cancelled"].includes(terminalStatuses.get(r.runId) ?? "") && !statusRelevance.isHistoricalRun(r.runId) && ["reconnecting", "retry_scheduled"].includes(r.execution?.phase ?? "") &&
+    const recovering = linkedRuns?.find((r) => !attemptReadPending(r.runId) && !["succeeded", "cancelled"].includes(terminalStatuses.get(r.runId) ?? "") && !statusRelevance.isHistoricalRun(r.runId) && ["reconnecting", "retry_scheduled"].includes(r.execution?.phase ?? "") &&
       ![...runChainIdsById.values()].some((ids) => ids.at(-1) !== r.runId && ids.includes(r.runId)));
     return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
-  }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses]);
+  }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses, attemptReadPending]);
   // Recovery owns status, never a predecessor's saved activity or reply.
   const coveredAttemptIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
@@ -2893,7 +2928,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               entry.kind === "run_result" && entry.disposition === "yielded",
           )) &&
         !sourceAcceptedResponseWake;
-      const sourcePendingWait = pendingRunWaitLabel(source.status, meta?.execution,
+      const supersededAttempt = attemptReads.has(source.id) && [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id) &&
+        (isUserStop(id) || ["succeeded", "cancelled", "interrupted"].includes(terminalStatuses.get(id) ?? linkedRunMetaById.get(id)?.status ?? "")));
+      const uncertain = attemptReadPending(source.id);
+      const readError = readResults.some(result => result.id === source.id && result.error) || props.linkedRunsError;
+      const attemptNotice = uncertain || (readError && !isUserStop(source.id) && ["failed", "timed_out"].includes(source.status)) ? {
+        label: readError ? "Status unavailable" : "Attempt failed",
+        detail: readError ? "This run's status couldn't be loaded." : "Whether it will be retried isn't confirmed yet.",
+      } : null;
+      const sourcePendingWait = uncertain ? null : ["failed", "timed_out"].includes(source.status) && meta?.execution?.phase === "reconnecting" ? meta.execution.label : pendingRunWaitLabel(source.status, meta?.execution,
         props.interruption?.observedRunId === source.id ? props.interruption : null);
       const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
@@ -2969,7 +3012,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           source.status === "timed_out" ||
           source.status === "cancelled" ||
           source.status === "interrupted");
-      if (sourceHasNativeStop && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
+      if (sourceHasNativeStop && !supersededAttempt && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
         const hasRetrySuccessor = [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id));
         const keepFailure = parsedSource.length > 0 && (!historical || hasRetrySuccessor);
         settledRunIds.add(source.id);
@@ -3030,7 +3073,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const finishedAt =
           meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt;
         const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
-        if (source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        if (source.status !== "cancelled" && (!historical || keepFailure) && (uncertain || !props.interruption || credentialAccess || diskFullBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -3041,10 +3084,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             id,
             kind: "marker",
             variant: "interrupted",
-            tone: source.status === "cancelled" ? "neutral" : "error",
-            label,
-            detail,
-            retryable: !retryRefusedRunIds.has(source.id) && code !== "native_session_cleanup_quarantined" && !diskFullBesideInterruption &&
+            tone: attemptNotice || source.status === "cancelled" ? "neutral" : "error", statusUnconfirmed: Boolean(attemptNotice),
+            label: attemptNotice?.label ?? label,
+            detail: attemptNotice?.detail ?? detail,
+            retryable: !attemptNotice && !retryRefusedRunIds.has(source.id) && code !== "native_session_cleanup_quarantined" && !diskFullBesideInterruption &&
               !hasRetrySuccessor && !isConversationRecovery(props.interruption, source.status),
             ...(credentialAccess ? { credentialAccess, retryable: false } : {}),
             collapsible: !failure,
@@ -3066,7 +3109,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         source.status === "failed" || source.status === "timed_out" ||
         (source.status === "cancelled" && entries.length === 0)
       );
-      if (sourceHasLegacyStop && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
+      if (sourceHasLegacyStop && !supersededAttempt && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
         settledRunIds.add(source.id);
         const code = meta?.errorCode ?? "native_runner_process_exited";
         const failure = retryRefusedRunIds.has(source.id) && props.interruption?.observedRunId === source.id ? props.interruption.failure : undefined;
@@ -3099,7 +3142,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? `Workspace setup failed before the agent started. ${retryDetail}`
             : `The run failed (${code}). ${retryDetail}`);
         const id = `${source.id}:failure`;
-        if (!historical && (!props.interruption || credentialAccess)) entriesWithFailures.push({
+        if (!historical && (uncertain || !props.interruption || credentialAccess)) entriesWithFailures.push({
           ms: toMs(meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt),
           order: 3,
           id,
@@ -3107,7 +3150,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             id,
             kind: "marker",
             variant: "interrupted",
-            label: failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped" : "Couldn't finish"),
+            label: attemptNotice?.label ?? failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped" : "Couldn't finish"),
             runId: source.status === "cancelled" ? undefined : source.id,
             retryable: source.status === "failed" || source.status === "timed_out",
             ...(branchUnavailable || aiRequest?.status === "pending" ? { retryable: false } : {}),
@@ -3124,8 +3167,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               runHref: `/agents/${encodeURIComponent(meta?.agentId ?? "")}/runs/${encodeURIComponent(source.id)}`,
             } : {}),
             ...(retryRefusedRunIds.has(source.id) ? { retryable: false } : {}),
-            tone: source.status === "cancelled" || aiRequest?.status === "pending" ? "neutral" : "error",
-            detail,
+            tone: attemptNotice || source.status === "cancelled" || aiRequest?.status === "pending" ? "neutral" : "error",
+            detail: attemptNotice?.detail ?? detail,
+            ...(attemptNotice ? { retryable: false, statusUnconfirmed: true } : {}),
           },
         });
       }
@@ -3425,7 +3469,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const { segment, parsed } = projected;
         const questionSlot = steeringSlotsByRun.get(source.id)?.[segmentIndex - 1];
         const personStopped = isUserStop(source.id) && segmentIndex === activeSegmentIndex;
-        const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
+        const failed = !supersededAttempt && !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const stableRunnerSegment = sourceIsPaperclipRunner;
         if (segment.entries.length === 0 && !stableRunnerSegment) continue;
         const finalResponse = segmentFinalResponses[segmentIndex];
@@ -3700,6 +3744,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [
     orderedEntries,
+    attemptReadPending, attemptReads, terminalStatuses, props.linkedRunsError, readResults,
     taskHandoffItems,
     coveredAttemptIds,
     failureNoticeIds,
@@ -3856,7 +3901,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.status === "pending",
       )),
   );
-  const tailPendingWait = pendingRunWaitLabel(tailRunSource?.status ?? "", tailRunId ? linkedRunMetaById.get(tailRunId)?.execution : null,
+  const tailPendingWait = tailRunId && attemptReadPending(tailRunId) ? null : pendingRunWaitLabel(tailRunSource?.status ?? "", tailRunId ? linkedRunMetaById.get(tailRunId)?.execution : null,
     props.interruption?.observedRunId === tailRunId ? props.interruption : null);
   const tailContinuationLabel = tailRunId ? runWaitLabel(
     acceptedSemanticResult(linkedRunMetaById.get(tailRunId)?.resultJson),

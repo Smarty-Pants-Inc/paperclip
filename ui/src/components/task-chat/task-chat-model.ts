@@ -328,6 +328,7 @@ export interface TaskChatMarkerItem {
   collapsible?: boolean;
   /** Expected cancellation is neutral; unexpected failures remain destructive. */
   tone?: "neutral" | "error";
+  statusUnconfirmed?: boolean;
   runId?: string;
   createdAtIso?: string;
   runHref?: string;
