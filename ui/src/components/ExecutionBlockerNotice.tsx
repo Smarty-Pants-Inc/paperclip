@@ -368,15 +368,17 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     // offers a different route, explicitly name it as an alternative.
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
-    const shownCopy = recovering && !decisive ? calmText : failureCopy;
-    const countdown = recovering && decisive && (retryTime || !isWaitingCopy(specificReason)) ? calmText : "";
+    // Current recovery owns the headline; facts and continuation stay secondary.
+    const shownCopy = recovering ? calmText : failureCopy;
+    const recoveryDetail = recovering && decisive
+      ? unshownStatusText(failureCopy, "This conversation paused after a problem on our side.") : "";
     const alternative = /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
         : recovering && decisive && (hasOtherContinuation(failureCopy) || hasRetryInstruction(`${failureCopy} ${addedReason}`))
           ? "Or wait for recovery to finish." : "";
-    const primaryContent = recovering && !decisive ? calmText
+    const primaryContent = recovering ? calmText
       : recovering || failureCopy !== (typeof recoveryFailure === "string" ? recoveryFailure : failureText) ? failureCopy : recoveryFailure;
-    return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
+    return statusCopy([shownCopy, addedReason, recoveryDetail, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
       <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", !recovering ? "text-destructive" : "text-muted-foreground") : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
@@ -385,7 +387,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
           : !scheduled ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" /> : null}
         <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{compact && !recovering ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null}{primaryContent}
           {addedReason && (!recovering || decisive) ? <span className="block">{addedReason}</span> : null}
-          {countdown ? <span className="block">{countdown}</span> : null}
+          {recoveryDetail ? <span className="block">{recoveryDetail}</span> : null}
           {alternative ? <span className="block">{alternative}</span> : null}
         </span>
         {retryRequired &&
