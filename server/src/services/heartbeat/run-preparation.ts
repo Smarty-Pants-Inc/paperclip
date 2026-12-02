@@ -688,6 +688,10 @@ export function applyRunScopedMentionedSkillKeys(
   ]);
 }
 
+type CommentSkillMentions = Map<string, { revision: string; ids: string[] }>;
+// Rebuildable content projection only; access is always checked below.
+const commentSkillMentions = new WeakMap<Db, Map<string, CommentSkillMentions>>();
+
 export async function resolveRunScopedMentionedSkillKeys(input: {
   db: Db;
   companyId: string;
@@ -710,6 +714,7 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
   if (!issue) return [];
 
   let sources: string[];
+  let commentSkillIds: string[] = [];
   const githubConversations = await input.db.select({ id: chatConversations.id })
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(
@@ -745,15 +750,33 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       .orderBy(desc(chatDeliveries.createdAt), desc(chatDeliveries.id)).limit(1);
     sources = rows.flatMap((row) => githubConfiguredInstructionSources(row.event));
   } else {
-    const comments = await input.db.select({ body: issueComments.body }).from(issueComments)
-      .where(and(
-        eq(issueComments.issueId, input.issueId),
-        eq(issueComments.companyId, input.companyId),
-        isNull(issueComments.deletedAt),
-      ));
-    sources = [issue.title, issue.description ?? "", ...comments.map((comment) => comment.body)];
+    const scope = and(eq(issueComments.issueId, input.issueId), eq(issueComments.companyId, input.companyId),
+      isNull(issueComments.deletedAt));
+    // Physical row versions also catch edits sharing one application timestamp.
+    const revision = sql<string>`${issueComments}.xmin::text || ':' || ${issueComments}.ctid::text
+      || ':' || ${issueComments.updatedAt}::text`;
+    const revisions = await input.db.select({ id: issueComments.id, revision }).from(issueComments).where(scope);
+    const cache = commentSkillMentions.get(input.db) ?? new Map<string, CommentSkillMentions>();
+    commentSkillMentions.set(input.db, cache);
+    const key = `${input.companyId}:${input.issueId}`;
+    const previous = cache.get(key);
+    const current: CommentSkillMentions = new Map();
+    for (const row of revisions) {
+      const saved = previous?.get(row.id);
+      if (saved?.revision === row.revision) current.set(row.id, saved);
+    }
+    const changedIds = revisions.filter(row => !current.has(row.id)).map(row => row.id);
+    const comments = changedIds.length ? await input.db.select({ id: issueComments.id, revision, body: issueComments.body })
+      .from(issueComments).where(and(scope, inArray(issueComments.id, changedIds))) : [];
+    for (const row of comments) current.set(row.id, { revision: row.revision, ids: extractMentionedSkillIdsFromSources([row.body]) });
+    // Reconstruct from live rows, so edits/deletions remove old mentions too.
+    commentSkillIds = revisions.flatMap(row => current.get(row.id)?.ids ?? []);
+    cache.delete(key);
+    cache.set(key, current);
+    if (cache.size > 128) cache.delete(cache.keys().next().value!);
+    sources = [issue.title, issue.description ?? ""];
   }
-  const mentionedSkillIds = extractMentionedSkillIdsFromSources(sources);
+  const mentionedSkillIds = [...new Set([...extractMentionedSkillIdsFromSources(sources), ...commentSkillIds])];
   if (mentionedSkillIds.length === 0) return [];
 
   const skillRows = await input.db

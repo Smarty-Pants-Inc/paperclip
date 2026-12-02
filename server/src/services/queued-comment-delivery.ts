@@ -196,6 +196,10 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
         ${currentRunId ? sql`and first_turn_run.id <> ${currentRunId}` : sql``}
+        -- A finished run cannot have accepted input sealed after its finish.
+        -- Keep unfinished runs: acceptance counts even before/later failure.
+        and (first_turn_run.finished_at is null
+          or first_turn_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'runId' = first_turn_run.id::text
