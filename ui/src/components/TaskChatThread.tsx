@@ -4676,7 +4676,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusInputAnswered = (statusLineRun && statusLineRun.id === statusInputRunId && statusLineFinished) ||
     (statusComment && (sealedHistoricalInputs.has(statusComment.id) ||
     comments.some(comment => !comment.deletedAt && comment.authorType === "agent" &&
-      comment.presentation?.kind !== "system_notice" && nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(statusComment.id)) ||
+      comment.presentation?.kind !== "system_notice" && (nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(statusComment.id) ||
+        (statusInputRunId && replyRunId(comment) === statusInputRunId && toMs(comment.createdAt) > toMs(statusComment.createdAt)))) ||
     (statusInputRunId && (transcriptByRun.get(statusInputRunId) ?? []).some(entry =>
       entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
       (statusInputOpening ? toMs(entry.firstSeenAt ?? entry.ts) >= toMs(statusComment.createdAt)
