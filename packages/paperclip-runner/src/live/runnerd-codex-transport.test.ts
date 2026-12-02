@@ -4473,6 +4473,77 @@ it.each([
   },
 );
 
+it.each([
+  { exitCode: null, signal: 9 },
+  { exitCode: null },
+  { exitCode: 3 },
+])("delivers one provider exit diagnostic without changing reconciled or completed turns (%j)", async exit => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-provider-exit-"));
+  let core!: DurablePrpControlPlane;
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory, "--hold-turn"), stateDirectory,
+    controlPlaneRegistration: async authority => {
+      core = authority;
+      await authority.start();
+      return { release: () => undefined };
+    },
+  });
+  const delivered: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let consuming: Promise<void> | undefined;
+  try {
+    const opened = await bundle.transport.request("thread/start", { cwd: stateDirectory });
+    const started = await bundle.transport.request("turn/start", {
+      input: [{ type: "text", text: "Hold this turn for durable event delivery." }],
+    });
+    const threadId = (opened.thread as Record<string, unknown>).id as string;
+    const turnId = (started.turn as Record<string, unknown>).id as string;
+    const reader = bundle.transport.notifications()[Symbol.asyncIterator]();
+    await expectTurnStarted(reader);
+    consuming = (async () => {
+      for (let next = await reader.next(); !next.done; next = await reader.next()) delivered.push(next.value);
+    })();
+    const identity = core.store.state.identity;
+    const commit = (eventType: string, payload: Record<string, unknown>) => {
+      const sourceSeq = core.store.state.committedEvents.at(-1)!.sourceSeq + 1;
+      const sourceEventId = `provider-exit-${sourceSeq}`;
+      core.store.state.committedEvents.push({ sourceSeq, sourceEventId, eventType, priority: 0,
+        envelope: { ...identity, payload: { eventType, turnId: identity.turnId, payload } },
+        deliveryCount: 1, logicalEffectCount: 1 });
+      return sourceEventId;
+    };
+    const wake = () => (core.store as unknown as { onChange: (() => void) | null }).onChange?.();
+    const payload = { provider: "pi_rpc", code: "provider_exited", ...exit, expected: false };
+    const sourceEventId = commit("session.failed", payload);
+    commit("session.reconciled", payload);
+    commit("session.failed", { ...payload, code: "provider_unavailable" });
+    const terminal = { provider: "codex", providerTurnId: turnId, status: "completed", error: null };
+    commit("turn.completed", terminal);
+    wake();
+    await vi.waitFor(() => expect(delivered.filter(n => n.method === "turn/completed")).toHaveLength(1));
+    // A second wake must not replay the failed exit or the reconciled event.
+    wake();
+    commit("turn.completed", terminal);
+    wake();
+    await vi.waitFor(() => expect(delivered.filter(n => n.method === "turn/completed")).toHaveLength(2));
+    const completed = { method: "turn/completed",
+      params: rehydrateRunnerdTurnNotification(terminal, threadId, turnId, "turn/completed") };
+    expect(delivered.filter(n => n.method === "paperclip/canonicalProviderEvent")).toHaveLength(1);
+    expect(delivered).toEqual([
+      { method: "paperclip/canonicalProviderEvent", params: {
+        threadId, turnId, eventType: "harness.diagnostic", payload: {
+          ...payload, driver: "pi-app-server-proxy", runnerdSourceEventId: sourceEventId,
+          message: `The agent driver (pi-app-server-proxy) ended during the turn (exit code ${exit.exitCode})`,
+        },
+      } }, completed, completed,
+    ]);
+  } finally {
+    await bundle.transport.close().catch(() => undefined);
+    await consuming;
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 20_000);
+
 it("binds a canonical runnerd terminal to the active provider turn", () => {
   expect(
     rehydrateRunnerdTurnNotification(

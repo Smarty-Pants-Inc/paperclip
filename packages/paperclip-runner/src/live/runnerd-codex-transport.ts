@@ -8781,8 +8781,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         event.eventType,
         sessionUpdatePayload,
       );
+      const exitedProviderDriver = sessionUpdatePayload.provider === "pi_rpc"
+        ? "pi-app-server-proxy" : sessionUpdatePayload.provider;
       const notifications =
-        isCanonicalProviderEventType(event.eventType) && !canonicalMethod
+        event.eventType === "session.failed" && sessionUpdatePayload.code === "provider_exited"
+          ? [{ method: "paperclip/canonicalProviderEvent", params: {
+              ...(this.#threadId ? { threadId: this.#threadId } : {}),
+              ...(this.#turnId ? { turnId: this.#turnId } : {}),
+              eventType: "harness.diagnostic", payload: {
+                ...sessionUpdatePayload,
+                driver: exitedProviderDriver,
+                runnerdSourceEventId: event.sourceEventId,
+                message: `The agent driver (${exitedProviderDriver}) ended during the turn (exit code ${sessionUpdatePayload.exitCode})`,
+              },
+            } }]
+          : isCanonicalProviderEventType(event.eventType) && !canonicalMethod
           ? [{ method: "paperclip/canonicalProviderEvent", params: {
               ...(this.#threadId ? { threadId: this.#threadId } : {}),
               ...(this.#turnId ? { turnId: this.#turnId } : {}),
