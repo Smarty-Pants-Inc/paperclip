@@ -804,6 +804,10 @@ export const runnerApiReference: Record<string, { section: string; description?:
           "capabilities": "Market research, competitor analysis",
           "budgetMonthlyCents": 5000,
           "adapterType": "codex_local",
+          "adapterConfig": {
+            "model": "o4-mini",
+            "modelReasoningEffort": "medium"
+          },
           "instructionsBundle": {
             "entryFile": "AGENTS.md",
             "files": {
