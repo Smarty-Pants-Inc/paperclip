@@ -12,16 +12,16 @@ import type { DurablePrpControlPlane, NativeSession } from "../../vendor/papercl
 // Unknown composition claims queued input only under a positively installed
 // final guard, which measures ALL actual payload fields before journal queueing.
 export const NATIVE_HANDOFF_COMMAND_MAX_BYTES = 522_240;
-// The journal allows 522,240 B; the largest observed box success was 515,161 B.
-// Submitted 540–572 KB turns broke transport later (binding limit unconfirmed).
-// Use one lower total cap, 500,000 B, as a MARGIN for either boundary, not proof
-// of a transport limit or of successful provider dispatch.
-export const NATIVE_TURN_COMMAND_MAX_BYTES = 500_000;
+// The final guard already measures a conservative journal shell, after all
+// payload composition. Compare it with the journal's bound, with no extra margin.
+// Observed 540–572 KB transport failures exceed this bound too; they do not
+// establish a lower limit. Admission is not proof of provider dispatch.
+export const NATIVE_TURN_COMMAND_MAX_BYTES = NATIVE_HANDOFF_COMMAND_MAX_BYTES;
 export const NATIVE_TURN_COMMAND_MARGIN_BYTES = NATIVE_HANDOFF_COMMAND_MAX_BYTES - NATIVE_TURN_COMMAND_MAX_BYTES;
 export const NATIVE_HANDOFF_COMMAND_RESERVE_BYTES = 64 * 1024;
 export const FIRST_TURN_QUEUED_INPUT_MAX_BYTES = 96 * 1024;
-export const NATIVE_TURN_KNOWN_MAX_BYTES = NATIVE_TURN_COMMAND_MAX_BYTES
-  - NATIVE_HANDOFF_COMMAND_RESERVE_BYTES - FIRST_TURN_QUEUED_INPUT_MAX_BYTES;
+// Independent reduction target, not a refusal limit or a share of the send cap.
+export const NATIVE_TURN_KNOWN_MAX_BYTES = 336_160;
 // Full-render budgeting leaves room for the handoff's minimal omission note.
 // This stays WITHIN the known/handoff allocation, never on top of the total cap.
 export const NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES = 256;
@@ -167,11 +167,11 @@ export class NativeTurnPromptExceedsCommandBoundError extends Error {
 export const commandTextBytes = (text: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(text)), "utf8") - 6;
 export const commandEnvelopeBytes = (envelope: object) => Buffer.byteLength(JSON.stringify(JSON.stringify(envelope)), "utf8") - 2;
 export function nativeSessionHandoffMaxBytes(promptOrEnvelope: string | object): number {
-  const room = NATIVE_TURN_KNOWN_MAX_BYTES - (typeof promptOrEnvelope === "string"
-    ? commandTextBytes(promptOrEnvelope) : commandEnvelopeBytes(promptOrEnvelope));
-  if (room < 0) throw new NativeTurnPromptExceedsCommandBoundError({ kind: "command", remedies: nativePromptRefusalRemedies("command"), bytes: NATIVE_TURN_KNOWN_MAX_BYTES - room,
-    measure: typeof promptOrEnvelope === "string" ? "prompt" : "envelope" });
-  return Math.min(NATIVE_WHOLE_HANDOFF_MAX_BYTES, room);
+  // Handoff shares send room with the envelope, not the independent cut target.
+  const room = NATIVE_TURN_COMMAND_MAX_BYTES - NATIVE_HANDOFF_COMMAND_RESERVE_BYTES
+    - FIRST_TURN_QUEUED_INPUT_MAX_BYTES - (typeof promptOrEnvelope === "string"
+      ? commandTextBytes(promptOrEnvelope) : commandEnvelopeBytes(promptOrEnvelope));
+  return Math.min(NATIVE_WHOLE_HANDOFF_MAX_BYTES, Math.max(0, room));
 }
 
 export type NativeContinuationReadState = {
@@ -226,6 +226,8 @@ export function boundNativeExecutionContinuation(
   isReadOperation: (operationId: string) => boolean = () => false,
   refusalCause?: NativePromptRefusalCause | (() => NativePromptRefusalCause),
   isWriteOperation: (operationId: string) => boolean = () => false,
+  /** The cut target is not a send limit. The caller judges its best projection. */
+  admitBest?: (continuation: ExecutionContinuationEnvelope) => void,
 ): ExecutionContinuationEnvelope {
   if (measure(original) <= NATIVE_TURN_KNOWN_MAX_BYTES) return original;
   const continuation = { ...original, messages: [...original.messages], completedActions: [...(original.completedActions ?? [])],
@@ -233,7 +235,8 @@ export function boundNativeExecutionContinuation(
   const coverage = continuation.coverage as typeof continuation.coverage & {
     truncated?: boolean; omittedMessages?: number; omittedCompletedActions?: number; shortenedCompletedActions?: number;
   };
-  const mark = () => { coverage.truncated = true; coverage.omittedMessages ??= 0;
+  let changed = false;
+  const mark = () => { changed = true; coverage.truncated = true; coverage.omittedMessages ??= 0;
     coverage.omittedCompletedActions ??= 0; coverage.shortenedCompletedActions ??= 0; };
   // Callers classify through runner-api-catalog, not a verb guess. Reads go
   // first, then writes, before any message omission. Unknown operations stay
@@ -298,6 +301,12 @@ export function boundNativeExecutionContinuation(
     continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
     mark(); coverage.omittedMessages! += 1;
     if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
+  }
+  if (admitBest) {
+    const best = changed ? continuation : original;
+    measure(best);
+    admitBest(best);
+    return best;
   }
   throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
 }
@@ -386,12 +395,15 @@ export function nativeFreshFallbackPayload(runId: string, payload: Record<string
   task.prompt = task.prompt.replace(fallback.original, () => fallback.bounded);
   return { ...payload, text: prefix + JSON.stringify(envelope) };
 }
-export function assertNativeTurnCommandBound(type: string, payload: Record<string, unknown>, commandId?: string, cause?: NativePromptRefusalCause): void {
+export function nativeTurnCommandBytes(type: string, payload: Record<string, unknown>, commandId?: string): number {
   const command = { schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
     controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null };
-  const bytes = Buffer.byteLength(JSON.stringify(command), "utf8");
+  return Buffer.byteLength(JSON.stringify(command), "utf8");
+}
+export function assertNativeTurnCommandBound(type: string, payload: Record<string, unknown>, commandId?: string, cause?: NativePromptRefusalCause | (() => NativePromptRefusalCause)): void {
+  const bytes = nativeTurnCommandBytes(type, payload, commandId);
   if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES)
-    throw new NativeTurnPromptExceedsCommandBoundError(cause ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+    throw new NativeTurnPromptExceedsCommandBoundError((typeof cause === "function" ? cause() : cause) ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
 }
 // Stock nativeTaskConstraints: six entries, encoded bytes 55/63/609/405/629/275
 // plus array/property punctuation = 2,084 journal bytes; ceil(2,084 * 1.10).
