@@ -4124,6 +4124,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
       !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
+  // Submission may settle as soon as the comment is saved, while the preceding
+  // run is still closing. Keep the send's identity independently of that run.
+  const [statusSend, setStatusSend] = useState<{
+    scope: typeof historyKey; clientRequestId: string; atMs: number; agentId: string | null;
+    runIds: Set<string>; failed?: boolean;
+  } | null>(null);
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
   // an answered turn must never light the working line.
@@ -4482,6 +4488,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
       args[4] ??= crypto.randomUUID();
+      setStatusSend({ scope: historyKey, clientRequestId: args[4], atMs: Date.now(),
+        agentId: args[2] ? args[2].assigneeAgentId : issueAssigneeAgentId, runIds: new Set(runs.map(run => run.id)) });
       const attempt = beginSubmission(args[4], args[2] ? {
         agentId: args[2].assigneeAgentId,
         agent: agentMap?.get(args[2].assigneeAgentId ?? ""),
@@ -4498,11 +4506,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           setSelectedPendingKey(selectedPendingInput?.key ?? null);
           setTakeoverMode(takeoverMode);
         }
+        setStatusSend(current => current && current.clientRequestId === args[4] ? { ...current, failed: true } : current);
         rejectSubmission(attempt, error);
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, historyKey, issueAssigneeAgentId, runs],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
@@ -4591,6 +4600,48 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(latestUserComment.id));
   const visibleRunStatusLine = statusLineDeferred && queuedMessageQueue?.targetRunId === statusLineRun?.id &&
     (composerPause || issueStatus === "blocked" || heldRequestVisible) ? null : runStatusLine;
+  // The newest unresolved input owns the gap, not the predecessor's live
+  // record. Saving it, ending that predecessor, or admitting its successor is
+  // not an answer receipt. Keep the existing run/answer end guard above.
+  const localStatusSend = statusSend?.scope === historyKey ? statusSend : null;
+  const statusComment = localStatusSend && latestUserComment?.clientRequestId !== localStatusSend.clientRequestId &&
+    toMs(latestUserComment?.createdAt) < localStatusSend.atMs ? null : latestUserComment;
+  const statusInput = localStatusSend && (!statusComment || statusComment.clientRequestId === localStatusSend.clientRequestId)
+    ? { ...localStatusSend, key: localStatusSend.clientRequestId }
+    : statusComment ? { key: statusComment.clientRequestId ?? statusComment.id,
+      atMs: toMs(statusComment.serverCreatedAt ?? statusComment.createdAt), agentId: issueAssigneeAgentId, failed: false } : null;
+  const statusInputRunId = (statusComment ? requestRun?.id ?? statusComment.consumedByRunId ??
+    statusComment.steeredIntoRunId ?? inputRunIds.get(statusComment.id) : undefined) ??
+    (localStatusSend && statusInput?.key === localStatusSend.clientRequestId ? runs.findLast(run =>
+      !localStatusSend.runIds.has(run.id) && linkedRunMetaById.get(run.id)?.agentId === localStatusSend.agentId)?.id : undefined);
+  const statusInputHeard = statusComment ? inputHeardPoints.get(statusComment.id) : undefined;
+  const statusInputOpening = statusComment && statusInputRunId && openingInputsByRun.get(statusInputRunId)?.questionIds.has(statusComment.id);
+  const statusInputAnswered = (statusLineRun && statusLineRun.id === statusInputRunId && statusLineFinished) ||
+    (statusComment && (sealedHistoricalInputs.has(statusComment.id) ||
+    comments.some(comment => !comment.deletedAt && comment.authorType === "agent" &&
+      comment.presentation?.kind !== "system_notice" && nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(statusComment.id)) ||
+    (statusInputRunId && (transcriptByRun.get(statusInputRunId) ?? []).some(entry =>
+      entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
+      (statusInputOpening ? toMs(entry.firstSeenAt ?? entry.ts) >= toMs(statusComment.createdAt)
+        : statusInputHeard && !authoredBeforeHeard(toMs(entry.firstSeenAt ?? entry.ts), transcriptAuthoredCursor(entry), statusInputHeard))))));
+  const sealedStatusInput = useRef<{ scope: typeof historyKey; key: string } | null>(null);
+  if (statusInput && statusInputAnswered) sealedStatusInput.current = { scope: historyKey, key: statusInput.key };
+  const statusInputSealed = statusInput && sealedStatusInput.current?.scope === historyKey && sealedStatusInput.current.key === statusInput.key;
+  const statusInputRunStatus = statusInputRunId ? terminalStatuses.get(statusInputRunId) ??
+    linkedRunMetaById.get(statusInputRunId)?.status ?? runs.find(run => run.id === statusInputRunId)?.status : undefined;
+  // A successful run record is not an answer receipt. Non-success terminals
+  // already have their own stopped/failed notice in the conversation.
+  const statusInputEnded = statusInputRunStatus !== "succeeded" && isTerminalRunStatus(statusInputRunStatus);
+  const inputStatusPending = statusInput && !statusInputSealed && !statusInput.failed && !statusInputEnded &&
+    (localStatusSend && statusInput.key === localStatusSend.clientRequestId ? localStatusSend.runIds.size > 0
+      : runs.some(run => toMs(run.createdAt) < statusInput.atMs)) && !retryStartup &&
+    statusInput.agentId && !startupBlocked && !composerPause && !heldRequestVisible &&
+    issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus);
+  const inputStatusLine = inputStatusPending ? <TaskChatStatusLine
+    clockKey={`send:${statusInput.key}`} startedAtMs={statusInput.atMs}
+    agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
+    state={{ label: "Message on its way", working: true }}
+  /> : null;
   const statusLine = visibleRunStatusLine ?? (admittedStatusPending ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={toMs(latestUserComment!.createdAt)}
@@ -4602,7 +4653,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     agentName={requestAgent?.name}
     state={{ label: "Starting", working: true }}
-  /> : null);
+  /> : inputStatusLine);
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
