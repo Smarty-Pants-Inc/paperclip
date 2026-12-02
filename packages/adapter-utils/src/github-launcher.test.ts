@@ -75,6 +75,9 @@ describe("managed GitHub launchers", () => {
     ["gh", ["pr", "create", "--title", "A title", "--body", "https://github.com/second-org/other"], "", "second-org/other"],
     ["gh", ["pr", "list", "--unknown", "second-org/other"], "", "example-org/fetch"],
     ["gh", ["pr", "view", "--", "--repo", "second-org/other"], "", "example-org/fetch"],
+    ["git", ["push", "other", "main"], "", "second-org/other"], // paperclip:allow-git-push: test rows asserting which repository a push is routed to
+    ["git", ["push", "--force", "other", "main"], "", "second-org/other"],
+    ["git", ["push", "origin", "main"], "", "second-org/push"], // paperclip:allow-git-push: test row asserting which repository a push is routed to
     ["git", ["clone", "https://github.com:443/second-org/port.git"], "", "second-org/port"],
   ])("routes %s %j to the operation repository", async (program, args, ghRepo, expected) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-operation-repo-"));
