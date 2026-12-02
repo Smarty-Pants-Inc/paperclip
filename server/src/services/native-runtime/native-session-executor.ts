@@ -1,5 +1,5 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
-import { nativeSessionHandoffMaxBytes } from "./native-session-handoff.js";
+import { NATIVE_HANDOFF_MAX_BYTES } from "./native-session-handoff.js";
 import { resolveSessionContinuity } from "./continued-session.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
@@ -13207,9 +13207,9 @@ async function executePaperclipNativeSessionAttempt(
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
             // Runtime requests history before attachments and the queued-input delivery commit.
-            // Count the entire known envelope (including planning context); reserve the later additions.
+            // Handoff is a late, stock-bounded addition; M4 judges the final command.
             getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
+              turnHandoff = await input.getFreshSessionHandoff!(NATIVE_HANDOFF_MAX_BYTES) ?? "";
               return turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the

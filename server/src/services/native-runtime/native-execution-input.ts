@@ -2,7 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
+import { assertNativeTurnCommandBound, nativeTurnCommandBytes, boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
@@ -471,11 +471,12 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       }
       return protectedNativePromptCause(description, assignment, selectedContinuation, readState,
-        responses, selectedBytes(), JSON.stringify(input.resumedSession ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution)));
+        responses, nativeTurnCommandBytes("turn.start", { text: JSON.stringify(selectedEnvelope()) }), JSON.stringify(selectedEnvelope()));
     };
-    const selectedBytes = () => commandEnvelopeBytes(input.resumedSession
-      ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution))
-      + (usesDelta ? 0 : NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
+    const selectedEnvelope = () => input.resumedSession
+      ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution);
+    const selectedBytes = () => commandEnvelopeBytes(selectedEnvelope()) + (usesDelta ? 0 : NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
+    const admitBest = () => assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(selectedEnvelope()) }, undefined, refusalCause);
     const measure = (value: ExecutionContinuationEnvelope) => {
       // A retained session uses only its verified continuation prompt. Its full
       // bootstrap is fallback data, not this turn's rendered/delivered history.
@@ -490,13 +491,11 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     if (continuation?.version === 1) {
       const bounded = boundNativeExecutionContinuation(continuation, measure, readState, operationId => {
         try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; }
-      }, refusalCause, isNativeWriteOperation);
+      }, refusalCause, isNativeWriteOperation, admitBest);
       // Never replace the saved baseline with a full-snapshot cut on a delta
       // turn: the next delta would resurrect history already in this session.
       if (!usesDelta && bounded !== continuation) input.onContinuationBudgeted?.(bounded);
-    } else if (selectedBytes() > NATIVE_TURN_KNOWN_MAX_BYTES) {
-      throw new NativeTurnPromptExceedsCommandBoundError(refusalCause());
-    }
+    } else admitBest();
   }
   return execution;
 }
@@ -539,10 +538,10 @@ function protectedNativePromptCause(description: string, assignment: string, con
       || !Number.isFinite(Date.parse(message.createdAt)) || Date.parse(message.createdAt) >= lastRunAt).map(message =>
       part(message === newest ? "newest_message" : !read.has(message.id) ? "unread_message" : "protected_input", message.body, !read.has(message.id))) ?? []),
   ].filter(candidate => candidate.saving > 0).sort((a, b) => b.bytes - a.bytes);
-  const single = candidates.find(candidate => totalBytes - candidate.saving <= NATIVE_TURN_KNOWN_MAX_BYTES);
+  const single = candidates.find(candidate => totalBytes - candidate.saving <= NATIVE_TURN_COMMAND_MAX_BYTES);
   if (single) return { kind: single.kind, bytes: single.bytes, remedies: nativePromptRefusalRemedies(single.kind) };
   const unread = candidates.filter(candidate => candidate.unread);
-  if (unread.length > 1 && totalBytes - unread.reduce((sum, candidate) => sum + candidate.saving, 0) <= NATIVE_TURN_KNOWN_MAX_BYTES)
+  if (unread.length > 1 && totalBytes - unread.reduce((sum, candidate) => sum + candidate.saving, 0) <= NATIVE_TURN_COMMAND_MAX_BYTES)
     return { kind: "unread_messages", bytes: unread.reduce((sum, candidate) => sum + candidate.bytes, 0), count: unread.length, remedies: nativePromptRefusalRemedies("unread_messages") };
   const locatedBytes = candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
   return { kind: "protected_inputs", bytes: locatedBytes || totalBytes,
@@ -575,9 +574,9 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   const wake = wakePayload && typeof wakePayload === "object" ? wakePayload as Record<string, unknown> : {};
   const continuation = wake.executionContinuation as ExecutionContinuationEnvelope | undefined;
   if (continuation?.version !== 1) {
-    if (commandEnvelopeBytes(buildNativeModelEnvelope(execution)) > NATIVE_TURN_KNOWN_MAX_BYTES) throw new NativeTurnPromptExceedsCommandBoundError(
+    assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }, undefined, () =>
       protectedNativePromptCause(execution.task.description ?? "", execution.task.prompt, undefined, readState, execution.interactionResponses,
-        commandEnvelopeBytes(buildNativeModelEnvelope(execution)), JSON.stringify(buildNativeModelEnvelope(execution))));
+        nativeTurnCommandBytes("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }), JSON.stringify(buildNativeModelEnvelope(execution))));
     return null;
   }
   // A previously budgeted snapshot may already lack old-session-only input.
@@ -603,13 +602,14 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   // An opaque/older bootstrap is still a fresh turn: budget it WHOLE rather
   // than treating a failed substring match as a terminal, causeless refusal.
   const cause = () => protectedNativePromptCause(execution.task.description ?? "", originalWake ? originalPrompt.replace(originalWake, "") : originalPrompt,
-    continuation, readState, execution.interactionResponses, commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES,
+    continuation, readState, execution.interactionResponses, nativeTurnCommandBytes("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }),
     JSON.stringify(buildNativeModelEnvelope(execution)));
   const bounded = boundNativeExecutionContinuation(continuation, value => {
     if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
     execution.task.prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
     return commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES;
-  }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation);
+  }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation,
+    () => assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }, undefined, cause));
   if ("completionSources" in execution) delete execution.completionSources;
   if ("continuationPrompt" in execution) execution.continuationPrompt = null;
   return bounded;
