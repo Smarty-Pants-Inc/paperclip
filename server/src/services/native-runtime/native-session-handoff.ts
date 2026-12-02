@@ -6,7 +6,7 @@ import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { nativeFinalReplyKey } from "../heartbeat-run-summary.js";
 
-import { commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
+import { nativeFreshHistoryProjection, commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
 export { NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NATIVE_HANDOFF_COMMAND_MAX_BYTES, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES, nativeSessionHandoffMaxBytes } from "./native-turn-budget.js";
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
@@ -105,10 +105,11 @@ export async function buildNativeSessionHandoff(input: {
   const { db, companyId, issueId, agentId } = input;
   const maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES;
   const whole = input.mode === "whole" && maxBytes >= NATIVE_HANDOFF_MAX_BYTES;
-  const coverage = input.continuation;
+  const coverage = input.continuation ? nativeFreshHistoryProjection(input.continuation) : input.continuation;
   const coveredCommentIds = new Set(whole && coverage?.companyId === companyId && coverage.issueId === issueId &&
     coverage.coverage.kind === "full_task_history" ? coverage.messages.map(message => message.id) : []);
-  const excludedCommentIds = input.excludeCommentIds?.filter(id => !coveredCommentIds.has(id));
+  const referenceIds = new Set((coverage?.coverage as { byReference?: Array<{ id: string }> } | undefined)?.byReference?.map(reference => reference.id) ?? []);
+  const excludedCommentIds = [...(input.excludeCommentIds?.filter(id => !coveredCommentIds.has(id)) ?? []), ...referenceIds];
   const bounded = <T extends { limit(n: number): T }>(query: T, limit: number) => whole ? query : query.limit(limit);
   const [issue] = await db.select({
     id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
@@ -207,7 +208,7 @@ export async function buildNativeSessionHandoff(input: {
   ]);
   let omittedMessages = 0;
   let retainedRecent = recent;
-  let retainedReplies = replies;
+  let retainedReplies = replies.filter(row => !row.savedCommentId || !referenceIds.has(row.savedCommentId));
   let retainedOrigin = origin;
   if (whole) {
     // Read only identities and serialized sizes first. No full historical body
@@ -222,7 +223,7 @@ export async function buildNativeSessionHandoff(input: {
       for (let i = key.indexOf(":"); i >= 0; i = key.indexOf(":", i + 1)) keys.push(key.slice(0, i));
       return keys;
     }));
-    const distinctReplies = replies.filter(row => {
+    const distinctReplies = retainedReplies.filter(row => {
       const key = row.itemId ? nativeFinalReplyKey(row.runId, row.itemId) : null;
       return !(row.savedCommentId && agentCommentIds.has(row.savedCommentId)) && !(key && finalKeys.has(key));
     });

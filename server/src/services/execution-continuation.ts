@@ -21,7 +21,7 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
-import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
+import { nativeMessageReferenceRevision, type NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
@@ -471,6 +471,11 @@ export async function buildExecutionContinuation(input: {
   const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
   const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
   const readCoverage = object(readEnvelope?.coverage);
+  const byReference = readEnvelope && readCoverage.nativeSessionId === input.nativeSessionId
+    && readCoverage.providerSessionId === input.nativeProviderSessionId && Array.isArray(readCoverage.byReference)
+    ? readCoverage.byReference.map(object).filter(reference => messages.some(message => message.authorType === "agent"
+      && message.authorId === input.agentId && message.id === reference.id && nativeMessageReferenceRevision(message) === reference.revision)) as Array<{ id: string; revision: string }> : [];
+  const referencedRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => byReference.some(reference => reference.id === message.id);
   const readOmitted = readEnvelope === priorEnvelope ? omitted
     : readCoverage.nativeSessionId === input.nativeSessionId && readCoverage.providerSessionId === input.nativeProviderSessionId
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
@@ -491,7 +496,7 @@ export async function buildExecutionContinuation(input: {
               originCommentIds.includes(message.id) ||
               // A saved snapshot without provider evidence is not authority
               // to hide a body from a selected native generation, either.
-              !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
+              !(referencedRevision(message) || omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
                 (prior) =>
                   prior.id === message.id &&
                   prior.updatedAt === message.updatedAt &&
@@ -736,6 +741,7 @@ export async function buildExecutionContinuation(input: {
       kind: "full_task_history",
       throughCommentId: messages.at(-1)?.id ?? null,
       summaryThroughCommentId: null,
+      ...(byReference.length ? { byReference, nativeSessionId: input.nativeSessionId!, providerSessionId: input.nativeProviderSessionId! } : {}),
     },
   };
 }

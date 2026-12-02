@@ -182,6 +182,8 @@ export type NativeContinuationReadState = {
 };
 export type NativeContinuationCoverage = ExecutionContinuationEnvelope["coverage"] & {
   omitted?: Array<{ id: string; updatedAt: string }>;
+  /** References are custody, never delivery/read authority. Kept out of the prompt. */
+  byReference?: Array<{ id: string; revision: string }>;
   nativeSessionId?: string;
   providerSessionId?: string;
 };
@@ -218,6 +220,18 @@ export function nativeContinuationProviderSessionId(
   return state.nativeSessionId === normalizedSessionId ? state.providerSessionId ?? null : null;
 }
 
+export function nativeMessageReferenceRevision(message: ExecutionContinuationEnvelope["messages"][number]): string {
+  return createHash("sha256").update(JSON.stringify([message.updatedAt, message.body, message.deleted,
+    message.authorType, message.authorId, message.createdByRunId ?? null, message.sourceTrust])).digest("hex");
+}
+type NativeFreshHistoryPolicy = { fresh: boolean; agentId: string; canFetch: boolean };
+const freshHistoryProjections = new WeakMap<ExecutionContinuationEnvelope, ExecutionContinuationEnvelope>();
+/** The lazy loader shares the projection, never a mutation of the source snapshot. */
+export function nativeFreshHistoryProjection(source: ExecutionContinuationEnvelope, projected?: ExecutionContinuationEnvelope): ExecutionContinuationEnvelope {
+  if (projected) freshHistoryProjections.set(source, projected);
+  return freshHistoryProjections.get(source) ?? source;
+}
+
 /** Pure rendering budget: unknown read state protects everything, never guesses. */
 export function boundNativeExecutionContinuation(
   original: ExecutionContinuationEnvelope,
@@ -228,7 +242,26 @@ export function boundNativeExecutionContinuation(
   isWriteOperation: (operationId: string) => boolean = () => false,
   /** The cut target is not a send limit. The caller judges its best projection. */
   admitBest?: (continuation: ExecutionContinuationEnvelope) => void,
+  freshHistory?: NativeFreshHistoryPolicy,
 ): ExecutionContinuationEnvelope {
+  const savedReferences = (original.coverage as NativeContinuationCoverage).byReference ?? [];
+  // The DB builder retains the full source for a new fresh generation. An
+  // already projected fallback has no such bodies: preserve its idempotent list.
+  const restore = freshHistory?.fresh && savedReferences.length > 0
+    && savedReferences.every(reference => original.messages.some(message => message.id === reference.id));
+  const references = restore ? [] : savedReferences;
+  if (restore) {
+    const { byReference: _references, ...coverage } = original.coverage as NativeContinuationCoverage;
+    original = { ...original, coverage };
+  }
+  if (references.length && freshHistory) {
+    if (!freshHistory.canFetch) throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
+    // The source builder keeps whole bodies available for a later fresh target;
+    // only this generation's validated unchanged references stay out of its send.
+    const messages = original.messages.filter(message => !references.some(reference => reference.id === message.id
+      && reference.revision === nativeMessageReferenceRevision(message)));
+    if (messages.length !== original.messages.length) original = { ...original, messages };
+  }
   if (measure(original) <= NATIVE_TURN_KNOWN_MAX_BYTES) return original;
   const continuation = { ...original, messages: [...original.messages], completedActions: [...(original.completedActions ?? [])],
     coverage: { ...original.coverage, omitted: [...((original.coverage as NativeContinuationCoverage).omitted ?? [])] } };
@@ -305,8 +338,27 @@ export function boundNativeExecutionContinuation(
   if (admitBest) {
     const best = changed ? continuation : original;
     measure(best);
-    admitBest(best);
-    return best;
+    try { admitBest(best); return best; }
+    catch (error) {
+      // A1's receipt reduction and the ordinary read cut always come first.
+      // Under-limit fresh input is left alone, including the 515,000 B control.
+      if (!(error instanceof NativeTurnPromptExceedsCommandBoundError) || !freshHistory?.fresh || !freshHistory.canFetch) throw error;
+    }
+    const eligible = original.messages.filter(message => !protectedIds.has(message.id)
+      && message.authorType === "agent" && message.authorId === freshHistory.agentId);
+    if (!eligible.length) { measure(best); admitBest(best); return best; }
+    const referenceCoverage = continuation.coverage as NativeContinuationCoverage;
+    referenceCoverage.byReference = [...references];
+    for (const message of eligible) {
+      if (protectedIds.has(message.id) || message.authorType !== "agent" || message.authorId !== freshHistory.agentId) continue;
+      continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
+      referenceCoverage.byReference.push({ id: message.id, revision: nativeMessageReferenceRevision(message) });
+      mark();
+      if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
+    }
+    measure(continuation);
+    admitBest(continuation);
+    return continuation;
   }
   throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
 }

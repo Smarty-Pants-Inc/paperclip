@@ -2,8 +2,9 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { assertNativeTurnCommandBound, nativeTurnCommandBytes, boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
+import { nativeFreshHistoryProjection, assertNativeTurnCommandBound, nativeTurnCommandBytes, boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
+import { runnerApiToolsEnabled } from "./runner-api-rollout.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
 import {
@@ -491,7 +492,9 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     if (continuation?.version === 1) {
       const bounded = boundNativeExecutionContinuation(continuation, measure, readState, operationId => {
         try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; }
-      }, refusalCause, isNativeWriteOperation, admitBest);
+      }, refusalCause, isNativeWriteOperation, admitBest,
+      { fresh: !input.resumedSession, agentId: input.agentId, canFetch: runnerApiToolsEnabled(input.companyId)
+        && ["pi_rpc", "codex", "opencode", "acpx"].includes(input.provider ?? "codex") });
       // Never replace the saved baseline with a full-snapshot cut on a delta
       // turn: the next delta would resurrect history already in this session.
       if (!usesDelta && bounded !== continuation) input.onContinuationBudgeted?.(bounded);
@@ -572,7 +575,8 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   // retained none of its reads, even if the normalized ID will be reused.
   readState = nativeContinuationReadState(readState, null);
   const wake = wakePayload && typeof wakePayload === "object" ? wakePayload as Record<string, unknown> : {};
-  const continuation = wake.executionContinuation as ExecutionContinuationEnvelope | undefined;
+  const source = wake.executionContinuation as ExecutionContinuationEnvelope | undefined;
+  const continuation = source ? nativeFreshHistoryProjection(source) : source;
   if (continuation?.version !== 1) {
     assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }, undefined, () =>
       protectedNativePromptCause(execution.task.description ?? "", execution.task.prompt, undefined, readState, execution.interactionResponses,
@@ -609,7 +613,10 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
     execution.task.prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
     return commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES;
   }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation,
-    () => assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }, undefined, cause));
+    () => assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(execution)) }, undefined, cause),
+    { fresh: true, agentId: execution.binding.agentId, canFetch: runnerApiToolsEnabled(execution.binding.companyId)
+      && ["pi_rpc", "codex", "opencode", "acpx"].includes(execution.provider.kind) });
+  nativeFreshHistoryProjection(continuation, bounded);
   if ("completionSources" in execution) delete execution.completionSources;
   if ("continuationPrompt" in execution) execution.continuationPrompt = null;
   return bounded;
