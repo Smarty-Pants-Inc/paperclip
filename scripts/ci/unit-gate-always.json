@@ -1,0 +1,3209 @@
+{
+  "version": 1,
+  "policy": "Always run never-OK guard test files added or changed by this fork since the fork base, audited guards owned or modified by this fork, plus issue-linked recorded faults. Other guards tied only to fork-changed source run affected or nightly.",
+  "source": "ut-fork.tsv; existing paths only; union of default and hq evidence, deduplicated by path",
+  "source_sha256": "7fd0beb2265364f452f976b077e3af0f424299f028a26254eb5e8f3b525b509d",
+  "files": [
+    {
+      "path": "packages/adapter-utils/src/execution-target-sandbox.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: delivers cryptographic identity through a remote sandbox process transport (L426)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: delivers cryptographic identity through a remote sandbox process transport (L426)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: delivers cryptographic identity through a remote sandbox process transport (L426)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "23874cfa3f0d08afe33d0b48f928db0791cd4f04",
+        "path": "packages/adapter-utils/src/execution-target-sandbox.test.ts"
+      }
+    },
+    {
+      "path": "packages/adapter-utils/src/github-launcher.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(result.stdout + result.stderr).not.toContain(\"token-example-org/fetch\"); (L155)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(result.stdout + result.stderr).not.toContain(\"token-example-org/fetch\"); (L155)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "f2f6ffd21b58b59e3287aca3947aa58acbf66be0",
+        "path": "packages/adapter-utils/src/github-launcher.test.ts"
+      }
+    },
+    {
+      "path": "packages/adapter-utils/src/sandbox-managed-runtime.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: redacts a caught Git error embedding ${sensitivePath} to the fixed category (L2620)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: redacts a caught Git error embedding ${sensitivePath} to the fixed category (L2630)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: redacts a caught Git error embedding ${sensitivePath} to the fixed category (L2620)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "616dcf1c0d64df45012678e0338884b947261451",
+        "path": "packages/adapter-utils/src/sandbox-managed-runtime.test.ts"
+      }
+    },
+    {
+      "path": "packages/adapter-utils/src/server-utils.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: redacts inline secrets from resolved command metadata (L249)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: redacts inline secrets from resolved command metadata (L240)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: redacts inline secrets from resolved command metadata (L249)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/server-utils.ts",
+            "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/adapters/claude-local/src/server/execute.remote.test.ts",
+      "classes": [
+        "credential",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: does not resume saved Claude sessions for remote SSH execution without a matching remote identity (L234)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: keeps managed SSH Claude conversations and scrubs credentials (follow-up fails=%s) (L180)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: does not resume saved Claude sessions for remote SSH execution without a matching remote identity (L234)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/adapter-utils/src/server-utils.ts",
+            "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/backends/harness-driver-backend.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: retains Codex accounting and startup state through a serialized native checkpoint (L196)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: retains Codex accounting and startup state through a serialized native checkpoint (L196)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: retains Codex accounting and startup state through a serialized native checkpoint (L196)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/backends/harness-driver-backend.ts",
+            "commit": "245ba8454f9fd132ef8f8af2394637a55c409b47",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/harness-driver.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-session-backend.ts",
+            "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/protocol/replay-contract.ts",
+            "commit": "9251ad355069c4da1a8ee726b0df2339b4db0553",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/configured-environment.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: does not accept an ambient projection in the provider or shell policy (L110)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: does not accept an ambient projection in the provider or shell policy (L97)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: does not accept an ambient projection in the provider or shell policy (L110)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts",
+            "commit": "4ac6a7de01cccb398e685cacaa3b0988a379c1a5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/drivers/codex/app-server-transport.ts",
+            "commit": "38dd9522cce25a8478dd9f07b6124cbab4b20c84",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/live/runnerd-codex-transport.ts",
+            "commit": "8eeb6c9938702d27b55fff6488a95e8580263435",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/contracts/native-execution.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: accepts a closed AWS AgentCore Harness snapshot and rejects drift or unsafe limits (L360)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: accepts a closed AWS AgentCore Harness snapshot and rejects drift or unsafe limits (L360)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: accepts a closed AWS AgentCore Harness snapshot and rejects drift or unsafe limits (L360)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/backends/runtime-context.ts",
+            "commit": "33e0ccd65d573c0c266d78d0305f1f91d688dca1",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-execution.ts",
+            "commit": "8f9b4f8a3ec42734c7e85dbbc6db976ce0e19666",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/contracts/runtime-context.ts",
+            "commit": "33e0ccd65d573c0c266d78d0305f1f91d688dca1",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: recognizes a complete unclaimed bootstrap through cold checkpoint restoration (L109)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: recognizes a complete unclaimed bootstrap through cold checkpoint restoration (L111)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: recognizes a complete unclaimed bootstrap through cold checkpoint restoration (L109)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-session-backend.ts",
+            "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts",
+            "commit": "4ac6a7de01cccb398e685cacaa3b0988a379c1a5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/live/runnerd-codex-transport.ts",
+            "commit": "8eeb6c9938702d27b55fff6488a95e8580263435",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/paperclip-runner/src/protocol/replay-contract.ts",
+            "commit": "9251ad355069c4da1a8ee726b0df2339b4db0553",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/drivers/acpx/runtime-host.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: shares a preconfigured Claude home across sessions without staging or scrubbing credentials (L380)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: shares a preconfigured Claude home across sessions without staging or scrubbing credentials (L377)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: shares a preconfigured Claude home across sessions without staging or scrubbing credentials (L380)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/contracts/runtime-context.ts",
+            "commit": "33e0ccd65d573c0c266d78d0305f1f91d688dca1",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.context-control.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: refuses to turn host credential roots into model-writable workspaces (L288)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: refuses to turn host credential roots into model-writable workspaces (L289)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: refuses to turn host credential roots into model-writable workspaces (L288)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "19af5771fa46c0cc1119136bbc58c572260ba5b9",
+        "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.context-control.test.ts"
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.events.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: rejects credential payloads containing secret fields before emitting them (L164)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: rejects credential payloads containing secret fields before emitting them (L250)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: rejects credential payloads containing secret fields before emitting them (L164)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "23874cfa3f0d08afe33d0b48f928db0791cd4f04",
+        "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.events.test.ts"
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.recovery.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: re-arms the continuation when recovery finds the checkpointed continuation turn lost (L125)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: re-arms the continuation when recovery finds the checkpointed continuation turn lost (L125)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: re-arms the continuation when recovery finds the checkpointed continuation turn lost (L125)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/paperclip-runner/src/contracts/native-session-backend.ts",
+            "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/live/runnerd-codex-transport-warm-attachment.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: cold-restores a suspended provider session under its durable run binding (pending tail: %s) (L1269)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: cold-restores a suspended provider session under its durable run binding (pending tail: %s) (L1283)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: cold-restores a suspended provider session under its durable run binding (pending tail: %s) (L1269)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "38dd9522cce25a8478dd9f07b6124cbab4b20c84",
+        "path": "packages/paperclip-runner/src/live/runnerd-codex-transport-warm-attachment.test.ts"
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/live/runnerd-codex-transport.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(evidence)).not.toContain(\"PRIVATE_REASONING_SENTINEL\"); (L4007)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(evidence)).not.toContain(\"PRIVATE_REASONING_SENTINEL\"); (L4393)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(evidence)).not.toContain(\"PRIVATE_REASONING_SENTINEL\"); (L4007)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "8eeb6c9938702d27b55fff6488a95e8580263435",
+        "path": "packages/paperclip-runner/src/live/runnerd-codex-transport.test.ts"
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/native-session-runtime.provider-turn.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: allows stock disposition for a completed Pi task with saved output (continuity=%s) (L469)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: allows stock disposition for a completed Pi task with saved output (continuity=%s) (L469)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "6a4d5b7a9b496d71beea3838feb3159a6b782027",
+        "path": "packages/paperclip-runner/src/native-session-runtime.provider-turn.test.ts"
+      }
+    },
+    {
+      "path": "packages/paperclip-runner/src/native-session-runtime.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: recovers a restart continuation whose checkpoint still carries the lost turn's failed terminal (L663)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: recovers a restart continuation whose checkpoint still carries the lost turn's failed terminal (L909)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: recovers a restart continuation whose checkpoint still carries the lost turn's failed terminal (L663)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "67e47cba3bb88a61b913d070fdd1a8cdfe91f1ea",
+        "path": "packages/paperclip-runner/src/native-session-runtime.test.ts"
+      }
+    },
+    {
+      "path": "packages/shared/src/validators/issue.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: validates blocked inbox attention payloads and requires redacted secret fields (L626)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: validates blocked inbox attention payloads and requires redacted secret fields (L652)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: validates blocked inbox attention payloads and requires redacted secret fields (L626)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "e6baef454180dd8447631986682e81a194d5f99c",
+        "path": "packages/shared/src/validators/issue.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/activity-service.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: filters company activity rows whose entity is a private issue (L201)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: filters company activity rows whose entity is a private issue (L277)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: filters company activity rows whose entity is a private issue (L201)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "f7f653b079883986dae484648de2ec8512480e31",
+        "path": "server/src/__tests__/activity-service.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/adapter-registry.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: sanitizes unexpected Copilot metadata failures (L460)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: sanitizes unexpected Copilot metadata failures (L404)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: sanitizes unexpected Copilot metadata failures (L460)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/adapters/registry.ts",
+            "commit": "254eb2957b0d37ab3804210e3e3c7cf969fd8378",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/setup-readiness.ts",
+            "commit": "67cbd53c34c903ec3c1678aef451f64772861925",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-adapter-validation-routes.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: round-trips the protected YAML projection and forwards its revision to the write lock (L355)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: round-trips the protected YAML projection and forwards its revision to the write lock (L362)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: round-trips the protected YAML projection and forwards its revision to the write lock (L355)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "3c8c4c5862c573db4a6221a80752250c9e8961af",
+        "path": "server/src/__tests__/agent-adapter-validation-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-directory-working-copies.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: keeps an invalid warm checkpoint unsaved and requests stopped collection (L1260)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: keeps an invalid warm checkpoint unsaved and requests stopped collection (L1287)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: keeps an invalid warm checkpoint unsaved and requests stopped collection (L1260)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-instruction-revisions.ts",
+            "commit": "f6697e91f4684a371fb5e0ec17d163e9ac9d36e2",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-runtime.ts",
+            "commit": "6227fd21ef213f301829421ce6ea1c21c9c7fea7",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat-run-events.ts",
+            "commit": "40e93eeba5229589ee00fc3190ada8a58a0e1532",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/remote-workspace-transport.ts",
+            "commit": "616dcf1c0d64df45012678e0338884b947261451",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-harness-verification.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: harness verification errors must redact tokens, URL credentials and private passwords (L39)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: harness verification errors must redact tokens, URL credentials and private passwords (L39)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "4cd6decde2f3d84b03d75fd1f18a34f8acdd29d7",
+        "path": "server/src/__tests__/agent-harness-verification.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data handling: inherited OAuth references must not leak token values or cross company boundaries (L617)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "principal privacy inheritance: carry LANGFUSE_TRACING_ENABLED=false through every hire road without copying unrelated parent environment (L186)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data handling: inherited OAuth references must not leak token values or cross company boundaries (L617)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+        "path": "server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-live-run-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: keeps missing and cross-company %s lookups indistinguishable (L479)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: keeps missing and cross-company %s lookups indistinguishable (L488)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: keeps missing and cross-company %s lookups indistinguishable (L479)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "0aa893651a24b6b25b02a37d3777822bef24ff2c",
+        "path": "server/src/__tests__/agent-live-run-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-permissions-routes.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: requires instance administration to enable agent-scoped raw provider traces (L730)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: requires instance administration to enable agent-scoped raw provider traces (L731)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. custody: requires instance administration to enable agent-scoped raw provider traces (L730)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-lifecycle.ts",
+            "commit": "2db3ca0a8956a775edf18e217cf97a0fd091c2ce",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-runner-selection.ts",
+            "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agents.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/issues.ts",
+            "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-task-hierarchy-depth.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: rejects a parent from another company on create and move (L273)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: rejects a parent from another company on create and move (L298)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: rejects a parent from another company on create and move (L273)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "133a08861bea3b9d12e436ed99dc32aeaea6a193",
+        "path": "server/src/__tests__/agent-task-hierarchy-depth.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-test-environment-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: rejects an active environment bound to another company (L1457)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: rejects an active environment bound to another company (L1404)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. data: rejects an active environment bound to another company (L1457)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-lifecycle.ts",
+            "commit": "2db3ca0a8956a775edf18e217cf97a0fd091c2ce",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-runner-selection.ts",
+            "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-runtime.ts",
+            "commit": "6227fd21ef213f301829421ce6ea1c21c9c7fea7",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/agent-volume-free-config-patch.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data isolation: another company cannot change an agent configuration or tracing policy (L143)",
+          "ref": "default",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. client-data isolation: another company cannot change an agent configuration or tracing policy (L143)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/ai-connections.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: commits one exchanged token without writable credential recovery storage (L434)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: commits one exchanged token without writable credential recovery storage (L392)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: commits one exchanged token without writable credential recovery storage (L434)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/routes/agents.ts",
+            "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/environment-runtime.ts",
+            "commit": "6227fd21ef213f301829421ce6ea1c21c9c7fea7",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/setup-readiness.ts",
+            "commit": "67cbd53c34c903ec3c1678aef451f64772861925",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/tool-access.ts",
+            "commit": "368fd5e480e8aa81b10dbbd8bed36ae220505504",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/ai-provider-routing.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: routes OpenRouter through each harness (L164)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: routes OpenRouter through each harness (L129)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: routes OpenRouter through each harness (L164)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/ai-provider-routing.ts",
+            "commit": "8b5fb40f63550a94e6e3fa7cc937536d312b1129",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/chat-channels.integration.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: loads only the current configured instruction skills, never provider links or another company (L2771)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: loads only the current configured instruction skills, never provider links or another company (L2784)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: loads only the current configured instruction skills, never provider links or another company (L2771)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+        "path": "server/src/__tests__/chat-channels.integration.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/company-portability.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exports referenced skills as stubs by default with sanitized Paperclip extension data (L624)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exports referenced skills as stubs by default with sanitized Paperclip extension data (L624)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets/client-data: exports referenced skills as stubs by default with sanitized Paperclip extension data (L624)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-lifecycle.ts",
+            "commit": "2db3ca0a8956a775edf18e217cf97a0fd091c2ce",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agent-runner-selection.ts",
+            "commit": "294a0554de570ef85033e2166e54de6cc8af002d",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/agents.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/issues.ts",
+            "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/provider-profile.ts",
+            "commit": "6101e8e84359c52e50adce6d0ba6ffc9725c0e15",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/secrets.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/coordinator-handoff.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "privacy: limits direct-task projections to this creator, current assignee and company, retaining current privacy checks (L107)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "privacy: limits direct-task projections to this creator, current assignee and company, retaining current privacy checks (L107)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. privacy: limits direct-task projections to this creator, current assignee and company, retaining current privacy checks (L107)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "a83c7e9dedbcd5c65b897f6db1db48bc508428c7",
+        "path": "server/src/__tests__/coordinator-handoff.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/environment-execution-target.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: keeps streamed log text and secret values out of span attributes (L1291)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: keeps streamed log text and secret values out of span attributes (L1308)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: keeps streamed log text and secret values out of span attributes (L1291)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+        "path": "server/src/__tests__/environment-execution-target.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/git-credentials.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: returns null for non-GitHub URLs without touching the secret store (L125)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: returns null for non-GitHub URLs without touching the secret store (L161)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: returns null for non-GitHub URLs without touching the secret store (L125)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "6612f3da12d95ec9c4a095e303f97abdbcd098aa",
+        "path": "server/src/__tests__/git-credentials.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/github-operation-credentials.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: never selects another company's shared App for the same repository owner (L122)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: never selects another company's shared App for the same repository owner (L122)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: never selects another company's shared App for the same repository owner (L122)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "dc9466d5de45bfd61e93b32195fed18935a16077",
+        "path": "server/src/__tests__/github-operation-credentials.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/heartbeat-execution-configuration.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: clean up acquired credentials and redact diagnostics on subsequent preparation failure (L729)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: clean up acquired credentials and redact diagnostics on subsequent preparation failure (L961)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: clean up acquired credentials and redact diagnostics on subsequent preparation failure (L729)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+        "path": "server/src/__tests__/heartbeat-execution-configuration.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/heartbeat-resolved-recovery-receipts.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data handling: foreign task/company recovery receipts must not launch a run or publish a notice (L201)",
+          "ref": "hq",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client-data handling: foreign task/company recovery receipts must not launch a run or publish a notice (L201)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "120afa9e156ded88e244e78903969814a347fe03",
+        "path": "server/src/__tests__/heartbeat-resolved-recovery-receipts.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/heartbeat-run-event-retry.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "trace custody: retry event append without duplicating the committed trace event (L38)",
+          "ref": "hq",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. trace custody: retry event append without duplicating the committed trace event (L38)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "40e93eeba5229589ee00fc3190ada8a58a0e1532",
+        "path": "server/src/__tests__/heartbeat-run-event-retry.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/heartbeat-run-privacy-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client privacy: unauthorized readers receive no private run content (L290)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "client privacy: unauthorized readers receive no private run content (L291)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client privacy: unauthorized readers receive no private run content (L290)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "5d26ec06b388c6d5ea8febe3b3f15938fb006502",
+        "path": "server/src/__tests__/heartbeat-run-privacy-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/heartbeat-workspace-session.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: preserves session context on execution review handoff wakes (L2052)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: preserves session context on execution review handoff wakes (L2108)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: preserves session context on execution review handoff wakes (L2052)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "801704fc224a58187a18b08578f27b3b916b8c42",
+        "path": "server/src/__tests__/heartbeat-workspace-session.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/inbox-mine-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: keeps private and missing task runs locked and excludes another company's data (L125)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: keeps private and missing task runs locked and excludes another company's data (L125)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: keeps private and missing task runs locked and excludes another company's data (L125)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+        "path": "server/src/__tests__/inbox-mine-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-access-grants-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: creates and enriches explicit grants idempotently while rejecting unauthorized and open shares (L311)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "privacy: rejects agent privacy without current person authority: %s (L298)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: creates and enriches explicit grants idempotently while rejecting unauthorized and open shares (L311)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+        "path": "server/src/__tests__/issue-access-grants-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: denies company-wide issue list routes for task bridge keys (L863)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: denies company-wide issue list routes for task bridge keys (L871)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: denies company-wide issue list routes for task bridge keys (L863)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "447262f3980f4c9050f937e722ba4c51a19a3285",
+        "path": "server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-chat-bootstrap-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: returns 404 for a missing, private or other-company task through the single-task route (L202)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: returns 404 for a missing, private or other-company task through the single-task route (L406)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: returns 404 for a missing, private or other-company task through the single-task route (L202)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+        "path": "server/src/__tests__/issue-chat-bootstrap-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-comment-redaction.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data deletion: deleted comment bodies must be absent from reads, context and wake payloads (L150)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "client-data deletion: deleted comment bodies must be absent from reads, context and wake payloads (L174)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client-data deletion: deleted comment bodies must be absent from reads, context and wake payloads (L150)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "133a08861bea3b9d12e436ed99dc32aeaea6a193",
+        "path": "server/src/__tests__/issue-comment-redaction.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: fails closed with 404 for a cross-company task even with a grant in the agent's own company (L1)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: fails closed with 404 for a cross-company task even with a grant in the agent's own company (L1230)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: fails closed with 404 for a cross-company task even with a grant in the agent's own company (L1)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "b73a9c08034f729fdb4a9ef291b38e772cdc569c",
+        "path": "server/src/__tests__/issue-scheduled-retry-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-summaries-routes.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: does not disclose a private blocker through a readable blocked task (L161)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: does not disclose a private blocker through a readable blocked task (L409)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: does not disclose a private blocker through a readable blocked task (L161)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+        "path": "server/src/__tests__/issue-summaries-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/issue-thread-interaction-routes.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: does not read conversation records across the company boundary (L680)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: does not read conversation records across the company boundary (L700)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: does not read conversation records across the company boundary (L680)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "a83c7e9dedbcd5c65b897f6db1db48bc508428c7",
+        "path": "server/src/__tests__/issue-thread-interaction-routes.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/native-harness-backup-expiration-config.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "trace custody: native runner evidence retention must never fall below one day (L41)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "trace custody: native runner evidence retention must never fall below one day (L41)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. trace custody: native runner evidence retention must never fall below one day (L41)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "bb89c0a5ad68dd782ede977b8829636aaf7f5652",
+        "path": "server/src/__tests__/native-harness-backup-expiration-config.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/plugin-orchestration-apis.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: approvals.decide applies for an active member and redacts secret payload fields (L1193)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: approvals.decide applies for an active member and redacts secret payload fields (L1279)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: approvals.decide applies for an active member and redacts secret payload fields (L1193)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "2110976f4778921aec8915bda1c8ece20b4532ac",
+        "path": "server/src/__tests__/plugin-orchestration-apis.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/project-repositories-persistence.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: loads only usable connection grants, deduplicates repos, and reports partial provider failures (L119)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: loads only usable connection grants, deduplicates repos, and reports partial provider failures (L124)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: loads only usable connection grants, deduplicates repos, and reports partial provider failures (L119)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "368fd5e480e8aa81b10dbbd8bed36ae220505504",
+        "path": "server/src/__tests__/project-repositories-persistence.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/provider-trace-store.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: removes exact bytes and masks secret-shaped fields and values (L28)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: removes exact bytes and masks secret-shaped fields and values (L28)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: removes exact bytes and masks secret-shaped fields and values (L28)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/services/provider-trace-store.ts",
+            "commit": "bb89c0a5ad68dd782ede977b8829636aaf7f5652",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/__tests__/task-cold-open.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: retains tool lifecycle rows and removes successful Plan receipt bodies in the database (L236)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: retains tool lifecycle rows and removes successful Plan receipt bodies in the database (L271)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: retains tool lifecycle rows and removes successful Plan receipt bodies in the database (L236)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "20158bb6b52dca55e3f95efdd9285eb965d419bd",
+        "path": "server/src/__tests__/task-cold-open.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/task-interruption-query.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: redacts registered run secrets from both task detail and list provider explanations (L356)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: redacts registered run secrets from both task detail and list provider explanations (L597)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: redacts registered run secrets from both task detail and list provider explanations (L356)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "01da49fe4f3353011ce6cbf50ae572ae3fa0ae18",
+        "path": "server/src/__tests__/task-interruption-query.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/task-workspace-binding.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "privacy: retains app-record privacy without physical-root history when an update %ss its source (L60)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "privacy: retains app-record privacy without physical-root history when an update %ss its source (L82)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. privacy: retains app-record privacy without physical-root history when an update %ss its source (L60)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+        "path": "server/src/__tests__/task-workspace-binding.test.ts"
+      }
+    },
+    {
+      "path": "server/src/__tests__/tool-gateway-service.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data handling: quarantine a mismatched request without modifying another company's invocation (L1258)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "client-data handling: quarantine a mismatched request without modifying another company's invocation (L1272)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client-data handling: quarantine a mismatched request without modifying another company's invocation (L1258)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "6612f3da12d95ec9c4a095e303f97abdbcd098aa",
+        "path": "server/src/__tests__/tool-gateway-service.test.ts"
+      }
+    },
+    {
+      "path": "server/src/modules/agent-lifecycle/__tests__/diagnostics.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(store.defer.mock.calls)).not.toContain(\"secret provider output\"); (L130)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(store.defer.mock.calls)).not.toContain(\"secret provider output\"); (L130)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(store.defer.mock.calls)).not.toContain(\"secret provider output\"); (L130)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "25eba1c81583a10fdced6a91761622991c81e45b",
+        "path": "server/src/modules/agent-lifecycle/__tests__/diagnostics.test.ts"
+      }
+    },
+    {
+      "path": "server/src/modules/agent-lifecycle/__tests__/verification-retry.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: persists a failed test across worker restarts without scanning, claiming, or probing it again (L138)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: persists a failed test across worker restarts without scanning, claiming, or probing it again (L203)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: persists a failed test across worker restarts without scanning, claiming, or probing it again (L138)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "4cd6decde2f3d84b03d75fd1f18a34f8acdd29d7",
+        "path": "server/src/modules/agent-lifecycle/__tests__/verification-retry.test.ts"
+      }
+    },
+    {
+      "path": "server/src/modules/run-dispatch/adapters/postgres.test.ts",
+      "classes": [
+        "money"
+      ],
+      "evidence": [
+        {
+          "reason": "money: denies an overrun at final handoff and leaves its budget stop to the worker (L832)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "money: denies an overrun at final handoff and leaves its budget stop to the worker (L946)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. money: denies an overrun at final handoff and leaves its budget stop to the worker (L832)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+        "path": "server/src/modules/run-dispatch/adapters/postgres.test.ts"
+      }
+    },
+    {
+      "path": "server/src/modules/wake-queue/adapters/postgres.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: fails a deferred wake whose agent belongs to a different company, without creating a run (L1049)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: fails a deferred wake whose agent belongs to a different company, without creating a run (L1389)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: fails a deferred wake whose agent belongs to a different company, without creating a run (L1049)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "5860e2b249c0cd75b938b8b8b74d35f4290a82a2",
+        "path": "server/src/modules/wake-queue/adapters/postgres.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/execution-continuation-history-read.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "data: keeps full ordered history and source-agent scope without cross-company or cross-task receipts (L106)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "data: keeps full ordered history and source-agent scope without cross-company or cross-task receipts (L199)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. data: keeps full ordered history and source-agent scope without cross-company or cross-task receipts (L106)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/execution-continuation.ts",
+            "commit": "457b10c7e16abd08c0475fc45514a920c4162955",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/execution-continuation.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "data: rejects another company and an invalidated task owner (L514)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: C31 pre-upgrade saved reads retain omission only in the saving session: %s (L365)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. data: rejects another company and an invalidated task owner (L514)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "d5c4095e3dc08ca70f6617f90dd12e070598f79e",
+        "path": "server/src/services/execution-continuation.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/execution-projection-recovery.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data privacy: recovery projections must omit private untrusted lifecycle details (L58)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client-data privacy: recovery projections must omit private untrusted lifecycle details (L58)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "25eba1c81583a10fdced6a91761622991c81e45b",
+        "path": "server/src/services/execution-projection-recovery.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/gateway-models.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: model catalog warnings must not log provider keys or private provider errors (L70)",
+          "ref": "hq",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: model catalog warnings must not log provider keys or private provider errors (L70)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "3d15310648dbeefafae7707298497848f117fce0",
+        "path": "server/src/services/gateway-models.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/heartbeat/recovery.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(warning.mock.calls)).not.toContain(\"private-credential\"); (L1039)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(warning.mock.calls)).not.toContain(\"private-credential\"); (L1219)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(warning.mock.calls)).not.toContain(\"private-credential\"); (L1039)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "4f64f14eddcf3ef1d8212eb35b912346ad990fee",
+        "path": "server/src/services/heartbeat/recovery.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/heartbeat/run-completion.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: keeps completion and session persistence moving after a response comment fails (L778)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: keeps completion and session persistence moving after a response comment fails (L826)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: keeps completion and session persistence moving after a response comment fails (L778)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "787fc9b6a2af5fc23f4f80764a0ad6838ee8d172",
+        "path": "server/src/services/heartbeat/run-completion.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/heartbeat/runtime-selection.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: checkpoints the real instruction copy under the selected agent-default warm policy (changed: %s) (L267)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: checkpoints the real instruction copy under the selected agent-default warm policy (changed: %s) (L267)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "44ebb835a654560078475069c6f5ca2058bcdd31",
+        "path": "server/src/services/heartbeat/runtime-selection.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/heartbeat/workspace-preparation.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data authority: unauthorized workspace selection must not fall back to host data (L780)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "client-data authority: unauthorized workspace selection must not fall back to host data (L845)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client-data authority: unauthorized workspace selection must not fall back to host data (L780)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "e6baef454180dd8447631986682e81a194d5f99c",
+        "path": "server/src/services/heartbeat/workspace-preparation.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/continued-session.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "session hand-over custody: deliver whole comments verbatim and preserve all unseen recovery-history events (L66)",
+          "ref": "hq",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. session hand-over custody: deliver whole comments verbatim and preserve all unseen recovery-history events (L66)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+        "path": "server/src/services/native-runtime/continued-session.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/first-turn-queued-input.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "session-input privacy: a first-turn claim must not consume another user's queued message (L148)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "session-input privacy: a first-turn claim must not consume another user's queued message (L546)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. session-input privacy: a first-turn claim must not consume another user's queued message (L148)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "d5c4095e3dc08ca70f6617f90dd12e070598f79e",
+        "path": "server/src/services/native-runtime/first-turn-queued-input.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-continuous-reply.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "trace custody: recovery must leave every stored run event byte-equivalent while publishing only exactly bound final replies once (L66)",
+          "ref": "hq",
+          "verdict": "KEEP",
+          "owner": "ours",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. trace custody: recovery must leave every stored run event byte-equivalent while publishing only exactly bound final replies once (L66)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "a4ad89867e205cca72cf78aec7c291fe73c67cfc",
+        "path": "server/src/services/native-runtime/native-continuous-reply.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-failed-turn-continuation.integration.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(summary).not.toContain(\"privateStack\"); (L772)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(summary).not.toContain(\"privateStack\"); (L772)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "b1b8d9478acfe9d06de0b188f352505941c5e265",
+        "path": "server/src/services/native-runtime/native-failed-turn-continuation.integration.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-github-access.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(await readFile(path.join(b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, \"gh\"), \"utf8\")).not.toContain(b.env.PAPERCLIP_GITHUB_BROKER_TOKEN); (L209)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(await readFile(path.join(b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, \"gh\"), \"utf8\")).not.toContain(b.env.PAPERCLIP_GITHUB_BROKER_TOKEN); (L278)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(await readFile(path.join(b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, \"gh\"), \"utf8\")).not.toContain(b.env.PAPERCLIP_GITHUB_BROKER_TOKEN); (L209)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "dc9466d5de45bfd61e93b32195fed18935a16077",
+        "path": "server/src/services/native-runtime/native-github-access.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-provider-failure.integration.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(diagnostics)).not.toContain(\"Private\"); (L169)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(diagnostics)).not.toContain(\"Private\"); (L450)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(diagnostics)).not.toContain(\"Private\"); (L169)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "ab2ecdcc731d7b484dc7ad38e00c5173e39a92b1",
+        "path": "server/src/services/native-runtime/native-provider-failure.integration.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-recovered-owner-followup.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: rehydrates the current %s run marker from its own checkpoint instead of an earlier turn (L390)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: rehydrates the current %s run marker from its own checkpoint instead of an earlier turn (L395)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: rehydrates the current %s run marker from its own checkpoint instead of an earlier turn (L390)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "7af7aa864bba32d4fdd0a91508e2e8d6fe832b09",
+        "path": "server/src/services/native-runtime/native-recovered-owner-followup.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-run-log-watermark.test.ts",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "privacy: leaves an old privacy-mangled canonical prefix failed and byte-identical (L326)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "privacy: leaves an old privacy-mangled canonical prefix failed and byte-identical (L321)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. privacy: leaves an old privacy-mangled canonical prefix failed and byte-identical (L326)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat/run-output.ts",
+            "commit": "8893505abaeb1d5a8b9cd056e8a2859f6b76c4eb",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/instance-settings.ts",
+            "commit": "ed4719df5c7bd908072bf2d8979eed94296ca7ab",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-runner-execution-driver.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(pino.stdSerializers.err(error))).not.toContain(\"fixture-private\"); (L56)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(pino.stdSerializers.err(error))).not.toContain(\"fixture-private\"); (L72)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(pino.stdSerializers.err(error))).not.toContain(\"fixture-private\"); (L56)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+        "path": "server/src/services/native-runtime/native-runner-execution-driver.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-runner-file-handoff.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: stages only exact wake-bound inbound bytes without exposing an API credential (L682)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: stages only exact wake-bound inbound bytes without exposing an API credential (L681)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: stages only exact wake-bound inbound bytes without exposing an API credential (L682)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/heartbeat-run-summary.ts",
+            "commit": "134b085a4c25f8aebf5bc9286b5ed83feb1a77c1",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/issues.ts",
+            "commit": "d5107f55679782bc79208993a91d7b462e8bf6ff",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/native-runner-file-handoff.ts",
+            "commit": "133a08861bea3b9d12e436ed99dc32aeaea6a193",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/paperclip-runner-tool-authority.ts",
+            "commit": "63acd890204dcd92ce381aa5129c8e876bc371cb",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-session-executor.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: requires verified migration continuity before restoring a retained warm session into a fresh sandbox (L3607)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: leaves a Pi session's re-creatable tool stores out of its save, never its conversation (L4044)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: requires verified migration continuity before restoring a retained warm session into a fresh sandbox (L3607)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "2aa0f08df41effc38404e72aa80fece9319643ec",
+        "path": "server/src/services/native-runtime/native-session-executor.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-session-handoff.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "session/transcript hand-over: preserve the original goal and prior answer while excluding reset, deleted and future history (L101)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "session/transcript hand-over: preserve required original turn context and excerpt provenance; never misrepresent a preview as the complete saved turn (L110)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. session/transcript hand-over: preserve the original goal and prior answer while excluding reset, deleted and future history (L101)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+        "path": "server/src/services/native-runtime/native-session-handoff.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-session-resume.test.ts",
+      "classes": [
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: does not rebind the saved session that still refuses attachment (L288)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: does not rebind the saved session that still refuses attachment (L288)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "5036735eae42e6e798a265d871e75360df524107",
+        "path": "server/src/services/native-runtime/native-session-resume.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-task-session-publication.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(run.runnerProfileJson)).not.toContain(\"private-prepared-param\"); (L99)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(run.runnerProfileJson)).not.toContain(\"private-prepared-param\"); (L100)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: exported or persisted data must satisfy expect(JSON.stringify(run.runnerProfileJson)).not.toContain(\"private-prepared-param\"); (L99)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "0960d9c760854814610660c3fba99f759d9c56bd",
+        "path": "server/src/services/native-runtime/native-task-session-publication.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-usage-accounting.test.ts",
+      "classes": [
+        "money",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "money/session custody: restored turns missing a final receipt must retain explicit incomplete-cost provenance and replay idempotently (L77)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "money/session custody: restored turns missing a final receipt must retain explicit incomplete-cost provenance and replay idempotently (L77)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. money/session custody: restored turns missing a final receipt must retain explicit incomplete-cost provenance and replay idempotently (L77)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "server/src/services/native-runtime/native-usage-accounting.ts",
+            "commit": "3f4b7cb37af3006099663004533f1a1ed8f79623",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-usage-delivery.integration.test.ts",
+      "classes": [
+        "money"
+      ],
+      "evidence": [
+        {
+          "reason": "money accounting custody: attribute delivered usage to its actual owner instead of charging the delivering run (L304)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "money accounting custody: attribute delivered usage to its actual owner instead of charging the delivering run (L304)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. money accounting custody: attribute delivered usage to its actual owner instead of charging the delivering run (L304)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/db/src/index.ts",
+            "commit": "7ba734e6129cf9f3492faa62caf446794f52c5c6",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/native-usage-delivery.ts",
+            "commit": "a19c343e5d536c60090a70696d24e1f39f22cbb8",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/native-warm-capability.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential",
+        "session-trace"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: admits the saved Copilot token with its session-owned home and file handoff (L9)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "custody: admits the saved Copilot token with its session-owned home and file handoff (L9)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: admits the saved Copilot token with its session-owned home and file handoff (L9)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "23306bba73a0ea802df6476c932df48491c530a3",
+        "path": "server/src/services/native-runtime/native-warm-capability.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/paperclip-control-plane-port.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "custody: retains the original deferred observer rejection for checkpoint and result acceptance (L532)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: masks the rest of a secret that arrives after a controller restart between deltas (L736)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. custody: retains the original deferred observer rejection for checkpoint and result acceptance (L532)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "e6baef454180dd8447631986682e81a194d5f99c",
+        "path": "server/src/services/native-runtime/paperclip-control-plane-port.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/native-runtime/setup-readiness.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: redacts checked file credentials from %s native probe errors without exporting them to env (L330)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: redacts checked file credentials from %s native probe errors without exporting them to env (L296)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: own-test basename, direct import, or explicit static read of source this fork changed after the fork base. secrets: redacts checked file credentials from %s native probe errors without exporting them to env (L330)",
+      "ownership": {
+        "kind": "tests-fork-changed-source",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "sources": [
+          {
+            "path": "packages/adapter-utils/src/execution-target.ts",
+            "commit": "6f52823af93c56554b34a05d90fcbb1e29e7ad5c",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "packages/shared/src/index.ts",
+            "commit": "9dc9a7aeab5748cc8eb4713fab151d816ccd35d5",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/realtime/runner-prp-ws.ts",
+            "commit": "6a2883e24ffdf94f58a8ce0ad3e4a16f2425255a",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/native-session-executor.ts",
+            "commit": "2aa0f08df41effc38404e72aa80fece9319643ec",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/services/native-runtime/setup-readiness.ts",
+            "commit": "67cbd53c34c903ec3c1678aef451f64772861925",
+            "tie": "own-test-or-direct-import"
+          },
+          {
+            "path": "server/src/vendor/paperclip-runner/index.ts",
+            "commit": "9e6e32f2f8df8e089211c4c7d4d0ca5156eb649d",
+            "tie": "own-test-or-direct-import"
+          }
+        ]
+      }
+    },
+    {
+      "path": "server/src/services/system-recovery-state.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: persists only allowlisted source-verification evidence without changing the failure budget (L127)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: persists only allowlisted source-verification evidence without changing the failure budget (L164)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: persists only allowlisted source-verification evidence without changing the failure budget (L127)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "e6baef454180dd8447631986682e81a194d5f99c",
+        "path": "server/src/services/system-recovery-state.test.ts"
+      }
+    },
+    {
+      "path": "server/src/services/task-interruption-presentation.test.ts",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: remove a registered secret spanning the diagnostic truncation boundary (L454)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: remove a registered secret spanning the diagnostic truncation boundary (L785)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: remove a registered secret spanning the diagnostic truncation boundary (L454)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "827217a7bd1d5aebd6c21734ce6dddb9b99922ea",
+        "path": "server/src/services/task-interruption-presentation.test.ts"
+      }
+    },
+    {
+      "path": "ui/src/components/AgentConfigForm.render.test.tsx",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data: never renders the OAuth token in the Document Object Model (L4119)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data: never renders the OAuth token in the Document Object Model (L4363)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data: never renders the OAuth token in the Document Object Model (L4119)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "97b8c71222965194d4c129a777d4ec72ac3f3166",
+        "path": "ui/src/components/AgentConfigForm.render.test.tsx"
+      }
+    },
+    {
+      "path": "ui/src/components/ExecutionBlockerNotice.test.tsx",
+      "classes": [
+        "client-or-principal-data"
+      ],
+      "evidence": [
+        {
+          "reason": "client-data privacy: execution blockers must not render raw private result payloads (L89)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. client-data privacy: execution blockers must not render raw private result payloads (L89)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "c44d0883d531147500a2466dd8783d6e0a3246ae",
+        "path": "ui/src/components/ExecutionBlockerNotice.test.tsx"
+      }
+    },
+    {
+      "path": "ui/src/components/IssueChatThread.test.tsx",
+      "classes": [
+        "money"
+      ],
+      "evidence": [
+        {
+          "reason": "money: offers no resume action for budget pauses (L4531)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "money: offers no resume action for budget pauses (L4557)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. money: offers no resume action for budget pauses (L4531)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "91483efbc43c08681164bb49c221bd1c850e8720",
+        "path": "ui/src/components/IssueChatThread.test.tsx"
+      }
+    },
+    {
+      "path": "ui/src/components/transcript/native-run-events.test.ts",
+      "classes": [
+        "client-or-principal-data",
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets/client-data handling: malformed or foreign-run event envelopes must not render provider-native secrets or messages (L1196)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets/client-data handling: malformed or foreign-run event envelopes must not render provider-native secrets or messages (L1196)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets/client-data handling: malformed or foreign-run event envelopes must not render provider-native secrets or messages (L1196)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "bae6cb47c107ecb9ad20fb096a9b1e0fb4cf5f6a",
+        "path": "ui/src/components/transcript/native-run-events.test.ts"
+      }
+    },
+    {
+      "path": "ui/src/pages/apps/AppsConnect.test.tsx",
+      "classes": [
+        "credential"
+      ],
+      "evidence": [
+        {
+          "reason": "secrets: inline aggregator saves and resumes a draft without storing credentials in browser storage (L693)",
+          "ref": "default",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream",
+          "kind": "unit"
+        },
+        {
+          "reason": "secrets: inline aggregator saves and resumes a draft without storing credentials in browser storage (L794)",
+          "ref": "hq",
+          "verdict": "KEEP AS GATE",
+          "owner": "upstream-modified",
+          "kind": "unit"
+        }
+      ],
+      "reason": "Never-OK guard: this fork changed the test after the fork base. secrets: inline aggregator saves and resumes a draft without storing credentials in browser storage (L693)",
+      "ownership": {
+        "kind": "fork-changed-test",
+        "base": "1b1861c29d13427bac196932c19cb683c930e205",
+        "commit": "e9466cfe8ffa8d70d25f3a4361a1bcd9422f615d",
+        "path": "ui/src/pages/apps/AppsConnect.test.tsx"
+      }
+    }
+  ],
+  "ownershipBase": "1b1861c29d13427bac196932c19cb683c930e205",
+  "ownershipHead": "cded85874e33cee00599d150b63577a9ff5d0ed7",
+  "ownershipMethod": "git log --name-only --no-renames BASE..HEAD (not a net diff); ALWAYS retains guard test files themselves added or changed by this fork, audited guards with ours or upstream-modified evidence, plus issue-linked recorded faults. Other source-only ownership runs affected or nightly."
+}

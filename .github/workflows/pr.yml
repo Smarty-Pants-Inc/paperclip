@@ -14,6 +14,6 @@ permissions:
 jobs:
   ci:
     if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci'
-    # Execute the reviewed fork workflow, including its test prerequisites.
-    # Permissions remain read-only; this caller passes no secrets.
+    # Execute the reviewed fork policy at this same head, not master's old
+    # shard plan. Permissions remain read-only; no secrets are passed.
     uses: ./.github/workflows/pr-trusted.yml

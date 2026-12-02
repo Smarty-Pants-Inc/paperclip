@@ -1,0 +1,116 @@
+name: Nightly full unit suite
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Full qualification is never filtered by the per-change unit policy.
+  PAPERCLIP_CI_UNIT_GATE: 'off'
+  PAPERCLIP_VITEST_RETRY: '0'
+
+concurrency:
+  group: unit-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: smarty/main
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Plan the unfiltered unit partitions
+        id: plan
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          const lanes = JSON.parse(readFileSync('.github/ci-task-matrix.json', 'utf8'));
+          const include = lanes.general_tests.map(lane => ({
+            suite: lane.group_label.replaceAll('/', '-'),
+            command: `pnpm test:general --group ${lane.group}` + (lane.shard_count > 1 ? ` --shard-index ${lane.shard_index} --shard-count ${lane.shard_count}` : ''),
+            prepare: lane.group === 'general-server-without-chat',
+          }));
+          for (const lane of lanes.verify_serialized_server) include.push({
+            suite: `serialized-${lane.shard_index + 1}-${lane.shard_count}`,
+            command: `pnpm test:serialized --shard-index ${lane.shard_index} --shard-count ${lane.shard_count}`,
+            prepare: false,
+          });
+          include.push(
+            { suite: 'runner', command: 'pnpm --filter @paperclipai/paperclip-runner exec vitest run && pnpm --filter @paperclipai/paperclip-runner run test:rust', prepare: true },
+            { suite: 'runner-support', command: 'pnpm test:e2e:runner:unit', prepare: false },
+            { suite: 'standalone-and-node', command: 'node scripts/ci/run-unit-supplement.mjs', prepare: true },
+            { suite: 'sandbox-providers', command: 'node scripts/test-sandbox-providers.mjs', prepare: false },
+          );
+          appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include })}\n`);
+          NODE
+
+  units:
+    name: Full units (${{ matrix.suite }})
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: smarty/main
+      - name: Initialize retained results
+        run: |
+          mkdir -p unit-results
+          git rev-parse HEAD > unit-results/revision.txt
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        env:
+          NPM_CONFIG_AUDIT: 'false'
+          NPM_CONFIG_FUND: 'false'
+          NPM_CONFIG_UPDATE_NOTIFIER: 'false'
+        with:
+          version: 9.15.4
+      - uses: ./.github/actions/setup-ci-dependencies
+      - name: Prepare Runner fixtures
+        if: matrix.prepare
+        run: |
+          set -euo pipefail
+          {
+            pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
+            pnpm --filter @paperclipai/paperclip-runner run build:rust
+          } 2>&1 | tee unit-results/preparation.log
+      - name: Run the full unit lane
+        env:
+          UNIT_COMMAND: ${{ matrix.command }}
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          printf '%s\n' "$UNIT_COMMAND" > unit-results/command.txt
+          bash -o pipefail -c "$UNIT_COMMAND" 2>&1 | tee unit-results/output.log
+      - name: Retain full unit results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: unit-nightly-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: |
+            unit-results/
+            .ci-test-timings/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

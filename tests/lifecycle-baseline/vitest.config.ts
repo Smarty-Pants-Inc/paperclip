@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { defineConfig } from "../../scripts/ci/vitest-unit-gate.ts";
 import { resolve } from "node:path";
 import { lanes } from "./inventory.mjs";
 const root = resolve(import.meta.dirname, "../..");

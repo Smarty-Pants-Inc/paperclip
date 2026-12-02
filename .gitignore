@@ -32,6 +32,7 @@ check-*.mjs
 !.github/scripts/check-*.mjs
 !.github/scripts/tests/check-*.mjs
 !scripts/check-*.mjs
+!scripts/ci/check-unit-gate.mjs
 new-agent*.json
 newcompany.json
 seed-*.mjs
@@ -101,6 +102,8 @@ test-results/
 # Opt-in CI timing artifacts
 .ci-profile/
 .ci-test-selection/
+.ci-unit-gate/
+unit-results/
 
 # Content-addressed CI task results
 .turbo/

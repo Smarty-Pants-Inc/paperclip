@@ -46,7 +46,7 @@ jobs:
       - name: Verify timing data and complete shard coverage
         if: steps.pending.outputs.count == '0'
         run: >-
-          node --test scripts/ci/test-selection-timings.test.mjs scripts/ci/test-selection-pr-timings.test.mjs
+          node scripts/ci-profile/node-test.mjs scripts/ci/test-selection-timings.test.mjs scripts/ci/test-selection-pr-timings.test.mjs
           scripts/__tests__/run-vitest-stable-shard.test.mjs scripts/__tests__/e2e-shard.test.mjs
       - name: Open a timing-only pull request
         if: steps.pending.outputs.count == '0'

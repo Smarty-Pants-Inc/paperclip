@@ -2,7 +2,7 @@ import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "../../scripts/ci/vitest-unit-gate.ts";
 import { RunnerSequencer } from "./scripts/vitest-sequencer.mjs";
 import { retryReporterEnabled, vitestRetryCount } from "../../scripts/ci/vitest-retry.mjs";
 
