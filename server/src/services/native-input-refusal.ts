@@ -1,5 +1,7 @@
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isPersonOwnWake } from "./person-own-wake.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
@@ -62,11 +64,22 @@ export async function nativeInputSizeRefusalTaskIds(db: Db, companyId: string, i
 }
 /** Compatibility name: both existing askers now ask the same lifecycle question. */
 export const latestTaskRunIsNativeInputSizeRefusal = hasUnchangedNativeInputRefusal;
-/** A comment changes input, not the stop. Only witnessed task work after the
- * refusal clears it; a pre-turn failure (of any kind) cannot erase it. */
+/** A comment changes input, not the stop. Witnessed task work or a succeeded,
+ * committed answer clears it; a pre-turn failure cannot erase it. */
 export async function hasUnchangedNativeInputRefusal(db: Db, scope: Scope): Promise<boolean> {
   const refusal = await latestSizeRefusal(db, scope);
   if (!refusal) return false;
+  // Older producers did not persist the current turn witness. A committed
+  // answer is stronger evidence; success without a result is not enough.
+  const [answered] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+      eq(nativeRunFinalizations.issueId, scope.issueId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(taskRuns(scope), gt(heartbeatRuns.createdAt, refusal.createdAt),
+      gt(heartbeatRuns.finishedAt, refusal.refusedAt), eq(heartbeatRuns.status, "succeeded"),
+      or(and(eq(heartbeatRuns.runtimeMode, "native"), eq(nativeRunFinalizations.phase, "committed"),
+        isNotNull(nativeRunFinalizations.resultId)),
+      and(eq(heartbeatRuns.runtimeMode, "legacy"), isNotNull(heartbeatRuns.resultJson))))).limit(1);
+  if (answered) return false;
   const rows = await db.select({ event: heartbeatRunEvents, runId: heartbeatRuns.id,
     sessionId: heartbeatRuns.nativeSessionId, sourceId: heartbeatRuns.runnerInstanceId, cursors: heartbeatRuns.nativeSourceCursors,
     context: heartbeatRuns.contextSnapshot, profile: heartbeatRuns.runnerProfileJson })
@@ -111,13 +124,41 @@ export async function nativeInputRefusalAllowsPersonWake(db: Db, scope: Scope, i
   idempotencyKey?: string | null; payload: unknown;
 }): Promise<boolean> {
   if (!input.actorId || !isPersonOwnWake({ id: "", companyId: scope.companyId,
-    requestedByActorType: input.actorType ?? null, idempotencyKey: input.idempotencyKey ?? null, payload: input.payload })) return false;
+    requestedByActorType: input.actorType ?? null, idempotencyKey: input.idempotencyKey ?? null, payload: input.payload })) {
+    // A system retry may carry the SAME unused admission, never a new act.
+    // Re-read its pre-dispatch ancestry and original user receipt; inherited
+    // comment text/actor labels alone are not authorization.
+    if (input.actorType !== "system") return false;
+    const context = object(object(input.payload)._paperclipWakeContext);
+    let parentId: unknown = context.retryOfRunId ?? object(input.payload).retryOfRunId;
+    const seen = new Set<string>();
+    while (typeof parentId === "string" && isUuidLike(parentId) && !seen.has(parentId)) {
+      seen.add(parentId);
+      const [parent] = await db.select().from(heartbeatRuns).where(and(taskRuns(scope), eq(heartbeatRuns.id, parentId)));
+      if (!parent || !isPreDispatchResourceWait(parent)) return false;
+      const [wake] = parent.wakeupRequestId ? await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, parent.wakeupRequestId))) : [];
+      if (wake && isPersonOwnWake(wake)) {
+        const sourceId = deriveCommentId(object(object(wake.payload)._paperclipWakeContext), object(wake.payload));
+        const ids = [...new Set([...queuedCommentIdsFromWakePayload(wake.payload), ...(sourceId ? [sourceId] : [])])];
+        for (const commentId of ids.length ? ids : [null]) {
+          if (await nativeInputRefusalAllowsPersonWake(db, scope, { actorType: wake.requestedByActorType,
+            actorId: wake.requestedByActorId, commentId, retryRequestId: readTaskRetryIntent(wake.payload) ? wake.id : null,
+            idempotencyKey: wake.idempotencyKey, payload: wake.payload })) return true;
+        }
+        return false;
+      }
+      parentId = parent.retryOfRunId ?? object(parent.contextSnapshot).retryOfRunId;
+    }
+    return false;
+  }
   const refusal = await latestSizeRefusal(db, scope);
   if (!refusal) return true;
   // Called under the task's existing admission/promotion lock: all messages
   // already waiting when the last attempt was admitted share that attempt.
-  const [attempt] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(taskRuns(scope)).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  const attempts = await db.select().from(heartbeatRuns).where(and(taskRuns(scope),
+    gt(heartbeatRuns.createdAt, refusal.createdAt))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+  const attempt = attempts.find(run => !isPreDispatchResourceWait(run));
   const after = Math.max(refusal.refusedAt.getTime(), attempt?.createdAt.getTime() ?? 0);
   if (input.retryRequestId) {
     const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
