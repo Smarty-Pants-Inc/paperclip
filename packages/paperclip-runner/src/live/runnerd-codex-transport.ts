@@ -4149,6 +4149,9 @@ export function parseAcpxTurnControlCapabilities(
   return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };
 }
 
+const PROVIDER_EXIT_FIELDS = ["provider", "code", "exitCode", "signal", "expected", "previousTurnCompleted",
+  "completedByExitedProcess", "processGeneration", "completedTurnProcessGeneration", "activeProviderTurnId"] as const;
+
 class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
@@ -8788,8 +8791,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? [{ method: "paperclip/canonicalProviderEvent", params: {
               ...(this.#threadId ? { threadId: this.#threadId } : {}),
               ...(this.#turnId ? { turnId: this.#turnId } : {}),
+              // Named fields only: no other payload text reaches the diagnostic.
               eventType: "harness.diagnostic", payload: {
-                ...sessionUpdatePayload,
+                ...Object.fromEntries(PROVIDER_EXIT_FIELDS
+                  .filter(key => key in sessionUpdatePayload).map(key => [key, sessionUpdatePayload[key]])),
                 driver: exitedProviderDriver,
                 runnerdSourceEventId: event.sourceEventId,
                 message: `The agent driver (${exitedProviderDriver}) ended during the turn (exit code ${sessionUpdatePayload.exitCode})`,

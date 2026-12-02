@@ -4514,7 +4514,8 @@ it.each([
     };
     const wake = () => (core.store as unknown as { onChange: (() => void) | null }).onChange?.();
     const payload = { provider: "pi_rpc", code: "provider_exited", ...exit, expected: false };
-    const sourceEventId = commit("session.failed", payload);
+    // An extra text field in the runner payload must not reach the diagnostic.
+    const sourceEventId = commit("session.failed", { ...payload, stderr: "provider output text" });
     commit("session.reconciled", payload);
     commit("session.failed", { ...payload, code: "provider_unavailable" });
     const terminal = { provider: "codex", providerTurnId: turnId, status: "completed", error: null };
