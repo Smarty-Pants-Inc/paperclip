@@ -57,7 +57,7 @@ describe("status-line running-agent lookup without a core seam", () => {
   const expectStatusIntact = () => {
     expect(container.querySelector('[role="status"]')?.textContent).toBe("Reading a file");
     expect(container.querySelector(".task-chat-status-shimmer")?.textContent).toBe("Reading a file");
-    expect(container.querySelector(".task-chat-status-clock")?.textContent).toBe("—");
+    expect(container.querySelector(".task-chat-status-clock")).toBeNull();
   };
 
   it("looks up the owner from run context, not a clock key or draft recipient", async () => {

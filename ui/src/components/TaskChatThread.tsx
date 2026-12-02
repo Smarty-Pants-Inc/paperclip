@@ -10,7 +10,8 @@ import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { imagePreparationReceiptIds } from "./task-chat/image-resources";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
-import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState, taskChatTurnStart } from "@/components/task-chat/TaskChatStatusLine";
+import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState } from "@/components/task-chat/TaskChatStatusLine";
+import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
@@ -2230,6 +2231,34 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [linkedRuns, steeringSlotByQuestionId, steeringSlotsByRun, nativeReplyKeysByCommentId, transcriptByRun, projectedComments,
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
+  // One answer-clock projection for the dock, live tail and saved segments.
+  // READ still places work, but each answer counts from its own person's send.
+  const answerClocksByRun = useMemo(() => new Map(runs.map(run => {
+    const meta = linkedRunMetaById.get(run.id);
+    const startedAt = (activeRun?.id === run.id ? activeRun.startedAt : undefined) ??
+      liveRuns?.find(live => live.id === run.id)?.startedAt ?? meta?.startedAt;
+    const request = commentsById.get(requestCommentByRun.get(run.id) ?? "");
+    const openingSends = [...(openingInputsByRun.get(run.id)?.questionIds ?? [])]
+      .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user" && !comment.deletedAt);
+    const sentAt = request?.authorType === "user" ? toMs(request.serverCreatedAt ?? request.createdAt) :
+      openingSends.length ? Math.min(...openingSends.map(comment => toMs(comment!.serverCreatedAt ?? comment!.createdAt))) : null;
+    const slots = steeringSlotsByRun.get(run.id) ?? [];
+    const clocks = splitTranscriptAtAnchors(transcriptByRun.get(run.id) ?? [], 0,
+      slots.map(slot => slot.readMs), undefined, slots.map(slot => slot.afterEventSeq)).map((segment, index) => {
+      const finals = segment.entries.filter(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
+      const saved = (continuousReplyPlacements.get(run.id)?.bySegment.get(index) ?? [])
+        .map(id => commentsById.get(id)).filter(comment => comment && !comment.deletedAt);
+      const final = finals.at(-1);
+      const end = final?.kind === "assistant" ? toMs(final.completedAt ?? final.ts) :
+        saved.length ? toMs(saved.at(-1)!.createdAt) : null;
+      const question = index > 0 ? commentsById.get(slots[index - 1]!.id) : undefined;
+      return taskChatAnswerClock(index === 0 ? sentAt : question?.authorType === "user"
+        ? toMs(question.serverCreatedAt ?? question.createdAt) : null, startedAt ? toMs(startedAt) : null, end);
+    });
+    return [run.id, clocks] as const;
+  })), [runs, linkedRunMetaById, activeRun, liveRuns, commentsById, requestCommentByRun, openingInputsByRun,
+    steeringSlotsByRun, transcriptByRun, continuousReplyPlacements]);
+
   // A native-runner Plan is part of the turn that wrote its current revision.
   // Legacy adapters do not expose the semantic write_document boundary needed
   // for stable embedding, so their Plans remain chronological thread entries.
@@ -3391,10 +3420,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const completedSegmentFinals = segments.map((segment, index) =>
         messageItemsById.has(segmentFinalResponses[index]?.id ?? "") ||
         segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta));
-      // Question/read boundaries place answers; they never start the run clock.
-      // Admission is not execution. Without startedAt there is no duration yet.
-      const runStartedAtMs = meta?.startedAt ? toMs(meta.startedAt)
-        : source.id === liveRun?.id && liveRun.startedAt ? toMs(liveRun.startedAt) : NaN;
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
@@ -3445,7 +3470,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               ?? (savedFinal && finalResponse.createdAtIso ? toMs(finalResponse.createdAtIso) : undefined)
               ?? finalResponse.atMs
             : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : finished);
-        const answerStartMs = sourceIsPaperclipRunner ? runStartedAtMs : segment.startMs;
+        const answerStartMs = answerClocksByRun.get(source.id)?.[segmentIndex]?.startedAtMs ?? NaN;
         const segmentDurationMs =
           Number.isFinite(answerStartMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - answerStartMs)
@@ -3709,6 +3734,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     steeringAnchorsByRun,
     steeringAnchorByCommentId,
     steeringSlotsByRun,
+    answerClocksByRun,
     openingInputsByRun,
     runnerSegmentId,
     continuousReplyPlacements,
@@ -3951,11 +3977,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? liveRun.status
     : isTerminalIssueStatus(issueStatus) ? (issueStatus === "cancelled" ? "cancelled" : "succeeded")
     : (runs.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded"));
-  // Admission is not execution, and a pending send must not inherit the last run's clock.
-  const tailStartedAtMs = !tailRunId ? null :
-    (liveRun
-      ? (liveRun.startedAt ? toMs(liveRun.startedAt) : null)
-      : (settlingRun?.startedAtMs ?? null));
+  const tailClock = tailRunId ? answerClocksByRun.get(tailRunId)?.[tailSegmentIndex] : undefined;
+  const tailStartedAtMs = tailClock?.startedAtMs ?? null;
   const tailRunFinishedAtMs = liveRun
     ? liveRun.finishedAt
       ? toMs(liveRun.finishedAt)
@@ -4108,18 +4131,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
-  const statusLineTurn = useMemo(() => runnerSubmissionPending && statusLineRun
-    ? { startedAtMs: submissionStartedAtMs, newTurn: true }
-    : statusLineRun
-      ? taskChatTurnStart(statusLineRun, comments, requestCommentByRun.get(statusLineRun.id), transcriptByRun.get(statusLineRun.id) ?? [])
-      : { startedAtMs: null, newTurn: false }, [statusLineRun, comments, requestCommentByRun, transcriptByRun, runnerSubmissionPending, submissionStartedAtMs]);
-  const statusLineStartedAt = statusLineTurn.startedAtMs;
   // Use placement's actual heard record, without creating a segment or treating
   // send time as a receipt. While that receipt is missing, newly authored output
   // can still describe live work; an earlier answer cannot own this send's line.
   const statusLineFollowup = statusLineRun && latestUserComment &&
     !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id)
     ? latestUserComment : null;
+  const statusLineSegmentIndex = statusLineFollowup
+    ? steeringSlotByQuestionId.get(`${statusLineRun!.id}:${statusLineFollowup.id}`) : 0;
+  const statusLineClock = runnerSubmissionPending ? taskChatAnswerClock(submissionStartedAtMs, null)
+    : statusLineFollowup ? taskChatAnswerClock(toMs(statusLineFollowup.serverCreatedAt ?? statusLineFollowup.createdAt),
+      statusLineRun?.startedAt ? toMs(statusLineRun.startedAt) : null,
+      statusLineSegmentIndex == null ? null : answerClocksByRun.get(statusLineRun!.id)?.[statusLineSegmentIndex]?.finishedAtMs)
+    : statusLineRun ? answerClocksByRun.get(statusLineRun.id)?.[0] : undefined;
+  const statusLineStartedAt = statusLineClock?.startedAtMs ?? null;
   // Status may use a legacy ACK as delivery, but never as a placement read.
   // Input-aware streams must identify this question's own session input.
   const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
@@ -4148,7 +4173,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : undefined;
   const statusLineInputAt = runnerSubmissionPending ? submissionStartedAtMs
     : statusLineFollowup ? statusLineHeard?.atMs ?? toMs(statusLineFollowup.createdAt)
-    : statusLineTurn.newTurn ? statusLineStartedAt : null;
+    : null;
   const statusLineEntries = useMemo(() => statusLineRun
     ? (transcriptByRun.get(statusLineRun.id) ?? []).filter(entry => statusLineInputAt == null ||
       toMs("firstSeenAt" in entry ? entry.firstSeenAt ?? entry.ts : entry.ts) >= statusLineInputAt)
@@ -4160,7 +4185,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // An open run can answer several sends without emitting any turn events.
   // Its previous segment's final must not hide a later send or light up again
   // after that send's own answer has finished.
-  const statusLineKey = `${statusLineRun?.id}:${statusLineFollowup?.id ?? statusLineStartedAt}`;
+  const statusLineKey = `${statusLineRun?.id}:${runnerSubmissionPending
+    ? `send:${submissionStartedAtMs}` : statusLineFollowup?.id ?? "opening"}`;
   const statusLineFinalRef = useRef<string | null>(null);
   const statusLineAnswerEnded = statusLineEntries.some(entry =>
     entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
@@ -4172,11 +4198,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return key != null && key.runId === statusLineRun?.id && key.questionIds.includes(latestUserComment.id);
     }));
   if (statusLineAnswerEnded) statusLineFinalRef.current = statusLineKey;
-  const statusLineFinished = statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn
+  const statusLineFinished = statusLineFollowup || runnerSubmissionPending
     ? statusLineFinalRef.current === statusLineKey
     : tailHasFinalResponse || statusLineFinalRef.current === statusLineKey;
   const statusLineFreshTurn = Boolean(statusLineDeferred && !statusLineHeard) ||
-    (!statusLineRead && (statusLineFollowup || runnerSubmissionPending || statusLineTurn.newTurn) && statusLineItems.length === 0);
+    (!statusLineRead && (statusLineFollowup || runnerSubmissionPending) && statusLineItems.length === 0);
   const statusSocketConnected = useHasCompanyLiveConnection(companyId);
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
@@ -4185,6 +4211,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
     startedAtMs={statusLineStartedAt}
+    finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
