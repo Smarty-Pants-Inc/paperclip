@@ -465,9 +465,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         }
       }
     });
-    // The fresh-cut variant tested the early history cut that was removed with the
-    // early start limit; only the uncut road remains.
-    it.each([false])("keeps two ordinary comments delta-only on an oversized retained session (fresh cut: %s)", async freshCut => {
+    it.each([false, true])("keeps two ordinary comments delta-only on an oversized retained session (fresh cut: %s)", async freshCut => {
       const taskId = randomUUID(), sessionId = randomUUID();
       await db.insert(issues).values({ id: taskId, companyId, title: "Retained conversation", status: "in_progress", assigneeAgentId: agentId });
       const history = Array.from({ length: 30 }, (_, index) => ({ id: randomUUID(), companyId, issueId: taskId, authorType: "user" as const, authorUserId: "local-board",

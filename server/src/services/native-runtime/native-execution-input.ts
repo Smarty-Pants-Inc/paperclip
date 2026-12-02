@@ -442,6 +442,68 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
     session: { ...prepared.session, driverKind: input.provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } }
   } : prepared) as NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
+  if (input.boundCommandBytes) {
+    const readState = nativeContinuationReadState(input.continuationReadState, input.resumedSession ? {
+      nativeSessionId: input.normalizedSessionId, providerSessionId: input.continuationProviderSessionId ?? null,
+    } : null);
+    const continuation = wake?.executionContinuation as ExecutionContinuationEnvelope | undefined;
+    const usesDelta = input.resumedSession === true && !!execution.continuationPrompt;
+    const refusalCause = () => {
+      // Source identity comes from the selected road, never a substring in
+      // another part's person-authored text. A delta does not send assignment.
+      let assignment = input.taskPrompt;
+      let description = input.issue.description && assignment.includes(input.issue.description) ? input.issue.description : "";
+      let selectedContinuation = continuation, responses = input.interactionResponses;
+      if (usesDelta) {
+        assignment = "";
+        responses = [];
+        if (continuationDecision.promptOnly) {
+          description = "";
+          const ids = new Set(Array.isArray(wake?.commentIds) ? wake.commentIds : []);
+          if (continuation) selectedContinuation = { ...continuation, messages: continuation.messages.filter(message => ids.has(message.id)), humanResponses: [] };
+        } else {
+          const events = JSON.parse(execution.continuationPrompt!) as {
+            messages?: ExecutionContinuationEnvelope["messages"]; humanResponses?: ExecutionContinuationEnvelope["humanResponses"];
+            taskChanges?: { description?: string | null };
+          };
+          description = events.taskChanges?.description ?? "";
+          if (continuation) selectedContinuation = { ...continuation, messages: events.messages ?? [], humanResponses: events.humanResponses ?? [] };
+        }
+      }
+      return protectedNativePromptCause(description, assignment, selectedContinuation, readState,
+        responses, selectedBytes(), JSON.stringify(input.resumedSession ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution)));
+    };
+    const selectedBytes = () => commandEnvelopeBytes(input.resumedSession
+      ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution))
+      + (usesDelta ? 0 : NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
+    const measure = (value: ExecutionContinuationEnvelope) => {
+      // A retained session uses only its verified continuation prompt. Its full
+      // bootstrap is fallback data, not this turn's rendered/delivered history.
+      if (!usesDelta) {
+        if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = input.normalizedSessionId ?? undefined;
+        execution.task.prompt = composeTaskPrompt({ ...(bootstrapWakePayload as Record<string, unknown>), executionContinuation: value });
+        if ("completionSources" in execution && execution.completionSources) execution.completionSources.promptSha256 = createHash("sha256").update(execution.task.prompt).digest("hex");
+      }
+      if ("continuationPrompt" in execution) execution.continuationPrompt = composeContinuationPrompt({ ...(input.wakePayload as Record<string, unknown>), executionContinuation: value });
+      return selectedBytes();
+    };
+    if (continuation?.version === 1) {
+      // Cut old history to fit as before, but never refuse here: when even the
+      // cut cannot fit, send the whole input and let the final command guard decide.
+      let bounded = continuation;
+      try {
+        bounded = boundNativeExecutionContinuation(continuation, measure, readState, operationId => {
+          try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; }
+        }, refusalCause, isNativeWriteOperation);
+      } catch (error) {
+        if (!(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+        measure(continuation);
+      }
+      // Never replace the saved baseline with a full-snapshot cut on a delta
+      // turn: the next delta would resurrect history already in this session.
+      if (!usesDelta && bounded !== continuation) input.onContinuationBudgeted?.(bounded);
+    }
+  }
   return execution;
 }
 

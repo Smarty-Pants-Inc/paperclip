@@ -13460,6 +13460,26 @@ async function executePaperclipNativeSessionAttempt(
             onContinuityBreak: async (continuity) => {
               // Exact resume has failed; Runner will now render the full input.
               // Re-budget that actual fresh fallback before it composes/dispatches it.
+              // Cut old history as before; when even the cut cannot fit, keep the
+              // whole input and let the final command guard decide (no early refusal).
+              const [savedRun] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
+              const context = record(savedRun?.context);
+              const originalPrompt = runnerExecution.task.prompt;
+              const staleEnvelope = buildNativeModelEnvelope(runnerExecution);
+              let bounded: ReturnType<typeof budgetNativeFreshFallback> = null;
+              try {
+                bounded = budgetNativeFreshFallback(runnerExecution, context.paperclipWake,
+                  nativeContinuationReadState(context.nativeContinuationReadState), context.paperclipCase as CaseExecutionContext | undefined);
+                registerNativeFreshFallback(input.execution.binding.runId, originalPrompt, runnerExecution.task.prompt,
+                  staleEnvelope, buildNativeModelEnvelope(runnerExecution));
+              } catch (error) {
+                if (!(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+                runnerExecution.task.prompt = originalPrompt;
+              }
+              if (bounded) await input.db.update(heartbeatRuns).set({
+                contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: bounded })}::jsonb`,
+              }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
