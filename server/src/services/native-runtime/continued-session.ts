@@ -1,5 +1,8 @@
 import { normalizePaperclipWakePayload } from "@paperclipai/adapter-utils/server-utils";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { isNativeInputSizeRefusal } from "../native-input-refusal.js";
 
 /** Only this run's exact current refusal, never a suffix family or a historical chain. */
 export function hasRetainedSandboxBindingRefusal(run: { error?: string | null; resultJson?: unknown } | undefined) {
@@ -14,6 +17,23 @@ export function hasRetainedSandboxBindingRefusal(run: { error?: string | null; r
 export function sessionCannotContinue(run: { error?: string | null; errorCode?: string | null; resultJson?: unknown } | undefined) {
   return run?.errorCode === "native_provider_state_incompatible"
     || hasRetainedSandboxBindingRefusal(run);
+}
+
+/** Person Retry only: a post-attach size refusal with no accepted result cannot reuse its binding. */
+export async function sizeRefusalSessionCannotContinue(tx: Pick<Db, "select">, companyId: string, runId: string): Promise<boolean> {
+  const [source] = await tx.select({
+    status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
+    nativeSessionId: heartbeatRuns.nativeSessionId, phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
+    attached: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and ${heartbeatRunEvents.sourceEventId} is not null and ${heartbeatRunEvents.eventType} in ('session.started', 'session.resumed'))`,
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId),
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+  )).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  return source?.status === "failed" && source.runtimeMode === "native" && !!source.nativeSessionId
+    && isNativeInputSizeRefusal(source.errorCode) && source.attached === true
+    && source.phase === "terminal_failure" && source.resultId === null;
 }
 
 /** Only the failed run's current refusal, never an earlier failure in a chained error. */

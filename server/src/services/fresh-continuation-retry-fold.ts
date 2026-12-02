@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatConversations, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { sessionCannotContinue } from "./native-runtime/continued-session.js";
+import { sessionCannotContinue, sizeRefusalSessionCannotContinue } from "./native-runtime/continued-session.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -25,7 +25,7 @@ export async function isChatTask(tx: Pick<Db, "select">, companyId: string, issu
 export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyId: string; issueId: string; sourceRunId: string }) {
   const [source] = await tx.select({ error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId)));
-  return sessionCannotContinue(source) && !(await isChatTask(tx, input.companyId, input.issueId));
+  return (sessionCannotContinue(source) || await sizeRefusalSessionCannotContinue(tx, input.companyId, input.sourceRunId)) && !(await isChatTask(tx, input.companyId, input.issueId));
 }
 
 /** A Retry is not a new question. Carry the source's still-owed question into
