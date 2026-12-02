@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { lstat, readFile, readdir } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import { remoteStagingFailure } from "./remote-runner-disk-reserve.js";
@@ -230,11 +231,25 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
             { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
         } else await stage();
       } else if (input.runner.syncIn) {
-        // Sync-in targets (a sandbox provider's own file road) skip the same
-        // verified bundles; only the missing ones are synced as before. A check
-        // that cannot run there (no node on the box) sends every bundle, as before.
+        // Sync-in targets skip verified bundles. An unavailable presence check
+        // (e.g. no node on the box) sends every bundle, as before.
         const bundlesToStage = await missingRuntimeBundles(input.runner, assets, false).catch(() => assets);
-        const stage = async () => { for (const { sourcePath, targetPath, mode } of bundlesToStage) await input.stageDirectory({ sourcePath, targetPath, mode }); };
+        const stage = async () => {
+          if (!bundlesToStage.length) return;
+          const operations = bundlesToStage.map(asset => ({ operationId: `runner-stage-dir-${randomUUID()}`,
+            files: [{ ...asset, kind: "directory" as const }] }));
+          // A rejected syncIn (including a timeout) can leave its worker running.
+          // Propagate it without replaying an install that may still be landing.
+          const result = await input.runner.syncIn!(operations, { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs() });
+          if (operations.some(operation =>
+            !result.operations.some(receipt => receipt.operationId === operation.operationId))) {
+            // Only a resolved receipt set missing an operation proves a partial.
+            // Replay the original missing set before publishing runtime-context.json.
+            for (const bundle of bundlesToStage) await input.stageDirectory(bundle);
+          } else if (result.operations.length !== operations.length) {
+            throw new Error("runner_remote_directory_staging_incomplete");
+          }
+        };
         if (input.trace) {
           await input.trace.measure("stage.asset.runtime_context.bundles", stage,
             { attributes: { sent: bundlesToStage.length, skipped: assets.length - bundlesToStage.length } });
