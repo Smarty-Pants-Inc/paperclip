@@ -54,6 +54,7 @@ import { collectDispositionRepairSourceState } from "../../../services/recovery/
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
+import { postgresErrorCode, retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
@@ -267,7 +268,9 @@ export function createPostgresRunDispatchAdapter(
       const hintedIssueId = input.enforceContinuationOwnership === false ? null
         : readNonEmptyString(parseObject(hint.contextSnapshot).issueId);
 
+      let operationEntered = false;
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
+        operationEntered = false;
         // Configuration writers own config -> issue -> run. Never wait for a
         // save/rotation while holding its consumer issue or run lock.
         if (mode === "accounting") {
@@ -306,13 +309,18 @@ export function createPostgresRunDispatchAdapter(
         const lockedIssueId = input.enforceContinuationOwnership === false ? null
           : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
         if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
+        operationEntered = true;
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };
       const result: { kind: "missing" | "retry" } | { kind: "value"; value: T } = mode === "accounting"
         ? await withOperationAccountingTransaction(db, input.companyId, locked,
           isolation === "read committed" ? { isolationLevel: "read committed" } : {})
-        : await db.transaction(tx => locked(tx as unknown as Db, []),
-          isolation === "read committed" ? { isolationLevel: "read committed" } : undefined);
+        // The configuration fence and the issue/run locks can lose a deadlock to a
+        // company-wide agent-row sweep. Nothing has been handed off before the
+        // operation starts, so only that rolled-back attempt is retried.
+        : await retryTransientLockContention(() => db.transaction(tx => locked(tx as unknown as Db, []),
+          isolation === "read committed" ? { isolationLevel: "read committed" } : undefined),
+          3, { shouldRetry: error => !operationEntered && postgresErrorCode(error) === "40P01" });
 
       if (result.kind === "missing") return onMissing();
       if (result.kind === "value") return result.value;
