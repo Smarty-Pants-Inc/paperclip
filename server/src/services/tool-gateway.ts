@@ -110,7 +110,6 @@ import {
   lt,
   lte,
   ne,
-  notInArray,
   or,
   sql,
   type SQL,
@@ -11492,11 +11491,6 @@ export function createToolGatewayService(
       // can make this transaction the deadlock victim. The rolled-back attempt
       // wrote nothing, so a bounded retry of the whole transaction is safe.
       const gateway = await retryTransientLockContention(() => db.transaction(async tx => {
-        // The insert's connector trigger locks every agent of the company in id
-        // order. Take those rows in that order first, so the agent lock below
-        // never holds one row while waiting on another creator's sweep.
-        await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, input.companyId),
-          notInArray(agents.status, ["pending_approval", "terminated"]))).orderBy(asc(agents.id)).for("no key update");
         await assertAgentToolAssignmentInteractions(tx as unknown as Db,
           input.managementContext?.actor.type === "agent" ? input.managementContext.actor.agentId : input.actor?.agentId,
           input.companyId, input.body.agentId ? [input.body.agentId] : []);
