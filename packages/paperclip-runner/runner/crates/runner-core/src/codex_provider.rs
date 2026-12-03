@@ -748,6 +748,8 @@ pub enum CodexProviderEvent {
         completion_reconciles_exit: bool,
         process_generation: u64,
         completed_turn_process_generation: Option<u64>,
+        /// Diagnostic: the Unix signal that ended the provider, when one did.
+        signal: Option<i32>,
     },
 }
 
@@ -2846,6 +2848,7 @@ impl CodexProvider {
                 .is_some_and(|authority| authority.process_generation == self.process_generation);
         CodexProviderEvent::Exited {
             exit_code: exit.exit_code,
+            signal: exit.signal,
             success: !self.quarantined
                 && !drain_timed_out
                 && exit.success
@@ -2961,7 +2964,11 @@ impl CodexProvider {
                         method: "configWarning".to_owned(),
                         params: json!({
                             "code": "provider_stdout_drain_timeout",
-                            "message": "Provider exited before stdout was fully drained within shutdown grace; the session cannot be safely reused.",
+                            "message": format!(
+                                "Provider exited before stdout was fully drained within shutdown grace; the session cannot be safely reused. Exit code {}, signal {}.",
+                                exit.exit_code.map_or("none".to_owned(), |code| code.to_string()),
+                                exit.signal.map_or("none".to_owned(), |signal| signal.to_string()),
+                            ),
                         }),
                     }));
                 }
@@ -2987,6 +2994,7 @@ impl CodexProvider {
                 .try_wait()?
                 .map(|exit| CodexProviderEvent::Exited {
                     exit_code: exit.exit_code,
+                    signal: exit.signal,
                     success: false,
                     completed_turn_authoritative: false,
                     completed_turn_observed_by_process: false,
