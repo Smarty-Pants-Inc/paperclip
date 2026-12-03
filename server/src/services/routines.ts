@@ -1884,10 +1884,13 @@ export function routineService(
           : input.routine.updatedByAgentId ?? (input.routine.updatedByUserId ? null : input.routine.createdByAgentId));
       const interactionActorCompanyId = interactionActorAgentId ? await tx.select({ companyId: agents.companyId }).from(agents)
         .where(eq(agents.id, interactionActorAgentId)).then(rows => rows[0]?.companyId) : undefined;
-      await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
-        actorCompanyId: interactionActorCompanyId,
-        operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true });
+      const checkInteraction = (executor: Parameters<typeof assertAgentInteraction>[0], lock = false) =>
+        assertAgentInteraction(executor, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
+          actorCompanyId: interactionActorCompanyId,
+          operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
+          texts: [title, description ?? ""], lock });
+      // Hold no policy locks while create and wakeup await other connections.
+      await checkInteraction(tx);
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
@@ -1992,6 +1995,8 @@ export function routineService(
           allowLegacyDefault: !creationRunFingerprint,
         });
         if (activeIssue && input.routine.concurrencyPolicy !== "always_enqueue") {
+          // Coalescing has no cross-connection create or wakeup await.
+          await checkInteraction(tx, true);
           const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
           const updated = await finalizeRun(createdRun.id, {
             status,
@@ -2012,6 +2017,8 @@ export function routineService(
 
         try {
           createdIssue = await issueSvc.create(input.routine.companyId, {
+            // Lock on create's connection, not the routine's awaiting connection.
+            assertCanCreateIssue: (createTx) => checkInteraction(createTx, true),
             projectId,
             projectWorkspaceId,
             goalId: input.routine.goalId,
@@ -2055,6 +2062,8 @@ export function routineService(
             allowLegacyDefault: !creationRunFingerprint,
           });
           if (!existingIssue) throw error;
+          // Coalescing has no cross-connection create or wakeup await.
+          await checkInteraction(tx, true);
           const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
           const updated = await finalizeRun(createdRun.id, {
             status,

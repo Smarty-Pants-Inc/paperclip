@@ -2086,6 +2086,7 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   idempotencyKey?: string | null;
   allowDuplicate?: boolean;
   assertCanReuseIssue?: (issue: typeof issues.$inferSelect) => Promise<void>;
+  assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -10633,6 +10634,7 @@ export function issueService(db: Db) {
         idempotencyKey: rawIdempotencyKey,
         allowDuplicate,
         assertCanReuseIssue,
+        assertCanCreateIssue,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -10690,6 +10692,9 @@ export function issueService(db: Db) {
           issueData.title = resolvedTitle;
         }
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+        // Routine policy locks belong here, not across create's cross-connection await.
+        // Internal callers only: the plugin host spreads raw input, so ignore a non-function.
+        if (typeof assertCanCreateIssue === "function") await assertCanCreateIssue(tx);
         await assertAgentInteraction(tx as unknown as Db, {
           companyId, actorAgentId: issueData.createdByAgentId,
           operation: "assign", targetAgentId: issueData.assigneeAgentId,
