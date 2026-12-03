@@ -1625,7 +1625,7 @@ export function createPostgresRunDispatchAdapter(
       catch (error) { resultPromise = Promise.reject(error); }
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };
-    }, "ownership", "read committed", input.configurationFence);
+    }, "ownership");
   }
 
   return {
