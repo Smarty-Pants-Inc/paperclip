@@ -5910,6 +5910,7 @@ impl CodexCommandExecutor {
                 }
                 CodexProviderEvent::Exited {
                     exit_code,
+                    signal,
                     success,
                     completed_turn_authoritative,
                     completed_turn_observed_by_process,
@@ -5947,6 +5948,7 @@ impl CodexCommandExecutor {
                                 "provider": state.config.provider,
                                 "code": "provider_exited",
                                 "exitCode": exit_code,
+                                "signal": signal,
                                 "expected": success,
                                 "previousTurnCompleted": completed_turn_authoritative,
                                 "completedByExitedProcess": completed_turn_observed_by_process,
