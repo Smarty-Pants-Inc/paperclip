@@ -21,6 +21,7 @@ import type {
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { dispatchLiveRunnerGoalControl } from "./runner-goal-control-broker.js";
 import { publishLiveEvent } from "./live-events.js";
+import { readRunCancellation } from "./run-cancellation.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
 const OPEN_ACTION_STATUSES = ["pending", "delivering", "delivered"] as const;
@@ -642,8 +643,15 @@ export async function applyRunnerGoalPrpEvent(
     eventType: string;
     sourceInstanceId?: string;
     sourceRunId?: string;
+    normalizedSessionId?: string;
     sourceSeq: number;
     payload: unknown;
+  },
+  sessionSeed?: {
+    runId: string;
+    runnerInstanceId: string;
+    sessionId: string;
+    params: Record<string, unknown>;
   },
 ): Promise<RunnerGoalProjection | null> {
   if (![
@@ -664,11 +672,42 @@ export async function applyRunnerGoalPrpEvent(
       const [run] = event.sourceRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)) : [];
       if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
     }
-    await tx.insert(agentTaskSessions).values({
+    let seed: Partial<typeof agentTaskSessions.$inferInsert> | undefined;
+    if (sessionSeed) {
+      const [run] = await tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, sessionSeed.runId),
+        eq(heartbeatRuns.companyId, binding.companyId),
+        eq(heartbeatRuns.agentId, binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, binding.issueId),
+      )).limit(1).for("update");
+      const cancellation = asRecord(run?.resultJson?.nativeCancellation);
+      const stop = readRunCancellation(run?.resultJson);
+      if (
+        issue?.executionRunId === sessionSeed.runId &&
+        (issue.conversationAgentId ? issue.conversationAgentId === binding.agentId : issue.assigneeAgentId === binding.agentId) &&
+        run?.status === "running" && run.runtimeMode === "native" &&
+        run.id === event.sourceRunId && run.runnerInstanceId === sessionSeed.runnerInstanceId &&
+        event.sourceInstanceId === sessionSeed.runnerInstanceId &&
+        run.nativeSessionId === sessionSeed.sessionId && event.normalizedSessionId === sessionSeed.sessionId &&
+        !run.resultJson?.startupCancellation && !(stop?.source === "operator" && stop.expected) &&
+        !(["run", "issue"].includes(String(cancellation?.scope)) &&
+          ["pending", "acknowledged"].includes(String(cancellation?.dispatchState)))
+      ) {
+        seed = {
+          sessionParamsJson: { ...sessionSeed.params, sessionId: sessionSeed.sessionId },
+          sessionDisplayId: sessionSeed.sessionId,
+          lastRunId: run.id,
+        };
+      }
+    }
+    // A cut first run must not leave a bare row. Never backfill an existing
+    // baseline or recreate one from an event without current run authority.
+    if (!sessionSeed || seed) await tx.insert(agentTaskSessions).values({
       companyId: binding.companyId,
       agentId: binding.agentId,
       adapterType: binding.adapterType,
       taskKey: binding.issueId,
+      ...seed,
     }).onConflictDoNothing();
     const [session] = await tx.select().from(agentTaskSessions).where(and(
       eq(agentTaskSessions.companyId, binding.companyId),

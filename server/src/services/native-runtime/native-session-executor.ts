@@ -10974,6 +10974,8 @@ export async function executePaperclipNativeSession(input: {
   onGoalCheckpoint?: (snapshot: PersistedNativeSession) => Promise<void>;
   /** Prepared continuity metadata; published with the accepted terminal checkpoint. */
   taskSessionPublication?: NativeTaskSessionPublicationContext;
+  /** Server-prepared metadata for the first goal-projection task-session row. */
+  taskSessionMetadata?: Record<string, unknown>;
   sessionGoalControl?: NativeSessionGoalControl | null;
   resumeSessionGoalHeartbeat?: boolean;
   /** Compact the resumed provider session instead of running a task turn. */
@@ -12138,9 +12140,17 @@ async function executePaperclipNativeSessionAttempt(
         eventType: event.eventType,
         sourceInstanceId: event.sourceInstanceId,
         sourceRunId: event.runId,
+        normalizedSessionId: event.normalizedSessionId,
         sourceSeq: event.sourceSeq,
         payload: event.payload,
       },
+      input.execution.provider.kind === "pi_rpc" &&
+      resolveSessionContinuity("pi_rpc", input.sessionContinuity) === "continuous" && input.taskSessionMetadata ? {
+        runId: input.execution.binding.runId,
+        runnerInstanceId: effectiveRunnerInstanceId,
+        sessionId: nativeSessionKey(input.execution),
+        params: input.taskSessionMetadata,
+      } : undefined,
     );
   const liveQuestions = createLocalNativeQuestionBridge({
     db: input.db,

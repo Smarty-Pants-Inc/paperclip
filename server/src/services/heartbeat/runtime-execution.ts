@@ -606,6 +606,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           sessionGoalControl.requestId,
         ));
       if (completedGoalControl) sessionGoalControl = null;
+      const taskSessionMetadata = taskKey
+        ? attachPaperclipSessionMetadataToSessionParams(
+            { ...runtimeSessionParamsForAdapter, cwd: executionWorkspace.cwd },
+            configuredModel,
+            sessionConfigMetadata,
+          )!
+        : undefined;
       // Goal checkpoints already publish their task session. Goal-less turns
       // need the same durable pointer before cleanup can delay host completion.
       const taskSessionPublication = taskKey && !sessionGoalControl &&
@@ -613,11 +620,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         ? {
             taskKey,
             adapterType: agent.adapterType,
-            sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
-              { ...runtimeSessionParamsForAdapter, cwd: executionWorkspace.cwd },
-              configuredModel,
-              sessionConfigMetadata,
-            ),
+            sessionParamsJson: taskSessionMetadata!,
           }
         : undefined;
       const nativeDispatchAtMs = Date.now();
@@ -690,6 +693,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 context.resumeSessionGoalHeartbeat === true ||
                 completedGoalControl,
               taskSessionPublication,
+              taskSessionMetadata,
               onGoalCheckpoint: async (snapshot) => {
                 if (!taskKey) return;
                 const params =
