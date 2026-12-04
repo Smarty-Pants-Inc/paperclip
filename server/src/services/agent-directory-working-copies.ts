@@ -1,6 +1,7 @@
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
@@ -60,6 +61,48 @@ function baseline(row: Copy) {
 }
 function actor(row: Copy): AuthorizationActor {
   return { type: "agent", companyId: row.companyId, agentId: row.agentId, runId: row.runId, onBehalfOfUserId: row.responsibleUserId };
+}
+/**
+ * MEASURING BUILD, no behaviour change: where one agent-file preparation spends
+ * its time. It only reads the clock, runs one event-loop delay monitor for the
+ * length of the call and writes one log line. A step that did not finish has no
+ * field. It records no path, file name or content. The delay values are the raw
+ * histogram at the resolution server-metrics uses, so an idle loop reads about 20 ms.
+ */
+type PrepareTiming = ReturnType<typeof startPrepareTiming>;
+function startPrepareTiming(input: { agentId: string; runId: string; target?: AdapterExecutionTarget | null }) {
+  const marks = new Map<string, number>([["start", performance.now()]]);
+  let entryCount: number | undefined;
+  let delay: ReturnType<typeof monitorEventLoopDelay> | undefined;
+  try { delay = monitorEventLoopDelay({ resolution: 20 }); delay.enable(); } catch { delay = undefined; }
+  const round = (value: number) => Math.round(value * 10) / 10;
+  const between = (from: string, to: string) => {
+    const [began, ended] = [marks.get(from), marks.get(to)];
+    return began === undefined || ended === undefined ? undefined : round(ended - began);
+  };
+  return {
+    mark(name: string) { marks.set(name, performance.now()); },
+    /** Files and directories together: counting files alone would read the manifest again. */
+    entries(count: number) { entryCount = count; },
+    finish(outcome: "ok" | "failed") {
+      try { delay?.disable(); } catch {}
+      try {
+        marks.set("end", performance.now());
+        const loop = delay && delay.count > 0 ? delay : undefined;
+        logger.info({ runId: input.runId, agentId: input.agentId, location: input.target?.kind === "remote" ? "remote" : "local", outcome, entryCount,
+          totalMs: between("start", "end"), beforeLockMs: between("start", "lockCalled"),
+          lockEnterMs: between("lockCalled", "lockEntered"), settingsReadMs: between("lockEntered", "settingsRead"),
+          inspectMs: between("fsStarted", "inspected"), rmMs: between("inspected", "removed"),
+          mkdirMs: between("removed", "madeDir"), cpMs: between("madeDir", "copied"),
+          keepaliveStopMs: between("copied", "callbackEnded"),
+          commitMs: between("callbackEnded", "lockReturned"), gitExcludeMs: between("remoteStarted", "gitExcluded"),
+          transferMs: between("gitExcluded", "transferred"), observeMs: between("observeStarted", "observed"),
+          loopDelayMinMs: loop && round(loop.min / 1e6), loopDelayMeanMs: loop && round(loop.mean / 1e6),
+          loopDelayP99Ms: loop && round(loop.percentile(99) / 1e6), loopDelayMaxMs: loop && round(loop.max / 1e6),
+        }, "agent files prepare timing");
+      } catch {}
+    },
+  };
 }
 export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string, runId: string) => Promise<Copy | null>, patch: (row: Copy, values: Partial<typeof copies.$inferInsert>, condition?: SQL) => Promise<Copy>, environmentRuntime?: EnvironmentRuntimeService) {
   const store = agentFileStore(db);
@@ -128,7 +171,16 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!value || typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) || typeof value.identity !== "string") throw new Error("Invalid agent directory observation");
     return value as { digest: string; identity: string };
   }
-  async function prepareCopy(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void }, serialHeld = false): Promise<Copy | null> {
+  async function prepareCopyTimed(input: Parameters<typeof prepareCopy>[0]): Promise<Copy | null> {
+    const timing = startPrepareTiming(input);
+    let outcome: "ok" | "failed" = "failed";
+    try {
+      const copy = await prepareCopy(input, false, timing);
+      outcome = "ok";
+      return copy;
+    } finally { timing.finish(outcome); }
+  }
+  async function prepareCopy(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void }, serialHeld = false, timing?: PrepareTiming): Promise<Copy | null> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
     if (!agent) throw notFound("Agent not found");
     if (agentInstructionsBundleMode(agent) !== "managed") return null;
@@ -190,7 +242,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       // Join cleanup's lock before resetting its receipt or creating new bytes.
       // Interrupted admission may have registered the row before making this root.
       await fs.mkdir(path.resolve(localRoot, "../../.."), { recursive: true, mode: 0o700 });
-      return serial(row, () => prepareCopy(input, true), "agent_directory_prepare");
+      return serial(row, () => prepareCopy(input, true, timing), "agent_directory_prepare");
     }
     if (row && (isAgentDirectorySaveFailure(row) || isAgentDirectoryCollectionFailure(row))) {
       // The same run is preparing again (e.g. a warm successor's retirement).
@@ -234,8 +286,11 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     const cancellation = new AbortController();
     let filesystemWork: Promise<Awaited<ReturnType<typeof inspectAgentDirectory>>> | undefined;
+    timing?.mark("lockCalled");
     const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, canonical) => {
+      timing?.mark("lockEntered");
       const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+      timing?.mark("settingsRead");
       // A connection can close before this callback resumes. Never start more
       // filesystem work after the transaction's outside failure handler runs.
       cancellation.signal.throwIfAborted();
@@ -248,25 +303,32 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       try {
         return await withWorkspaceLockKeepalive(tx as unknown as Db, Number(settings?.idle_timeout_ms), () => {
           filesystemWork = (async () => {
+            timing?.mark("fsStarted");
             // Storage quotas govern saves, never admission to a future run. Restore
             // existing bytes so the agent can work normally and remove excess files.
             // Path/link validation remains mandatory even for an over-quota folder.
             const inspected = await inspectAgentDirectory(canonical, false);
+            timing?.mark("inspected");
+            timing?.entries(inspected.snapshot.entries.size);
             cancellation.signal.throwIfAborted();
             // A stopped lifecycle has already accounted for all its bytes. No live
             // or pending candidate ever enters this replacement path.
             await fs.rm(localRoot, { recursive: true, force: true });
+            timing?.mark("removed");
             cancellation.signal.throwIfAborted();
             await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+            timing?.mark("madeDir");
             cancellation.signal.throwIfAborted();
             await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
+            timing?.mark("copied");
             return inspected;
           })();
           // End renewal and the transaction at the deadline, not after fs.cp drains.
           return Promise.race([filesystemWork, interrupted]);
         });
-      } finally { clearTimeout(deadline); }
+      } finally { clearTimeout(deadline); timing?.mark("callbackEnded"); }
     }).catch(async error => {
+      timing?.mark("lockReturned");
       cancellation.abort(error);
       // Postgres may reject the transaction while its callback is still copying.
       // fs.cp cannot be cancelled; join it outside the transaction before cleanup.
@@ -278,6 +340,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       }
       throw error;
     });
+    timing?.mark("lockReturned");
     const loadedEntry = snapshot.entries.get(deriveBundleState(agent).entryFile);
     const values = { entryFile: deriveBundleState(agent).entryFile, baseRevisionId: null, baseHash: directorySnapshotSha256(snapshot),
       localRoot, executionRoot, location, state: "preparing", candidateBase64: null, candidateHash: null,
@@ -293,14 +356,19 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     try {
       if (input.target?.kind === "remote") {
+        timing?.mark("remoteStarted");
         await excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging");
+        timing?.mark("gitExcluded");
         const runtime = await transport(row, input.target, false);
+        timing?.mark("transferred");
         transports.set(key(row), runtime);
         if (input.target.transport === "sandbox") {
           if (runtime.runtimeRootDir !== sandboxTransferRoot(row, input.target.remoteCwd)) throw new Error("Agent directory transfer scratch path changed");
         }
       }
+      timing?.mark("observeStarted");
       const observed = await observe(row, input.target).catch(() => null);
+      timing?.mark("observed");
       return await patch(row, { state: "prepared", receipt: { ...row.receipt,
         ...(observed?.digest === agentDirectoryBaselineDigest(snapshot) ? { materializationIdentity: observed.identity } : {}) } });
     } catch (error) {
@@ -754,7 +822,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       return withWorkspaceLockKeepalive(tx as unknown as Db, Number(lock.idle_timeout_ms), run);
     }));
   }
-  return { prepare: (input: Parameters<typeof prepareCopy>[0]) => prepareCopy(input), hasChanges, adopt, canReuse, recoverUnavailable,
+  return { prepare: (input: Parameters<typeof prepareCopy>[0]) => prepareCopyTimed(input), hasChanges, adopt, canReuse, recoverUnavailable,
     recoverStoppedRemote: (row: Copy) => serial(row, current => current.receipt?.retainedByRunId ? Promise.resolve(current) : recoverStoppedRemote(current), "agent_directory_collect"),
     checkpointWarm: async (row: Copy, target?: AdapterExecutionTarget | null) => {
       const early = await precapture(row, target);
