@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactProviderDiagnostic } from "./drivers/diagnostic-redaction.js";
 import { PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION } from "./contracts/runtime-context-prompts.js";
 import { nativeSystemInstructions } from "./backends/runtime-context.js";
 
@@ -2962,6 +2963,27 @@ export async function executeNativeSession(
             await attempt;
             return;
           } catch (error) {
+            try {
+              const bounded = (value: unknown) => redactProviderDiagnostic(String(value ?? ""))
+                .replace(/[\r\n\u2028\u2029]+/g, " ").slice(0, 300);
+              const detail = (value: unknown) => {
+                const failure = value as { name?: unknown; code?: unknown; message?: unknown } | null;
+                return { name: bounded(failure?.name), code: bounded(failure?.code), message: bounded(failure?.message ?? value) };
+              };
+              const causes: string[] = [];
+              const seen = new Set<unknown>([error]);
+              let cause = (error as Error | null)?.cause;
+              while (cause != null && !seen.has(cause) && causes.length < 8) {
+                seen.add(cause);
+                causes.push(JSON.stringify(detail(cause)));
+                cause = (cause as Error).cause;
+              }
+              console.error(`[paperclip-runner] runnerd diagnostic: session close attempt ${retryCount + 1} failed: ${JSON.stringify({
+                ...detail(error), cause: bounded(causes.join(" <- ")),
+              })}`);
+            } catch {
+              // Diagnostics cannot change the close outcome or retry budget.
+            }
             if (error instanceof NativeSessionCloseUnrecoverableError) {
               quarantineSessionCleanup(session, cleanupDomain, true, error);
               throw error;

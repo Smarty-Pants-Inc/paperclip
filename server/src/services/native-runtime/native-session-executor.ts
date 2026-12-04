@@ -14621,6 +14621,29 @@ async function executePaperclipNativeSessionAttempt(
         // Emit after rollback so the diagnostic sink cannot deadlock on the
         // coordinator transaction. Reporting failure cannot change fencing.
         if (failure instanceof NativePostResultFailureError) {
+          try {
+            const bounded = (value: unknown) => redactOutputText(String(value ?? ""))
+              .replace(/[\r\n\u2028\u2029]+/g, " ").slice(0, 300);
+            const detail = (value: unknown) => {
+              const original = value as { name?: unknown; code?: unknown; message?: unknown } | null;
+              return { name: bounded(original?.name), code: bounded(original?.code), message: bounded(original?.message ?? value) };
+            };
+            const causes: string[] = [];
+            const seen = new Set<unknown>([error]);
+            let cause = (error as Error | null)?.cause;
+            while (cause != null && !seen.has(cause) && causes.length < 8) {
+              seen.add(cause);
+              causes.push(JSON.stringify(detail(cause)));
+              cause = (cause as Error).cause;
+            }
+            const message = `[paperclip-runner] runnerd diagnostic: post-result failure: ${JSON.stringify({
+              ...detail(error), cause: bounded(causes.join(" <- ")),
+            })}`;
+            if (input.onLog) void input.onLog("stderr", `${message}\n`).catch(() => undefined);
+            else logger.warn({ runId: input.execution.binding.runId }, message);
+          } catch {
+            // Diagnostics cannot replace the accepted-result failure.
+          }
           // The rejected write proved this exact, unexpired owner holds an
           // accepted result. Provider work is over and renewal is stopping, so
           // hand the lease to finalization now, as the success path does. A
