@@ -1553,6 +1553,7 @@ export function createHeartbeatRunState(db: Db) {
     explicitResumeSession: Awaited<
       ReturnType<typeof resolveExplicitResumeSessionOverride>
     > | null;
+    reader?: Pick<Db, "select">;
   }) {
     if (
       await hasResolvableSessionWorkspaceCwd(
@@ -1569,6 +1570,7 @@ export function createHeartbeatRunState(db: Db) {
       input.agent.id,
       input.agent.adapterType,
       input.taskKey,
+      input.reader,
     );
     const taskSessionParams = normalizeResumeParamsForAdapter(
       input.agent.adapterType,
