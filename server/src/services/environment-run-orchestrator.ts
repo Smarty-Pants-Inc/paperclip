@@ -916,7 +916,7 @@ export function environmentRunOrchestrator(
             cleanupStatus: released.lease.cleanupStatus,
             failureReason: input.failureReason ?? released.lease.failureReason,
             providerResourceDisposition:
-              input.providerResourceDisposition ?? "legacy_default",
+              released.providerResourceDisposition ?? input.providerResourceDisposition ?? "legacy_default",
           },
         });
       } catch {
