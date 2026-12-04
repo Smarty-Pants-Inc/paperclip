@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
@@ -8,18 +9,36 @@ import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-d
 
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   "set -eu",
-  'root=$1; own=$2',
-  'test -d "$root/sessions" && test ! -L "$root/sessions" || exit 0',
+  'root=$1; own=$2; shift 2',
+  'if test -d "$root/sessions" && test ! -L "$root/sessions"; then',
   'for session in "$root"/sessions/*; do',
   '  test -d "$session" && test ! -L "$session" || continue',
   '  case "${session##*/}" in *.*) continue;; esac',
   '  test "$session" = "$own" && continue',
-  '  identity="$session/runner/runner-process.identity"; state="$session/runner/runner-state.json"',
+  '  identity="$session/runner/runner-process.identity"',
   '  test -f "$identity" && test ! -L "$identity" || continue',
-  '  encoded_state=""',
-  '  if test -f "$state" && test ! -L "$state"; then encoded_state=$(base64 < "$state" | tr -d "\\n"); fi',
-  '  printf "%s\\t%s\\t%s\\n" "$identity" "$(base64 < "$identity" | tr -d "\\n")" "$encoded_state"',
+  '  set -- "$@" "$identity"',
   "done",
+  "fi",
+  // One Node process; the holder check and session inspection already require Node in the sandbox.
+  "exec node -e '",
+  'const fs=require("fs"),path=require("path"),hash=require("crypto").createHash("sha256");let count=0;',
+  'for(const identity of process.argv.slice(1)){',
+  'let encodedIdentity="";try{encodedIdentity=fs.readFileSync(identity).toString("base64")}catch{}',
+  'const statePath=path.join(path.dirname(identity),"runner-state.json");let raw,state=null;',
+  'try{if(fs.lstatSync(statePath).isFile())raw=fs.readFileSync(statePath)}catch{}',
+  'if(raw&&raw.length>6*1024*1024)throw new Error("runner state exceeds inventory limit");',
+  'try{const v=JSON.parse(raw?.toString("utf8")||"");if(v&&typeof v==="object"&&!Array.isArray(v))state=v}catch{}',
+  'const compact=state&&{runId:typeof state.runId==="string"?(state.runId.length<=36?state.runId:"invalid-run-id"):undefined,',
+  'runnerInstanceId:typeof state.runnerInstanceId==="string"?state.runnerInstanceId:undefined,',
+  'outbox:Array.isArray(state.outbox)?(state.outbox.length?[true]:[]):undefined,',
+  'pendingTerminalDelivery:state.pendingTerminalDelivery===null?null:true,',
+  'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true};',
+  'const encodedState=compact?Buffer.from(JSON.stringify(compact)).toString("base64"):"";',
+  'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n";hash.update(row);process.stdout.write(row);count++;',
+  '}',
+  'process.stdout.write("END\\t"+count+"\\t"+hash.digest("hex")+"\\n");',
+  "' -- \"$@\"",
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
@@ -97,7 +116,13 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
-  return { listed, holders: !listed || listed.exitCode !== 0 || listed.timedOut ? null : parseSandboxRunnerHolders(listed.stdout) };
+  if (!listed || listed.exitCode !== 0 || listed.timedOut) return { listed, holders: null };
+  const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
+  const rows = listed.stdout.slice(0, endIndex);
+  const end = /^END\t(0|[1-9][0-9]*)\t([0-9a-f]{64})\n$/.exec(listed.stdout.slice(endIndex));
+  const complete = end !== null && Number(end[1]) === (rows.match(/\n/g)?.length ?? 0)
+    && createHash("sha256").update(rows).digest("hex") === end[2];
+  return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null };
 }
 
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {
