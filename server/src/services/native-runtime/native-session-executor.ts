@@ -18673,6 +18673,7 @@ async function createRunnerdBackendWithinSessionClaim(
         execution: input.execution,
       });
     } catch (error) {
+      logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       throw remoteProviderStateUnreadable(error);
     }
     const providerSessionIdentity =
