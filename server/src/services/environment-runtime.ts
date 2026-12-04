@@ -1345,6 +1345,8 @@ function adaptDuplexChannelHostSession(
   };
 }
 
+const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
+
 function createSandboxEnvironmentDriver(
   db: Db,
   options: {
@@ -1517,8 +1519,6 @@ function createSandboxEnvironmentDriver(
     }
   };
 
-
-  const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
 
   // Run a lease-release RPC under the lease's recorded exec parent context, and
   // then drop the entry — the lease is gone. Under the parent the host mints a
