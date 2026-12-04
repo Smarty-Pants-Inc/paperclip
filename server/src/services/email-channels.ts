@@ -179,8 +179,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       lastSyncAt: config.lastSyncAt?.toISOString() ?? null,
     };
   }
-  async function credential(endpoint: Endpoint, key = "apiKey") {
-    const [connection] = await db
+  async function credential(endpoint: Endpoint, key = "apiKey", dbOrTx: Db | Tx = db) {
+    const [connection] = await dbOrTx
       .select()
       .from(toolConnections)
       .where(
@@ -196,7 +196,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       throw conflict(
         "Reconnect this AgentMail inbox to restore its credential",
       );
-    return secrets.resolveSecretValue(
+    return (dbOrTx === db ? secrets : secretService(dbOrTx)).resolveSecretValue(
       endpoint.companyId,
       ref.secretId,
       ref.versionSelector ?? "latest",
@@ -429,8 +429,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     });
     if (!decision.allowed) throw forbidden(decision.explanation);
   }
-  async function inboundPlacement(companyId: string, agentId: string) {
-    const [agent] = await db
+  async function inboundPlacement(companyId: string, agentId: string, dbOrTx: Db | Tx = db) {
+    const [agent] = await dbOrTx
       .select()
       .from(agents)
       .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
@@ -441,7 +441,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     if (boundary?.companyId && boundary.companyId !== companyId)
       throw forbidden("Low-trust boundary belongs to another company");
     if (boundary?.rootIssueId) {
-      const [root] = await db
+      const [root] = await dbOrTx
         .select()
         .from(issues)
         .where(
@@ -459,7 +459,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     }
     const projectId = boundary?.projectIds?.[0];
     if (projectId) {
-      const [project] = await db
+      const [project] = await dbOrTx
         .select()
         .from(projects)
         .where(
@@ -1000,7 +1000,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     const ids: string[] = [];
     const omitted: string[] = [];
     if (!message.attachments.length) return { ids, omitted };
-    const api = agentmailApi(await credential(endpoint), fetchImpl);
+    const api = agentmailApi(await credential(endpoint, "apiKey", tx), fetchImpl);
     for (const attachment of message.attachments.slice(0, 20)) {
       const contentType = attachment.content_type ?? "application/octet-stream";
       if (
@@ -1331,6 +1331,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           const placement = await inboundPlacement(
             current.companyId,
             current.assignedAgentId,
+            tx,
           );
           const defaults = resolveChatExecutionDefaults(current.executionDefaults, null);
           if ("projectId" in placement && defaults.projectId !== undefined && defaults.projectId !== placement.projectId) {

@@ -2945,7 +2945,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
-  }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
+  }, options?: { interactionPolicy?: "defer_to_mutation"; db?: Db | DbTransaction }): Promise<AuthorizationDecision> {
+    if (options?.db && options.db !== db) return createAuthorizationService(options.db).decide(input, { interactionPolicy: options.interactionPolicy });
     const agentDecision = await measureWorkspaceAuthorization("authorization.base", () => decideBase(input));
     const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(input, agentDecision));
     const intersectedDecision = await measureWorkspaceAuthorization("authorization.authorizing_user", () => applyAuthorizingUserIntersection(input, responsibleDecision));

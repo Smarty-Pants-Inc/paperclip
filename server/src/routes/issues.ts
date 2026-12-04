@@ -5249,6 +5249,7 @@ export function issueRoutes(
     req: Request,
     companyId: string,
     assignmentScope?: TaskAssignmentAuthorizationScope,
+    dbOrTx?: Parameters<typeof svc.create>[2],
   ) {
     assertCompanyAccess(req, companyId);
     const decision = await access.decide({
@@ -5264,12 +5265,12 @@ export function issueRoutes(
         assigneeUserId: assignmentScope?.assigneeUserId ?? null,
       },
       scope: assignmentScope ?? null,
-    });
+    }, { db: dbOrTx });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
-  async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect) {
+  async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, dbOrTx?: Parameters<typeof svc.create>[2]) {
     if (req.actor.type !== "agent") return;
     await assertCanAssignTasks(req, issue.companyId, {
       issueId: issue.id,
@@ -5277,7 +5278,7 @@ export function issueRoutes(
       parentIssueId: issue.parentId,
       assigneeAgentId: issue.assigneeAgentId,
       assigneeUserId: issue.assigneeUserId,
-    });
+    }, dbOrTx);
   }
 
   function isTaskBridgeKeyActor(req: Request) {
@@ -13370,7 +13371,7 @@ export function issueRoutes(
         actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
         trustExplicitResponsibleUserId: actor.actorType === "user",
         watchdogActorRunId: actor.runId,
-        assertCanReuseIssue: (existing: typeof issueRows.$inferSelect) => assertCanReuseCreatedIssue(req, existing),
+        assertCanReuseIssue: (existing: typeof issueRows.$inferSelect, dbOrTx: Parameters<typeof svc.create>[2]) => assertCanReuseCreatedIssue(req, existing, dbOrTx),
         onDeduplicated: (reason: "idempotency_key" | "recent_open_title") => {
           deduplicationReason = reason;
         },
@@ -13786,7 +13787,7 @@ export function issueRoutes(
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         watchdogActorRunId: actor.runId,
-        assertCanReuseIssue: (existing) => assertCanReuseCreatedIssue(req, existing),
+        assertCanReuseIssue: (existing, dbOrTx) => assertCanReuseCreatedIssue(req, existing, dbOrTx),
       });
       await externalObjectsSvc.syncIssueSafely(issue.id);
 

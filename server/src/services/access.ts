@@ -456,8 +456,8 @@ export function accessService(db: Db) {
     action: Parameters<typeof authorization.decide>[0]["action"];
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
-  }) {
-    return authorization.decide(input);
+  }, options?: Parameters<typeof authorization.decide>[1]) {
+    return authorization.decide(input, options);
   }
 
   async function listMembers(companyId: string) {
