@@ -1888,8 +1888,9 @@ export async function finalizeNativeRun(input: {
     const returnedIds = (Array.isArray(returnedDetails) ? returnedDetails : []).filter(detail => record(detail).name === "returnedCommentIds")
       .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
     if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
-    // A person's Stop (seam 0236) never completes or closes the task: the turn ended, the task waits for the person.
-    if (record(savedStop?.personStop).requestedAt !== undefined && authoritativeIssue.status === "in_progress"
+    // A person's Stop (0236) or manual agent pause ends the turn, never the task.
+    if ((record(savedStop?.personStop).requestedAt !== undefined || record(savedStop?.pauseTurnStop).requestedAt !== undefined)
+      && authoritativeIssue.status === "in_progress"
       && ["done", "in_review"].includes(proposedDecision.statusAction))
       proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
