@@ -2440,10 +2440,6 @@ function createSandboxEnvironmentDriver(
         // Expiry of borrowed ownership is not expiry of the predecessor's box.
         // Persist stop-only intent so even a direct driver caller cannot destroy it.
         if (await isBorrowedReusableSandboxLease(db, input.lease)) {
-          if (input.lease.heartbeatRunId && input.lease.status === "active" &&
-            await isUnstartedCancelledRun(db, input.lease.heartbeatRunId)) {
-            return await environmentsSvc.releaseLease(input.lease.id, "released", { cleanupStatus: "success" });
-          }
           const pending = await prepareSandboxStopAndRetain(db, input.lease);
           return pending ? toEnvironmentLeaseSnapshot(pending) : null;
         }
@@ -3943,17 +3939,6 @@ function createPluginEnvironmentDriver(
   };
 }
 
-/** Cancellation fences dispatch; expiry must not stop a predecessor's warm
- * writer when durable records show this follower never did provider work. */
-async function isUnstartedCancelledRun(db: Db, runId: string): Promise<boolean> {
-  const [run] = await db.select().from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "cancelled"),
-  )).limit(1);
-  const issueId = run?.nativeIssueId ?? run?.issueId ?? run?.contextSnapshot?.issueId;
-  return Boolean(run && typeof issueId === "string" && await nativeRunHasNoProviderWork(db,
-    { companyId: run.companyId, agentId: run.agentId, issueId }, runId));
-}
-
 /** Preparation failures may return an inherited box only before runtime selection
  * and with the same strict durable no-work proof as an unstarted cancellation. */
 async function isUnstartedFailedPreparationRun(db: Db, runId: string): Promise<boolean> {
@@ -4301,10 +4286,6 @@ export function environmentRuntimeService(
       if (leaseRows.length === 0) {
         return [];
       }
-      // Expiry can run before the preparation owner's settled marker arrives.
-      // Recheck durable negative-work evidence: an unstarted cancelled follower
-      // borrowed the idle box, not its session, and must hand it back running.
-      const unstartedStop = status === "expired" && await isUnstartedCancelledRun(db, heartbeatRunId);
       const unstartedFailedPreparation = status === "failed" && providerResourceDisposition === undefined &&
         await isUnstartedFailedPreparationRun(db, heartbeatRunId);
 
@@ -4322,10 +4303,8 @@ export function environmentRuntimeService(
             !hasStopOnlyCleanup(leaseRow) && isRecord(leaseRow.metadata?.sandboxLeaseAcquisition) &&
             leaseRow.metadata.sandboxLeaseAcquisition.outcome === "resumed" &&
             await isBorrowedReusableSandboxLease(db, leaseRow);
-          const providerResourceDisposition = borrowed
-            ? unstartedStop && leaseRow.status === "active" && !hasStopOnlyCleanup(leaseRow)
-              ? "keep_running" : "stop_and_retain"
-            : failedPreparationBorrow ? "stop_and_retain" : requestedDisposition;
+          const providerResourceDisposition = borrowed || failedPreparationBorrow
+            ? "stop_and_retain" : requestedDisposition;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
           if (!(await allowLegacyShutdownWorkspaceCleanup(db, leaseRow, new Date(), {
@@ -4405,12 +4384,12 @@ export function environmentRuntimeService(
             continue;
           }
           if (
-            (providerResourceDisposition === "keep_running" || (unstartedStop && borrowed && leaseSnapshot.status === "active")) &&
+            providerResourceDisposition === "keep_running" &&
             leaseSnapshot.leasePolicy === "reuse_by_environment"
           ) {
             const lease = await environmentsSvc.releaseLease(
               leaseRow.id,
-              unstartedStop ? "released" : "retained",
+              "retained",
               { cleanupStatus: "success" },
             );
             if (lease) {
