@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
@@ -31,8 +31,16 @@ export async function interruptManualPauseTurn(db: Db, runId: string, reason: st
   const clear = (mark: unknown) => db.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'pauseTurnStop'`,
   }).where(and(scope, sql`${heartbeatRuns.resultJson}->'pauseTurnStop' = ${JSON.stringify(mark)}::jsonb`));
+  const finishing = async () => {
+    const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
+      failureCode: nativeRunFinalizations.failureCode }).from(heartbeatRuns)
+      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(scope);
+    return current?.status === "running" && !!current.resultId && current.failureCode === null;
+  };
   if (row.run.resultJson?.pauseTurnStop) {
     if (pending(row.run.resultJson.pauseTurnStop)) return true;
+    if (await finishing()) return true;
     await clear(row.run.resultJson.pauseTurnStop);
     return false;
   }
@@ -48,7 +56,7 @@ export async function interruptManualPauseTurn(db: Db, runId: string, reason: st
   }
   const outcome = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
   if (outcome && outcome !== "no_turn") return true;
-  // No live turn, rejected interrupt or timeout: exactly the old run-cancel road.
+  // No live turn, rejected interrupt or timeout: let an accepted result finish.
   await clear({ requestedAt });
-  return false;
+  return finishing();
 }
