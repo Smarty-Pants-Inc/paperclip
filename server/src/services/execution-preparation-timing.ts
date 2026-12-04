@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { EXECUTION_PREPARATION_SPAN_ATTRS, getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
+import { logger } from "../middleware/logger.js";
 import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
 
 type PreparationPhase = "environment_selection" | "execution_configuration" | "session"
@@ -221,6 +222,14 @@ function measure<T>(runId: string, name: string, work: () => T | Promise<T>, ind
     () => recordPreparationPhase(runId, { name, startedAtMs, endedAtMs: Date.now(), outcome: "ok" }),
     () => recordPreparationPhase(runId, { name, startedAtMs, endedAtMs: Date.now(), outcome: "failed" }),
   );
+  // MEASURE (TEST only): native controller phases of 1 s or more, one log line each.
+  if (name.startsWith("native.controller.")) {
+    const logPhase = (outcome: "ok" | "failed") => {
+      const ms = Date.now() - startedAtMs;
+      if (ms >= 1_000) logger.info({ runId, phase: name, ms, outcome }, "native controller phase timing");
+    };
+    operation.then(() => logPhase("ok"), () => logPhase("failed"));
+  }
   return operation;
 }
 
