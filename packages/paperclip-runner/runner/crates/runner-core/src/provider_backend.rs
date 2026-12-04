@@ -5926,7 +5926,7 @@ impl CodexCommandExecutor {
                         .and_then(|provider| provider.last_output_age_ms());
                     let stderr_tail = self
                         .provider
-                        .as_ref()
+                        .as_mut()
                         .map(|provider| provider.recent_stderr_tail());
                     self.provider = None;
                     if !success {
