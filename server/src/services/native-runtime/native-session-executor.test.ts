@@ -14339,8 +14339,10 @@ describe("native warm session supervision", () => {
       const label = args[2] ?? "";
       sandbox.labels.push(label);
       if (label === "paperclip-runner-port-holders") {
+        const compact = { runnerInstanceId, runId: input.runId, outbox: [], pendingTerminalDelivery: null };
+        const rows = `${stateDirectory}/runner-process.identity\t${encode(identity)}\t${encode(JSON.stringify(compact))}\n`;
         return { exitCode: 0, timedOut: false, stderr: "",
-          stdout: `${stateDirectory}/runner-process.identity\t${encode(identity)}\t${encode(JSON.stringify(runnerState))}\n` };
+          stdout: `${rows}END\t1\t${createHash("sha256").update(rows).digest("hex")}\n` };
       }
       if (label === "paperclip-runner-port-holder-check" || label === "paperclip-runner-exit-check") {
         const signal = args[8];
