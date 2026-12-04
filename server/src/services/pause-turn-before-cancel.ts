@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
@@ -7,6 +7,8 @@ import { interruptNativeTurn } from "./native-runtime/native-session-executor.js
 // Extend 0233 for manual agent pauses, not person-Stop input/draft semantics.
 // The existing lifecycle worker revisits a nonterminal run; no new poller.
 const PAUSE_TURN_INTERRUPT_MS = 10_000; // interruptNativeTurn's existing default.
+// A person's Stop finished 3.9-4.4 s after acceptance; this ends before the finalizer's first retry.
+const ACCEPTED_RESULT_FINISH_MS = 30_000;
 
 /** True defers run cancellation while the interrupted turn commits normally. */
 export async function interruptManualPauseTurn(db: Db, runId: string, reason: string): Promise<boolean> {
@@ -31,8 +33,24 @@ export async function interruptManualPauseTurn(db: Db, runId: string, reason: st
   const clear = (mark: unknown) => db.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'pauseTurnStop'`,
   }).where(and(scope, sql`${heartbeatRuns.resultJson}->'pauseTurnStop' = ${JSON.stringify(mark)}::jsonb`));
+  // Let a result accepted under 30 s ago finish, timed from the result row, never from the mark.
+  const finishing = async () => {
+    const accepted = sql`coalesce(${nativeRunResults.createdAt}, (select min(${heartbeatRunEvents.createdAt})
+      from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+      and ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.eventType} = 'run.result.accepted'))`;
+    const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
+      phase: nativeRunFinalizations.phase,
+      ageMs: sql<number | null>`(extract(epoch from (now() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
+      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+      .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+        eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
+    return current?.status === "running" && !!current.resultId && current.phase !== "committed" &&
+      current.phase !== "terminal_failure" && current.ageMs !== null && current.ageMs < ACCEPTED_RESULT_FINISH_MS;
+  };
   if (row.run.resultJson?.pauseTurnStop) {
     if (pending(row.run.resultJson.pauseTurnStop)) return true;
+    if (await finishing()) return true;
     await clear(row.run.resultJson.pauseTurnStop);
     return false;
   }
@@ -48,7 +66,7 @@ export async function interruptManualPauseTurn(db: Db, runId: string, reason: st
   }
   const outcome = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
   if (outcome && outcome !== "no_turn") return true;
-  // No live turn, rejected interrupt or timeout: exactly the old run-cancel road.
+  // No live turn, rejected interrupt or timeout: the old run-cancel road, unless a result is finishing.
   await clear({ requestedAt });
-  return false;
+  return finishing();
 }
