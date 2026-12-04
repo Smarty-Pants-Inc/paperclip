@@ -2838,8 +2838,11 @@ impl CodexProvider {
     }
 
     /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
-    pub(crate) fn recent_stderr_tail(&self) -> String {
-        let joined = redact_text(&self.process.recent_stderr().join("\n"));
+    /// The provider's own stderr buffer is the one this provider fills; after an
+    /// exit, read the lines still queued (bounded wait, ends at stderr close).
+    pub(crate) fn recent_stderr_tail(&mut self) -> String {
+        self.drain_provider_diagnostics(Duration::from_millis(200));
+        let joined = self.stderr_tail.snapshot().lines.join("\n");
         let mut start = joined.len().saturating_sub(4096);
         while !joined.is_char_boundary(start) {
             start += 1;
