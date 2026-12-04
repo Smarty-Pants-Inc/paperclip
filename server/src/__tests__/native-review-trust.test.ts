@@ -97,4 +97,34 @@ const support = await getEmbeddedPostgresTestSupport();
     } } }).where(eq(issues.id, input.issueId));
     expect((await launch(input)).trustPreset).toMatchObject({ kind: "denied", reason: "missing_low_trust_boundary_scope" });
   });
+
+  it("does not wait on a task row lock held by another writer", async () => {
+    const input = await seed();
+    const holder = createDb(database.connectionString);
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let markLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { markLocked = resolve; });
+    // Another writer (for example a person's Stop) holds the task row first.
+    const holding = holder.transaction(async (tx) => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, input.issueId)).for("update");
+      markLocked();
+      await released;
+    });
+    await locked;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        launch(input),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("waited on the task row lock")), 5_000);
+        }),
+      ]);
+      expect(result.trustPreset.kind).toBe("low_trust_review");
+    } finally {
+      clearTimeout(timer);
+      release();
+      await holding;
+    }
+  }, 20_000);
 });

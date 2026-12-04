@@ -45,10 +45,18 @@ export async function resolveAndRetainRunTrustPreset(
     });
     if (trustPreset.kind === "denied" && trustPreset.reason === "missing_low_trust_boundary_scope") {
       const issueId = run.contextSnapshot?.issueId;
+      // Plain read, no row lock. This transaction already holds the run row, and
+      // a person's Stop (applySupersession) and the queued review claim
+      // (claimQueuedNativeReviewRun) lock the task row before the run row, so
+      // locking the task here could deadlock a reviewer start with a Stop.
+      // What this gives up: an executionRunId change another transaction has made
+      // but not committed is no longer waited for. The grant is only the narrow
+      // review boundary, and later reviewer actions check the execution lock
+      // again (the runner tool authority and the verdict path).
       const [issue] = typeof issueId === "string" ? await tx.select({ id: issues.id }).from(issues).where(and(
         eq(issues.id, issueId), eq(issues.companyId, input.companyId),
         eq(issues.executionRunId, input.runId),
-      )).for("update") : [];
+      )) : [];
       if (issue && await getNativeReviewAssignment(tx as unknown as Db, {
         companyId: input.companyId, issueId: issue.id, agentId: input.agentId,
         contextSnapshot: run.contextSnapshot,
