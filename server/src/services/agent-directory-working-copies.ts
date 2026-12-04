@@ -32,6 +32,10 @@ export class AgentDirectoryReuseInvalidatedError extends Error {}
 export class AgentDirectoryOperationBusyError extends HttpError {
   constructor() { super(409, "Agent directory operation is already active"); }
 }
+const prepareDeadlineOverride = process.env.PAPERCLIP_AGENT_FILES_PREPARE_DEADLINE_MS?.trim();
+const AGENT_FILES_PREPARE_DEADLINE_MS = prepareDeadlineOverride ? Number(prepareDeadlineOverride) : 600_000;
+if (!Number.isSafeInteger(AGENT_FILES_PREPARE_DEADLINE_MS) || AGENT_FILES_PREPARE_DEADLINE_MS <= 0 || AGENT_FILES_PREPARE_DEADLINE_MS > 2_147_483_647)
+  throw new Error("PAPERCLIP_AGENT_FILES_PREPARE_DEADLINE_MS must be a whole number of milliseconds between 1 and 2147483647");
 const completed = new Set(["saved", "unchanged", "resolved", "unavailable"]);
 /** Collection from the sandbox failed: any changes exist only in the sandbox copy. */
 export function isAgentDirectoryCollectionFailure(row: Pick<Copy, "state" | "errorCode">): boolean {
@@ -228,24 +232,50 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!, ...preparing });
       row = (await get(input.companyId, input.runId))!;
     }
-    const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, canonical) => {
-      // Storage quotas govern saves, never admission to a future run. Restore
-      // existing bytes so the agent can work normally and remove excess files.
-      // Path/link validation remains mandatory even for an over-quota folder.
-      const inspected = await inspectAgentDirectory(canonical, false);
-      // A stopped lifecycle has already accounted for all its bytes. No live
-      // or pending candidate ever enters this replacement path.
-      await fs.rm(localRoot, { recursive: true, force: true });
-      await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+    const cancellation = new AbortController();
+    let filesystemWork: Promise<Awaited<ReturnType<typeof inspectAgentDirectory>>> | undefined;
+    const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, canonical) => {
+      const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+      // A connection can close before this callback resumes. Never start more
+      // filesystem work after the transaction's outside failure handler runs.
+      cancellation.signal.throwIfAborted();
+      const interrupted = new Promise<never>((_, reject) => {
+        cancellation.signal.addEventListener("abort", () => reject(cancellation.signal.reason), { once: true });
+      });
+      const deadline = setTimeout(() => cancellation.abort(Object.assign(
+        new Error("Agent files preparation exceeded its deadline"), { code: "AGENT_FILES_PREPARE_DEADLINE" },
+      )), AGENT_FILES_PREPARE_DEADLINE_MS);
       try {
-        await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
-        return inspected;
-      } catch (error) {
-        await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
-        throw error;
-      }
+        return await withWorkspaceLockKeepalive(tx as unknown as Db, Number(settings?.idle_timeout_ms), () => {
+          filesystemWork = (async () => {
+            // Storage quotas govern saves, never admission to a future run. Restore
+            // existing bytes so the agent can work normally and remove excess files.
+            // Path/link validation remains mandatory even for an over-quota folder.
+            const inspected = await inspectAgentDirectory(canonical, false);
+            cancellation.signal.throwIfAborted();
+            // A stopped lifecycle has already accounted for all its bytes. No live
+            // or pending candidate ever enters this replacement path.
+            await fs.rm(localRoot, { recursive: true, force: true });
+            cancellation.signal.throwIfAborted();
+            await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+            cancellation.signal.throwIfAborted();
+            await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
+            return inspected;
+          })();
+          // End renewal and the transaction at the deadline, not after fs.cp drains.
+          return Promise.race([filesystemWork, interrupted]);
+        });
+      } finally { clearTimeout(deadline); }
     }).catch(async error => {
-      await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
+      cancellation.abort(error);
+      // Postgres may reject the transaction while its callback is still copying.
+      // fs.cp cannot be cancelled; join it outside the transaction before cleanup.
+      await filesystemWork?.catch(() => undefined);
+      try {
+        await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
+      } catch (cleanupError) {
+        logger.warn({ err: cleanupError, runId: input.runId }, "Agent files prepare cleanup failed after transaction failure");
+      }
       throw error;
     });
     const loadedEntry = snapshot.entries.get(deriveBundleState(agent).entryFile);
