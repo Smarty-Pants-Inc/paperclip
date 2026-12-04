@@ -13374,7 +13374,8 @@ async function executePaperclipNativeSessionAttempt(
                 .where(eq(heartbeatRuns.id, input.execution.binding.runId)).limit(1);
               const isConversation = conversation?.agentId === input.execution.binding.agentId
                 || (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true)
-                || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined;
+                || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
+                || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined;
               // Held finals are durable before turn.completed. A replacement
               // controller may resume past them, so its in-memory observation
               // (including duplicate replay) is not proof that no reply exists.
@@ -13398,7 +13399,8 @@ async function executePaperclipNativeSessionAttempt(
               }
               return nativeConversationReplyResult({
                 conversation: conversation?.agentId === input.execution.binding.agentId
-                  || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined,
+                  || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
+                  || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
                 terminalEvent,
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
