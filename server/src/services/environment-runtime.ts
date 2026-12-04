@@ -791,6 +791,7 @@ export interface EnvironmentRuntimeLeaseRecord {
   environment: Environment;
   lease: EnvironmentLease;
   leaseContext: ReturnType<typeof buildEnvironmentLeaseContext>;
+  providerResourceDisposition?: ProviderResourceDisposition;
 }
 
 /**
@@ -3953,6 +3954,18 @@ async function isUnstartedCancelledRun(db: Db, runId: string): Promise<boolean> 
     { companyId: run.companyId, agentId: run.agentId, issueId }, runId));
 }
 
+/** Preparation failures may return an inherited box only before runtime selection
+ * and with the same strict durable no-work proof as an unstarted cancellation. */
+async function isUnstartedFailedPreparationRun(db: Db, runId: string): Promise<boolean> {
+  const [run] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "failed"),
+    isNull(heartbeatRuns.runtimeModeReason), isNull(heartbeatRuns.runtimeModeResolvedAt),
+  )).limit(1);
+  const issueId = run?.nativeIssueId ?? run?.issueId ?? run?.contextSnapshot?.issueId;
+  return Boolean(run && typeof issueId === "string" && await nativeRunHasNoProviderWork(db,
+    { companyId: run.companyId, agentId: run.agentId, issueId }, runId));
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4292,6 +4305,8 @@ export function environmentRuntimeService(
       // Recheck durable negative-work evidence: an unstarted cancelled follower
       // borrowed the idle box, not its session, and must hand it back running.
       const unstartedStop = status === "expired" && await isUnstartedCancelledRun(db, heartbeatRunId);
+      const unstartedFailedPreparation = status === "failed" && providerResourceDisposition === undefined &&
+        await isUnstartedFailedPreparationRun(db, heartbeatRunId);
 
       // Release each lease in its own try/catch. One driver error must not stop
       // the release of the later leases. The caller records each lease-specific
@@ -4302,10 +4317,15 @@ export function environmentRuntimeService(
       for (let leaseRow of leaseRows) {
         try {
           const borrowed = status === "expired" && await isBorrowedReusableSandboxLease(db, leaseRow);
+          // Absence of creation custody alone is not positive inheritance proof.
+          const failedPreparationBorrow = unstartedFailedPreparation && leaseRow.status === "active" &&
+            !hasStopOnlyCleanup(leaseRow) && isRecord(leaseRow.metadata?.sandboxLeaseAcquisition) &&
+            leaseRow.metadata.sandboxLeaseAcquisition.outcome === "resumed" &&
+            await isBorrowedReusableSandboxLease(db, leaseRow);
           const providerResourceDisposition = borrowed
             ? unstartedStop && leaseRow.status === "active" && !hasStopOnlyCleanup(leaseRow)
               ? "keep_running" : "stop_and_retain"
-            : requestedDisposition;
+            : failedPreparationBorrow ? "stop_and_retain" : requestedDisposition;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
           if (!(await allowLegacyShutdownWorkspaceCleanup(db, leaseRow, new Date(), {
@@ -4364,6 +4384,7 @@ export function environmentRuntimeService(
               clearInterval(renewal);
               const lease = await settleStopOnlyCleanup(db, snapshot, { attemptId, receipt });
               if (lease && environment) released.push({ environment, lease: toEnvironmentLeaseSnapshot(lease),
+                providerResourceDisposition: "stop_and_retain",
                 leaseContext: { executionWorkspaceId: lease.executionWorkspaceId, executionWorkspaceMode: null } });
             } catch (error) {
               clearInterval(renewal);
@@ -4396,6 +4417,7 @@ export function environmentRuntimeService(
               released.push({
                 environment,
                 lease,
+                providerResourceDisposition: "keep_running",
                 leaseContext: {
                   executionWorkspaceId: lease.executionWorkspaceId,
                   executionWorkspaceMode:
@@ -4458,6 +4480,7 @@ export function environmentRuntimeService(
           released.push({
             environment,
             lease,
+            providerResourceDisposition,
             leaseContext: {
               executionWorkspaceId: lease.executionWorkspaceId,
               executionWorkspaceMode:
