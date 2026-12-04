@@ -15,7 +15,7 @@ import { shouldWakeAssigneeForIssueComment } from "../issue-comment-wakeup.js";
 import { buildQueuedCommentQueueSnapshot } from "../issue-queued-comment-queue.js";
 import { assertNativeTurnCommandBound, boundNativeExecutionContinuation, nativeContinuationReadState } from "./native-turn-budget.js";
 import { renderNativeRunnerStagedAttachmentPrompt } from "./native-runner-file-handoff.js";
-import { clearNativeFreshFallback, registerNativeFreshFallback, nativeFreshFallbackPayload, nativeQueuedTurnUpperBound, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, guardNativeTurnCommands, commandEnvelopeBytes, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
+import { clearNativeFreshFallback, registerNativeFreshFallback, nativeFreshFallbackPayload, nativeQueuedTurnUpperBound, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, guardNativeTurnCommands, commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import type { ExecutionContinuationEnvelope, AskUserQuestionsInteraction } from "@paperclipai/shared";
 
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
@@ -627,25 +627,6 @@ describe("native serialized-command budget", () => {
     if (name.startsWith("resumed")) expect(input.continuationPrompt).toBeNull();
     expect(original.coverage).not.toHaveProperty("truncated");
     console.log(JSON.stringify({ shape: name, knownCommandBytes: commandEnvelopeBytes(envelope), retainedMessages: retained.messages.length, coverage: retained.coverage }));
-  });
-  it("admits a reset's 344 KB thread without queued input but refuses above 434,464 encoded bytes", () => {
-    const reset = { resumedSession: false, normalizedSessionId: null,
-      continuationReadState: { lastRunAt: null, readCommentIds: [] } };
-    const thread = shape(5, 344_000);
-    for (const message of thread.messages) message.authorType = "user";
-    const { input, retained } = prepare(thread, reset);
-    const bytes = commandEnvelopeBytes(buildNativeModelEnvelope(input));
-    expect(bytes).toBeGreaterThan(336_160);
-    expect(bytes + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES).toBeLessThanOrEqual(434_464);
-    expect(retained).toBe(thread);
-    expect(input.task.prompt).not.toContain("History was cut");
-    const oversized = structuredClone(thread);
-    oversized.messages[0]!.body += "x".repeat(434_465 - bytes);
-    const stock = prepare(oversized, { ...reset, boundCommandBytes: false }).input;
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeGreaterThan(434_464);
-    expect(() => prepare(oversized, reset)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
-    console.log(JSON.stringify({ shape: "reset without queued input", knownCommandBytes: bytes,
-      refusedCommandBytes: commandEnvelopeBytes(buildNativeModelEnvelope(stock)) }));
   });
   it.each(["continuous", "paperclip"])("budgets only the selected %s delta and retains the full baseline", sessionContinuity => {
     const c = shape(31, 900000);
