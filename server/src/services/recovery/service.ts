@@ -5094,6 +5094,16 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      if (
+        issue.status !== "in_review" &&
+        agent?.status === "paused" &&
+        agent.companyId === issue.companyId &&
+        latestRun?.agentId === agentId &&
+        !isTerminalIssueRun(latestRun)
+      ) {
+        result.skipped += 1;
+        continue;
+      }
       if (issue.status !== "in_review" && !agentInvokable) {
         const classification = classifyContinuationFailure(latestRun);
         if (
