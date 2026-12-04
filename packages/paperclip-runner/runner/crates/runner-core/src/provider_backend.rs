@@ -5924,6 +5924,10 @@ impl CodexCommandExecutor {
                         .provider
                         .as_ref()
                         .and_then(|provider| provider.last_output_age_ms());
+                    let stderr_tail = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.recent_stderr_tail());
                     self.provider = None;
                     if !success {
                         let state = self
@@ -5942,6 +5946,7 @@ impl CodexCommandExecutor {
                                 "exitCode": exit_code,
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
+                                "stderrTail": stderr_tail,
                                 "processGeneration": process_generation,
                             }),
                         });

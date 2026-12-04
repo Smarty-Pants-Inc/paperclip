@@ -2837,6 +2837,16 @@ impl CodexProvider {
         }))
     }
 
+    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
+    pub(crate) fn recent_stderr_tail(&self) -> String {
+        let joined = redact_text(&self.process.recent_stderr().join("\n"));
+        let mut start = joined.len().saturating_sub(4096);
+        while !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        joined[start..].to_owned()
+    }
+
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
     pub(crate) fn last_output_age_ms(&self) -> Option<u64> {
         self.last_stdout_at
