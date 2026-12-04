@@ -15,7 +15,7 @@ import { shouldWakeAssigneeForIssueComment } from "../issue-comment-wakeup.js";
 import { buildQueuedCommentQueueSnapshot } from "../issue-queued-comment-queue.js";
 import { assertNativeTurnCommandBound, boundNativeExecutionContinuation, nativeContinuationReadState } from "./native-turn-budget.js";
 import { renderNativeRunnerStagedAttachmentPrompt } from "./native-runner-file-handoff.js";
-import { clearNativeFreshFallback, registerNativeFreshFallback, nativeFreshFallbackPayload, nativeQueuedTurnUpperBound, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, guardNativeTurnCommands, commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
+import { clearNativeFreshFallback, registerNativeFreshFallback, nativeFreshFallbackPayload, nativeQueuedTurnUpperBound, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, guardNativeTurnCommands, commandEnvelopeBytes, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import type { ExecutionContinuationEnvelope, AskUserQuestionsInteraction } from "@paperclipai/shared";
 
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
@@ -628,6 +628,25 @@ describe("native serialized-command budget", () => {
     expect(original.coverage).not.toHaveProperty("truncated");
     console.log(JSON.stringify({ shape: name, knownCommandBytes: commandEnvelopeBytes(envelope), retainedMessages: retained.messages.length, coverage: retained.coverage }));
   });
+  it("admits a reset's 344 KB thread without queued input but refuses above 434,464 encoded bytes", () => {
+    const reset = { resumedSession: false, normalizedSessionId: null,
+      continuationReadState: { lastRunAt: null, readCommentIds: [] } };
+    const thread = shape(5, 344_000);
+    for (const message of thread.messages) message.authorType = "user";
+    const { input, retained } = prepare(thread, reset);
+    const bytes = commandEnvelopeBytes(buildNativeModelEnvelope(input));
+    expect(bytes).toBeGreaterThan(336_160);
+    expect(bytes + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES).toBeLessThanOrEqual(434_464);
+    expect(retained).toBe(thread);
+    expect(input.task.prompt).not.toContain("History was cut");
+    const oversized = structuredClone(thread);
+    oversized.messages[0]!.body += "x".repeat(434_465 - bytes);
+    const stock = prepare(oversized, { ...reset, boundCommandBytes: false }).input;
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeGreaterThan(434_464);
+    expect(() => prepare(oversized, reset)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
+    console.log(JSON.stringify({ shape: "reset without queued input", knownCommandBytes: bytes,
+      refusedCommandBytes: commandEnvelopeBytes(buildNativeModelEnvelope(stock)) }));
+  });
   it.each(["continuous", "paperclip"])("budgets only the selected %s delta and retains the full baseline", sessionContinuity => {
     const c = shape(31, 900000);
     c.trigger.reason = "issue_commented";
@@ -853,7 +872,7 @@ describe("native serialized-command budget", () => {
     }
   });
   it("attributes a selected delta message to its source, not the equal unsent description", () => {
-    const c = shape(3, 100), body = "n".repeat(400000);
+    const c = shape(3, 100), body = "n".repeat(480000);
     c.messages.at(-1)!.body = body;
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
@@ -867,7 +886,7 @@ describe("native serialized-command budget", () => {
     catch (error) {
       console.info(JSON.stringify({ pairProbe: "F3", descriptionBytes: Buffer.byteLength(body), newestMessageBytes: Buffer.byteLength(body), selectedBytes,
         promptCause: (error as { promptCause?: unknown }).promptCause }));
-      expect(error).toMatchObject({ promptCause: { kind: "newest_message", bytes: 400000 } });
+      expect(error).toMatchObject({ promptCause: { kind: "newest_message", bytes: 480000 } });
     }
   });
   it("admits the pair's exact already-budgeted server prompt (400029 to 44 bytes)", () => {
@@ -905,7 +924,7 @@ describe("native serialized-command budget", () => {
     // The stale original is BELOW the final command cap: the near-original
     // refusal must come from removed history, not the ordinary byte guard.
     const c = shape(31, 100, 1);
-    c.completedActions![0]!.result = { body: "r".repeat(420000) };
+    c.completedActions![0]!.result = { body: "r".repeat(460000) };
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
@@ -1083,7 +1102,7 @@ describe("native serialized-command budget", () => {
   });
   it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 fresh fallback never cuts old-only input (%s)", generation => {
     const c = shape(3, 100);
-    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(400000);
+    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(480000);
     c.originCommentIds = [c.messages.at(-1)!.id];
     const readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id),
       ...(generation === "legacy" ? {} : { nativeSessionId: generation === "other-native-session" ? "another-session" : "session",
@@ -1098,7 +1117,7 @@ describe("native serialized-command budget", () => {
     const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
     const { input } = prepare(c, { wakePayload, previousTurn: { runId: "previous", task: args.issue }, continuationReadState: readState });
     expect(() => budgetNativeFreshFallback(input, wakePayload, readState)).toThrow(expect.objectContaining({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 400028,
+      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 480028,
         remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
     }));
     expect(input.task.prompt).toContain(c.messages[1]!.body);
@@ -1106,7 +1125,7 @@ describe("native serialized-command budget", () => {
   });
   it("C31 same-generation full resume still permits exact read-message omission", () => {
     const c = shape(3, 100);
-    c.messages[1]!.body = "READ_IN_THIS_GENERATION " + "x".repeat(400000);
+    c.messages[1]!.body = "READ_IN_THIS_GENERATION " + "x".repeat(480000);
     c.originCommentIds = [c.messages.at(-1)!.id];
     const { input, retained } = prepare(c);
     expect(retained.messages.map(m => m.id)).not.toContain(c.messages[1]!.id);
@@ -1180,7 +1199,7 @@ describe("native serialized-command budget", () => {
   // Pure rendering regression: the production refusal was dominated by the
   // agent's own write responses, not removable messages or a large objective.
   function writeHeavyShape(): ExecutionContinuationEnvelope {
-    const c = shape(32, 93000);
+    const c = shape(32, 193000);
     const operations = [
       ...Array<string>(26).fill("POST /api/issues/{id}/comments"),
       ...Array<string>(9).fill("POST /api/companies/{companyId}/skill-sources/{sourceId}/refresh"),
@@ -1260,7 +1279,7 @@ describe("native serialized-command budget", () => {
     const c = shape(3, 100, 1);
     c.completedActions![0]!.result = { ok: true, data: "r".repeat(30000) };
     c.completedActions!.push({ runId: "old-run", receiptId: "write", operationId: "POST /api/issues/{id}/comments",
-      result: { ok: true, data: { id: "saved", body: "w".repeat(315000) } } });
+      result: { ok: true, data: { id: "saved", body: "w".repeat(415000) } } });
     const { retained } = prepare(c);
     expect(retained.messages).toEqual(c.messages);
     expect(retained.completedActions![0]!.result).toMatchObject({ resultOmittedForSize: true });
@@ -1273,7 +1292,7 @@ describe("native serialized-command budget", () => {
       { runId: "old-run", receiptId: "small", operationId: "POST /api/issues/{id}/comments", result: { id: "small", body: "s".repeat(20000) } },
       { runId: "old-run", receiptId: "large", operationId: "PATCH /api/companies/{companyId}/skill-sources/{sourceId}",
         result: { ok: true, status: 200, id: "large", key: "source", identifier: "RESOURCE-0", number: 0,
-          name: "Source", title: "Saved source", url: "https://example.test/source", body: "l".repeat(330000) } },
+          name: "Source", title: "Saved source", url: "https://example.test/source", body: "l".repeat(430000) } },
     ];
     const { retained } = prepare(c);
     expect(retained.messages).toEqual(c.messages);
@@ -1287,7 +1306,7 @@ describe("native serialized-command budget", () => {
   function receiptBudgetRow(result: Record<string, unknown>) {
     const c = shape(3, 100);
     c.completedActions = [
-      { runId: "old-run", receiptId: "candidate", operationId: "POST /api/issues/{id}/comments", result: { ...result, padding: "x".repeat(320000) } },
+      { runId: "old-run", receiptId: "candidate", operationId: "POST /api/issues/{id}/comments", result: { ...result, padding: "x".repeat(420000) } },
       { runId: "old-run", receiptId: "saver", operationId: "POST /api/issues/{id}/comments", result: { ok: true, status: 201, data: { id: "saver", body: "s".repeat(50000) } } },
     ];
     const before = JSON.stringify(c);
@@ -1346,11 +1365,11 @@ describe("native serialized-command budget", () => {
   it("refuses by name rather than shortening an irreducible failed write", () => {
     const c = shape(3, 100);
     c.completedActions = [{ runId: "old-run", receiptId: "failed", operationId: "POST /api/issues/{id}/comments",
-      result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(400000) }, error: "validation" } }];
+      result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(480000) }, error: "validation" } }];
     expect(() => prepare(c)).toThrow(expect.objectContaining({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND }));
   });
   it("preserves small write and unknown receipts and counts only shortened results", () => {
-    const c = shape(30, 400000, 2);
+    const c = shape(30, 500000, 2);
     Object.assign(c.coverage, { omittedCompletedActions: 3 });
     c.completedActions!.push({ runId: "r", receiptId: "write", operationId: "POST /api/issues/{id}/comments", result: { id: "saved", contentOmitted: true } },
       { runId: "r", receiptId: "unknown", operationId: "unknown GET", result: { marker: "do not repeat", text: "u".repeat(10000) } });

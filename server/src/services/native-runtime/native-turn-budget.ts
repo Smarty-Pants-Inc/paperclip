@@ -5,7 +5,8 @@ import type { DurablePrpControlPlane, NativeSession } from "../../vendor/papercl
 
 // One split, in encoded UTF-8 journal-command bytes (not prompt characters).
 // Runner journal: floor((1 MiB - 4096) / 2). The known envelope/continuation
-// and handoff share the remainder after queued input and late-data reserves.
+// and handoff share the remainder after the late-data reserve. Queued input
+// is selected later; its allocation applies only at the pre-seal bound.
 // The 64 KiB late-data allocation is extra room, NOT an allowance for variable
 // provider fields. Pre-seal admission measures stock constraints, attachments,
 // skill invocations/descriptors and the complete command shell independently.
@@ -21,7 +22,7 @@ export const NATIVE_TURN_COMMAND_MARGIN_BYTES = NATIVE_HANDOFF_COMMAND_MAX_BYTES
 export const NATIVE_HANDOFF_COMMAND_RESERVE_BYTES = 64 * 1024;
 export const FIRST_TURN_QUEUED_INPUT_MAX_BYTES = 96 * 1024;
 export const NATIVE_TURN_KNOWN_MAX_BYTES = NATIVE_TURN_COMMAND_MAX_BYTES
-  - NATIVE_HANDOFF_COMMAND_RESERVE_BYTES - FIRST_TURN_QUEUED_INPUT_MAX_BYTES;
+  - NATIVE_HANDOFF_COMMAND_RESERVE_BYTES;
 // Full-render budgeting leaves room for the handoff's minimal omission note.
 // This stays WITHIN the known/handoff allocation, never on top of the total cap.
 export const NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES = 256;
@@ -488,7 +489,11 @@ export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queu
   const shellBytes = Buffer.byteLength(JSON.stringify(shell), "utf8");
   // Keep the allocation only as extra room. Measured driver fields and the
   // complete shell are NON-SPENDABLE even when late attachments exhaust it.
-  const reserve = Math.max(0, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES - Math.max(0, withoutQueued + shellBytes - NATIVE_TURN_KNOWN_MAX_BYTES));
+  // This queued-input calculation retains its 96 KiB allocation, including
+  // the no-queued baseline used to classify a queued-input refusal. Prepare
+  // and handoff do not know the later claim's candidates and reserve no such room.
+  const reserve = Math.max(0, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES - Math.max(0, withoutQueued + shellBytes
+    - (NATIVE_TURN_KNOWN_MAX_BYTES - FIRST_TURN_QUEUED_INPUT_MAX_BYTES)));
   return shellBytes + withoutQueued + reserve + (queuedInput ? commandTextBytes(`\n\n${queuedInput}`) : 0);
 }
 /** Called inside the queued-input transaction, before any receipt is written.

@@ -92,7 +92,7 @@ describe("bounded fresh-session handoff", () => {
     expect(handoff).toContain("earlier messages were not handed over.");
     expect(handoff).toContain("Keep the original objective");
     const encoded = (text: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(text))) - 6;
-    const noRoom = nativeSessionHandoffMaxBytes('"'.repeat(80_000));
+    const noRoom = nativeSessionHandoffMaxBytes('"'.repeat(105_000));
     expect(noRoom).toBeLessThan(NATIVE_HANDOFF_MAX_BYTES);
     const stock = renderNativeSessionHandoff({ ...args, maxBytes: noRoom });
     expect(stock).toContain("using this bounded background");
