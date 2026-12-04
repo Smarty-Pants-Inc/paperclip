@@ -35,9 +35,9 @@ export async function carrySmartyWorkspaceConfig(
   const { context, issueRef } = input.task;
   const { taskSession } = input.session;
   const { managedAiRuntime } = input.config;
-  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, issueExecutionWorkspaceSettings, reusableExistingExecutionWorkspace } = input.workspace;
+  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, reusableExistingExecutionWorkspace } = input.workspace;
   const storedConfig = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson) : null;
-  let workspaceConfigCarry: "issueSettings.mode" | undefined;
+  let workspaceConfigCarry: "issueSettings.mode" | "projectPolicy.allowIssueOverride" | undefined;
   // Matching rows never enter this block. Name all workspaceConfig refusals,
   // but consult the previous-release carry ONLY for a sole workspaceConfig
   // reset. Every save still uses Paperclip's unchanged current fingerprint.
@@ -81,6 +81,22 @@ export async function carrySmartyWorkspaceConfig(
           });
           if (candidate.categoryFingerprints.workspaceConfig === storedConfig?.categoryFingerprints.workspaceConfig) {
             workspaceConfigCarry = "issueSettings.mode";
+            sessionConfigFreshness.reset = false;
+            sessionConfigFreshness.reasons.length = 0;
+            break;
+          }
+        }
+        // Reconstruct ONLY this optional boolean, independently of the mode
+        // candidates above: mixed policy/settings changes must still reset.
+        for (const allowIssueOverride of [undefined, false, true]) {
+          if (workspaceConfigCarry || allowIssueOverride === projectExecutionWorkspacePolicy?.allowIssueOverride) continue;
+          const projectPolicy = { ...projectExecutionWorkspacePolicy, allowIssueOverride };
+          if (allowIssueOverride === undefined) delete projectPolicy.allowIssueOverride;
+          const candidate = await buildEffectiveRunSessionConfigMetadata({ ...sessionConfigMetadataInput,
+            workspaceConfig: { ...sessionConfigMetadataInput.workspaceConfig, projectPolicy },
+          });
+          if (candidate.categoryFingerprints.workspaceConfig === storedConfig?.categoryFingerprints.workspaceConfig) {
+            workspaceConfigCarry = "projectPolicy.allowIssueOverride";
             sessionConfigFreshness.reset = false;
             sessionConfigFreshness.reasons.length = 0;
             break;
