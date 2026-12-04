@@ -5931,8 +5931,9 @@ impl CodexCommandExecutor {
                             .as_mut()
                             .expect("Codex state remains available while polling");
                         // Diagnostic only: session.failed does not reach the run's
-                        // events, so record the process exit where it does.
-                        state.push_terminal_event(NormalizedProviderEvent {
+                        // events, so record the process exit where it does. A
+                        // regular, non-fatal push: it never changes the runner's flow.
+                        let _ = state.push_event(NormalizedProviderEvent {
                             event_type: "harness.diagnostic".to_owned(),
                             priority: EventPriority::P0,
                             payload: json!({
@@ -5943,7 +5944,7 @@ impl CodexCommandExecutor {
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "processGeneration": process_generation,
                             }),
-                        })?;
+                        });
                         // The durable terminal remains the run outcome. Use the
                         // provider's generation correlation only to decide
                         // whether this separate session exit belongs to that
