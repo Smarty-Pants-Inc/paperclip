@@ -13,8 +13,10 @@ import {
   warmSandboxWindowMetadata,
 } from "../services/warm-sandbox-expiry.js";
 import { prepareSupersededWarmSandboxStop } from "../services/sandbox-stop-and-retain.js";
-import { PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_TAKEN_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
-  readPerTurnKeepUpSettings, takeKeptUpLease } from "../services/per-turn-keepup.js";
+import * as perTurnKeepUp from "../services/per-turn-keepup.js";
+import { hasConfirmedSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
+const { PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_TAKEN_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
+  readPerTurnKeepUpSettings, takeKeptUpLease } = perTurnKeepUp;
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -200,13 +202,13 @@ suite("warm sandbox expiry", () => {
 
   /** The end state of a per-turn run kept up by per-turn keep-up: retained,
    * its stop owed on the row with a due time and owner. */
-  async function keptUp(input: { deferredAgoMs: number; minutes?: number }) {
+  async function keptUp(input: { deferredAgoMs: number; minutes?: number; box?: string; task?: string }) {
     const id = randomUUID(), now = Date.now();
     const runId = await run("succeeded");
     const keepUp = perTurnKeepUpRecord({ runId, minutes: input.minutes ?? 30, now: new Date(now - input.deferredAgoMs) });
-    await db.insert(environmentLeases).values({ id, companyId, environmentId, issueId, heartbeatRunId: runId,
+    await db.insert(environmentLeases).values({ id, companyId, environmentId, issueId: input.task ?? issueId, heartbeatRunId: runId,
       status: "retained", cleanupStatus: "success", leasePolicy: "reuse_by_environment", provider: "fake",
-      providerLeaseId: `sandbox://fake/${id}`, acquiredAt: new Date(now - input.deferredAgoMs - MINUTE),
+      providerLeaseId: input.box ?? `sandbox://fake/${id}`, acquiredAt: new Date(now - input.deferredAgoMs - MINUTE),
       lastUsedAt: new Date(now - input.deferredAgoMs),
       metadata: { provider: "fake", reuseLease: true, [PER_TURN_KEEPUP_KEY]: keepUp } });
     return { id, keepUp };
@@ -289,6 +291,86 @@ suite("warm sandbox expiry", () => {
     expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
     expect(await takeKeptUpLease(db, stale, { runId: randomUUID() })).toEqual({ taken: false });
     expect((await row(id)).status).toBe("pending_cleanup");
+  });
+
+  async function secondTask() {
+    const id = randomUUID();
+    await db.insert(issues).values({ id, companyId, title: "Side-by-side work" });
+    return id;
+  }
+
+  it("per-turn keep-up (A): two kept-up rows on ONE box: at the last due the box is stopped once and both rows settle", async () => {
+    const box = `sandbox://fake/shared-${randomUUID()}`;
+    const first = await keptUp({ deferredAgoMs: 40 * MINUTE, box });
+    const last = await keptUp({ deferredAgoMs: 31 * MINUTE, box, task: await secondTask() });
+
+    // Only the row with the LAST due carries the box's stop.
+    expect(await nextWarmSandboxStopAt(db)).toBe(last.keepUp.dueAtMs);
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    expect((await row(last.id)).status).toBe("pending_cleanup");
+    expect((await row(first.id)).status).toBe("retained");
+
+    const teardown = vi.fn(async ({ lease }: { lease: { providerLeaseId: string | null } }) =>
+      ({ providerLeaseId: lease.providerLeaseId, state: "stopped" }));
+    await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: teardown } as unknown as HeartbeatEnvironmentRuntime })
+      .sweepPendingCleanupLeases({ backoffMs: 5 * MINUTE });
+    expect(teardown).toHaveBeenCalledOnce();
+    for (const id of [first.id, last.id]) {
+      const settled = await row(id);
+      expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+      expect(settled.metadata?.[PER_TURN_KEEPUP_KEY]).toBeUndefined();
+      expect(settled.metadata?.remoteExecutionTermination).toMatchObject({ state: "stopped", leaseId: id });
+      expect(hasConfirmedSandboxStopAndRetain(settled)).toBe(true);
+    }
+    expect((await row(first.id)).metadata?.perTurnKeepUpSettled).toMatchObject({ byLeaseId: last.id, state: "stopped" });
+    expect(await nextWarmSandboxStopAt(db)).toBeNull();
+  });
+
+  it("per-turn keep-up (A): a box is not stopped before its last owed row is due, nor while a run is live on it", async () => {
+    const box = `sandbox://fake/shared-${randomUUID()}`;
+    await keptUp({ deferredAgoMs: 40 * MINUTE, box });
+    const notDue = await keptUp({ deferredAgoMs: 5 * MINUTE, box, task: await secondTask() });
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
+    expect(await nextWarmSandboxStopAt(db)).toBe(notDue.keepUp.dueAtMs);
+
+    const liveBox = `sandbox://fake/live-${randomUUID()}`;
+    await keptUp({ deferredAgoMs: 40 * MINUTE, box: liveBox });
+    const liveRun = await run("running");
+    await db.insert(environmentLeases).values({ companyId, environmentId, issueId: await secondTask(), heartbeatRunId: liveRun,
+      status: "active", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId: liveBox, metadata: {} });
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
+
+    // A plain retained (warm) row without any keep-up record still holds its box.
+    // (End the live run first: a running run on the task holds every row of it.)
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, liveRun));
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
+    const warmBox = `sandbox://fake/warm-${randomUUID()}`;
+    await keptUp({ deferredAgoMs: 40 * MINUTE, box: warmBox });
+    await db.insert(environmentLeases).values({ companyId, environmentId, issueId: await secondTask(),
+      heartbeatRunId: await run("succeeded"), status: "retained", cleanupStatus: "success", leasePolicy: "reuse_by_environment",
+      provider: "fake", providerLeaseId: warmBox, lastUsedAt: new Date(), metadata: { provider: "fake", reuseLease: true } });
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
+  });
+
+  it("per-turn keep-up (B): a take misses while another row's stop of the same box is in flight", async () => {
+    const box = `sandbox://fake/shared-${randomUUID()}`;
+    const kept = await keptUp({ deferredAgoMs: 2 * MINUTE, box });
+    const stoppingRun = await run("succeeded");
+    await db.insert(environmentLeases).values({ companyId, environmentId, issueId: await secondTask(), heartbeatRunId: stoppingRun,
+      status: "pending_cleanup", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId: box,
+      metadata: { sandboxStopAndRetain: { schema: "paperclip.sandbox-stop-and-retain.v1" } } });
+    expect(await takeKeptUpLease(db, await row(kept.id), { runId: randomUUID() })).toEqual({ taken: false });
+    expect(await perTurnKeepUp.waitForKeptUpStopToSettle(db, { leaseId: kept.id, companyId, timeoutMs: 50, pollMs: 10 }))
+      .toEqual({ status: "retained", stopping: true });
+  });
+
+  it("per-turn keep-up (D1): a run that resumed a kept-up box after a missed take retires its own session's holder", async () => {
+    const nextRun = await run("running");
+    const box = `sandbox://fake/${randomUUID()}`;
+    await db.insert(environmentLeases).values({ companyId, environmentId, issueId, heartbeatRunId: nextRun,
+      status: "active", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId: box,
+      metadata: { perTurnKeepUpResumed: { runId: nextRun, road: "missed" } } });
+    expect(await perTurnKeepUp.runTookKeptUpBox(db, { companyId, runId: nextRun, providerLeaseId: box })).toBe(true);
   });
 
   it("per-turn keep-up settings: 0, missing or invalid minutes and an empty list mean today's stop", () => {
