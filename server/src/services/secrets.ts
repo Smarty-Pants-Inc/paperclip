@@ -652,6 +652,74 @@ type SecretConsumerContext = {
 
 const UNATTRIBUTED_SECRET_READ: SecretConsumerContext = { consumerType: "system", consumerId: "system", actorType: "system" };
 
+// Resolved secret material, kept for a short time in this process only. It is
+// never logged and never written anywhere.
+//
+// Under load one credential version is resolved again and again. Each
+// resolution called the provider (for AWS: one Secrets Manager request and one
+// decrypt) and inserted one access event. This cache removes those two repeats.
+//
+// An entry is the material of one version row of one secret of one company. A
+// version row's material never changes; a rotation writes a new row. Every
+// resolution still reads the secret row and the version row and runs every
+// status, scope, binding and vault check before it looks here. So a rotation, a
+// disable, an archive, a delete or a revoked version takes effect on the next
+// call, in every server process, with no eviction call in the write paths.
+//
+// 60 seconds: long enough to fold one burst of tool calls into one provider
+// call, and short enough to bound what the stored rows cannot show: a value
+// changed in the provider's own console, or provider access that was taken
+// away. It also keeps "Last used" true to the minute, because the window is
+// fixed from the first resolution and a hit does not extend it.
+const RESOLVED_SECRET_CACHE_TTL_MS = 60_000;
+const RESOLVED_SECRET_CACHE_MAX_ENTRIES = 2_000;
+const RESOLVED_SECRET_CACHE_MAX_RECORDED_CONSUMERS = 500;
+
+type ResolvedSecretCacheEntry = {
+  versionId: string;
+  // What the provider was asked for. A hit needs the same request.
+  source: string;
+  value: string;
+  expiresAt: number;
+  // The consumers that already have a success access event in this window.
+  recordedConsumers: Set<string>;
+};
+
+// Keyed by company id and secret id; the entry names the version row id. One
+// secret holds one version at a time, so a new version replaces the old one.
+const resolvedSecretCache = new Map<string, ResolvedSecretCacheEntry>();
+
+function rememberResolvedSecret(key: string, entry: ResolvedSecretCacheEntry) {
+  resolvedSecretCache.delete(key);
+  // Entries sit in the order they were added, so the first is the oldest.
+  while (resolvedSecretCache.size >= RESOLVED_SECRET_CACHE_MAX_ENTRIES) {
+    const oldest = resolvedSecretCache.keys().next();
+    if (oldest.done) break;
+    resolvedSecretCache.delete(oldest.value);
+  }
+  resolvedSecretCache.set(key, entry);
+  // The material leaves the cache when the window ends, also on an idle server.
+  setTimeout(() => {
+    if (resolvedSecretCache.get(key) === entry) resolvedSecretCache.delete(key);
+  }, RESOLVED_SECRET_CACHE_TTL_MS).unref();
+}
+
+// Every access event column that comes from the caller. Two resolutions with
+// the same key would write rows that differ only in id and time.
+function accessEventConsumerKey(context: SecretConsumerContext) {
+  return JSON.stringify([
+    context.consumerType,
+    context.consumerId,
+    context.configPath ?? null,
+    context.responsibleUserId ?? null,
+    context.actorType ?? "system",
+    context.actorId ?? null,
+    context.issueId ?? null,
+    context.heartbeatRunId ?? null,
+    context.pluginId ?? null,
+  ]);
+}
+
 type SecretBindingContext = Omit<SecretConsumerContext, "consumerType"> & {
   consumerType: SecretBindingTargetType;
 };
@@ -1420,6 +1488,7 @@ export function secretService(db: Db | DbTransaction) {
     const resolvedVersion = version === "latest" ? secret.latestVersion : version;
     const providerId = secret.provider as SecretProvider;
     const configPath = accessContext?.configPath ?? null;
+    const cacheKey = JSON.stringify([companyId, secret.id]);
     try {
       if (secret.status === "deleted") {
         throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
@@ -1443,7 +1512,18 @@ export function secretService(db: Db | DbTransaction) {
         provider: providerId,
         providerConfigId: secret.providerConfigId,
       });
-      const value = await provider.resolveVersion({
+      const cacheSource = JSON.stringify([
+        providerId,
+        secret.providerConfigId ?? null,
+        secret.externalRef ?? null,
+        versionRow.providerVersionRef ?? null,
+        versionRow.valueSha256,
+      ]);
+      const now = Date.now();
+      const cached = resolvedSecretCache.get(cacheKey);
+      const hit = cached && cached.versionId === versionRow.id && cached.source === cacheSource && cached.expiresAt > now
+        ? cached : null;
+      const value = hit ? hit.value : await provider.resolveVersion({
         material: versionRow.material as Record<string, unknown>,
         externalRef: secret.externalRef,
         providerVersionRef: versionRow.providerVersionRef,
@@ -1458,12 +1538,33 @@ export function secretService(db: Db | DbTransaction) {
       if (isTailscaleNodeState(value) && systemPurpose !== "tailscale_network") {
         throw forbidden("Network node state requires its server-only consumer", { code: "secret_system_only" });
       }
+      // Only a resolution that passed every check is kept. A failure is never
+      // kept: the catch below drops the entry of this secret.
+      const entry = hit ?? {
+        versionId: versionRow.id,
+        source: cacheSource,
+        value,
+        expiresAt: now + RESOLVED_SECRET_CACHE_TTL_MS,
+        recordedConsumers: new Set<string>(),
+      };
+      if (!hit) rememberResolvedSecret(cacheKey, entry);
       // The access event is the usage record; "Last used" is derived from it
       // in list(). A read must not write the secret row: admission paths
       // (decisions, fast responses, browser use, prompt-injection checks)
       // share-lock it under REPEATABLE READ to fence rotation, and a new row
       // version would abort them with a serialization failure.
-      if (!readOnlyEnvironmentInspection) await Promise.all([
+      //
+      // One success event per version, consumer and window: the first
+      // resolution writes it and a repeat by the same consumer does not. A
+      // failed write is not counted, so the next resolution writes it again.
+      // A plug-in's own instance secret keeps one event for every read.
+      const consumerKey = accessEventConsumerKey(accessContext ?? UNATTRIBUTED_SECRET_READ);
+      const eventRecorded = !options?.instanceOwner && entry.recordedConsumers.has(consumerKey);
+      if (!readOnlyEnvironmentInspection && !eventRecorded && !options?.instanceOwner &&
+        entry.recordedConsumers.size < RESOLVED_SECRET_CACHE_MAX_RECORDED_CONSUMERS) {
+        entry.recordedConsumers.add(consumerKey);
+      }
+      if (!readOnlyEnvironmentInspection && !eventRecorded) await Promise.all([
         recordAccessEvent({
           companyId,
           secretId: secret.id,
@@ -1477,7 +1578,7 @@ export function secretService(db: Db | DbTransaction) {
           credentialSubjectType: secret.scope === "user" ? "user" : null,
           credentialSubjectId: secret.ownerUserId ?? null,
           outcome: "success",
-        }).catch(() => undefined),
+        }).catch(() => { entry.recordedConsumers.delete(consumerKey); }),
       ]);
       return {
         value,
@@ -1499,6 +1600,7 @@ export function secretService(db: Db | DbTransaction) {
         },
       };
     } catch (err) {
+      resolvedSecretCache.delete(cacheKey);
       const errorCode = secretResolutionErrorCode(err);
       if (!readOnlyEnvironmentInspection) await recordAccessEvent({
         companyId,
