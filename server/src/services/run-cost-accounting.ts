@@ -167,8 +167,8 @@ const nativeProviderWorkNeverStarted = sql`${heartbeatRuns.runtimeMode} = 'nativ
 /** A run's accounting settled: an admission hold may have cleared. Held work
  * (queued runs, saved messages and Retries, and tasks whose start or
  * continuation was refused) waits passively, so wake its owners. */
-async function notifyAccountingHoldRelease(tx: object, companyId: string, runId: string) {
-  await promoteDeferredWorkIntents(tx, { companyId, trigger: "accounting_settled", runId });
+async function notifyAccountingHoldRelease(db: Db, companyId: string, runId: string) {
+  await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId, trigger: "accounting_settled", runId }));
 }
 
 export const ACCOUNTING_CLOSURE_TIMEOUT_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS + 3 * 60_000;
@@ -270,10 +270,15 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
   const pendingReceipts = !identity.accountedAt
     ? await readPendingRunUsageReceipts({ companyId: identity.companyId, runId }, undefined, index) : [];
   let recoveredFiles: string[] = [];
+  // The accounting hold is released AFTER the settlement commits, in its own
+  // transaction (as routes/issues.ts and agent-lifecycle-driver.ts do), so the
+  // promotion's company-wide reads and writes do not hold the settlement's locks.
+  let holdReleaseOwed: { companyId: string; runId: string } | null = null;
   const accounted = await withBudgetSpan("budget.accounting.settlement", () => withOperationAccountingTransaction(db, identity.companyId, async (tx, publications) => {
     // The operation wrapper can retry a transaction PostgreSQL rolled back.
     // Never delete files imported only by an earlier, unsuccessful attempt.
     recoveredFiles = [];
+    holdReleaseOwed = null;
     // Native recovery owns the issue before updating its run. Acquire the
     // charge's issue FK lock first so inserting it cannot reverse that order.
     const issueId = text(identity.issueId);
@@ -290,11 +295,11 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     if (run.costAccountedAt) {
       if (object(run.usageJson).accountingLateReceiptPending === true) {
         // Clearing late debt can release an admission hold too.
-        await notifyAccountingHoldRelease(tx, run.companyId, run.id);
+        holdReleaseOwed = { companyId: run.companyId, runId: run.id };
         return reconcileLateRunUsageReceiptInTransaction(tx, run, publications);
       }
       await notifyStrandedAgentStatus(tx, { companyId: run.companyId, agentId: run.agentId });
-      await notifyAccountingHoldRelease(tx, run.companyId, run.id);
+      holdReleaseOwed = { companyId: run.companyId, runId: run.id };
       await tx.update(heartbeatRuns).set({ costAccountingPending: false }).where(eq(heartbeatRuns.id, run.id));
       await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId,
         projectId: text(object(object(run.usageJson).ledgerScope).projectId) });
@@ -334,7 +339,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     // Acknowledgement is part of the same transaction. Budget checks inside
     // this transaction must not mistake this receipt for missing accounting.
     await notifyStrandedAgentStatus(tx, { companyId: run.companyId, agentId: run.agentId });
-    await notifyAccountingHoldRelease(tx, run.companyId, run.id);
+    holdReleaseOwed = { companyId: run.companyId, runId: run.id };
     await tx.update(heartbeatRuns).set({ costAccountingPending: false, costAccountedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     await tx.update(budgetReservations).set({ state: preProviderFailure ? "released" : "settled", settledAt: new Date() })
       .where(and(eq(budgetReservations.companyId, run.companyId), eq(budgetReservations.runId, run.id), eq(budgetReservations.state, "held")));
@@ -427,7 +432,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId, projectId: text(scope.projectId) });
     // Late usage reported by a later run can arrive before this charge posts.
     const lateDebt = usage.accountingLateReceiptPending === true;
-    if (!lateDebt) await notifyAccountingHoldRelease(tx, run.companyId, run.id);
+    if (!lateDebt) holdReleaseOwed = { companyId: run.companyId, runId: run.id };
     await tx.update(heartbeatRuns).set({ costAccountingPending: lateDebt, costAccountedAt: new Date(), accountingProjectionVersion: "v2",
       accountingLastError: lateDebt ? "late_usage_requires_reconciliation" : null, accountingLastAttemptAt: new Date(),
       // A complete receipt arriving later may price this charge (see usage-receipts).
@@ -458,6 +463,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         timeoutMinutes: ACCOUNTING_CLOSURE_TIMEOUT_MS / 60_000 } }, publications);
     return true;
   }), { "budget.accounting.owner": "run" });
+  const release = holdReleaseOwed as { companyId: string; runId: string } | null;
+  if (release) await notifyAccountingHoldRelease(db, release.companyId, release.runId);
   // Only a closed account reaches this gap; an open one returned false above.
   if (accounted) crashPoint("accounting.closure.after_commit_before_spool_unlink");
   for (const file of recoveredFiles) {
