@@ -12223,7 +12223,7 @@ async function executePaperclipNativeSessionAttempt(
   }) : undefined;
   // Only producer delivery receives the Runner's own events, which name the
   // model that answered. Every other path knows the requested model alone.
-  const answeredModel = () => producerUsage?.answeredModel?.();
+  const answeredModel = () => producerUsage?.model?.();
   const persistAccountingUsage = async (usage: Record<string, unknown> | null, complete: boolean) => {
     if (producerOwnsUsage) return;
     const accountingUsage = input.execution.provider.kind === "cursor_cloud" ? undefined : normalizeNativeUsage(usage, { inputIncludesCacheReads: input.execution.provider.kind === "codex" });
@@ -15017,8 +15017,10 @@ async function executePaperclipNativeSessionAttempt(
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
       ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
-      // effective is null when the Runner named no model for this run.
-      nativeModel: { requested: input.execution.provider.model ?? null, effective: answeredModel() ?? null },
+      // effective is null when the Runner named no model for this run;
+      // response is present only when a usage report carried one.
+      nativeModel: { requested: input.execution.provider.model ?? null, effective: producerUsage?.effectiveModel?.() ?? null,
+        ...(producerUsage?.responseModel?.() ? { response: producerUsage.responseModel() } : {}) },
       planSynchronizations,
     },
     summary: native.result.summary,
