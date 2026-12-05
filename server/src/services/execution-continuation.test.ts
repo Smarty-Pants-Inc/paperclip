@@ -268,6 +268,35 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(row.before.readCommentIds).toHaveLength(30);
       expect([...after.readCommentIds].sort()).toEqual([...row.before.readCommentIds].sort());
     });
+    it.each(["missing-native-session", "missing-accepted-turn", "missing-provider-event"] as const)("recovers trusted revisions across a predecessor with %s", async gap => {
+      const row = await refusedTurnWithReadHistory(true, gap === "missing-accepted-turn" ? "bounded" : "intact");
+      if (gap === "missing-native-session") {
+        // Preparation can fail before the run row receives its session identity.
+        await db.update(heartbeatRuns).set({ nativeSessionId: null }).where(eq(heartbeatRuns.id, row.refusedRunId));
+      } else if (gap === "missing-accepted-turn") {
+        // A bounded accepted snapshot can attest its provider even without a session event.
+        const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, row.acceptedRunId));
+        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, events.find(event => event.eventType === "session.started")!.id));
+      } else {
+        // Acceptance without a provider witness cannot attest the prepared snapshot.
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: row.refusedRunId, seq: 0, eventType: "turn.accepted" });
+      }
+      const after = await row.readNext();
+      expect(row.before.readCommentIds).toHaveLength(29);
+      expect([...after.readCommentIds].sort()).toEqual([...row.before.readCommentIds].sort());
+      expect(after.readCommentIds).not.toContain(row.newId);
+      expect(after.readCommentIds).not.toContain(row.editedId);
+      for (const [sessionId, providerId] of [[null, null], [randomUUID(), row.providerSessionId],
+        [row.sessionId, "replacement-provider"], [row.sessionId, null]] as const) {
+        expect((await row.readNext(sessionId, providerId)).readCommentIds).toEqual([]);
+      }
+      if (gap === "missing-accepted-turn") {
+        // Coverage alone must not turn a prepared snapshot into delivered input.
+        const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, row.acceptedRunId));
+        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, events.find(event => event.eventType === "turn.accepted")!.id));
+        expect((await row.readNext()).readCommentIds).toEqual([]);
+      }
+    });
     it.each(["intact", "bounded"])("BUGS-20 keeps comments created or updated after acceptance unread across a refusal (%s)", async savedState => {
       const row = await refusedTurnWithReadHistory(true, savedState);
       const after = await row.readNext();

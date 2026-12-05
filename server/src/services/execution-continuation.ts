@@ -444,11 +444,12 @@ export async function buildExecutionContinuation(input: {
   // Both the native delta and the read set need the same delivery witness,
   // even when the caller does not request read-state budget metadata.
   let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
-  if (!accepted && previousRun && input.nativeSessionId && input.nativeProviderSessionId && savingSessionId === input.nativeSessionId) {
-    // A refused preparation neither delivers its snapshot nor erases earlier
-    // delivery. Recover the last accepted snapshot even if saved reads have
-    // already collapsed. Bind the provider at that run's FIRST acceptance,
-    // not at a later replacement, and never look beyond the predecessor.
+  if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId) {
+    // An unwitnessed predecessor cannot attest its snapshot or erase earlier
+    // delivery, even if preparation failed before its session id was saved.
+    // Recover an independently witnessed snapshot in the selected generation.
+    // Bind the provider at that run's FIRST acceptance, not at a later
+    // replacement, and never look beyond the predecessor.
     const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
       .from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
@@ -456,15 +457,18 @@ export async function buildExecutionContinuation(input: {
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         lte(heartbeatRuns.createdAt, previousRun.createdAt),
         input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
-        sql`(select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
-          from ${heartbeatRunEvents} generation
-          where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
-            and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-            and generation.seq <= (select first_accepted.seq from ${heartbeatRunEvents} first_accepted
-              where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
-                and first_accepted.event_type in ('turn.accepted', 'turn.started')
-              order by first_accepted.seq limit 1)
-          order by generation.seq desc limit 1) = ${input.nativeProviderSessionId}`,
+        sql`(select coalesce(
+            (select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
+              from ${heartbeatRunEvents} generation
+              where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
+                and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+                and generation.seq <= first_accepted.seq
+              order by generation.seq desc limit 1),
+            ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId')
+          from ${heartbeatRunEvents} first_accepted
+          where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
+            and first_accepted.event_type in ('turn.accepted', 'turn.started')
+          order by first_accepted.seq limit 1) = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
   }
