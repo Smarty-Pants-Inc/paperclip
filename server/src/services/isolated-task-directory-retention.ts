@@ -15,6 +15,7 @@ import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "
 import { logActivity } from "./activity-log.js";
 import {
   captureTaskDirectorySnapshot,
+  checkTaskDirectorySnapshot,
   createEmptyTaskDirectorySnapshot,
   inspectTaskDirectory,
   materializeTaskDirectorySnapshot,
@@ -250,9 +251,15 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         if (!state) {
           if (!present) throw new Error("missing_task_directory");
           result.candidateBytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; });
+          // A dry run only reports. It applies a capture's limits and skip reasons but must not read the
+          // directory into memory: a capture holds every file (up to maxTotalBytes) twice, once per sweep row.
+          if (options.dryRun) {
+            await checkTaskDirectorySnapshot(cwd, { limits: options.restorePoint?.limits, signal: options.signal });
+            result.candidate = true;
+            return result;
+          }
           const captured = await captureTaskDirectorySnapshot(cwd, { limits: options.restorePoint?.limits, signal: options.signal });
           result.candidate = true;
-          if (options.dryRun) return result;
           const generation = Number(workspace.metadata?.lifecycleGeneration ?? 0) + 1;
           const stored = await storeTaskDirectoryRestorePoint(db, options.restorePoint!.storage, workspace, generation, captured, options.signal);
           pending = stored.ledgerId;
