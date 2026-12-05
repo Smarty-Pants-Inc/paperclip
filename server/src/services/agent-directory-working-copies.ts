@@ -234,10 +234,11 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     const cancellation = new AbortController();
     let filesystemWork: Promise<Awaited<ReturnType<typeof inspectAgentDirectory>>> | undefined;
-    const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, canonical) => {
-      const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+    // Copies the canonical files into this run's private root, then snapshots
+    // the copy itself, so the baseline always describes the copied bytes.
+    const copyCanonical = async (canonical: string) => {
       // A connection can close before this callback resumes. Never start more
-      // filesystem work after the transaction's outside failure handler runs.
+      // filesystem work after the outside failure handler runs.
       cancellation.signal.throwIfAborted();
       const interrupted = new Promise<never>((_, reject) => {
         cancellation.signal.addEventListener("abort", () => reject(cancellation.signal.reason), { once: true });
@@ -246,30 +247,51 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         new Error("Agent files preparation exceeded its deadline"), { code: "AGENT_FILES_PREPARE_DEADLINE" },
       )), AGENT_FILES_PREPARE_DEADLINE_MS);
       try {
-        return await withWorkspaceLockKeepalive(tx as unknown as Db, Number(settings?.idle_timeout_ms), () => {
-          filesystemWork = (async () => {
-            // Storage quotas govern saves, never admission to a future run. Restore
-            // existing bytes so the agent can work normally and remove excess files.
-            // Path/link validation remains mandatory even for an over-quota folder.
-            const inspected = await inspectAgentDirectory(canonical, false);
-            cancellation.signal.throwIfAborted();
-            // A stopped lifecycle has already accounted for all its bytes. No live
-            // or pending candidate ever enters this replacement path.
-            await fs.rm(localRoot, { recursive: true, force: true });
-            cancellation.signal.throwIfAborted();
-            await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
-            cancellation.signal.throwIfAborted();
-            await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
-            return inspected;
-          })();
-          // End renewal and the transaction at the deadline, not after fs.cp drains.
-          return Promise.race([filesystemWork, interrupted]);
-        });
+        filesystemWork = (async () => {
+          // A stopped lifecycle has already accounted for all its bytes. No live
+          // or pending candidate ever enters this replacement path.
+          await fs.rm(localRoot, { recursive: true, force: true });
+          cancellation.signal.throwIfAborted();
+          await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+          cancellation.signal.throwIfAborted();
+          await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
+          cancellation.signal.throwIfAborted();
+          // Storage quotas govern saves, never admission to a future run. Restore
+          // existing bytes so the agent can work normally and remove excess files.
+          // Path/link validation remains mandatory even for an over-quota folder.
+          return inspectAgentDirectory(localRoot, false);
+        })();
+        // End at the deadline, not after fs.cp drains.
+        return await Promise.race([filesystemWork, interrupted]);
       } finally { clearTimeout(deadline); }
-    }).catch(async error => {
+    };
+    const { snapshot, storageWarning } = await (async () => {
+      // The agent-row lock excludes every canonical writer. Hold it only for two
+      // short transactions, never across the copy: the first authorizes and
+      // restores the canonical files, the second proves the finished copy equal
+      // to the canonical files at an instant when no writer was active.
+      const canonical = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) => root);
+      const copied = await copyCanonical(canonical).catch(error => {
+        // A concurrent writer can make an unlocked copy fail. The deadline cannot.
+        if (cancellation.signal.aborted) throw error;
+        return null;
+      });
+      if (copied && await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) =>
+        // A manifest that cannot be taken proves nothing: copy under the lock.
+        cachedAgentFileManifest(root).then(manifest => directorySnapshotSha256(checkpointSnapshot(manifest)) === directorySnapshotSha256(copied.snapshot), () => false))) return copied;
+      // A canonical writer ran during the copy, so the copy may mix two states.
+      // Only then copy again under the lock, as every preparation did before.
+      await filesystemWork?.catch(() => undefined);
+      logger.info({ companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "Agent files changed during preparation; copying under the agent lock");
+      return store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, root) => {
+        const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        // End renewal and the transaction at the deadline, not after fs.cp drains.
+        return withWorkspaceLockKeepalive(tx as unknown as Db, Number(settings?.idle_timeout_ms), () => copyCanonical(root));
+      });
+    })().catch(async error => {
       cancellation.abort(error);
-      // Postgres may reject the transaction while its callback is still copying.
-      // fs.cp cannot be cancelled; join it outside the transaction before cleanup.
+      // Postgres may reject a transaction while the copy is still running.
+      // fs.cp cannot be cancelled; join it before cleanup.
       await filesystemWork?.catch(() => undefined);
       try {
         await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
