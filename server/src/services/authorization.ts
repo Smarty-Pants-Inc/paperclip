@@ -999,6 +999,17 @@ const authorizationSingleProjectSnapshotStatements = preparedStatements((db: Db 
     .prepare("authorization_single_project_snapshot");
 });
 
+const activeMembershipStatement = preparedStatement((db: Db | DbTransaction) => db
+  .select()
+  .from(companyMemberships)
+  .where(and(
+    eq(companyMemberships.companyId, sql.placeholder("companyId")),
+    eq(companyMemberships.principalType, sql.placeholder("principalType")),
+    eq(companyMemberships.principalId, sql.placeholder("principalId")),
+    eq(companyMemberships.status, "active"),
+  ))
+  .prepare("authorization_active_membership"));
+
 export function authorizationService(db: Db | DbTransaction) {
   return createAuthorizationService(db);
 }
@@ -1087,20 +1098,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
   ) {
     const key = `membership:${companyId}:${principalType}:${principalId}`;
-    return batchRead(key, () => readOncePerRequest(key, async () => {
-      return db
-        .select()
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, principalType),
-            eq(companyMemberships.principalId, principalId),
-            eq(companyMemberships.status, "active"),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-    }));
+    return batchRead(key, () => readOncePerRequest(key, () => activeMembershipStatement(db)
+      .execute({ companyId, principalType, principalId })
+      .then((rows) => rows[0] ?? null)));
   }
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {

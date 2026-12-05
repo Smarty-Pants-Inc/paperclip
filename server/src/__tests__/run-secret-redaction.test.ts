@@ -144,7 +144,7 @@ describe("bounded task notification redaction", () => {
   const entry = (id: number, value = secret) => ({ fingerprintSha256: `fixture-${id}`, material: { value } });
   const run = (id: number, entries = [entry(0)]) => ({ id: `run-${id}`, contextSnapshot: { paperclipSecretRedactions: entries } });
   function fixture(groups: unknown[][]) {
-    const limit = vi.fn(async () => groups.shift() ?? []);
+    const limit = vi.fn(() => ({ prepare: () => ({ execute: async () => groups.shift() ?? [] }) }));
     const db = { select: () => ({ from: () => ({ where: () => ({ orderBy: () => ({ limit }) }) }) }) };
     return { registry: createRunSecretRedactionRegistry(db as unknown as Db), limit };
   }
