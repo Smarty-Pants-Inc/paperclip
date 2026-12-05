@@ -116,6 +116,42 @@ function historyReadSql(companyId: string, agentId: string, binding: SQL, condit
         and reading_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt}) offset 0)`;
 }
 
+/**
+ * The provider session a run was in at event sequence `atSeq` (or at its end,
+ * without one): the provider id of its newest session.started|resumed|reconciled
+ * event at or before it. A run that ATTACHED to an already running process
+ * writes no such event, only `run.attached`. It joined that process's session,
+ * so it takes the newest session event recorded by the earlier runs of the same
+ * process: same agent, same native session, same process start. No witness, or
+ * an event without a provider id, is SQL NULL and matches nothing.
+ */
+export function runGenerationProviderIdSql(companyId: string, run: SQL, atSeq?: SQL) {
+  const upTo = (event: SQL) => atSeq ? sql`and ${event}.seq <= ${atSeq}` : sql``;
+  const own = sql`from ${heartbeatRunEvents} generation_event
+        where generation_event.company_id = ${companyId} and generation_event.run_id = ${run}.id
+          and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+          ${upTo(sql`generation_event`)}`;
+  return sql<string | null>`(case
+      when exists (select 1 ${own})
+      then (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId' ${own}
+        order by generation_event.seq desc limit 1)
+      when exists (select 1 from ${heartbeatRunEvents} attached_event
+        where attached_event.company_id = ${companyId} and attached_event.run_id = ${run}.id
+          and attached_event.event_type = 'run.attached' ${upTo(sql`attached_event`)})
+      then (select process_event.payload->'prpEvent'->'payload'->>'providerSessionId'
+        from ${heartbeatRuns} process_run
+        join ${heartbeatRunEvents} process_event on process_event.company_id = ${companyId}
+          and process_event.run_id = process_run.id
+          and process_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+        where process_run.company_id = ${companyId} and process_run.agent_id = ${run}.agent_id
+          and process_run.id <> ${run}.id and process_run.created_at <= ${run}.created_at
+          and process_run.process_started_at = ${run}.process_started_at
+          and coalesce(process_run.native_session_id::text, process_run.runner_profile_json->'sessionCheckpoint'->>'sessionId')
+            = coalesce(${run}.native_session_id::text, ${run}.runner_profile_json->'sessionCheckpoint'->>'sessionId')
+        order by process_run.created_at desc, process_run.id desc, process_event.seq desc limit 1)
+    end)`;
+}
+
 export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[]; currentRunId?: string | null;
   retainedGeneration?: { nativeSessionId: string | null; providerSessionId: string | null };
@@ -130,12 +166,7 @@ export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input:
   // event provider ID cannot match any retained provider (SQL NULL fails closed).
   const generationCondition = generation ? sql`and coalesce(reading_run.native_session_id::text,
       reading_run.runner_profile_json->'sessionCheckpoint'->>'sessionId') = ${generation.nativeSessionId}
-      and (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
-        from ${heartbeatRunEvents} generation_event
-        where generation_event.run_id = reading_run.id and generation_event.company_id = ${companyId}
-          and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-          and generation_event.seq <= history_read.seq
-        order by generation_event.seq desc limit 1) = ${generation.providerSessionId}` : sql``;
+      and ${runGenerationProviderIdSql(companyId, sql`reading_run`, sql`history_read.seq`)} = ${generation.providerSessionId}` : sql``;
   const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     inArray(issueComments.id, input.commentIds),
@@ -206,12 +237,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
             and accepted.event_type in ('turn.accepted', 'turn.started')
             ${generation ? sql`and coalesce(first_turn_run.native_session_id::text,
                 first_turn_run.runner_profile_json->'sessionCheckpoint'->>'sessionId') = ${generation.nativeSessionId}
-              and (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
-                from ${heartbeatRunEvents} generation_event
-                where generation_event.company_id = ${companyId} and generation_event.run_id = first_turn_run.id
-                  and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-                  and generation_event.seq <= accepted.seq
-                order by generation_event.seq desc limit 1) = ${generation.providerSessionId}` : sql``}))`;
+              and ${runGenerationProviderIdSql(companyId, sql`first_turn_run`, sql`accepted.seq`)} = ${generation.providerSessionId}` : sql``}))`;
 }
 
 /**

@@ -20,7 +20,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
-import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { readByEarlierTurnCommentIds, runGenerationProviderIdSql } from "./queued-comment-delivery.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -403,11 +403,8 @@ export async function buildExecutionContinuation(input: {
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
     inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.started"]))).orderBy(asc(heartbeatRunEvents.seq)).limit(1) : [];
   const [previousGeneration] = input.previousContextRunId && input.nativeProviderSessionId
-    ? await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
-      inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled"]),
-      accepted ? sql`${heartbeatRunEvents.seq} <= ${accepted.seq}` : undefined,
-    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1) : [];
+    ? await db.select({ providerSessionId: runGenerationProviderIdSql(companyId, sql`"heartbeat_runs"`, accepted ? sql`${accepted.seq}` : undefined) })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, input.previousContextRunId))) : [];
   const priorCoverage = object(priorEnvelope.coverage);
   const savedReadState = object(previousRun?.context?.nativeContinuationReadState);
   const checkpoint = object(object(previousRun?.profile).sessionCheckpoint);
@@ -417,7 +414,7 @@ export async function buildExecutionContinuation(input: {
   // requested session alone. Explicit null/partial generation is not legacy.
   // A normalized session can survive provider replacement: absence of all
   // provider evidence must never manufacture omission authority.
-  const savingEventProviderId = string(object(object(object(previousGeneration?.payload).prpEvent).payload).providerSessionId);
+  const savingEventProviderId = string(previousGeneration?.providerSessionId);
   const savingProviderId = string(checkpoint.providerSessionId) ?? savingEventProviderId;
   const legacySameSession = !!savingProviderId && savingProviderId === input.nativeProviderSessionId
     && !!input.nativeSessionId && !!input.nativeProviderSessionId
@@ -456,15 +453,10 @@ export async function buildExecutionContinuation(input: {
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         lte(heartbeatRuns.createdAt, previousRun.createdAt),
         input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
-        sql`(select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
-          from ${heartbeatRunEvents} generation
-          where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
-            and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
-            and generation.seq <= (select first_accepted.seq from ${heartbeatRunEvents} first_accepted
+        sql`${runGenerationProviderIdSql(companyId, sql`"heartbeat_runs"`, sql`(select first_accepted.seq from ${heartbeatRunEvents} first_accepted
               where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
                 and first_accepted.event_type in ('turn.accepted', 'turn.started')
-              order by first_accepted.seq limit 1)
-          order by generation.seq desc limit 1) = ${input.nativeProviderSessionId}`,
+              order by first_accepted.seq limit 1)`)} = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
   }
