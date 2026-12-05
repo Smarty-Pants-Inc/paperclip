@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::sync::OnceLock;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -209,6 +210,18 @@ impl fmt::Debug for AdmissionRefusalObserved {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("AdmissionRefusalObserved")
     }
+}
+
+type AdmissionRefusalSink = Box<dyn Fn(&str) + Send + Sync>;
+
+static ADMISSION_REFUSAL_SINK: OnceLock<AdmissionRefusalSink> = OnceLock::new();
+
+/// B147 observation only (smarty-dev#4605). Registers where this process also
+/// puts the admission-refusal counter line, besides stderr. The first
+/// registration wins. The sink receives the whole line with its newline; it
+/// must not panic and its outcome is never read.
+pub fn set_admission_refusal_sink(sink: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = ADMISSION_REFUSAL_SINK.set(Box::new(sink));
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -847,10 +860,11 @@ impl ProviderToolBridge {
     }
 
     /// B147 observation only (smarty-dev#4605). At the first refused
-    /// admission of a provider turn, write one line of counters to stderr.
+    /// admission of a provider turn, write one line of counters to stderr
+    /// and to the registered sink (see set_admission_refusal_sink).
     /// It carries the call ID, the branch label and numbers only: no tool
     /// input, result or other identity. It reads state and never changes what
-    /// admission returns; a failed stderr write is ignored.
+    /// admission returns; a failed write is ignored.
     ///
     /// branch: epoch, latch and identity are the three receipt-limit checks
     /// ahead of the byte tests; a = receipt count; b = raw values with one
@@ -922,6 +936,9 @@ impl ProviderToolBridge {
             MAX_SETTLED_RESULT_BYTES,
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
+        if let Some(sink) = ADMISSION_REFUSAL_SINK.get() {
+            sink(&line);
+        }
     }
 
     pub fn apply_result(&mut self, result: ToolResult) -> Result<Value, ProviderBridgeError> {
@@ -1883,6 +1900,63 @@ mod tests {
         assert!(error.is_active_turn_receipt_limit());
         assert!(!error.is_retryable());
         assert!(bridge.durable_run_receipt_limit_reached());
+    }
+
+    #[test]
+    fn first_refused_admission_of_a_turn_reaches_the_sink_once() {
+        // The sink is process-wide and other tests refuse admissions too, so
+        // this test reads only the lines that carry its own call IDs.
+        static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        set_admission_refusal_sink(|line| LINES.lock().unwrap().push(line.to_owned()));
+        let own_lines = || {
+            LINES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains(" callId=b147sink-"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        let mut bridge = get_task_bridge();
+        let mut settled = 0;
+        loop {
+            let call_id = format!("b147sink-{settled}");
+            if bridge
+                .begin_call(call_id.clone(), "get_task".to_owned(), json!({}))
+                .is_err()
+            {
+                break;
+            }
+            bridge
+                .apply_result(ToolResult {
+                    call_id,
+                    operation_id: "get_task".to_owned(),
+                    result: json!({"body": "x".repeat(760 * 1024)}),
+                    is_error: false,
+                })
+                .unwrap();
+            settled += 1;
+        }
+        bridge
+            .begin_call(
+                "b147sink-again".to_owned(),
+                "get_task".to_owned(),
+                json!({}),
+            )
+            .expect_err("the latched turn refuses the next call too");
+
+        let lines = own_lines();
+        assert_eq!(lines.len(), 1, "one line per turn: {lines:?}");
+        let line = &lines[0];
+        assert!(line.starts_with(&format!(
+            "paperclip-runnerd: b147-admission-refusal callId=b147sink-{settled} branch="
+        )));
+        assert!(line.ends_with(&format!(" encodedLimit={MAX_SETTLED_RESULT_BYTES}\n")));
+        assert_eq!(line.matches('\n').count(), 1);
+        assert!(line.contains(&format!(
+            " latchBefore=0 epochBlocked=0 turnClosed=0 pending=0 completed={settled} "
+        )));
     }
 
     #[test]

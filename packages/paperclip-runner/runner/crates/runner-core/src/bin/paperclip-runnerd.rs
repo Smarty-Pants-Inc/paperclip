@@ -20,6 +20,10 @@ use serde_json::json;
 const RUNNERD_BUILD_METADATA_SCHEMA: &str = "paperclip-runner/runnerd-build-metadata/v1";
 const RUNNER_DIAGNOSTIC_MAX_BYTES: usize = 64 * 1024;
 const RUNNER_DIAGNOSTIC_TEMP_ATTEMPTS: usize = 32;
+// B147 observation only (smarty-dev#4605): the provider bridge's
+// admission-refusal counter lines, one per first refusal of a turn.
+const ADMISSION_REFUSAL_LOG_FILE: &str = "b147-admission-refusal.log";
+const ADMISSION_REFUSAL_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 fn diagnostic_directory(args: &[String]) -> Option<PathBuf> {
     let index = args
@@ -98,6 +102,46 @@ fn persist_runner_diagnostic(directory: &Path, message: &str) -> io::Result<()> 
         io::ErrorKind::AlreadyExists,
         "could not allocate a runner diagnostic temporary file",
     ))
+}
+
+/// B147 observation only (smarty-dev#4605). Appends one counter line to
+/// `b147-admission-refusal.log` in the private diagnostics directory, creating
+/// the file when absent. Nothing reads this file: the server's exit evidence
+/// reads `runnerd.stderr.log` and `runnerd.process-stderr.log` by name. It
+/// never writes through a symlink or into a non-file, and stops at 1 MiB so a
+/// long-lived Runner cannot fill the disk with it.
+fn append_admission_refusal_line(directory: &Path, line: &str) -> io::Result<()> {
+    verify_private_diagnostics_directory(directory)?;
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    let mut file = options.open(directory.join(ADMISSION_REFUSAL_LOG_FILE))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "admission refusal log is not a file",
+        ));
+    }
+    if metadata.len().saturating_add(line.len() as u64) > ADMISSION_REFUSAL_LOG_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "admission refusal log is full",
+        ));
+    }
+    file.write_all(line.as_bytes())
+}
+
+fn install_admission_refusal_log(directory: Option<PathBuf>) {
+    let Some(directory) = directory else {
+        return;
+    };
+    paperclip_runner_core::provider_bridge::set_admission_refusal_sink(move |line| {
+        let _ = append_admission_refusal_line(&directory, line);
+    });
 }
 
 fn install_diagnostic_panic_hook(directory: Option<PathBuf>) {
@@ -725,6 +769,7 @@ fn run(args: &[String]) -> Result<(), LocalRunnerError> {
 fn run_main(args: Vec<String>) -> ExitCode {
     let diagnostics_directory = diagnostic_directory(&args);
     install_diagnostic_panic_hook(diagnostics_directory.clone());
+    install_admission_refusal_log(diagnostics_directory.clone());
     install_crypto_provider();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1052,6 +1097,143 @@ mod tests {
         );
 
         fs::remove_dir_all(directory).expect("remove diagnostic test directory");
+    }
+
+    #[test]
+    fn admission_refusal_log_appends_private_lines_and_never_follows_a_symlink() {
+        let unique = format!(
+            "paperclip-runnerd-admission-refusal-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("test clock is after the Unix epoch")
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(unique);
+        fs::create_dir(&directory).expect("create admission refusal test directory");
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("make admission refusal test directory private");
+        let path = directory.join(ADMISSION_REFUSAL_LOG_FILE);
+
+        append_admission_refusal_line(&directory, "first\n").expect("create the log");
+        append_admission_refusal_line(&directory, "second\n").expect("append to the log");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read admission refusal log"),
+            "first\nsecond\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("read admission refusal log metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let full = "x".repeat(ADMISSION_REFUSAL_LOG_MAX_BYTES as usize);
+        assert!(append_admission_refusal_line(&directory, &full).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).expect("read admission refusal log"),
+            "first\nsecond\n"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = directory.join("elsewhere.log");
+            fs::write(&target, "").expect("create symlink target");
+            fs::remove_file(&path).expect("remove admission refusal log");
+            std::os::unix::fs::symlink(&target, &path).expect("plant a symlink");
+            assert!(append_admission_refusal_line(&directory, "third\n").is_err());
+            assert_eq!(
+                fs::read_to_string(&target).expect("read symlink target"),
+                ""
+            );
+
+            fs::remove_file(&path).expect("remove the symlink");
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))
+                .expect("open the directory to other users");
+            assert!(append_admission_refusal_line(&directory, "fourth\n").is_err());
+            assert!(!path.exists());
+        }
+
+        fs::remove_dir_all(directory).expect("remove admission refusal test directory");
+    }
+
+    #[test]
+    fn a_refused_admission_writes_its_counter_line_into_the_diagnostics_directory() {
+        use paperclip_runner_core::provider_bridge::{
+            authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet, ProviderToolBridge,
+            ToolResult, TOOL_SET_SCHEMA,
+        };
+
+        let unique = format!(
+            "paperclip-runnerd-admission-refusal-sink-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("test clock is after the Unix epoch")
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(unique);
+        fs::create_dir(&directory).expect("create admission refusal test directory");
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("make admission refusal test directory private");
+        // No other test in this binary starts runnerd with a diagnostics
+        // directory, so this is the process's one registration.
+        install_admission_refusal_log(Some(directory.clone()));
+
+        let operation = AuthorizedTool {
+            operation_id: "get_task".to_owned(),
+            version: 1,
+            description: "Read a task.".to_owned(),
+            input_schema: json!({"type": "object"}),
+            response_schema: json!({"type": "object"}),
+        };
+        let mut bridge = ProviderToolBridge::default();
+        bridge
+            .prepare(AuthorizedToolSet {
+                schema: TOOL_SET_SCHEMA.to_owned(),
+                schema_version: 1,
+                catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                    .expect("digest the tool catalog"),
+                operations: vec![operation],
+            })
+            .expect("prepare the bridge");
+        let mut settled = 0;
+        loop {
+            let call_id = format!("held-{settled}");
+            if bridge
+                .begin_call(call_id.clone(), "get_task".to_owned(), json!({}))
+                .is_err()
+            {
+                break;
+            }
+            bridge
+                .apply_result(ToolResult {
+                    call_id,
+                    operation_id: "get_task".to_owned(),
+                    result: json!({"body": "x".repeat(760 * 1024)}),
+                    is_error: false,
+                })
+                .expect("settle the call");
+            settled += 1;
+        }
+        bridge
+            .begin_call("held-again".to_owned(), "get_task".to_owned(), json!({}))
+            .expect_err("the latched turn refuses the next call too");
+
+        let log = fs::read_to_string(directory.join(ADMISSION_REFUSAL_LOG_FILE))
+            .expect("read admission refusal log");
+        assert_eq!(log.matches('\n').count(), 1, "one line per turn: {log}");
+        assert!(log.starts_with(&format!(
+            "paperclip-runnerd: b147-admission-refusal callId=held-{settled} branch="
+        )));
+        assert!(log.ends_with(" encodedLimit=8388608\n"));
+
+        fs::remove_dir_all(directory).expect("remove admission refusal test directory");
     }
 }
 
