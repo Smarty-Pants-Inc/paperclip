@@ -162,11 +162,19 @@ const CONTINUOUS_PI_ADAPTER_CONFIG_KEYS = [...CONTINUOUS_PI_MODEL_KEYS, "env"];
 // continues a continuous Pi session (its next launch loads the new list).
 const CONTINUOUS_PI_SKILL_KEYS = ["paperclipRuntimeSkills", "paperclipConnectorSkillDigest", "paperclipSkillSync"];
 
+// The connection's model list is a catalog for agent save and the fast-response
+// picker. Pi never reads it: its model comes from config.model, already exempt.
+// The rest of the routing (kind, protocol, baseUrl, auth, region) stays hashed.
+function withoutManagedAiRoutingModels(config: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(config.managedAiRouting)
+    ? { ...config, managedAiRouting: omitKeys(config.managedAiRouting, ["models"]) } : config;
+}
+
 export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>, retainEnvironment = false, retainSkills = false): Record<string, unknown> {
   const retained = paperclipRunnerRetainedAdapterConfig(config);
   return config.provider === "pi_rpc" && resolveSessionContinuity(config.provider, config.sessionContinuity) === "continuous"
-    ? omitKeys(retained, [...(retainEnvironment ? CONTINUOUS_PI_MODEL_KEYS : CONTINUOUS_PI_ADAPTER_CONFIG_KEYS),
-      ...(retainSkills ? [] : CONTINUOUS_PI_SKILL_KEYS)]) : retained;
+    ? withoutManagedAiRoutingModels(omitKeys(retained, [...(retainEnvironment ? CONTINUOUS_PI_MODEL_KEYS : CONTINUOUS_PI_ADAPTER_CONFIG_KEYS),
+      ...(retainSkills ? [] : CONTINUOUS_PI_SKILL_KEYS)])) : retained;
 }
 
 /** Issue settings reach both the effective config and their own fingerprint category. */
