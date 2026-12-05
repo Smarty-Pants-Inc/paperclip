@@ -10,7 +10,9 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parse } from "smol-toml";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,6 +27,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../contracts/runtime-context.js";
 import {
+  createNativeRuntimeSkillsOwner,
   materializeNativeRuntimeSkills,
   prepareIsolatedCodexRecoveryHome,
   prepareIsolatedCodexHome,
@@ -546,5 +549,142 @@ requires_openai_auth = false
     expect(parse(config).mcp_servers).toBeUndefined();
     expect(config).not.toContain("revoked-previous-release-gateway-token");
     expect(config).not.toContain("assigned-before-relay");
+  });
+});
+
+describe("a skills snapshot left behind by an earlier launch", () => {
+  async function fixture() {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-leftover-"));
+    roots.push(root);
+    const first = join(root, "first-source");
+    const next = join(root, "next-source");
+    const instructions = join(root, "instructions-source");
+    const codexHome = join(root, "codex-home");
+    await Promise.all([mkdir(first), mkdir(next), mkdir(instructions)]);
+    await writeFile(join(first, "SKILL.md"), "# First\n");
+    await writeFile(join(next, "SKILL.md"), "# Next\n");
+    await writeFile(join(instructions, "AGENTS.md"), "Instructions\n");
+    const ownerPath = join(codexHome, ".paperclip-skills-owner.json");
+    const stale = async () => (await readdir(codexHome)).filter(name => name.startsWith("skills.stale-"));
+    const startNext = (moved: string[] = []) => prepareIsolatedCodexHome({
+      context: context(next, instructions, "next"),
+      codexHome,
+      skillsOwner: createNativeRuntimeSkillsOwner(),
+      onStaleSkillsMovedAside: path => { moved.push(path); },
+    });
+    const rewriteOwner = async (change: Record<string, unknown>) => {
+      const record = JSON.parse(await readFile(ownerPath, "utf8"));
+      await writeFile(ownerPath, JSON.stringify({ ...record, ...change }));
+    };
+    return { first, instructions, codexHome, ownerPath, stale, startNext, rewriteOwner };
+  }
+
+  it("is moved aside, unsealed, once the launch that staged it has ended", async () => {
+    const f = await fixture();
+    const ended = createNativeRuntimeSkillsOwner();
+    await prepareIsolatedCodexHome({ context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: ended });
+    expect(JSON.parse(await readFile(f.ownerPath, "utf8"))).toMatchObject({
+      schema: "paperclip.runner.skills-owner.v1", launch: ended.launch, pid: process.pid, host: hostname(),
+    });
+    // The process that staged it was killed: nothing ran at the end of the run.
+    ended.release();
+
+    const moved: string[] = [];
+    await f.startNext(moved);
+
+    const [kept, ...others] = await f.stale();
+    expect(others).toEqual([]);
+    expect(moved).toEqual([join(f.codexHome, kept!)]);
+    await expect(readFile(join(f.codexHome, kept!, "assigned", "SKILL.md"), "utf8")).resolves.toBe("# First\n");
+    expect((await stat(join(f.codexHome, kept!))).mode & 0o777).toBe(0o700);
+    await expect(rm(join(f.codexHome, kept!), { recursive: true })).resolves.toBeUndefined();
+    await expect(readdir(join(f.codexHome, "skills"))).resolves.toEqual(["next"]);
+    expect((await stat(join(f.codexHome, "skills", "next"))).mode & 0o777).toBe(0o555);
+  });
+
+  it("still refuses while the launch that staged it is live", async () => {
+    const f = await fixture();
+    const live = createNativeRuntimeSkillsOwner();
+    await prepareIsolatedCodexHome({ context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: live });
+    const owner = await readFile(f.ownerPath, "utf8");
+
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+
+    expect(await f.stale()).toEqual([]);
+    expect(await readFile(f.ownerPath, "utf8")).toBe(owner);
+    await expect(readFile(join(f.codexHome, "skills", "assigned", "SKILL.md"), "utf8")).resolves.toBe("# First\n");
+    live.release();
+  });
+
+  it("still refuses a snapshot with no owner record or an unreadable one", async () => {
+    const f = await fixture();
+    await prepareIsolatedCodexHome({ context: context(f.first, f.instructions), codexHome: f.codexHome });
+    await expect(stat(f.ownerPath)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+    await writeFile(f.ownerPath, "{");
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+    expect(await f.stale()).toEqual([]);
+  });
+
+  it("does not let an ownerless staging inherit an earlier launch's record", async () => {
+    const f = await fixture();
+    const ended = createNativeRuntimeSkillsOwner();
+    await prepareIsolatedCodexHome({ context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: ended });
+    ended.release();
+    await makeWritable(join(f.codexHome, "skills"));
+    await rm(join(f.codexHome, "skills"), { recursive: true });
+    await prepareIsolatedCodexHome({ context: context(f.first, f.instructions), codexHome: f.codexHome });
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+  });
+
+  it("judges another controller process by proof that it exited", async () => {
+    const f = await fixture();
+    // Staged by a launch that never released: its process is what matters.
+    await prepareIsolatedCodexHome({
+      context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: createNativeRuntimeSkillsOwner(),
+    });
+    const other = { controllerInstance: "another-controller-process" };
+
+    // A live process on this host (the test runner's parent) keeps its snapshot.
+    const parent = process.platform === "linux" ? readFileSync(`/proc/${process.ppid}/stat`, "utf8") : null;
+    await f.rewriteOwner({ ...other, pid: process.ppid,
+      processStartedAt: parent ? parent.slice(parent.lastIndexOf(")") + 2).split(" ")[19] : null });
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+    // So does a process on a host this one cannot inspect.
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    await f.rewriteOwner({ ...other, pid: exited, host: `${hostname()}-elsewhere` });
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+    expect(await f.stale()).toEqual([]);
+
+    // A process that exited on this host (kill, crash or power-off) does not.
+    await f.rewriteOwner({ ...other, pid: exited, host: hostname() });
+    await f.startNext();
+    expect(await f.stale()).toHaveLength(1);
+    await expect(readdir(join(f.codexHome, "skills"))).resolves.toEqual(["next"]);
+  });
+
+  it.runIf(process.platform === "linux")("treats a reused pid and an earlier boot as an exited controller", async () => {
+    const f = await fixture();
+    const stage = () => prepareIsolatedCodexHome({
+      context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: createNativeRuntimeSkillsOwner(),
+    });
+    const other = { controllerInstance: "another-controller-process" };
+    await stage();
+    // Another copy of this very process (same pid, same start) is not an exit.
+    await f.rewriteOwner(other);
+    await expect(f.startNext()).rejects.toThrow("skills home must be a fresh destination");
+    // The pid is alive but was started at another time: not the recorded
+    // process. A controller restarted in its container gets its old pid back.
+    await f.rewriteOwner({ ...other, pid: process.pid, processStartedAt: "1" });
+    await f.startNext();
+    expect(await f.stale()).toHaveLength(1);
+
+    await makeWritable(join(f.codexHome, "skills"));
+    await rm(join(f.codexHome, "skills"), { recursive: true });
+    await stage();
+    // Staged before this host last booted: every process of that boot is gone.
+    await f.rewriteOwner({ ...other, pid: process.ppid, bootId: "an-earlier-boot" });
+    await f.startNext();
+    expect(await f.stale()).toHaveLength(2);
   });
 });

@@ -104,9 +104,11 @@ import type {
   NativeOpenCodePermissionMode,
 } from "../contracts/native-execution.js";
 import {
+  createNativeRuntimeSkillsOwner,
   prepareIsolatedCodexHome,
   prepareIsolatedCodexRecoveryHome,
   releaseMaterializedNativeRuntimeSkills,
+  type NativeRuntimeSkillsOwner,
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY } from "../drivers/codex/codex-driver-values.js";
@@ -4323,6 +4325,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
   #shutdownSettled = false;
   #closeFinished = false;
+  // Held from this transport's first skills staging until its close settles.
+  #skillsOwner: NativeRuntimeSkillsOwner | null = null;
   #probeRetirement: Promise<void> | null = null;
   readonly prepareConversationResume?: CodexAppServerTransport["prepareConversationResume"];
   #detachPromise: Promise<void> | null = null;
@@ -5838,6 +5842,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     try {
       await this.#closeAndSettle();
       this.#closeFinished = true;
+      // A close that failed, or a detach that leaves the runner alive, keeps
+      // the claim: its provider may still read the snapshot.
+      this.#skillsOwner?.release();
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
@@ -6421,9 +6428,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.#core?.unclaimedBootstrapCheckpoint()) {
         await releaseMaterializedNativeRuntimeSkills(resolve(localCodexHome, "skills"));
       }
+      // A start that died after staging left its snapshot in this retained
+      // home. Only one whose launch is provably gone is moved aside; a live
+      // launch's snapshot still refuses this one.
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
         codexHome: localCodexHome,
+        skillsOwner: this.#skillsOwner ??= createNativeRuntimeSkillsOwner(),
+        onStaleSkillsMovedAside: stale => this.#diagnostic(`stale skills snapshot of an ended launch moved aside: ${stale}`),
         observability: this.options.observability,
         sourceCodexHome:
           this.options.sourceCodexHome ??
@@ -7576,6 +7588,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await prepareIsolatedCodexHome({
           ...auth,
           context: sourceRuntimeContext,
+          skillsOwner: this.#skillsOwner ??= createNativeRuntimeSkillsOwner(),
           observability: this.options.observability,
         });
       }
