@@ -31,6 +31,15 @@ type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acqu
  */
 export const ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_MAX_MS = 25 * 60 * 60_000;
 
+/**
+ * The longest provider-declared times are honoured in total, counted from the
+ * start of one provider wait. The horizon above bounds each step only: a
+ * provider that names a new time at every attempt would otherwise keep a task
+ * waiting with no end. Past this the wait lane ignores the time and its
+ * ordinary ceiling and attempt limit end the task.
+ */
+export const ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS = 48 * 60 * 60_000;
+
 /** A provider-declared time that is still ahead, bounded by the horizon. */
 export function boundedProviderUnavailableUntil(value: unknown, nowMs = Date.now()): string | null {
   const untilMs = typeof value === "string" ? Date.parse(value) : Number.NaN;
@@ -196,6 +205,7 @@ export class EnvironmentProviderUnavailableError extends Error {
   readonly unavailableUntil: string | null;
   /** Read by the setup-failure path and shown on the task as the reason. */
   readonly providerFailure: ProviderFailure;
+  readonly #input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown };
 
   constructor(input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown }) {
     const status = input.evidence.httpStatus !== undefined ? `HTTP ${input.evidence.httpStatus}`
@@ -204,6 +214,7 @@ export class EnvironmentProviderUnavailableError extends Error {
       ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
       : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
     this.name = "EnvironmentProviderUnavailableError";
+    this.#input = input;
     this.httpStatus = input.evidence.httpStatus ?? null;
     this.errorCode = input.evidence.errorCode ?? null;
     this.environmentId = input.environmentId ?? null;
@@ -227,6 +238,15 @@ export class EnvironmentProviderUnavailableError extends Error {
       ...(this.unavailableUntil ? { retryAt: this.unavailableUntil } : {}),
       retryability: "transient",
     };
+  }
+
+  /**
+   * The same refusal as an ordinary one, for a wait that no longer honours the
+   * provider's time: no time, and the message of a plain temporary refusal.
+   */
+  withoutUnavailableUntil(): EnvironmentProviderUnavailableError {
+    const { unavailableUntil: _ignored, ...evidence } = this.#input.evidence;
+    return new EnvironmentProviderUnavailableError({ ...this.#input, evidence });
   }
 }
 
