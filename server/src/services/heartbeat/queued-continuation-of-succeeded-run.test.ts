@@ -1,9 +1,10 @@
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
+import { logger } from "../../middleware/logger.js";
 import { ASSIGNED_WORK_CONTINUATION_SOURCE } from "../recovery/assigned-work-sweep.js";
 import { recoveryService } from "../recovery/service.js";
 import { createHeartbeatQueue } from "./queue.js";
@@ -29,8 +30,10 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
+  afterEach(() => vi.restoreAllMocks());
 
-  it("starts although the succeeded run it continues still holds the task's sandbox lease, on the first pass and after a restart", async () => {
+  // The record from hq, up to the moment before a dispatch pass runs.
+  async function queuedContinuationOfSucceededRun() {
     const userId = "queued-continuation-owner";
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: "queued-continuation@paperclip.test",
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -55,8 +58,8 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_monitor_due" } }).returning();
     await db.update(agentWakeupRequests).set({ runId: succeeded.id }).where(eq(agentWakeupRequests.id, monitorWake.id));
     // Its sandbox lease is still held: under a reuse policy the task's next run takes the box over.
-    await db.insert(environmentLeases).values({ companyId: company.id, issueId: issue.id, heartbeatRunId: succeeded.id,
-      provider: "boat", providerLeaseId: "bx_ramp_f94", status: "active", leasePolicy: "reuse_by_environment" });
+    const [lease] = await db.insert(environmentLeases).values({ companyId: company.id, issueId: issue.id, heartbeatRunId: succeeded.id,
+      provider: "boat", providerLeaseId: "bx_ramp_f94", status: "active", leasePolicy: "reuse_by_environment" }).returning();
 
     const queueDependencies = () => {
       const created = callbacks(db);
@@ -94,7 +97,7 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
       .map(wake => `${wake.status}:${wake.reason}`).sort())
       .toEqual(["coalesced:issue_execution_same_name", "queued:issue_continuation_needed"]);
 
-    // The agent is idle. Dispatch: the first pass, a later pass, then a restarted server's startup passes.
+    // The agent is idle from here on. A pass dispatches, then reads the continuation's status.
     deps.canStartNewExternalBotWork.mockResolvedValue(true);
     const seen: string[] = [];
     const pass = async (dispatch: () => Promise<unknown>) => {
@@ -102,6 +105,14 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
       await Promise.allSettled([...deps.activeRunExecutionPromises]);
       seen.push((await continuationRun()).status);
     };
+    return { company, agent, issue, succeeded, lease, queued, deps, queue, queueDependencies, seen, pass };
+  }
+
+  // "active" is the lease hq had. "retained" is the same held box after a stop-and-retain that recorded no cleanup.
+  it.each(["active", "retained"] as const)("starts although the succeeded run it continues still holds the task's sandbox lease (%s), on the first pass and after a restart", async (held) => {
+    const { company, agent, issue, succeeded, lease, queued, deps, queue, queueDependencies, seen, pass } = await queuedContinuationOfSucceededRun();
+    await db.update(environmentLeases).set({ status: held }).where(eq(environmentLeases.id, lease.id));
+    // Dispatch: the first pass, a later pass, then a restarted server's startup passes.
     await pass(() => queue.startNextQueuedRunForAgent(agent.id));
     await pass(() => queue.resumeQueuedRunsAfterDrain({ companyId: company.id }));
     const restartedDeps = queueDependencies();
@@ -118,6 +129,60 @@ describe.skipIf(!support.supported)("a queued continuation of a succeeded run", 
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].executionRunId).toBe(queued.id);
     // The succeeded run's lease is untouched: the run's own start takes the box over.
     expect((await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, succeeded.id)))[0])
-      .toMatchObject({ status: "active", releasedAt: null });
+      .toMatchObject({ status: held, releasedAt: null });
+  }, 120_000);
+
+  // Only the merely held reusable lease is left out of the wait. What the
+  // succeeded run still has to finish or clean up holds its continuation, and
+  // the continuation starts on the first pass after that is settled.
+  type Seeded = Awaited<ReturnType<typeof queuedContinuationOfSucceededRun>>;
+  const ownLease = (f: Seeded) => eq(environmentLeases.id, f.lease.id);
+  const ownRun = (f: Seeded) => eq(heartbeatRuns.id, f.succeeded.id);
+  it.each<[string, { hold: (f: Seeded) => Promise<unknown>; settle: (f: Seeded) => Promise<unknown> }]>([
+    ["is still the finalization owner of its workspace", {
+      hold: f => db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: { token: "finalizer-1" } } }).where(ownRun(f)),
+      settle: f => db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(ownRun(f)),
+    }],
+    ["has an open finalization row", {
+      hold: f => db.insert(nativeRunFinalizations).values({ companyId: f.company.id, issueId: f.issue.id, runId: f.succeeded.id, phase: "observed" }),
+      settle: f => db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, f.succeeded.id)),
+    }],
+    ["has a committed finalization row that a finalizer still owns", {
+      hold: f => db.insert(nativeRunFinalizations).values({ companyId: f.company.id, issueId: f.issue.id, runId: f.succeeded.id,
+        phase: "committed", leaseOwner: "native-cleanup:1" }),
+      settle: f => db.update(nativeRunFinalizations).set({ leaseOwner: null }).where(eq(nativeRunFinalizations.runId, f.succeeded.id)),
+    }],
+    ["has its lease in pending_cleanup with a failed cleanup", {
+      hold: f => db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed" }).where(ownLease(f)),
+      settle: f => db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() }).where(ownLease(f)),
+    }],
+    ["has a failed cleanup on the lease it retains", {
+      hold: f => db.update(environmentLeases).set({ status: "retained", cleanupStatus: "failed" }).where(ownLease(f)),
+      settle: f => db.update(environmentLeases).set({ cleanupStatus: "success" }).where(ownLease(f)),
+    }],
+    ["has a cleanup in flight on its reuse lease", {
+      hold: f => db.update(environmentLeases).set({ metadata: { pendingCleanupInFlight: true } }).where(ownLease(f)),
+      settle: f => db.update(environmentLeases).set({ metadata: { pendingCleanupInFlight: false } }).where(ownLease(f)),
+    }],
+  ])("stays queued while the succeeded run it continues %s, and starts once that is settled", async (_name, { hold, settle }) => {
+    const f = await queuedContinuationOfSucceededRun();
+    const info = vi.spyOn(logger, "info");
+    await hold(f);
+    await f.pass(() => f.queue.startNextQueuedRunForAgent(f.agent.id));
+    await f.pass(() => f.queue.resumeQueuedRunsAfterDrain({ companyId: f.company.id }));
+    expect(f.seen).toEqual(["queued", "queued"]);
+    expect(f.deps.executeRun).not.toHaveBeenCalled();
+    // The claim declined it, for this source's cleanup, and for nothing else.
+    const declines = info.mock.calls.map(([fields]) => fields as unknown as Record<string, unknown>)
+      .filter(fields => fields?.runId === f.queued.id && typeof fields.reason === "string");
+    expect(declines.length).toBeGreaterThan(0);
+    expect(new Set(declines.map(fields => `${fields.reason}:${fields.predecessorRunId}`)))
+      .toEqual(new Set([`predecessor_cleanup_pending:${f.succeeded.id}`]));
+
+    await settle(f);
+    await f.pass(() => f.queue.startNextQueuedRunForAgent(f.agent.id));
+    expect(f.seen).toEqual(["queued", "queued", "running"]);
+    expect(f.deps.executeRun.mock.calls.map(([runId]) => runId)).toEqual([f.queued.id]);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].executionRunId).toBe(f.queued.id);
   }, 120_000);
 });
