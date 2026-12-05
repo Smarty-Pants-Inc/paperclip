@@ -595,6 +595,7 @@ function rotatedRunAttachPayload(
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
   refreshPiInstructions = false,
+  currentPiModel?: string,
 ): Record<string, unknown> {
   const commands = Array.isArray(state.commands)
     ? state.commands.map(record)
@@ -623,6 +624,7 @@ function rotatedRunAttachPayload(
     runtimeContext,
     currentInstructions,
     refreshPiInstructions,
+    currentPiModel,
   );
 }
 
@@ -635,6 +637,7 @@ function retargetRunAttachPayload(
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
   refreshPiInstructions = false,
+  currentPiModel?: string,
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
   const provider = record(payload.provider);
@@ -664,6 +667,12 @@ function retargetRunAttachPayload(
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
     if (provider.kind === "pi_rpc" && runtimeContext !== undefined) provider.runtimeContext = structuredClone(runtimeContext);
+    payload.provider = provider;
+  }
+  // A kept continuous Pi conversation takes the current run's model at its
+  // next Pi start. The Runner adopts it only while no Pi process is live.
+  if (provider.kind === "pi_rpc" && refreshPiInstructions && currentPiModel !== undefined) {
+    provider.model = currentPiModel;
     payload.provider = provider;
   }
   if (authorizedTools !== null) payload.authorizedTools = authorizedTools;
@@ -6299,10 +6308,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     recovery?: PreparedRunnerProviderLaunch,
     recordedRequirements?: RunnerProviderLaunchRequirements,
     refreshInstructions = false,
+    // The current run's model for a kept continuous Pi conversation.
+    currentPiModel?: string,
   ): Promise<PreparedRunnerProviderLaunch> {
     const prior = record(template.provider);
     let requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity, {
-      model: prior.model, approvalPolicy: prior.approvalPolicy,
+      model: currentPiModel ?? prior.model, approvalPolicy: prior.approvalPolicy,
       permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
         ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
       conversationMode: prior.conversationMode,
@@ -6327,13 +6338,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : currentInstructions } };
       validatePreparedRunnerLaunch(requirements, prepared);
     }
+    const refreshModel = currentPiModel !== undefined && requirements.model !== currentPiModel;
+    if (refreshModel) {
+      // A launch saved for the earlier model keeps its paths and policy; only
+      // the model moves, so its requirements digest is computed again here.
+      requirements = { ...requirements, model: currentPiModel };
+      prepared = { ...prepared, requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+        provider: { ...prepared.provider, model: currentPiModel } };
+      validatePreparedRunnerLaunch(requirements, prepared);
+    }
     this.#recordPreparedWorkingDirectory(prepared);
     this.#assertStartupOpen();
     template.provider = prepared.provider;
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity, refreshInstructions);
+      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity, refreshInstructions || refreshModel);
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
     }
     return prepared;
@@ -7310,6 +7330,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#assertStartupOpen();
       this.#recordPreparedWorkingDirectory({ provider: record(record(controlPlaneState!.runAttachTemplate).provider) });
     }
+    // A model edit reaches a kept continuous Pi conversation with the new
+    // run's authority, never on a reconnect of the same run.
+    const currentPiModel = rotatedAuthority && provider === "pi_rpc"
+      && this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1" ? this.options.piRpcModel : undefined;
     let environmentPrepared: PreparedRunnerProviderLaunch | undefined;
     if (this.options.recoveryLaunch) {
       const requirements = this.options.recoveryLaunch.requirements;
@@ -7350,7 +7374,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         preparedContext, preparedInstructions, saved?.prepared, saved?.requirements,
         rotatedAuthority && provider === "pi_rpc" && this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1"
           && saved !== undefined && this.options.baseInstructions !== undefined
-          && this.options.baseInstructions !== saved.requirements.instructions);
+          && this.options.baseInstructions !== saved.requirements.instructions,
+        currentPiModel);
       this.#runAttachTemplate = structuredClone(template);
     }
     if (rotatedAuthority || sourceAttachmentTarget) {
@@ -7369,6 +7394,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? undefined
           : { text: this.options.baseInstructions, context: sourceRuntimeContext },
         this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1",
+        currentPiModel,
       );
       if (!this.options.prepareLaunch && provider === "codex") {
         // These controller-owned, token-free paths belong to the new run.
