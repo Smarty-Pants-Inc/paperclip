@@ -1930,10 +1930,13 @@ export async function claimNativeRestartRecoveries(input: {
       }
       // A completion review runs as the reviewer and holds the task's lock;
       // the task stays assigned to the worker. Such a run owns its task while
-      // the review it was started for is still the task's pending review.
+      // the review it was started for is still the task's pending review and
+      // this run is the one holding the task's lock for it: a stale second
+      // review run for the same pending card owns nothing.
       const ownsTask = row.issueAssigneeAgentId === row.run.agentId
         || await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
-          agentId: row.run.agentId, contextSnapshot: row.run.contextSnapshot }) !== null;
+          agentId: row.run.agentId, contextSnapshot: row.run.contextSnapshot,
+          actingRunId: row.run.id, issueExecutionRunId: row.issueExecutionRunId }) !== null;
       const ownershipChanged = !ownsTask || ["done", "cancelled"].includes(row.issueStatus);
       if (needsResumptionAdmission && (!durableAuthority || ownershipChanged || classification.claimKind !== "reattach_remote_runner")) {
         if (!admission.exhausted) {
