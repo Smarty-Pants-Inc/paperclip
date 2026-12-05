@@ -3770,6 +3770,17 @@ impl CodexCommandExecutor {
                         )))
             {
                 next_state.config.instructions = config.instructions.clone();
+                // A kept Pi conversation takes the current run's model at its
+                // next Pi start. No Pi process is live here, so thread/resume
+                // carries it and the driver confirms the model it set.
+                if config.provider == "pi_rpc"
+                    && config
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| !model.trim().is_empty())
+                {
+                    next_state.config.model = config.model.clone();
+                }
             }
             if config != next_state.config {
                 return Err(DurableRunnerError::invalid(
@@ -8114,6 +8125,95 @@ done
         let persisted: CodexProviderState =
             serde_json::from_slice(&fs::read(executor.state_path()).unwrap()).unwrap();
         assert_eq!(persisted.config, config);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pi_rpc_cold_attachment_takes_the_current_model_and_keeps_the_rest_of_the_profile() {
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-pi-cold-model-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut settled = opencode_result_state();
+        settled.config.provider = "pi_rpc".to_owned();
+        settled.config.driver = "pi_rpc".to_owned();
+        settled.config.provider_version = "pi-rpc-v1".to_owned();
+        settled.config.command = PathBuf::from("must-not-start-during-attachment");
+        settled.config.args = Vec::new();
+        settled.config.model = Some("provider/model-a".to_owned());
+        settled.config.conversation_mode = Some("conversation".to_owned());
+        settled.active_provider_turn_id = None;
+        settled.provider_process_generation = 1;
+        settled.config.validate().unwrap();
+        // A new run on a kept conversation: the stopped session of the prior
+        // run (session_open, provider_exited) or a prepared checkpoint.
+        for (lifecycle, awaiting_new_run_attach) in [
+            ("prepared", false),
+            ("session_open", true),
+            ("provider_exited", true),
+        ] {
+            let mut state = settled.clone();
+            state.lifecycle = lifecycle.to_owned();
+            let mut config = state.config.clone();
+            config.model = Some("provider/model-b".to_owned());
+            let mut executor = CodexCommandExecutor::new(&directory);
+            executor.state = Some(state);
+            executor.awaiting_new_run_attach = awaiting_new_run_attach;
+            executor
+                .attach_run(&json!({"provider": config}))
+                .unwrap_or_else(|error| panic!("must accept the model on {lifecycle}: {error}"));
+            let rebound = executor.state.as_ref().unwrap();
+            assert_eq!(rebound.config, config);
+            assert_eq!(rebound.lifecycle, "prepared");
+            assert_eq!(rebound.thread_id.as_deref(), Some("thread-1"));
+            assert!(executor.provider.is_none());
+            let persisted: CodexProviderState =
+                serde_json::from_slice(&fs::read(executor.state_path()).unwrap()).unwrap();
+            assert_eq!(persisted.config.model.as_deref(), Some("provider/model-b"));
+            assert_eq!(persisted.thread_id.as_deref(), Some("thread-1"));
+        }
+        // Every other profile field stays fixed, with or without a model change.
+        for change in [
+            "session_open",
+            "no_model",
+            "command",
+            "args",
+            "driver",
+            "provider",
+            "cwd",
+            "mode",
+        ] {
+            let mut state = settled.clone();
+            state.lifecycle = "prepared".to_owned();
+            let mut config = state.config.clone();
+            config.model = Some("provider/model-b".to_owned());
+            match change {
+                // The prior run's session without a new-run attachment pending.
+                "session_open" => state.lifecycle = "session_open".to_owned(),
+                "no_model" => config.model = None,
+                "command" => config.command = PathBuf::from("different-command"),
+                "args" => config.args.push("different-argument".to_owned()),
+                "driver" => config.driver = "codex_app_server".to_owned(),
+                "provider" => {
+                    config.provider = "cursor_cloud".to_owned();
+                    config.driver = "cursor_cloud_api".to_owned();
+                    config.provider_version = "cursor-cloud-v1".to_owned();
+                }
+                "cwd" => config.cwd = std::env::temp_dir().to_string_lossy().into_owned(),
+                "mode" => config.conversation_mode = Some("task".to_owned()),
+                _ => unreachable!(),
+            }
+            let before = serde_json::to_value(&state).unwrap();
+            let mut executor = CodexCommandExecutor::new("unused-pi-rejected-attachment");
+            executor.state = Some(state);
+            assert!(
+                executor.attach_run(&json!({"provider": config})).is_err(),
+                "must reject {change}"
+            );
+            assert_eq!(
+                serde_json::to_value(executor.state.as_ref().unwrap()).unwrap(),
+                before
+            );
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
