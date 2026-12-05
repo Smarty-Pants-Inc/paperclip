@@ -17,6 +17,7 @@ import {
 import type { Environment } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { EnvironmentProviderUnavailableError } from "../services/environment-provider-unavailable-error.ts";
 import { environmentRuntimeService } from "../services/environment-runtime.ts";
 import { environmentService } from "../services/environments.ts";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
@@ -344,6 +345,64 @@ describeEmbeddedPostgres("reusable sandbox resume failure replacement", () => {
     expect(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "resumed" });
     expect(call.mock.calls.filter(([, method]) => method === "environmentResumeLease")).toHaveLength(2);
     expect(call).not.toHaveBeenCalledWith(seeded.pluginId, "environmentAcquireLease", expect.anything(), expect.anything());
+  });
+
+  // The provider's start quota is spent until a named time. The plug-in fails
+  // the resume at once and sets `unavailableUntil` on the error it throws.
+  const startQuotaRefusal = (unavailableUntil: string) => new JsonRpcCallError({ code: -32000,
+    message: "Provider API call failed (429) (rate limit).",
+    data: environmentResumeErrorData(Object.assign(new Error("private"), { status: 429, unavailableUntil })) });
+
+  it.each([
+    ["a clean, saved sandbox that would otherwise be replaced", {}],
+    ["a sandbox with unsaved work", { dirty: true }],
+  ] as Array<[string, Shape]>)("stops resuming at once and keeps %s when the provider names when it starts sandboxes again", async (_label, shape) => {
+    const seeded = await seed(shape);
+    const until = new Date(Date.now() + 20 * 60_000).toISOString();
+    const { call, runtime } = worker(seeded, async () => { throw startQuotaRefusal(until); });
+
+    const refused = await acquire(seeded, runtime).catch((error: unknown) => error);
+
+    // The provider wait lane's failure, carrying the time; not a resume failure.
+    expect(refused).toBeInstanceOf(EnvironmentProviderUnavailableError);
+    expect(refused).toMatchObject({ code: "environment_provider_unavailable", httpStatus: 429, unavailableUntil: until,
+      environmentId: seeded.environment.id, providerFailure: { category: "rate_limit", retryAt: until } });
+    // One resume call: no repeats inside the run, no new sandbox, nothing destroyed.
+    expect(call.mock.calls.filter(([, method]) => method === "environmentResumeLease")).toHaveLength(1);
+    expect(call).not.toHaveBeenCalledWith(seeded.pluginId, "environmentAcquireLease", expect.anything(), expect.anything());
+    expect(call).not.toHaveBeenCalledWith(seeded.pluginId, "environmentDestroyLease", expect.anything(), expect.anything());
+    const kept = await environmentService(db).getLeaseById(seeded.lease.id);
+    expect(kept).toMatchObject({ status: "retained", providerLeaseId: seeded.providerLeaseId, failureReason: null });
+    expect(kept!.metadata).toEqual(seeded.lease.metadata);
+
+    // At that time the wait lane's retry runs as a new run and resumes the same sandbox.
+    const retryRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: retryRunId, companyId: seeded.companyId, agentId: seeded.agentId,
+      invocationSource: "assignment", status: "running" });
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, seeded.runId));
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+    await db.update(executionWorkspaces).set({ metadata: { ...workspace!.metadata,
+      remoteWorkspace: { ...(workspace!.metadata!.remoteWorkspace as Record<string, unknown>), writerRunId: retryRunId } } })
+      .where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+    const later = worker(seeded, async () => ({ providerLeaseId: seeded.providerLeaseId,
+      metadata: { remoteCwd: "/home/daytona/paperclip-workspace" } }));
+    const acquired = await acquire(seeded, later.runtime, retryRunId);
+    // The same sandbox: the provider lease is resumed, not replaced.
+    expect(acquired.lease.providerLeaseId).toBe(seeded.providerLeaseId);
+    expect(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "resumed" });
+    expect(later.call).not.toHaveBeenCalledWith(seeded.pluginId, "environmentAcquireLease", expect.anything(), expect.anything());
+  });
+
+  it("keeps repeating an HTTP 429 that names no time, as before", async () => {
+    const seeded = await seed({ dirty: true });
+    const step = stepClock();
+    const { call, runtime } = worker(seeded, async () => {
+      step();
+      throw new JsonRpcCallError({ code: -32000, message: "Provider API call failed (429) (rate limit).",
+        data: environmentResumeErrorData(Object.assign(new Error("private"), { status: 429 })) });
+    });
+    await expect(acquire(seeded, runtime)).rejects.toThrow(/could not be resumed \(cause=[a-z_]+ status=429\); the lease was preserved/);
+    expect(call.mock.calls.filter(([, method]) => method === "environmentResumeLease").length).toBeGreaterThan(1);
   });
 
   it.each([
