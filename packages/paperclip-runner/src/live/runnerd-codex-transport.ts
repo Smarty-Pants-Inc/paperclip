@@ -836,7 +836,10 @@ function providerDrainStateFromSnapshot(state: Record<string, unknown>): {
 type ProviderDrainState =
   ReturnType<typeof providerDrainStateFromSnapshot> | "unreadable" | null;
 
-type RetainedCloseDrain = { commandId: string | null; receiptConfirmed: boolean; failed: boolean };
+type RetainedCloseDrain = { commandId: string | null; receiptConfirmed: boolean; failed: boolean;
+  /** Evidence of the order only: every completed answer, and the first exact `true`. */
+  answers: { commandId: string; retainedEventsDrained: boolean; at: string }[];
+  provenCommandId: string | null; provenAt: string | null };
 
 async function awaitProviderDrainBarrier(input: {
   readProviderState: () => ProviderDrainState;
@@ -903,6 +906,12 @@ async function awaitProviderDrainBarrier(input: {
         }
         receiptConfirmed = proof;
         if (input.retained) {
+          const at = new Date().toISOString();
+          if (input.retained.answers.length < 32) input.retained.answers.push({ commandId, retainedEventsDrained: proof, at });
+          if (proof === true && input.retained.provenAt === null) {
+            input.retained.provenCommandId = commandId;
+            input.retained.provenAt = at;
+          }
           input.retained.receiptConfirmed = proof;
           // Only an explicit completed false permits another finite drain.
           if (proof === false) input.retained.commandId = null;
@@ -4345,8 +4354,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #retainUnsettledRemoteRunner = false;
   #retainSuccessfulClose = false;
   #retainedCloseAbandoned = false;
-  #retainedCloseDrain: RetainedCloseDrain = { commandId: null, receiptConfirmed: false, failed: false };
+  #retainedCloseDrain: RetainedCloseDrain = { commandId: null, receiptConfirmed: false, failed: false,
+    answers: [], provenCommandId: null, provenAt: null };
   #retainedCloseSuspend = { commandId: null as string | null, attempts: 0 };
+  #retainedCloseSuspendQueued: { commandId: string; at: string; drainProvenAt: string | null }[] = [];
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
   #shutdownSettled = false;
@@ -5891,6 +5902,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return observed.answered && observed.value === true;
   }
 
+  /** What this close observed, in order: each drain answer, then each suspend it created. */
+  #retainedCloseOrderEvidence(): Record<string, unknown> {
+    return { drainAnswers: [...this.#retainedCloseDrain.answers], drainProvenCommandId: this.#retainedCloseDrain.provenCommandId,
+      drainProvenAt: this.#retainedCloseDrain.provenAt, suspendQueued: [...this.#retainedCloseSuspendQueued] };
+  }
+
   async #closeAndSettle(retained?: { deadline: number; providerDrained: boolean }): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
@@ -6030,6 +6047,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             && this.#core?.semanticToolResultsSettled() === true } : {}),
           queueSuspend: (commandId) => {
             timings.suspendQueuedAfterMs ??= Date.now() - closeStartedAt;
+            if (eligible || retained) {
+              // The order, readable from this close's own records: the suspend
+              // is created here, after the drain's exact `true` named beside it.
+              const queued = { commandId, at: new Date().toISOString(), drainProvenAt: this.#retainedCloseDrain.provenAt };
+              if (this.#retainedCloseSuspendQueued.length < 8) this.#retainedCloseSuspendQueued.push(queued);
+              this.#diagnostic(`native_session_close_suspend_queued ${JSON.stringify({ ...queued,
+                drainCommandId: this.#retainedCloseDrain.provenCommandId, drainAnswers: this.#retainedCloseDrain.answers })}`);
+            }
             this.#core?.queueCommand("runner.suspend", {}, commandId, true);
           },
           readRunnerState: async () => {
@@ -6113,6 +6138,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           try {
             await this.#closeAndSettle({ deadline: deadlineAtMs, providerDrained });
             this.#closeFinished = true;
+            return this.#retainedCloseOrderEvidence();
           } catch (error) {
             await abandon();
             throw error;

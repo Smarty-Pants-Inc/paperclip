@@ -37,12 +37,12 @@ async function retireTerminatedRemoteCleanup(db: Db, input: { companyId: string;
 export async function nativeCleanupHoldsAdmission(
   db: Db,
   input: { companyId: string; issueId: string },
-): Promise<"pending" | "operator_required" | "retained_close_refused" | null> {
+): Promise<"pending" | "operator_required" | null> {
   let block = nativeSessionCleanupBlock(input);
-  const durableBlock = await retainedCloseAdmissionBlock(db, input, block);
-  // A terminal retained-close verdict ends both admission waits for this run.
-  // Keep the local cleanup and durable lease quarantined, not certified settled.
-  if (durableBlock !== null) return durableBlock;
+  // An open retained close makes the wake wait for its owner. Once that hold is
+  // over (settled, quarantined, expired, owner gone) it answers nothing here:
+  // the existing gate below and the next start's own check decide, as before.
+  if (await retainedCloseAdmissionBlock(db, input) !== null) return "pending";
   if (block === null) return null;
   await retireTerminatedRemoteCleanup(db, input);
   block = nativeSessionCleanupBlock(input);

@@ -1,10 +1,11 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import type { SessionCloseHoldTransition } from "../../vendor/paperclip-runner/index.js";
-import { RETAINED_CLOSE_HOLD_MS } from "../../vendor/paperclip-runner/index.js";
+import { RETAINED_CLOSE_HOLD_MS, nativeSessionCleanupBlock } from "../../vendor/paperclip-runner/index.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { proveControllerInstance } from "../controller-instance-lease.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { LEASE_RELEASE_DEFERRAL_KEY, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 
 const KEY = "nativeRetainedCloseHold";
 type Binding = { companyId: string; issueId: string; runId: string; sessionId: string };
@@ -27,10 +28,14 @@ export async function recordSuccessfulCloseHold(tx: Db, binding: Binding): Promi
   for (const lease of leases) {
     if (lease.metadata && Object.hasOwn(lease.metadata, KEY)) {
       const previous = readHold(lease.metadata[KEY]);
-      // Same acceptance never renews a deadline. A later turn may reuse the
-      // box only after the previous turn's obligation was settled.
-      if (previous && Object.entries(binding).every(([key, value]) => previous[key as keyof Binding] === value)) continue;
-      if (!previous || previous.phase !== "settled") throw new Error("native_retained_close_hold_conflict");
+      // Same acceptance never renews a deadline.
+      if (previous && previous.leaseId === lease.id
+        && Object.entries(binding).every(([key, value]) => previous[key as keyof Binding] === value)) continue;
+      // Only another binding's hold that is still open ON THIS LEASE conflicts.
+      // A hold that is over (settled, quarantined, expired, its owner gone) or
+      // that was copied here from the box's earlier lease is replaced: it has
+      // nothing left to protect, and the next start's own check still applies.
+      if (await openRetainedCloseHold(tx, lease.id, lease.metadata[KEY]) !== null) throw new Error("native_retained_close_hold_conflict");
     }
     const hold: Hold = { ...binding, leaseId: lease.id, ownerBootId: currentControllerBootId(), phase: "closing",
       startedAt: new Date().toISOString() };
@@ -65,12 +70,40 @@ export async function transitionSuccessfulCloseHold(db: Db, binding: Binding, tr
         throw new Error("native_retained_close_hold_expired");
       }
       const hold: Hold = { ...previous, phase: transition.phase, ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }) };
+      // The run's own release was skipped while this hold was open and waits on
+      // its retry backoff. A hold that just ended (settled or quarantined) makes
+      // that same recorded release due now, so the box is put away by the
+      // ordinary road at once instead of at the next backoff step.
+      const deferral = transition.phase === "held" ? null : readLeaseReleaseDeferral(lease.metadata);
+      const releaseNow = deferral ? { [LEASE_RELEASE_DEFERRAL_KEY]: { ...deferral, retryAt: new Date().toISOString() } } : {};
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases,
         JSON.stringify({ companyId: binding.companyId, runId: binding.runId, leaseId: lease.id }));
       await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
-        || ${JSON.stringify({ [KEY]: hold })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
+        || ${JSON.stringify({ [KEY]: hold, ...releaseNow })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
     }
   });
+}
+
+/**
+ * A hold counts only while its own owner can still finish it: phase `closing`
+ * or `held`, on this very lease, before its deadline, and owned either by this
+ * boot with its in-process close owner still working or by another boot that is
+ * alive. Anything else (settled, quarantined, past the deadline, copied from an
+ * earlier lease of the box, malformed, or left by a boot that is gone) is OVER.
+ * An over hold neither keeps the lease nor answers for admission: release and
+ * the next start then go on exactly as before this hold existed, and the next
+ * start's own check of the runner's saved state (runner_not_settled) decides.
+ * A hold is a bounded wait. It is never a verdict and never a latch.
+ */
+async function openRetainedCloseHold(db: Db, leaseId: string, value: unknown): Promise<Hold | null> {
+  const hold = readHold(value);
+  if (!hold || hold.leaseId !== leaseId || (hold.phase !== "closing" && hold.phase !== "held")) return null;
+  if (hold.deadlineAtMs !== undefined && Date.now() >= hold.deadlineAtMs) return null;
+  if (hold.ownerBootId === currentControllerBootId()) {
+    return nativeSessionCleanupBlock({ companyId: hold.companyId, issueId: hold.issueId }) === "pending" ? hold : null;
+  }
+  const owner = await proveControllerInstance(db, hold.ownerBootId, new Date(hold.startedAt), { readOnly: true });
+  return owner === "live" || owner === "grace" ? hold : null;
 }
 
 /** Re-read at the common release entry: a previously loaded row can be stale. */
@@ -78,32 +111,17 @@ export async function retainedCloseHoldsLease(db: Db, input: { companyId: string
   const [lease] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
     .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, input.leaseId))).limit(1);
   if (!lease?.metadata || !Object.hasOwn(lease.metadata, KEY)) return false;
-  const hold = readHold(lease.metadata[KEY]);
-  // Timeout, owner loss, restart, and malformed obligations never earn reuse.
-  return hold === null || hold.phase !== "settled";
+  return await openRetainedCloseHold(db, input.leaseId, lease.metadata[KEY]) !== null;
 }
 
-/** A live owner can wait; quarantine/expiry refuses admission, never earns reuse. */
-export async function retainedCloseAdmissionBlock(db: Db, input: { companyId: string; issueId: string },
-  localBlock: "pending" | "operator_required" | null): Promise<"pending" | "operator_required" | "retained_close_refused" | null> {
+/** While a hold is open the next wake waits. Once it is over this answers nothing. */
+export async function retainedCloseAdmissionBlock(db: Db, input: { companyId: string; issueId: string }): Promise<"pending" | null> {
   const leases = await db.select({ id: environmentLeases.id, metadata: environmentLeases.metadata }).from(environmentLeases)
     .where(and(eq(environmentLeases.companyId, input.companyId),
       inArray(environmentLeases.status, ["active", "pending_cleanup"]),
       sql`${environmentLeases.metadata}->${KEY}->>'issueId' = ${input.issueId}`));
-  let pending = false;
   for (const lease of leases) {
-    const hold = readHold(lease.metadata?.[KEY]);
-    if (hold?.phase === "settled") continue;
-    if (!hold || hold.leaseId !== lease.id) return "operator_required";
-    if (hold.phase === "quarantined"
-      || (hold.deadlineAtMs !== undefined && Date.now() >= hold.deadlineAtMs)) return "retained_close_refused";
-    if (hold.ownerBootId === currentControllerBootId()) {
-      if (localBlock !== "pending") return "operator_required";
-    } else {
-      const owner = await proveControllerInstance(db, hold.ownerBootId, new Date(hold.startedAt), { readOnly: true });
-      if (owner !== "live" && owner !== "grace") return "operator_required";
-    }
-    pending = true;
+    if (await openRetainedCloseHold(db, lease.id, lease.metadata?.[KEY]) !== null) return "pending";
   }
-  return pending ? "pending" : null;
+  return null;
 }

@@ -191,7 +191,7 @@ export class NativeSessionCloseRetainedError extends Error {
   readonly code = "native_session_close_retained";
   constructor(
     readonly deadlineAtMs: number,
-    readonly continueClose: () => Promise<void>,
+    readonly continueClose: () => Promise<Record<string, unknown> | void>,
     readonly abandon: () => Promise<void>,
   ) {
     super("native_session_close_retained: the original owner is finishing suspension");

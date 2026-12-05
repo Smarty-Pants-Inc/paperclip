@@ -2980,7 +2980,7 @@ export async function executeNativeSession(
                 continuation.catch(() => undefined);
                 retainedCloseHandedOff = true;
                 publishRetainedClose();
-                await Promise.race([
+                const evidence = await Promise.race([
                   continuation,
                   new Promise<never>((_resolve, reject) => {
                     timer = setTimeout(() => reject(new NativeSessionCloseUnrecoverableError({
@@ -2989,7 +2989,7 @@ export async function executeNativeSession(
                   }),
                 ]);
                 await options.onSessionClosed?.();
-                await options.controlPlane.sessionCloseHold!({ phase: "settled" });
+                await options.controlPlane.sessionCloseHold!({ phase: "settled", ...(evidence ? { evidence } : {}) });
                 return;
               } catch (failure) {
                 await error.abandon().catch(() => undefined);

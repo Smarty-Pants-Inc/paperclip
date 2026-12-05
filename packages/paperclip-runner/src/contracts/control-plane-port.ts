@@ -85,6 +85,8 @@ export interface CompleteControlPlaneRunInput {
 export interface SessionCloseHoldTransition {
   phase: "held" | "settled" | "quarantined";
   deadlineAtMs?: number;
+  /** Record only: what the close observed, in order. Never read back for a decision. */
+  evidence?: Record<string, unknown>;
 }
 
 /**
