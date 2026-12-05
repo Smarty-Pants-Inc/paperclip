@@ -2156,7 +2156,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         | "live_process_identifier"
         | "observed_owner_unverified"
         | "adopted_runner_authentication_timeout"
-        | "native_chat_workspace_scope_mismatch";
+        | "native_chat_workspace_scope_mismatch"
+        | "native_runner_cleanup_unconfirmed";
       processPidAlive?: boolean;
       processGroupAlive?: boolean;
       /**
@@ -2169,7 +2170,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   ) {
     const durableOwnershipHold =
       evidence.reason === "adopted_runner_authentication_timeout" ||
-      evidence.reason === "native_chat_workspace_scope_mismatch";
+      evidence.reason === "native_chat_workspace_scope_mismatch" ||
+      evidence.reason === "native_runner_cleanup_unconfirmed";
     if (
       run.errorCode === NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE &&
       run.error === NATIVE_OWNERSHIP_UNVERIFIED_MESSAGE &&

@@ -13915,6 +13915,22 @@ async function executePaperclipNativeSessionAttempt(
       // with a retry or release the still-live runner's lease.
       throw new NativeControllerDetachedForRestartError();
     }
+    // Required close rejected for this execution's own remote session. The
+    // runtime retains its cleanup owner and rethrows the original failure with
+    // cleanupError; that failure is not proof that the Runner stopped. Keep
+    // one durable hold before ordinary failure can release its computer/task.
+    // An accepted result already has the finalizer as its durable owner.
+    if (input.runnerExecutionTarget?.kind === "remote" && error instanceof Error
+      && Object.hasOwn(error, "cleanupError") && !(error instanceof NativeResultPendingFinalizationError)) {
+      await leaseRenewal.stop().catch(() => undefined);
+      await input.onEvent?.({
+        eventType: "native.runner_cleanup_unconfirmed",
+        level: "error",
+        message: "This run's Runner close could not be confirmed; its computer and task remain owned.",
+        payload: { sourceFailureCode: nativeSessionFailureSourceCode(error) },
+      }).catch(() => undefined);
+      throw new NativeRunnerOwnershipUnverifiedError("native_runner_cleanup_unconfirmed");
+    }
     const protocolIntegrityFailure =
       error instanceof NativeSessionProtocolIntegrityError ? error : null;
     const ownershipUnverified =

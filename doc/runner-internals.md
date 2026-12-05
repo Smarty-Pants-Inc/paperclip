@@ -614,6 +614,12 @@ owner as quiet or launch a replacement over it. The next retirement attempt uses
 the same owner and must finish provider closure and stopped-file collection.
 The existing explicit-reset exception still requires its typed retirement proof.
 
+If a failed execution's required remote close also rejects, its run retains a
+persistent ownership hold before ordinary failure teardown can release the
+sandbox or task. The run records `native_runner_cleanup_unconfirmed` and the
+original failure code; it does not replay the operation or claim a checkpoint.
+An accepted result keeps its existing finalizer owner instead.
+
 The restart sweep uses at most four close workers. Admission visits each agent's
 newest owner first, round-robin across company-and-agent groups ordered by that
 newest owner's activity, then each agent's next newest, and so on. If the next
