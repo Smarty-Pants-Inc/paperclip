@@ -314,7 +314,7 @@ import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
-import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeSessionProvidersMatch, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, findNativeSessionResumeRun, nativeSessionProvidersMatch, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -6641,6 +6641,7 @@ const REMOTE_UNOPENED_FOLLOW_UP_RESTORE_SCRIPT =
  * nothing unless every proof holds; the caller then takes the bootstrap road.
  */
 async function restoreArchivedEpochAfterUnopenedRemoteStart(input: {
+  db: Db;
   root: string;
   execution: NativeExecutionInput;
   identity: Record<string, unknown> | null;
@@ -6658,9 +6659,24 @@ async function restoreArchivedEpochAfterUnopenedRemoteStart(input: {
   const archives = resolve(input.root, "authority-epochs");
   if (!isSafeNativeStateDirectory(archives)) return false;
   const archivedState = (epoch: string) => resolve(epoch, "control-plane", "control-plane-state.json");
-  const epoch = readdirSync(archives).filter(name => /^epoch-[0-9a-f]{24}$/.test(name)).map(name => resolve(archives, name))
-    .filter(candidate => isSafeNativeStateDirectory(candidate) && existsSync(archivedState(candidate)))
-    .sort((left, right) => lstatSync(archivedState(right)).mtimeMs - lstatSync(archivedState(left)).mtimeMs)[0];
+  const epochs = readdirSync(archives).filter(name => /^epoch-[0-9a-f]{24}$/.test(name)).map(name => resolve(archives, name))
+    .filter(candidate => isSafeNativeStateDirectory(candidate) && existsSync(archivedState(candidate)));
+  if (epochs.length === 0) return false;
+  // Only the run this follow-up continues may be put back: the run admission
+  // selected as its source, read the same way. An older run's archive of the
+  // same session would hand back the conversation without its latest turn, so
+  // no archive of that exact run (or an unreadable record) is a refusal.
+  const { companyId, agentId, issueId } = input.execution.binding;
+  const predecessorRunId = await (async () => {
+    const [failedRun] = await input.db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId))).limit(1);
+    if (!(failedRun?.createdAt instanceof Date)) return null;
+    return (await findNativeSessionResumeRun(input.db, { companyId, agentId, issueId,
+      normalizedSessionId: nativeSessionKey(input.execution), currentRunId: runId, beforeCreatedAt: failedRun.createdAt }))?.id ?? null;
+  })().catch(() => null);
+  if (typeof predecessorRunId !== "string" || !predecessorRunId) return false;
+  const continued = epochs.filter(candidate => readRunnerdDurableIdentity(candidate)?.runId === predecessorRunId);
+  const epoch = continued.length === 1 ? continued[0] : undefined;
   const prior = epoch ? readRunnerdDurableIdentity(epoch) : null;
   if (!epoch || !prior || prior.runId === runId || !durableIdentityMatchesSession(prior, input.execution)
     || existsSync(resolve(epoch, "runner-state.json"))
@@ -6918,7 +6934,12 @@ async function migrateRunnerdStateRootForExecution(input: {
         // port-holder inventory skips this session, so free the port here.
         const retryTarget = input.runnerExecutionTarget;
         if (retryTarget.kind === "remote" && retryTarget.transport === "sandbox" && !retryTarget.runnerTask) {
-          await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity });
+          const stopped = await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity });
+          // The failed attempt's Runner may still hold the port: fail this attempt
+          // as a session replacement does, instead of launching into it.
+          if (stopped === "stop_failed" || stopped === "stop_unproven") {
+            throw new Error(`native_runner_replacement_${stopped}`);
+          }
         }
         return;
       }
@@ -7567,6 +7588,9 @@ export async function stopStaleRemoteRunnerBeforeBootstrap(input: {
         }
         if (await runner.isAlive()) return "stop_failed";
       }
+    } else if (await runner.isAlive()) {
+      // The signal was not delivered and the runner is still there.
+      return "stop_failed";
     }
     await input.onLog?.("stdout", `[paperclip-runner] Stopped the interrupted runner ${runner.pid} before restarting the bootstrap.\n`);
     return outcome;

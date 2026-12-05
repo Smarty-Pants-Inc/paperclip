@@ -25636,14 +25636,18 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  it("resumes the kept conversation when a follow-up's first runner start failed before any provider turn", async () => {
+  it.each([
+    ["resumes the kept conversation when a follow-up's first runner start failed before any provider turn", "run-previous-kept", true],
+    // The archive of the run this follow-up continues is gone; an older run's archive of the same session remains.
+    ["does not put back an older run's archive of the same session after a follow-up's first runner start failed", "run-older-kept", false],
+  ] as const)("%s", async (_title, archivedRunId, restored) => {
     // The follow-up archived the previous run's state, then its first launch timed out at transport.ready with
     // its runnerd still alive on the ingress port. The same-run retry arrives as a bootstrap_incomplete claim.
     const current = scopedNativeExecution("unopened-follow-up");
     const priorExecution = { ...current, binding: { ...current.binding, runId: "run-previous-kept" } } as NativeExecutionInputV1;
     const shared = { normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId: "runner-kept", environmentLeaseId: "lease-resumed" };
     const identityOf = (runId: string) => ({ ...shared, runId, turnId: `turn-${runId}`, itemId: `item-${runId}` });
-    const previous = identityOf(priorExecution.binding.runId);
+    const previous = identityOf(archivedRunId);
     const failed = identityOf(current.binding.runId);
     const root = await initializeScopedRunnerRoot(current, shared.runnerInstanceId);
     const epochName = `epoch-${"a".repeat(24)}`;
@@ -25676,9 +25680,18 @@ describe("runnerd provider runtime wiring", () => {
       catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
     });
     const controllerProof = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRemoteBootstrapEvidence").mockResolvedValue(null);
-    onTestFinished(() => { controllerProof.mockRestore(); takeRemoteBootstrapRestartProof(current.binding.runId); });
+    // The run this follow-up continues, as admission selected it: always the previous run, whatever is archived.
+    const createdAt = new Date("2026-12-05T17:08:40.000Z");
+    const continues = vi.spyOn(nativeSessionResume, "findNativeSessionResumeRun").mockResolvedValue({ id: priorExecution.binding.runId } as never);
+    const db = { select: () => ({ from: (table: unknown) => {
+      const rows = Promise.resolve(table === heartbeatRuns
+        ? [{ status: "succeeded", createdAt, runnerProfileJson: { nativeExecutionInput: priorExecution } }] : []);
+      const query = { then: rows.then.bind(rows), where: () => query, limit: () => query };
+      return query;
+    } }) } as unknown as Db;
+    onTestFinished(() => { controllerProof.mockRestore(); continues.mockRestore(); takeRemoteBootstrapRestartProof(current.binding.runId); });
     await expect(createRunnerdBackend({
-      db: priorNativeRunDb(priorExecution), execution: current, runnerInstanceId: shared.runnerInstanceId,
+      db, execution: current, runnerInstanceId: shared.runnerInstanceId,
       restartRecovery: { kind: "bootstrap_incomplete", runId: current.binding.runId, leaseOwner: "controller", controllerGeneration: 3,
         providerAttempt: 1, restartKind: "hard", recoveryRequestId: null },
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment", leaseId: "lease-resumed",
@@ -25687,9 +25700,23 @@ describe("runnerd provider runtime wiring", () => {
     })).resolves.toBeDefined();
     // This run's own runner is stopped first, so the ingress port is free for the relaunch.
     expect(signals).toEqual(["TERM"]);
+    expect(continues).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      currentRunId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId, beforeCreatedAt: createdAt }));
+    const controller = async (path: string) => JSON.parse(await readFile(join(path, "control-plane", "control-plane-state.json"), "utf8"));
+    if (!restored) {
+      // Today's road: the root is quarantined with the older archive untouched inside it, and nothing moved in the sandbox.
+      const kept = await readdir(join(isolatedStateDirectory, "quarantine"));
+      expect(kept).toHaveLength(1);
+      expect((await controller(join(isolatedStateDirectory, "quarantine", kept[0]!))).identity).toEqual(failed);
+      expect((await controller(join(isolatedStateDirectory, "quarantine", kept[0]!, "authority-epochs", epochName))).identity).toEqual(previous);
+      expect(await readdir(join(sessionRoot, "runner"))).toEqual(["codex-provider-state.json", "runner-state.json"]);
+      expect(JSON.parse(await readFile(join(sessionRoot, "runner", "runner-state.json"), "utf8"))).toEqual(durableRunnerState(failed, "connecting"));
+      expect(JSON.parse(await readFile(join(sessionRoot, "authority-epochs", epochName, "runner-state.json"), "utf8")))
+        .toEqual(durableRunnerState(previous, "suspended"));
+      return;
+    }
     // Base: the whole root goes to quarantine and the retry bootstraps a new provider session.
     await expect(access(join(isolatedStateDirectory, "quarantine"))).rejects.toThrow();
-    const controller = async (path: string) => JSON.parse(await readFile(join(path, "control-plane", "control-plane-state.json"), "utf8"));
     expect((await controller(root)).identity).toEqual(previous);
     const breaks = await readdir(join(root, "continuity-breaks"));
     expect(breaks).toHaveLength(1);
