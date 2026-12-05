@@ -340,6 +340,75 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         expect((await row.readNext(sessionId, providerSessionId)).readCommentIds).toEqual([]);
       }
     });
+    // Keep reason: a predecessor that proves no delivery collapsed the read marks to the
+    // history-tool reads, so every later turn carried the whole thread and was refused.
+    it.each(["failed-without-session", "failed-after-coverage-witness", "accepted-without-provider-event"] as const)(
+      "walks back past a predecessor that cannot supply a trusted read state (%s)", async trigger => {
+      const taskId = randomUUID(), sessionId = randomUUID(), trustedRunId = randomUUID(), predecessorRunId = randomUUID();
+      const providerSessionId = "walk-back-provider", coverageWitness = trigger === "failed-after-coverage-witness";
+      const oldAt = new Date("2026-01-01T00:00:00Z"), trustedAt = new Date("2026-01-02T00:00:00Z");
+      const laterAt = new Date("2026-01-02T12:00:00Z"), predecessorAt = new Date("2026-01-03T00:00:00Z");
+      await db.insert(issues).values({ id: taskId, companyId, title: "Walk back reads", status: "in_progress", assigneeAgentId: agentId });
+      const history = Array.from({ length: 12 }, (_, index) => ({ id: randomUUID(), companyId, issueId: taskId,
+        authorType: "user" as const, authorUserId: "local-board", body: `Delivered history ${index}`, createdAt: oldAt, updatedAt: oldAt }));
+      await db.insert(issueComments).values(history);
+      const delivered = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, context: {}, summary: null, exposeLowTrustRaw: false });
+      if (coverageWitness) {
+        // The last accepted run cut messages and has no session event: its only provider witness is its sealed coverage.
+        Object.assign(delivered.coverage, { nativeSessionId: sessionId, providerSessionId,
+          omitted: delivered.messages.slice(0, 8).map(message => ({ id: message.id, updatedAt: message.updatedAt })) });
+        delivered.messages = delivered.messages.slice(8);
+      }
+      await db.insert(heartbeatRuns).values({ id: trustedRunId, companyId, agentId, nativeSessionId: sessionId, status: "succeeded",
+        createdAt: trustedAt, startedAt: trustedAt, finishedAt: new Date("2026-01-02T01:00:00Z"),
+        contextSnapshot: { issueId: taskId, executionContinuation: delivered } });
+      await db.insert(heartbeatRunEvents).values([
+        ...(coverageWitness ? [] : [{ companyId, agentId, runId: trustedRunId, seq: 0, eventType: "session.started",
+          payload: { prpEvent: { payload: { providerSessionId } } } }]),
+        { companyId, agentId, runId: trustedRunId, seq: 1, eventType: "turn.accepted" },
+      ]);
+      const read = async (previousContextRunId: string, nativeSessionId: string | null = sessionId, nativeProviderSessionId: string | null = providerSessionId) => {
+        let state: NativeContinuationReadState | undefined;
+        const continuation = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: randomUUID(), previousContextRunId,
+          nativeSessionId, nativeProviderSessionId, context: {}, summary: null, exposeLowTrustRaw: false, onNativeReadState: value => { state = value; } });
+        return { continuation, ids: [...state!.readCommentIds].sort() };
+      };
+      const before = await read(trustedRunId);
+      expect(before.ids).toEqual(history.map(comment => comment.id).sort());
+      // Written after the trusted turn: only the predecessor's unproven snapshot holds it.
+      const laterId = randomUUID();
+      await db.insert(issueComments).values({ id: laterId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board",
+        body: "Written after the trusted turn", createdAt: laterAt, updatedAt: laterAt });
+      const prepared = (await read(trustedRunId)).continuation;
+      const accepted = trigger === "accepted-without-provider-event";
+      await db.insert(heartbeatRuns).values({ id: predecessorRunId, companyId, agentId,
+        nativeSessionId: trigger === "failed-without-session" ? null : sessionId, status: accepted ? "succeeded" : "failed",
+        errorCode: accepted ? null : "native_turn_prompt_exceeds_command_bound", createdAt: predecessorAt,
+        startedAt: trigger === "failed-without-session" ? null : predecessorAt, finishedAt: predecessorAt,
+        contextSnapshot: { issueId: taskId, executionContinuation: prepared } });
+      if (accepted) await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: predecessorRunId, seq: 1, eventType: "turn.accepted" });
+      const after = await read(predecessorRunId);
+      console.log("WALK_BACK_ROW " + JSON.stringify({ trigger, before: before.ids.length, after: after.ids.length,
+        delta: after.continuation.resumeDelta?.messages.length }));
+      expect(after.ids).toEqual(before.ids);
+      // The resume delta follows the same witness: only the unproven comment is carried whole.
+      expect(after.continuation.resumeDelta?.messages.map(message => message.id)).toEqual([laterId]);
+      // An edit after the trusted turn still revokes that exact revision.
+      await db.update(issueComments).set({ body: "Edited after the trusted turn", updatedAt: new Date("2026-01-04T00:00:00Z") }).where(eq(issueComments.id, history[11]!.id));
+      expect((await read(predecessorRunId)).ids).toEqual(before.ids.filter(id => id !== history[11]!.id));
+      // Another generation never inherits the marks: a reset, a new session or a replaced provider starts empty.
+      for (const [otherSessionId, otherProviderId] of [[null, null], [randomUUID(), providerSessionId], [sessionId, "replacement-provider"], [sessionId, null]] as const) {
+        expect((await read(predecessorRunId, otherSessionId, otherProviderId)).ids).toEqual([]);
+      }
+      // A predecessor that names a different session still stops the walk back.
+      await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, predecessorRunId));
+      expect((await read(predecessorRunId)).ids).toEqual([]);
+      // The trusted run must have an accepted turn: its sealed coverage alone is not delivery proof.
+      await db.update(heartbeatRuns).set({ nativeSessionId: trigger === "failed-without-session" ? null : sessionId }).where(eq(heartbeatRuns.id, predecessorRunId));
+      const acceptance = (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, trustedRunId))).find(event => event.eventType === "turn.accepted")!;
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, acceptance.id));
+      expect((await read(predecessorRunId)).ids).toEqual([]);
+    });
     it("C31 saves the read event's generation, not a later replacement's generation", async () => {
       const taskId = randomUUID(), nativeSessionId = randomUUID(), readerRunId = randomUUID(), commentId = randomUUID();
       const at = new Date("2026-01-01T00:00:00Z");
