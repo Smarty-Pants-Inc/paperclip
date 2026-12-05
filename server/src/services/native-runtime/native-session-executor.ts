@@ -6576,7 +6576,7 @@ async function priorRemoteSandboxLeasesEnded(db: Db, input: {
 // deliberately separate: admission precedes provider-confirmed destruction.
 async function verifiedWarmNativeCheckpoint(input: {
   db: Db; execution: NativeExecutionInput; currentRunId: string; currentProviderLeaseId?: string;
-}, root: string, identity: RunnerdDurableIdentity) {
+}, root: string, identity: RunnerdDurableIdentity, controllerRoot = root) {
   const privateRoot = resolve(harnessBackupRoot(root), "warm");
   const backup = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId },
     [resolve(privateRoot, "current"), resolve(privateRoot, "previous")]);
@@ -6590,7 +6590,7 @@ async function verifiedWarmNativeCheckpoint(input: {
     REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8")));
   if (!idleReadyHarnessStateIsSettled(runner, provider) || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => runner[field] !== identity[field])
     || canonicalJson(providerSessionIdentityFromDurableProviderState({ execution: input.execution, providerState: provider }))
-      !== canonicalJson(backup.manifest.providerSessionIdentity) || nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root })) return;
+      !== canonicalJson(backup.manifest.providerSessionIdentity) || nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: controllerRoot })) return;
   const laterWork = async () => (await input.db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
       eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
@@ -6598,7 +6598,7 @@ async function verifiedWarmNativeCheckpoint(input: {
       inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
       gt(heartbeatRunEvents.createdAt, new Date(backup.manifest.completedAt)),
     )).limit(1)).length > 0;
-  if (await laterWork() || canonicalJson(readRunnerdDurableIdentity(root)) !== canonicalJson(identity)) return;
+  if (await laterWork() || canonicalJson(readRunnerdDurableIdentity(controllerRoot)) !== canonicalJson(identity)) return;
   return { backup, runner, laterWork };
 }
 
@@ -6628,16 +6628,25 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
     const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
     if (nativeSessionScopeDigestIsBusy(scopeDigest) || nativeSessionStartups.has(source.run.id)) return false;
     const root = scopedRunnerdStateRoot(execution);
-    const identity = readRunnerdDurableIdentity(root);
-    if (!identity || identity.runId !== source.run.id || !durableIdentityMatchesSession(identity, execution)) return false;
-    const proof = await verifiedWarmNativeCheckpoint({ db: input.db, execution, currentRunId: input.currentRunId }, root, identity);
-    if (!proof || proof.backup.manifest.sourceProviderLeaseId !== input.providerLeaseId) return false;
-    const stampValue = source.lease.metadata?.nativeHarnessBackup;
-    const stamp = readNativeHarnessBackupStamp(stampValue, input.providerLeaseId);
-    if (stampValue != null && (!stamp || stamp.sessionScopeSha256 !== scopeDigest
-      || stamp.normalizedSessionId !== identity.normalizedSessionId || stamp.runnerInstanceId !== identity.runnerInstanceId
-      || Date.parse(stamp.completedAt) >= Date.parse(proof.backup.manifest.completedAt))) return false;
-    return !nativeSessionScopeDigestIsBusy(scopeDigest) && !nativeSessionStartups.has(source.run.id);
+    const checkpoint = await loadNativeRunnerCheckpoint(input.db, {
+      companyId: input.companyId, issueId: input.issueId, runId: source.run.id,
+    });
+    if (!checkpoint || checkpoint.recoveryEvidence.runnerInstanceId !== source.run.runnerInstanceId
+      || checkpoint.recoveryEvidence.normalizedSessionId !== source.run.nativeSessionId) return false;
+    const controllerRoot = mkdtempSync(join(tmpdir(), "paperclip-warm-admission-"));
+    try {
+      checkpoint.restoreSessionDirectory(controllerRoot);
+      const identity = readRunnerdDurableIdentity(controllerRoot);
+      if (!identity || identity.runId !== source.run.id || !durableIdentityMatchesSession(identity, execution)) return false;
+      const proof = await verifiedWarmNativeCheckpoint({ db: input.db, execution, currentRunId: input.currentRunId }, root, identity, controllerRoot);
+      if (!proof || proof.backup.manifest.sourceProviderLeaseId !== input.providerLeaseId) return false;
+      const stampValue = source.lease.metadata?.nativeHarnessBackup;
+      const stamp = readNativeHarnessBackupStamp(stampValue, input.providerLeaseId);
+      if (stampValue != null && (!stamp || stamp.sessionScopeSha256 !== scopeDigest
+        || stamp.normalizedSessionId !== identity.normalizedSessionId || stamp.runnerInstanceId !== identity.runnerInstanceId
+        || Date.parse(stamp.completedAt) >= Date.parse(proof.backup.manifest.completedAt))) return false;
+      return !nativeSessionScopeDigestIsBusy(scopeDigest) && !nativeSessionStartups.has(source.run.id);
+    } finally { rmSync(controllerRoot, { recursive: true, force: true }); }
   } catch { return false; }
 }
 
