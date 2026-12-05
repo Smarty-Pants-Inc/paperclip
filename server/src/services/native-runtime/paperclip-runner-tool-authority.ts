@@ -112,7 +112,7 @@ import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, pars
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
-import { issueService } from "../issues.js";
+import { issueService, type IssueTaskSearchRow } from "../issues.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -1100,7 +1100,8 @@ export class PaperclipRunnerToolAuthority {
         }), ...taskHistoryHandlingGuidance(arrived, context.run) };
       }
       case "search_tasks": {
-        const tasks = await issueService(this.db).list(this.binding.companyId, { readCondition: await issueReadSqlCondition(this.db, this.#privacyActor(context.run)) });
+        // Every task of the company is read to be matched here, so read only what the match and the answer use.
+        const tasks = await issueService(this.db).listTaskSearchRows(this.binding.companyId, await issueReadSqlCondition(this.db, this.#privacyActor(context.run)));
         const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
         const statuses = Array.isArray(input.statuses) ? new Set(input.statuses.filter((value): value is string => typeof value === "string")) : null;
         const matching = tasks.filter((task) =>
@@ -3541,7 +3542,7 @@ function redactedActor(actor: {
   };
 }
 
-function redactedTask(task: typeof issues.$inferSelect) {
+function redactedTask(task: IssueTaskSearchRow) {
   return {
     id: task.id,
     url: publicChatTaskUrl(task.id),
