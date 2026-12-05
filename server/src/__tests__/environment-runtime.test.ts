@@ -1541,7 +1541,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
   describe("per-turn keep-up", () => {
     afterEach(() => { vi.unstubAllEnvs(); });
 
-    async function keepUpFixture(input: { minutes: string; listed: boolean; runStatus: string }) {
+    async function keepUpFixture(input: { minutes: string; listed: boolean; runStatus: string; echoLeaseMetadata?: boolean }) {
       const seeded = await seedReusablePluginSandboxLease();
       await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
       vi.stubEnv("PAPERCLIP_PER_TURN_KEEPUP_MINUTES", input.minutes);
@@ -1554,7 +1554,9 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
         if (method === "environmentAcquireLease") return {
           providerLeaseId: `keepup-${++acquisitions}`, metadata: { remoteCwd: "/workspace" },
         };
-        if (method === "environmentResumeLease") return { providerLeaseId: "keepup-1", metadata: { remoteCwd: "/workspace" } };
+        // Boat 0.3.0 spreads the lease metadata it was sent into its resume result.
+        if (method === "environmentResumeLease") return { providerLeaseId: "keepup-1", metadata: {
+          ...(input.echoLeaseMetadata ? _params?.leaseMetadata as Record<string, unknown> : {}), remoteCwd: "/workspace" } };
         if (method === "environmentStopLease") return { providerLeaseId: "keepup-1", state: "stopped" };
         throw new Error(`Unexpected keep-up lease method: ${method}`);
       });
@@ -1621,6 +1623,34 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       expect(old.status).toBe("expired");
       expect(old.metadata?.perTurnKeepUp).toBeUndefined();
       expect(old.metadata?.perTurnKeepUpTaken).toMatchObject({ runId: nextRunId, dueAt: (kept.metadata?.perTurnKeepUp as { dueAt: string }).dueAt });
+    });
+
+    it("renews keep-up on every follow-up: the next lease never carries the predecessor's owed stop (provider echo)", async () => {
+      const f = await keepUpFixture({ minutes: "30", listed: true, runStatus: "succeeded", echoLeaseMetadata: true });
+      await f.runtime.releaseRunLeases(f.seeded.runId, "released", undefined, "stop_and_retain", undefined, { perTurnKeepUp: true });
+      const nextRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: f.seeded.companyId, agentId: f.seeded.agentId,
+        status: "running" });
+      const next = await f.runtime.acquireRunLease({
+        companyId: f.seeded.companyId, environment: f.seeded.environment, issueId: f.issueId,
+        agentId: f.seeded.agentId, heartbeatRunId: nextRunId, persistedExecutionWorkspace: null,
+      });
+      // The server never sends its keep-up records to the provider, nor accepts them back.
+      const sent = f.methods("environmentResumeLease")[0]![2] as { leaseMetadata?: Record<string, unknown> };
+      expect(sent.leaseMetadata?.perTurnKeepUp).toBeUndefined();
+      expect(next.lease.metadata?.perTurnKeepUp).toBeUndefined();
+      expect(next.lease.metadata?.perTurnKeepUpTaken).toBeUndefined();
+      expect(next.lease.metadata?.perTurnKeepUpResumed).toEqual({ runId: nextRunId, road: "taken" });
+
+      // The follow-up ended well: it owes its OWN stop, N minutes after its own end.
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, nextRunId));
+      const released = await f.runtime.releaseRunLeases(nextRunId, "released", undefined, "stop_and_retain", undefined,
+        { perTurnKeepUp: true });
+      expect(released.map(entry => entry.providerResourceDisposition)).toEqual(["keep_running"]);
+      expect(f.methods("environmentStopLease")).toHaveLength(0);
+      const renewed = await f.leaseRow(next.lease.id);
+      expect(renewed.status).toBe("retained");
+      expect(renewed.metadata?.perTurnKeepUp).toMatchObject({ runId: nextRunId, stopOwed: true, owner: "server" });
     });
 
     it.each([
