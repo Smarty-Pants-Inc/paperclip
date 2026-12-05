@@ -311,6 +311,15 @@ export interface SandboxCallbackBridgeQueueClient {
 
 export interface SandboxCallbackBridgeWorkerHandle {
   stop(options?: { drainTimeoutMs?: number }): Promise<void>;
+  /**
+   * The host is about to cause a request on this queue (for example a start-up
+   * check it runs in the sandbox). Until the returned function is called, the
+   * worker ends its current idle wait and polls at most
+   * `DEFAULT_BRIDGE_POLL_INTERVAL_MS` apart without backing off, so the request
+   * does not sit out a long configured poll interval or idle backoff. Call the
+   * returned function when the request was answered or given up.
+   */
+  expectRequest?(): () => void;
 }
 
 export interface StartedSandboxCallbackBridgeServer {
@@ -903,6 +912,23 @@ export async function startSandboxCallbackBridgeWorker(input: {
   let settleResolve: (() => void) | null = null;
   const settledPromise = new Promise<void>((resolve) => {
     settleResolve = resolve;
+  });
+  // The wait between two polls that found nothing to do. It ends on its timer,
+  // or at once when `stop()` or `expectRequest()` needs the next poll now: a
+  // stop must not sit out the rest of an idle sleep (up to `idleMaxMs`, then
+  // cut by the stop drain timeout), and an expected request must not wait for
+  // it either. Resolves `true` only when the whole time passed.
+  let expectedRequests = 0;
+  let endIdleWait: (() => void) | null = null;
+  const idleWait = (ms: number) => new Promise<boolean>((resolve) => {
+    const finish = (elapsed: boolean) => {
+      clearTimeout(timer);
+      if (endIdleWait === wake) endIdleWait = null;
+      resolve(elapsed);
+    };
+    const wake = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    endIdleWait = wake;
   });
   const authorizeRequest = input.authorizeRequest ??
     ((request: SandboxCallbackBridgeRequest) => authorizeSandboxCallbackBridgeRequestWithRoutes(request));
@@ -1572,8 +1598,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
           if (stopping) {
             break;
           }
-          await new Promise((resolve) => setTimeout(resolve, idleWaitMs));
-          if (fileNames.length === 0) idleWaitMs = Math.min(idleMaxMs, idleWaitMs * 2);
+          const elapsed = await idleWait(expectedRequests > 0
+            ? Math.min(idleWaitMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS)
+            : idleWaitMs);
+          // Back off only after a whole idle wait with no request expected.
+          if (fileNames.length === 0 && elapsed && expectedRequests === 0) {
+            idleWaitMs = Math.min(idleMaxMs, idleWaitMs * 2);
+          }
           continue;
         }
         for (const fileName of actionableFileNames) {
@@ -1653,6 +1684,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
       stopping = true;
       const drainMs = normalizeTimeoutMs(options.drainTimeoutMs, DEFAULT_BRIDGE_STOP_TIMEOUT_MS);
       stopDeadline = Date.now() + drainMs;
+      // End the idle wait now. The loop still runs its last poll, so a request
+      // queued before the stop is still drained inside `drainMs`.
+      endIdleWait?.();
       if (!settled) {
         await Promise.race([
           settledPromise,
@@ -1660,6 +1694,16 @@ export async function startSandboxCallbackBridgeWorker(input: {
         ]);
       }
       await failPendingRequests("Bridge worker stopped before request could be handled.");
+    },
+    expectRequest: () => {
+      let expected = true;
+      expectedRequests += 1;
+      endIdleWait?.();
+      return () => {
+        if (!expected) return;
+        expected = false;
+        expectedRequests -= 1;
+      };
     },
   };
 }
