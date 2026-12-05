@@ -675,3 +675,97 @@ fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_th
     assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&directory);
 }
+
+/// One provider that makes `calls` tool calls in a row, each sent as soon as
+/// the previous result arrives (a code-mode script's call pattern).
+#[cfg(unix)]
+fn serial_tool_calls_turn(calls: usize) -> (PathBuf, CodexCommandExecutor) {
+    let after = r#"n=1
+      while IFS= read -r reply; do
+        case "$reply" in *'"contentItems"'*) ;; *) continue ;; esac
+        [ "$n" -lt CALLS ] || break
+        n=$((n+1))
+        printf '{"id":"tool-%s","method":"item/tool/call","params":{"threadId":"thread-1","turnId":"turn-1","callId":"call-%s","tool":"get_task_context","arguments":{}}}\n' "$n" "$n"
+      done"#
+        .replace("CALLS", &calls.to_string());
+    let first = r#"{"id":"tool-1","method":"item/tool/call","params":{"threadId":"thread-1","turnId":"turn-1","callId":"call-1","tool":"get_task_context","arguments":{}}}"#;
+    let (directory, mut executor) = streamed_turn_then(0, 0, first, &after, true, |_| {});
+    executor
+        .state
+        .as_mut()
+        .unwrap()
+        .tool_bridge
+        .attach_result_store(directory.join(RESULT_STORE_DIRECTORY));
+    (directory, executor)
+}
+
+#[cfg(unix)]
+#[test]
+fn acknowledging_a_tool_calls_events_adds_no_provider_state_save() {
+    let calls = 40;
+    let (directory, mut executor) = serial_tool_calls_turn(calls);
+    let mut per_call = Vec::new();
+    let mut elapsed = Vec::new();
+    for index in 1..=calls {
+        let started = std::time::Instant::now();
+        let before = executor.persist_count.get();
+        // The runner's order: poll, commit to its outbox, acknowledge.
+        let observed = poll_until_semantic_tool_call(&mut executor);
+        let input_saves = executor.persist_count.get() - before;
+        executor.acknowledge_events(observed.len()).unwrap();
+        let acknowledged_saves = executor.persist_count.get() - before;
+        let delivered = executor
+            .deliver_semantic_result(&json!({
+                "callId": format!("call-{index}"),
+                "operationId": "get_task_context",
+                "result": {"body": "x".repeat(3_000)},
+                "isError": false,
+            }))
+            .unwrap();
+        assert_eq!(delivered.result["status"], "delivered");
+        let reply_saves = executor.persist_count.get() - before;
+        // The result event is retained, committed and acknowledged next.
+        let retained = executor.retained_events().unwrap();
+        assert!(retained
+            .iter()
+            .any(|event| event.event_type == "semantic_tool.result"));
+        executor.acknowledge_events(retained.len()).unwrap();
+        per_call.push((
+            input_saves,
+            acknowledged_saves,
+            reply_saves,
+            executor.persist_count.get() - before,
+        ));
+        elapsed.push(started.elapsed());
+    }
+    let state_bytes = fs::metadata(directory.join(CODEX_PROVIDER_STATE_FILE))
+        .unwrap()
+        .len();
+    eprintln!(
+        "B1 serial tool calls: saves per call (input, +ack, +reply, +result ack) first={:?} last={:?}; ms per call first={:?} last={:?}; state bytes after {calls} calls={state_bytes}",
+        per_call[0],
+        per_call[calls - 1],
+        elapsed[0],
+        elapsed[calls - 1],
+    );
+    // One save admits the call before its event leaves, one records the
+    // result before the reply. Trimming the acknowledged events rides on them.
+    // A poll that finds the provider idle may write the trimmed queue once
+    // more before the call arrives; it never adds a save to the call itself.
+    assert!(
+        per_call
+            .iter()
+            .all(|(input, acknowledged, reply, result)| (1..=2).contains(input)
+                && acknowledged == input
+                && *reply == input + 1
+                && result == reply),
+        "{per_call:?}"
+    );
+    // Shutdown still leaves no acknowledged event in the saved state.
+    executor.shutdown().unwrap();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(saved["pendingEvents"], json!([]), "{saved}");
+    let _ = fs::remove_dir_all(directory);
+}

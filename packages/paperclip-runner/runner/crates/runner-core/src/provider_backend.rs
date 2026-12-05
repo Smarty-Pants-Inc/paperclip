@@ -6295,19 +6295,23 @@ impl CommandExecutor for CodexCommandExecutor {
         if count == 0 {
             return Ok(());
         }
-        let mut next_state = self
+        let state = self
             .state
-            .clone()
+            .as_mut()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        if count > next_state.pending_events.len() {
+        if count > state.pending_events.len() {
             return Err(DurableRunnerError::invalid(
                 "provider event acknowledgement exceeded the pending prefix",
             ));
         }
-        next_state.pending_events.drain(..count);
-        next_state.refill_pending_events();
-        self.persist_state(&next_state)?;
-        self.state = Some(next_state);
+        state.pending_events.drain(..count);
+        state.refill_pending_events();
+        // Dropping an acknowledged prefix only trims this queue: the runner
+        // committed those events to its outbox first, and its receipt journal
+        // recognizes a copy that a crash leaves here. So this is not a save of
+        // its own. The next save carries it, and one always comes before the
+        // next event hand-off, the next provider write and shutdown.
+        self.unsaved_frame_state.set(true);
         Ok(())
     }
 
@@ -6317,6 +6321,7 @@ impl CommandExecutor for CodexCommandExecutor {
         // attempted against the persisted session instead of reporting a
         // successful no-op from an empty in-memory provider slot.
         self.restore()?;
+        self.save_unsaved_frame_state()?;
         self.stop_owned_provider()?;
         Ok(())
     }
