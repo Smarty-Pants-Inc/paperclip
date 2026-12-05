@@ -100,4 +100,35 @@ import { registerCancelledWorkspacePreservationWork } from "./native-failed-work
       expect(await idleStatements(30)).toBe(0);
     } finally { await worker.stop(); }
   }, 120_000);
+
+  it("rechecks a stopped run that has no file source with one shared read, then preserves it after a lease write", async () => {
+    const f = await seed({ launched: true, lease: "destroyed" });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const worker = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+    try {
+      await registerCancelledWorkspacePreservationWork(db, worker, () => true, async () => true).ready;
+      // The run started a runner and its sandbox is gone: nothing to keep and
+      // nothing to settle, so it stays waiting.
+      expect(worker.nextWakeAt()).not.toBeNull();
+      const reads = vi.spyOn(db, "select"), transactions = vi.spyOn(db, "transaction"), writes = vi.spyOn(db, "update");
+      for (let tick = 1; tick <= 3; tick++) {
+        await vi.advanceTimersByTimeAsync(30_001);
+        // The pass is over once the run waits on a new 30 second deadline.
+        await vi.waitFor(() => { expect(reads.mock.calls.length).toBeGreaterThanOrEqual(tick);
+          expect(worker.nextWakeAt()).toBeGreaterThan(Date.now() + 20_000); }, { timeout: 10_000 });
+      }
+      expect([reads.mock.calls.length, transactions.mock.calls.length, writes.mock.calls.length]).toEqual([3, 0, 0]);
+      reads.mockRestore(); transactions.mockRestore(); writes.mockRestore();
+      // A write to one of the run's leases is seen on the next recheck.
+      const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.leaseId));
+      const { remoteExecutionTermination: _termination, ...metadata } = lease.metadata ?? {};
+      await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null, metadata })
+        .where(eq(environmentLeases.id, f.leaseId));
+      await vi.advanceTimersByTimeAsync(30_001);
+      await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson)
+        .toMatchObject({ workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [f.leaseId] } }),
+      { timeout: 10_000 });
+      await vi.waitFor(() => expect(worker.nextWakeAt()).toBeNull(), { timeout: 10_000 });
+    } finally { await worker.stop(); }
+  }, 120_000);
 });
