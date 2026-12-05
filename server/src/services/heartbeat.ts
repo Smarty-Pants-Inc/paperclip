@@ -52,6 +52,7 @@ import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } 
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
+import { describeReattachPreparationFailure, type ReattachPreparationFailure } from "./heartbeat/reattach-preparation-failure.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
 import { AgentDirectoryPreparationDeferral, agentDirectoryBusyRetryDelayMs, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
@@ -2135,7 +2136,17 @@ export function heartbeatService(
     if (run.runtimeMode === "legacy" && run.controllerBootId &&
         run.controllerBootId !== legacyControllerBootId) return;
     activeRunExecutions.add(run.id);
-    const timePreparation = createHeartbeatPreparationTiming(run.id);
+    const measurePreparation = createHeartbeatPreparationTiming(run.id);
+    let failedPreparation: { error: unknown; step: Parameters<typeof measurePreparation>[0] } | undefined;
+    const timePreparation: typeof measurePreparation = async (step, work) => {
+      try { return await measurePreparation(step, work); }
+      catch (error) {
+        // Keep the innermost measured step, and associate it with this exact
+        // error so a handled failure cannot label an unrelated later failure.
+        if (!failedPreparation || failedPreparation.error !== error) failedPreparation = { error, step };
+        throw error;
+      }
+    };
     const executionControl = createAdapterExecutionControl();
     endStorageOutageWaitOn(executionControl.controller.signal);
     reportStorageOutageWaitsTo(createStorageWaitNotice({ run, appendRunEvent }));
@@ -4064,35 +4075,40 @@ export function heartbeatService(
         // Stop, the failure below applies exactly as before.
         const reattachClaim = runOptions.nativeRestartRecovery;
         if (reattachClaim?.kind === "reattach_remote_runner" && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
+          const failure = describeReattachPreparationFailure(err,
+            failedPreparation && failedPreparation.error === err ? failedPreparation.step : undefined);
+          let handBackFailure: ReattachPreparationFailure | undefined;
           const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
             leaseOwner: reattachClaim.leaseOwner, controllerGeneration: reattachClaim.controllerGeneration,
             providerAttempt: reattachClaim.providerAttempt }).catch(handBackError => {
-            logger.warn({ err: handBackError, runId: run.id }, "failed re-attach preparation could not be handed back to restart recovery");
+            handBackFailure = describeReattachPreparationFailure(handBackError, "hand_back");
             return null;
           });
-          const failureCode = typeof (err as { code?: unknown })?.code === "string"
-            && /^[A-Za-z][A-Za-z0-9_]{0,80}$/.test((err as { code: string }).code) ? (err as { code: string }).code : null;
           if (handBack?.handedBack) {
             reattachPreparationHandBackAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
             nativeSessionResumeScheduled = true;
-            logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, failureCode,
+            logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
               nextAttemptAt: reattachPreparationHandBackAt.toISOString() },
               "preparation failed under a live remote re-attach claim; the same run is handed back to restart recovery");
             await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
               message: "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
               payload: { retryReasonCode: "reattach_preparation_failed", handBack: handBack.count,
-                maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, failureCode,
+                maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
                 nextAttemptAt: reattachPreparationHandBackAt.toISOString() } }).catch(() => undefined);
             return;
           }
-          if (handBack) {
-            logger.warn({ runId: run.id, reason: handBack.reason, handBacks: handBack.count, failureCode },
-              "failed re-attach preparation was not handed back; the run fails with its Runner unsettled");
-            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "error",
-              message: "Preparation failed while re-attaching to this run's live Runner and the run was not handed back; it fails with that Runner unsettled",
-              payload: { retryReasonCode: "reattach_preparation_failed", handedBack: false, reason: handBack.reason,
-                handBacks: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, failureCode } }).catch(() => undefined);
-          }
+          // Keep the preparation cause distinct from why hand-back was refused.
+          // A helper exception also gets an error event; appends remain best-effort
+          // and outside the hand-back counter transaction, just as before.
+          const handBackReason = handBack?.reason ?? "hand_back_failed";
+          const handBackDetails = { handBackReason, ...(handBack ? { handBacks: handBack.count } : {}),
+            ...(handBackFailure ? { handBackFailure } : {}) };
+          logger.warn({ runId: run.id, ...handBackDetails, ...failure },
+            "failed re-attach preparation was not handed back; the run fails with its Runner unsettled");
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "error",
+            message: "Preparation failed while re-attaching to this run's live Runner and the run was not handed back; it fails with that Runner unsettled",
+            payload: { retryReasonCode: "reattach_preparation_failed", handedBack: false, ...handBackDetails,
+              maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure } }).catch(() => undefined);
         }
         // An unretired predecessor on a reused sandbox: no provider work ran,
         // so the next attempt starts on a fresh sandbox restored from the save.
