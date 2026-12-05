@@ -185,7 +185,14 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       : localRoot;
     const location = input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local";
     if (row && ((!disposableRemoteCopy(row) && row.localRoot !== localRoot) || row.executionRoot !== executionRoot || row.agentId !== input.agentId || row.location !== location)) throw conflict("Agent directory belongs to a different execution environment");
-    if (row && !serialHeld) {
+    // A restart re-attach finds its run's copy intact: live, no stop recorded and
+    // kept on this server. Binding it again resets no receipt, creates no host
+    // byte and does not call the sandbox, so it needs no lock. Every run of the
+    // agent shares that lock, and another run can hold it across its own sandbox
+    // collection, checkpoint or cleanup for longer than the lock wait.
+    const rebindsLiveCopy = row !== null && !disposableRemoteCopy(row) && !row.processStoppedAt
+      && !completed.has(row.state) && row.state !== "preparing";
+    if (row && !serialHeld && !rebindsLiveCopy) {
       // Restart preparation can replace a completed copy under the same run ID.
       // Join cleanup's lock before resetting its receipt or creating new bytes.
       // Interrupted admission may have registered the row before making this root.
