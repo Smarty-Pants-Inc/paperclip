@@ -6,18 +6,17 @@ import { expect, it, vi } from "vitest";
 import { fetchGitBundleIntoLocalRef, runLocalGit } from "./git-workspace-sync.js";
 
 const timing = vi.hoisted(() => ({ enabled: false, elapsedProbeMs: 0, probeDurationMs: 14_000, fetchTimeout: 0 }));
-vi.mock("node:child_process", async importOriginal => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
-  return { ...actual, execFile: (...args: Parameters<typeof actual.execFile>) => {
-    const gitArgs = args[1] as string[];
-    if (timing.enabled && gitArgs.includes("fetch")) timing.fetchTimeout = Number((args[2] as { timeout: number }).timeout);
-    // Keep real Git and its callbacks. Only its observed probe duration is
+// `runLocalGit` starts Git through the helper process, so the hook sits on the
+// helper call and not on this process's `execFile`.
+vi.mock("./exec-file-helper.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./exec-file-helper.js")>();
+  return { ...actual, execFileInHelper: async (...args: Parameters<typeof actual.execFileInHelper>) => {
+    const gitArgs = args[1];
+    if (timing.enabled && gitArgs.includes("fetch")) timing.fetchTimeout = Number(args[2]?.timeout);
+    // Keep real Git and its result. Only its observed probe duration is
     // controlled, so a fast fixture can exercise a nearly spent probe budget.
-    if (timing.enabled && gitArgs.some(arg => arg.endsWith("^@"))) {
-      const callback = args[3] as (...values: unknown[]) => void;
-      args[3] = ((...values: unknown[]) => { timing.elapsedProbeMs += timing.probeDurationMs; callback(...values); }) as typeof args[3];
-    }
-    return actual.execFile(...args);
+    const probe = timing.enabled && gitArgs.some(arg => arg.endsWith("^@"));
+    try { return await actual.execFileInHelper(...args); } finally { if (probe) timing.elapsedProbeMs += timing.probeDurationMs; }
   } };
 });
 

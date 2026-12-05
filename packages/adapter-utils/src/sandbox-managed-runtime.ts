@@ -1,7 +1,6 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
-import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileInHelper } from "./exec-file-helper.js";
 import {
@@ -12,7 +11,6 @@ import {
 import os from "node:os";
 import { assertWorkspaceManifestDiskSpace, createWorkspaceManifest, WorkspaceManifestMap, workspacePaths, workspacePathMatcher, writeWorkspacePaths, isPathManifest, type WorkspacePaths } from "./workspace-manifest.js";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   buildRemoteGitDeltaBundleScript,
   GIT_SHALLOW_METADATA_EXIT_CODE,
@@ -68,7 +66,6 @@ import {
   type WorkspaceRestoreDiagnostic,
 } from "./workspace-restore-diagnostics.js";
 
-const execFile = promisify(execFileCallback);
 const SANDBOX_WORKSPACE_HEAVY_DIR_NAMES = [
   "node_modules",
   "vendor",
@@ -763,7 +760,7 @@ async function bindWorkspaceSeedGitArchive(input: {
     await fs.mkdir(path.dirname(path.join(input.directory, headPath)), { recursive: true });
     if (snapshot.branchName === null) await fs.writeFile(path.join(input.directory, headPath), `${snapshot.headCommit}\n`);
     else {
-      await execFile("git", ["check-ref-format", "--branch", snapshot.branchName]);
+      await execFileInHelper("git", ["check-ref-format", "--branch", snapshot.branchName]);
       const ref = `refs/heads/${snapshot.branchName}`;
       const refPath = path.posix.join(relative, ".git", ref);
       await fs.mkdir(path.dirname(path.join(input.directory, refPath)), { recursive: true });

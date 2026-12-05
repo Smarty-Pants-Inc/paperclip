@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileInHelper } from "./exec-file-helper.js";
 import { createWorkspaceManifest, workspacePaths, WorkspaceNulParser, type WorkspacePaths } from "./workspace-manifest.js";
 import { runWorkspaceGitProcess } from "./workspace-git-stream.js";
 import { preserveWorkspaceRestoreErrorDiagnostic, withWorkspaceRestoreGitCommand, type WorkspaceRestoreGitCommand } from "./workspace-restore-diagnostics.js";
@@ -111,26 +112,14 @@ export async function runLocalGit(
     env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<GitCommandResult> {
-  return await new Promise<GitCommandResult>((resolve, reject) => {
-    execFile(
-      "git",
-      ["-C", localDir, ...args],
-      {
-        timeout: options.timeout ?? 15_000,
-        maxBuffer: options.maxBuffer ?? 1024 * 128,
-        env: options.env ?? process.env,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(Object.assign(error, { stdout: stdout ?? "", stderr: stderr ?? "" }));
-          return;
-        }
-        resolve({
-          stdout: stdout ?? "",
-          stderr: stderr ?? "",
-        });
-      },
-    );
+  // Started by the helper process: a fork from this process blocks its main
+  // thread for a time that grows with its memory (see exec-file-helper.ts).
+  // Same command, limits and environment; a failed command's error carries
+  // `stdout` and `stderr` as before.
+  return await execFileInHelper("git", ["-C", localDir, ...args], {
+    timeout: options.timeout ?? 15_000,
+    maxBuffer: options.maxBuffer ?? 1024 * 128,
+    env: options.env ?? process.env,
   });
 }
 
