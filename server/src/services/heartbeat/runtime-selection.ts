@@ -1,5 +1,8 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
+import { createCutTurnHandoff, lockSessionCutTask, prepareSessionCutWake, readResultlessSessionCut, recordSessionCutContinuation } from "../native-runtime/native-session-cut.js";
+import { nativeRunHasNoProviderWork } from "../native-runtime/native-session-resume.js";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -93,7 +96,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@pap
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { nativeContinuationProviderSessionId, nativeContinuationReadState, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
+import { nativeContinuationProviderSessionId, nativeContinuationReadState, nativeInputRevision, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -129,7 +132,7 @@ export interface HeartbeatRuntimeSelectionInput {
     /** An automatic fresh attempt already spent this incident's one replacement. */
     warmRecoveryRetainSessionId?: string | null;
     isFailedChatRunRetry: boolean;
-    getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+    getFreshSessionHandoff: ((maxBytes?: number) => Promise<string | null>) | undefined;
   };
   workspace: {
     persistedExecutionWorkspace: { id: string; companyId?: string; metadata?: Record<string, unknown> | null } | null;
@@ -176,7 +179,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   pluginTaskDescription?: PluginTaskDescription;
   workspaceContinuationSource?: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
-  getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  getNativeFreshSessionHandoff: ((maxBytes?: number) => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
 
@@ -348,7 +351,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let nativeExecution: NativeExecutionInput | null = null;
   let workspaceContinuationSource: NativeExecutionInput | undefined;
   let toolRefreshOnResume: boolean | undefined;
-  let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  let getNativeFreshSessionHandoff: ((maxBytes?: number) => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
   let nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>> = null;
@@ -404,11 +407,37 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           (response) => response.id === executionContinuation.trigger.interactionId,
         )?.id
       : undefined;
+    const savedCut = parseObject(context.nativeSessionCut);
+    const restoringCut = !!persistedNativeExecutionInput && typeof savedCut.sourceRunId === "string" && run.retryOfRunId === savedCut.sourceRunId;
+    const cutSessionId = restoringCut ? readNonEmptyString(savedCut.sessionId) : run.nativeSessionId ?? taskResumeSessionId;
+    const sessionCut = cutSessionId && executionTarget?.kind === "remote" && !nativeReviewRequest && !context.interactionId && !isDotRun &&
+      (restoringCut || (!persistedNativeExecutionInput && !run.retryOfRunId && await nativeRunHasNoProviderWork(db,
+        { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id }, run.id)))
+      ? await readResultlessSessionCut(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+          sessionId: cutSessionId, currentRunId: run.id, commentIds: [...new Set([
+            ...safeWakeComments.flatMap(comment => typeof comment.id === "string" ? [comment.id] : []), ...(safeWakeCommentContext ? [safeWakeCommentContext.id] : []),
+            ...(restoringCut && Array.isArray(savedCut.commentIds) ? savedCut.commentIds.filter((id): id is string => typeof id === "string") : []),
+          ])] }) : null;
+    if (restoringCut && (!sessionCut || sessionCut.run.id !== savedCut.sourceRunId))
+      throw new NativeProviderStateIncompatibleError("cut_handoff_unavailable");
+    if (sessionCut) {
+      prepareSessionCutWake(sessionCut, context, executionContinuation);
+      context.nativeInputRevision = nativeInputRevision(issueRef, executionContinuation!.messages);
+      context.nativeContinuationReadState = undefined;
+      getNativeFreshSessionHandoff = createCutTurnHandoff(db, sessionCut, {
+        companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt, beforeRunId: run.id,
+        throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? safeWakeCommentContext?.id,
+        excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context), ...sessionCut.commentIds])],
+      });
+      // Prove complete authorized committed dialogue before persisting a new identity.
+      await getNativeFreshSessionHandoff();
+    }
+    const currentWakeComments = sessionCut ? safeWakeComments.filter(comment => typeof comment.id === "string" && sessionCut.commentIds.includes(comment.id)) : safeWakeComments;
     const immediateCompletion = (() => {
       if (nativeReviewRequest) return { requests: [nativeReviewRequest], sources: [null] };
       const { requests, sources } = nativeCompletionRequestsWithSources(
-        safeWakeComments.length > 0
-          ? safeWakeComments
+        currentWakeComments.length > 0
+          ? currentWakeComments
           : safeWakeCommentContext?.body
             ? [safeWakeCommentContext]
             : [],
@@ -438,7 +467,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         );
       const latestRequest = latestComment?.body;
       if (
-        latestRequest &&
+        !sessionCut && latestRequest &&
         !requests.some(
           (request) => request === latestRequest.trim(),
         )
@@ -563,7 +592,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     // Rows that already acquired provider authority are progress barriers,
     // even when they do not contain a usable checkpoint.
     const previousNativeRun =
-      requestedNativeSessionId &&
+      !sessionCut && requestedNativeSessionId &&
       isUnusedNativeSessionBootstrap(
         run,
         nativeBootstrapHasProviderEvidence,
@@ -807,7 +836,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         runtimeSkillEntries,
         instructionWorkingCopy: instructionCopy ? { rootPath: instructionCopy.executionRoot, entryPath: instructionCopy.entryFile, ...(isAgentDirectoryCopy(instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       }));
-      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
+      getNativeFreshSessionHandoff = sessionCut ? getNativeFreshSessionHandoff : nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
@@ -1049,6 +1078,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
+      if (sessionCut) await lockSessionCutTask(tx as unknown as Db, sessionCut, run.id);
       const lockedRun = await measureRunPhase("runtime_selection.row_lock", () => tx
         .select()
         .from(heartbeatRuns)
@@ -1075,6 +1105,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       ) {
         throw new Error("native_runtime_mode_conflict");
       }
+      if (sessionCut) await recordSessionCutContinuation(tx as unknown as Db, sessionCut, run.id);
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
       const runtimeSkillPreservation = await bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
         companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
@@ -1094,7 +1125,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           runtimeMode: "native",
           // Full renders save their bounded projection; delta renders keep
           // the full baseline of messages already held by the same session.
-          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
+          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation, ...(sessionCut ? { nativeSessionCut: context.nativeSessionCut } : {}) })}::jsonb` } : {}),
           legacyProcessSettlement: null,
           controllerBootId: null,
           controllerLeaseExpiresAt: null,
