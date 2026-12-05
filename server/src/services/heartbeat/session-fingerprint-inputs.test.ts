@@ -249,6 +249,26 @@ describe("continuous Pi per-key session compatibility", () => {
     const next = await routedMetadata("pi_rpc", "continuous", { ...routing, [key]: value, models: [] });
     expect(next.categoryFingerprints.adapterConfig).not.toBe(saved.categoryFingerprints.adapterConfig);
   });
+
+  it("accepts a session saved while the model list was still hashed, for the same routing only", async () => {
+    const input = (managedAiRouting: Record<string, unknown>): MetadataInput => ({ ...baseInput,
+      effectiveAdapterConfig: { ...baseInput.effectiveAdapterConfig, provider: "pi_rpc", sessionContinuity: "continuous", managedAiRouting } });
+    const saved = await buildEffectiveRunSessionConfigMetadata({ ...input(routing), retainManagedAiRoutingModels: true });
+    expect(saved.fingerprint).not.toBe((await buildEffectiveRunSessionConfigMetadata(input(routing))).fingerprint);
+    const decide = async (next: Record<string, unknown>) => {
+      const previous = [await buildEffectiveRunSessionConfigMetadata({ ...input(next), retainManagedAiRoutingModels: true })];
+      return resolveTaskSessionConfigFreshness({
+        hasTaskSession: true, configuredModel: "model-a", configMetadata: await buildEffectiveRunSessionConfigMetadata(input(next)),
+        compatibleConfigMetadata: previous, compatibleCategoryMetadata: previous,
+        taskSessionParams: {
+          __paperclipConfiguredModel: "model-a", __paperclipConfigFingerprint: saved.fingerprint,
+          __paperclipConfigFingerprintVersion: saved.version, __paperclipConfigCategoryFingerprints: saved.categoryFingerprints,
+        },
+      });
+    };
+    expect(await decide(routing)).toMatchObject({ reset: false, changedCategories: [] });
+    expect(await decide({ ...routing, baseUrl: "https://other.example/v1" })).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+  });
 });
 
 describe("session fingerprint still resets for thread changes", () => {

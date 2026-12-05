@@ -2801,6 +2801,7 @@ export function buildSessionConfigCategoryValues(input: {
   continuousPiFingerprintComposition?: "issue_overrides" | "model_inputs";
   retainAdapterConfigEnvironment?: boolean;
   retainSkillKeys?: boolean;
+  retainManagedAiRoutingModels?: boolean;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2834,7 +2835,7 @@ export function buildSessionConfigCategoryValues(input: {
       ? input.effectiveAdapterConfig
       : input.continuousPiFingerprintComposition === "model_inputs"
         ? paperclipRunnerRetainedAdapterConfig(input.effectiveAdapterConfig)
-        : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig, input.retainAdapterConfigEnvironment, input.retainSkillKeys),
+        : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig, input.retainAdapterConfigEnvironment, input.retainSkillKeys, input.retainManagedAiRoutingModels),
     agentRuntimeConfig: legacy ? input.agentRuntimeConfig : sessionAgentRuntimeConfig(input.agentRuntimeConfig),
     instructions: input.instructions,
     issueOverrides: legacy || input.continuousPiFingerprintComposition || input.adapterType !== "paperclip_runner"
@@ -2873,6 +2874,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   continuousPiFingerprintComposition?: "issue_overrides" | "model_inputs";
   retainAdapterConfigEnvironment?: boolean;
   retainSkillKeys?: boolean;
+  retainManagedAiRoutingModels?: boolean;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2922,6 +2924,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     continuousPiFingerprintComposition: input.continuousPiFingerprintComposition,
     retainAdapterConfigEnvironment: input.retainAdapterConfigEnvironment,
     retainSkillKeys: input.retainSkillKeys,
+    retainManagedAiRoutingModels: input.retainManagedAiRoutingModels,
   });
   const fingerprints = createEffectiveRunConfigFingerprints({
     session: categoryValues,

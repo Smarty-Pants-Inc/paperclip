@@ -170,11 +170,13 @@ function withoutManagedAiRoutingModels(config: Record<string, unknown>): Record<
     ? { ...config, managedAiRouting: omitKeys(config.managedAiRouting, ["models"]) } : config;
 }
 
-export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>, retainEnvironment = false, retainSkills = false): Record<string, unknown> {
+export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>, retainEnvironment = false, retainSkills = false,
+  retainRoutingModels = false): Record<string, unknown> {
   const retained = paperclipRunnerRetainedAdapterConfig(config);
-  return config.provider === "pi_rpc" && resolveSessionContinuity(config.provider, config.sessionContinuity) === "continuous"
-    ? withoutManagedAiRoutingModels(omitKeys(retained, [...(retainEnvironment ? CONTINUOUS_PI_MODEL_KEYS : CONTINUOUS_PI_ADAPTER_CONFIG_KEYS),
-      ...(retainSkills ? [] : CONTINUOUS_PI_SKILL_KEYS)])) : retained;
+  if (config.provider !== "pi_rpc" || resolveSessionContinuity(config.provider, config.sessionContinuity) !== "continuous") return retained;
+  const session = omitKeys(retained, [...(retainEnvironment ? CONTINUOUS_PI_MODEL_KEYS : CONTINUOUS_PI_ADAPTER_CONFIG_KEYS),
+    ...(retainSkills ? [] : CONTINUOUS_PI_SKILL_KEYS)]);
+  return retainRoutingModels ? session : withoutManagedAiRoutingModels(session);
 }
 
 /** Issue settings reach both the effective config and their own fingerprint category. */
