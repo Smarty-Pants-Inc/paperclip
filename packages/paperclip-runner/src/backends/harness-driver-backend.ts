@@ -171,6 +171,8 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         ...(recovered.failureClass ? { failureClass: recovered.failureClass } : {}),
         ...(recovered.resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(recovered.runnerExitConfirmed ? { runnerExitConfirmed: true as const } : {}),
+        ...(recovered.providerFailure ? { providerFailure: recovered.providerFailure } : {}),
+        ...(recovered.providerFailedStage ? { providerFailedStage: recovered.providerFailedStage } : {}),
       };
     }
     try {

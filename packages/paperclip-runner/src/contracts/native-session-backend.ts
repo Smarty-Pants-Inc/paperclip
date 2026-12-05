@@ -90,6 +90,8 @@ export interface NativeSessionRecoveryResult {
   failureClass?: HarnessSessionRecoveryResult["failureClass"];
   resumeStateUnavailable?: HarnessSessionRecoveryResult["resumeStateUnavailable"];
   runnerExitConfirmed?: HarnessSessionRecoveryResult["runnerExitConfirmed"];
+  providerFailure?: HarnessSessionRecoveryResult["providerFailure"];
+  providerFailedStage?: HarnessSessionRecoveryResult["providerFailedStage"];
 }
 
 /** Runner-owned cause: the process was restored, but its active turn was lost. */
