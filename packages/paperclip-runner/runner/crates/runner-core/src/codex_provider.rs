@@ -1227,10 +1227,10 @@ impl CodexProvider {
                 launch_args.splice(position..position, extra);
             }
         }
-        // Pi's checked startup (including thinking policy) gets 25s, below
-        // the outer 30s request bound, not OpenCode's 10s health deadline.
+        // TEST build only: Pi's checked startup gets 60s (the product's documented
+        // start bound) instead of 25s, to test the start-timeout reading.
         let startup_deadline = (config.provider == "pi_rpc")
-            .then(|| std::time::Instant::now() + Duration::from_secs(25));
+            .then(|| std::time::Instant::now() + Duration::from_secs(60));
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
