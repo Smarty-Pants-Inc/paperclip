@@ -288,8 +288,9 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { PER_TURN_KEEPUP_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord, readPerTurnKeepUp,
-  runCommittedForKeepUp, takeKeptUpLease, waitForKeptUpStopToSettle } from "./per-turn-keepup.js";
+import { owedKeptUpRowSql, PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_RESUMED_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
+  readPerTurnKeepUp, runCommittedForKeepUp, takeKeptUpLease, waitForKeptUpStopToSettle,
+  withoutPerTurnKeepUpKeys } from "./per-turn-keepup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -1960,6 +1961,7 @@ function createSandboxEnvironmentDriver(
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
+        let perTurnKeepUpRoad: "taken" | "missed" | null = null;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let replacementReason:
           | "not_found"
@@ -1998,16 +2000,27 @@ function createSandboxEnvironmentDriver(
           let idleStartWaitSpent = false;
           let resumeLeaseStatus: string = reusableLease.status;
           // Per-turn keep-up: take the kept-up box (cancel its owed stop) in
-          // one compare-and-swap before resuming it. A miss means the due stop
-          // claimed it first: let that stop settle and resume the stopped box.
+          // one compare-and-swap before resuming it. A miss means a stop of the
+          // box was claimed first: never resume a box whose stop is in flight.
+          // Wait (bounded) for that stop to settle and resume the stopped box
+          // (today's archived road); a stop still in flight at the bound is a
+          // resume failure, which the bounded retry resumes on the same lease.
           if (!replacingUnretiredOwner && input.heartbeatRunId && reusableLease.status === "retained"
             && readPerTurnKeepUp(reusableLease.metadata)) {
             const take = await takeKeptUpLease(db, reusableLease, { runId: input.heartbeatRunId });
+            perTurnKeepUpRoad = take.taken ? "taken" : "missed";
             if (!take.taken) {
               const settled = await waitForKeptUpStopToSettle(db, { leaseId: reusableLease.id, companyId: input.companyId });
-              if (settled) resumeLeaseStatus = settled;
-              logger.info({ leaseId: reusableLease.id, runId: input.heartbeatRunId, status: settled },
-                "deferred stop already running; next run resumes the stopped box");
+              logger.info({ leaseId: reusableLease.id, runId: input.heartbeatRunId, status: settled.status,
+                stopping: settled.stopping }, settled.stopping
+                ? "deferred stop still running; the run retries the resume"
+                : "deferred stop already running; next run resumes the stopped box");
+              if (settled.stopping) {
+                throw new ReusableSandboxResumeError({ provider: parsed.config.provider,
+                  providerLeaseId: reusableLease.providerLeaseId,
+                  cause: new Error("per_turn_keepup_stop_in_flight") });
+              }
+              if (settled.status) resumeLeaseStatus = settled.status;
             }
           }
           if (replacingUnretiredOwner) {
@@ -2045,7 +2058,7 @@ function createSandboxEnvironmentDriver(
                     runId: input.heartbeatRunId ?? undefined,
                     config: workerConfig,
                     providerLeaseId: reusableLease.providerLeaseId,
-                    leaseMetadata: reusableLease.metadata ?? undefined,
+                    leaseMetadata: withoutPerTurnKeepUpKeys(reusableLease.metadata) ?? undefined,
                     leaseStatus: resumeLeaseStatus as typeof reusableLease.status,
                     lastRun,
                   },
@@ -2201,7 +2214,7 @@ function createSandboxEnvironmentDriver(
           ? "reuse_by_environment"
           : "ephemeral";
         const sanitizedProviderMetadata = stripSecretRefValuesFromPluginLeaseMetadata({
-          metadata: acquiredLease.metadata,
+          metadata: withoutPerTurnKeepUpKeys(acquiredLease.metadata),
           schema: pluginProvider.resolved.driver.configSchema as Record<string, unknown> | null | undefined,
         });
         const reusableScope = resolvedLeasePolicy === "reuse_by_environment"
@@ -2232,6 +2245,8 @@ function createSandboxEnvironmentDriver(
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
             ? { handledProcessRestartKey: reusableLease.metadata.handledProcessRestartKey } : {}),
+          ...(providerLease && perTurnKeepUpRoad && input.heartbeatRunId
+            ? { [PER_TURN_KEEPUP_RESUMED_KEY]: { runId: input.heartbeatRunId, road: perTurnKeepUpRoad } } : {}),
           sandboxLeaseAcquisition: providerLease
             ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
             : reusableLease?.providerLeaseId
@@ -2620,6 +2635,9 @@ function createSandboxEnvironmentDriver(
         const [otherOwner] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
           ne(environmentLeases.id, input.lease.id), eq(environmentLeases.provider, input.lease.provider!),
           eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId!), inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]),
+          // A row that only still owes its per-turn keep-up stop does not hold
+          // the box: this stop settles it too (settleStopOnlyCleanup).
+          sql`not ${owedKeptUpRowSql({ status: environmentLeases.status, metadata: environmentLeases.metadata })}`,
         )).limit(1);
         if (!current || current.status !== "pending_cleanup" || current.companyId !== input.lease.companyId
           || current.metadata?.pendingCleanupAttemptId !== input.lease.metadata?.pendingCleanupAttemptId

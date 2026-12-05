@@ -1,6 +1,9 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 
 /**
  * Per-turn keep-up.
@@ -118,32 +121,139 @@ export async function takeKeptUpLease(db: Db, lease: {
     eq(environmentLeases.status, "retained"),
     sql`${environmentLeases.metadata}->${PER_TURN_KEEPUP_KEY} = ${JSON.stringify(lease.metadata![PER_TURN_KEEPUP_KEY])}::jsonb`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+    // Never take a box whose stop is in flight (a sibling row's due stop or
+    // any other stop-only cleanup on the same box).
+    sql`not exists (select 1 from environment_leases stopping where stopping.id <> ${environmentLeases.id}
+      and stopping.provider = ${environmentLeases.provider}
+      and stopping.provider_lease_id = ${environmentLeases.providerLeaseId} and stopping.status = 'pending_cleanup')`,
   )).returning({ metadata: environmentLeases.metadata });
   if (!updated) return { taken: false };
   logger.info({ leaseId: lease.id, runId: input.runId, waitedMs, dueAt: keepUp.dueAt }, "deferred stop taken by next run");
   return { taken: true, metadata: updated.metadata ?? {}, waitedMs };
 }
 
-/** A take that missed means the due stop claimed the row first: wait (bounded)
- * for that stop to settle, so the run resumes the stopped box (today's road). */
+/** A take that missed means a stop on the box was claimed first (this row's
+ * due stop, or a sibling row's stop of the same box). Wait, bounded, until no
+ * stop is in flight on the box. `stopping` true at the bound means the caller
+ * must not resume the box. */
 export async function waitForKeptUpStopToSettle(db: Db, input: { leaseId: string; companyId: string; timeoutMs?: number;
-  pollMs?: number }): Promise<string | null> {
+  pollMs?: number }): Promise<{ status: string | null; stopping: boolean }> {
   const deadline = Date.now() + (input.timeoutMs ?? 90_000);
   for (;;) {
-    const [row] = await db.select({ status: environmentLeases.status }).from(environmentLeases)
+    const [row] = await db.select({ status: environmentLeases.status, provider: environmentLeases.provider,
+      providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
       .where(and(eq(environmentLeases.id, input.leaseId), eq(environmentLeases.companyId, input.companyId))).limit(1);
-    if (!row || row.status !== "pending_cleanup" || Date.now() >= deadline) return row?.status ?? null;
+    const [stopping] = row?.provider && row.providerLeaseId ? await db.select({ id: environmentLeases.id })
+      .from(environmentLeases).where(and(eq(environmentLeases.provider, row.provider),
+        eq(environmentLeases.providerLeaseId, row.providerLeaseId), eq(environmentLeases.status, "pending_cleanup"))).limit(1)
+      : [];
+    if (!row || !stopping || Date.now() >= deadline) return { status: row?.status ?? null, stopping: Boolean(stopping) };
     await new Promise(resolve => setTimeout(resolve, input.pollMs ?? 500));
   }
 }
 
-/** This run took a kept-up box: the box was never stopped, so the previous
- * per-turn Runner of the same session may still hold its ingress there. */
+/** Marker on the next run's own lease: it resumed a box that was kept up
+ * (`taken`) or whose kept-up stop it waited out (`missed`). */
+export const PER_TURN_KEEPUP_RESUMED_KEY = "perTurnKeepUpResumed";
+
+/** Keep-up records are the server's own lease state: never sent to a provider
+ * and never accepted back from one (a provider may echo lease metadata into
+ * its resume result, which would copy the predecessor's owed stop onto the
+ * next run's lease and block that run's own deferral). */
+export const PER_TURN_KEEPUP_SERVER_KEYS = [PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_TAKEN_KEY, PER_TURN_KEEPUP_RESUMED_KEY,
+  "perTurnKeepUpSettled"] as const;
+
+export function withoutPerTurnKeepUpKeys<T extends Record<string, unknown> | null | undefined>(metadata: T): T {
+  if (!metadata || !PER_TURN_KEEPUP_SERVER_KEYS.some(key => Object.prototype.hasOwnProperty.call(metadata, key))) return metadata;
+  const copy: Record<string, unknown> = { ...metadata };
+  for (const key of PER_TURN_KEEPUP_SERVER_KEYS) delete copy[key];
+  return copy as T;
+}
+
+/**
+ * A row that still owes the per-turn keep-up stop and is not live: retained,
+ * nothing in flight, and either untaken (`perTurnKeepUp`) or taken by a run
+ * that died before recording its own lease (fallback due passed). Such a row
+ * never holds its box against a stop: the box's stop settles it too.
+ */
+export function owedKeptUpRowSql(row: { status: SQL | typeof environmentLeases.status;
+  metadata: SQL | typeof environmentLeases.metadata }) {
+  const m = row.metadata;
+  // Never NULL (a row without the keys is simply not owed), so `not` of it is safe.
+  return sql`coalesce((${row.status} = 'retained' and coalesce(${m}->>'pendingCleanupInFlight', 'false') <> 'true'
+    and (jsonb_typeof(${m}->${PER_TURN_KEEPUP_KEY}->'dueAtMs') = 'number'
+      or (jsonb_typeof(${m}->${PER_TURN_KEEPUP_TAKEN_KEY}->'fallbackDueAtMs') = 'number'
+        and (${m}->${PER_TURN_KEEPUP_TAKEN_KEY}->>'fallbackDueAtMs')::numeric <= extract(epoch from now()) * 1000))), false)`;
+}
+
+/** Epoch ms of an owed row's due stop (alias form of `perTurnKeepUpDueAtSql`). */
+export function owedKeptUpDueSql(metadata: SQL) {
+  return sql`(case when jsonb_typeof(${metadata}->${PER_TURN_KEEPUP_KEY}->'dueAtMs') = 'number'
+    then (${metadata}->${PER_TURN_KEEPUP_KEY}->>'dueAtMs')::numeric
+    else (${metadata}->${PER_TURN_KEEPUP_TAKEN_KEY}->>'fallbackDueAtMs')::numeric end)`;
+}
+
+/**
+ * The box's confirmed stop settles every other row that still owed its
+ * keep-up stop on the same box: one stop, every owed row released with a stop
+ * receipt bound to itself, exactly as its own stop would have left it. Runs in
+ * the stop's settle transaction.
+ */
+export async function settleKeptUpSiblingsAfterStop(tx: Db, lease: { id: string; companyId: string;
+  provider: string | null; providerLeaseId: string | null }, stop: { state: "stopped" | "destroyed"; confirmedAt: string;
+  requestId: string; pluginId: string | null; builtinProvider: string | null }): Promise<string[]> {
+  if (!lease.provider || !lease.providerLeaseId) return [];
+  const owed = await tx.select().from(environmentLeases).where(and(ne(environmentLeases.id, lease.id),
+    eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider),
+    eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+    owedKeptUpRowSql({ status: environmentLeases.status, metadata: environmentLeases.metadata }))).for("update");
+  const settled: string[] = [];
+  const now = new Date();
+  for (const sibling of owed) {
+    const bound = remoteTerminationReceipt(sibling, { providerLeaseId: sibling.providerLeaseId, state: stop.state });
+    if (!bound || !sibling.heartbeatRunId) continue;
+    const termination = { ...bound, confirmedAt: stop.confirmedAt };
+    const stopped = stop.state === "stopped";
+    const [updated] = await tx.update(environmentLeases).set({
+      status: "released", cleanupStatus: "success", failureReason: stopped ? null : "workspace_source_unavailable",
+      releasedAt: now, lastUsedAt: now, updatedAt: now,
+      metadata: sql`(${environmentLeases.metadata} - ${PER_TURN_KEEPUP_KEY} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt') || ${JSON.stringify({
+        remoteExecutionTermination: termination,
+        ...(stopped ? { sandboxStopAndRetainReceipt: {
+          schema: "paperclip.sandbox-stop-and-retain-receipt.v1", requestId: stop.requestId,
+          companyId: sibling.companyId, runId: sibling.heartbeatRunId, leaseId: sibling.id,
+          provider: sibling.provider, providerLeaseId: sibling.providerLeaseId,
+          ...(stop.pluginId ? { pluginId: stop.pluginId, method: "environmentStopLease" }
+            : { builtinProvider: stop.builtinProvider, method: "builtin.stopLease" }),
+          confirmedAt: stop.confirmedAt,
+        } } : {}),
+        perTurnKeepUpSettled: { byLeaseId: lease.id, requestId: stop.requestId, state: stop.state, settledAt: now.toISOString() },
+        pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
+      })}::jsonb`,
+    }).where(and(eq(environmentLeases.id, sibling.id), eq(environmentLeases.status, "retained"),
+      sql`${environmentLeases.metadata} is not distinct from ${JSON.stringify(sibling.metadata)}::jsonb`))
+      .returning({ id: environmentLeases.id });
+    if (!updated) continue;
+    await notifyRetainedNativeSessionCleanup(tx, { companyId: sibling.companyId, runId: sibling.heartbeatRunId });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeRunProjection,
+      JSON.stringify({ companyId: sibling.companyId, runId: sibling.heartbeatRunId }));
+    settled.push(sibling.id);
+  }
+  if (settled.length) logger.info({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId, settledLeaseIds: settled,
+    state: stop.state }, "per-turn keep-up: box stop settled every owed row on the box");
+  return settled;
+}
+
+/** This run took a kept-up box, or resumed one after waiting out its stop:
+ * the previous per-turn Runner of the same session may still hold its ingress
+ * there. The caller treats a lookup error as true (fail closed). */
 export async function runTookKeptUpBox(db: Db, input: { companyId: string; runId: string;
   providerLeaseId: string | null }): Promise<boolean> {
   if (!input.providerLeaseId) return false;
   const [row] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.providerLeaseId, input.providerLeaseId),
-    sql`${environmentLeases.metadata}->${PER_TURN_KEEPUP_TAKEN_KEY}->>'runId' = ${input.runId}`)).limit(1);
+    sql`(${environmentLeases.metadata}->${PER_TURN_KEEPUP_TAKEN_KEY}->>'runId' = ${input.runId}
+      or (${environmentLeases.heartbeatRunId} = ${input.runId}
+        and ${environmentLeases.metadata}->${PER_TURN_KEEPUP_RESUMED_KEY}->>'runId' = ${input.runId}))`)).limit(1);
   return Boolean(row);
 }
