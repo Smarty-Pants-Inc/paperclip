@@ -1,5 +1,5 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
-import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { CONTINUOUS_PI_MODEL_KEYS, resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import {
   isPaperclipRunnerProvider,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
@@ -153,7 +153,6 @@ export function paperclipRunnerRetainedAdapterConfig(config: Record<string, unkn
   return omitKeys(result, [...inactivePermissionKeys, ...(provider === "codex" ? [] : CODEX_ONLY_KEYS)]);
 }
 
-const CONTINUOUS_PI_MODEL_KEYS = ["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant"];
 // These are next-turn inputs, not retained-thread compatibility boundaries.
 // Pack prompt identity lives in the native runtime context, not adapterConfig;
 // its refresh and capability-gated MCP refresh remain owned by that boundary.
