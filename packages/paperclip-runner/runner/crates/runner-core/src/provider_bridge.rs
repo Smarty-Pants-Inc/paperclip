@@ -113,6 +113,37 @@ struct CompletedToolCall {
     result: ToolResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stored_result: Option<StoredResultBody>,
+    #[serde(skip)]
+    checked_catalog: CheckedCatalog,
+}
+
+/// The digest of the catalog this process already checked a finished call
+/// against. A finished call never changes after it is recorded, and the
+/// digest names the catalog's exact content, so the same check gives the same
+/// answer and is not run again on every save. It is runtime bookkeeping,
+/// never serialized: a loaded state carries no mark, so recovery checks every
+/// call. It never makes two calls differ.
+#[derive(Clone, Debug, Default)]
+struct CheckedCatalog(std::sync::OnceLock<String>);
+
+impl PartialEq for CheckedCatalog {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl CheckedCatalog {
+    fn is(&self, catalog_digest: &str) -> bool {
+        self.0
+            .get()
+            .is_some_and(|checked| checked == catalog_digest)
+    }
+
+    fn record(&self, catalog_digest: &str) {
+        // A call checked against an earlier catalog keeps that mark and is
+        // checked again on each save, as before.
+        let _ = self.0.set(catalog_digest.to_owned());
+    }
 }
 
 /// The in-memory reference to a result body held by the result store: the
@@ -473,7 +504,7 @@ impl ProviderToolBridge {
         expected.prepare(AuthorizedToolSet {
             schema: TOOL_SET_SCHEMA.to_owned(),
             schema_version: 1,
-            catalog_digest,
+            catalog_digest: catalog_digest.clone(),
             operations: self.catalog_operations.clone(),
         })?;
         if self.authorized != expected.authorized {
@@ -535,14 +566,21 @@ impl ProviderToolBridge {
                     "recovered completed tool call identity is inconsistent",
                 ));
             }
-            let mut completed_validator = expected.clone();
-            completed_validator.begin_call(
-                completed.call.call_id.clone(),
-                completed.call.operation_id.clone(),
-                completed.call.input.clone(),
-            )?;
-            if completed.stored_result.is_none() {
-                completed_validator.apply_result(completed.result.clone())?;
+            // The catalog above was just rebuilt and matched, so this digest
+            // names it. Checking one finished call against it copies the
+            // whole catalog and compiles the call's schemas; with hundreds of
+            // finished calls that was most of the cost of every save.
+            if !completed.checked_catalog.is(&catalog_digest) {
+                let mut completed_validator = expected.clone();
+                completed_validator.begin_call(
+                    completed.call.call_id.clone(),
+                    completed.call.operation_id.clone(),
+                    completed.call.input.clone(),
+                )?;
+                if completed.stored_result.is_none() {
+                    completed_validator.apply_result(completed.result.clone())?;
+                }
+                completed.checked_catalog.record(&catalog_digest);
             }
         }
         for (call_id, settled) in &self.settled_results {
@@ -557,14 +595,17 @@ impl ProviderToolBridge {
                     "recovered settled tool result identity is inconsistent",
                 ));
             }
-            let mut settled_validator = expected.clone();
-            settled_validator.begin_call(
-                settled.call.call_id.clone(),
-                settled.call.operation_id.clone(),
-                settled.call.input.clone(),
-            )?;
-            if settled.stored_result.is_none() {
-                settled_validator.apply_result(settled.result.clone())?;
+            if !settled.checked_catalog.is(&catalog_digest) {
+                let mut settled_validator = expected.clone();
+                settled_validator.begin_call(
+                    settled.call.call_id.clone(),
+                    settled.call.operation_id.clone(),
+                    settled.call.input.clone(),
+                )?;
+                if settled.stored_result.is_none() {
+                    settled_validator.apply_result(settled.result.clone())?;
+                }
+                settled.checked_catalog.record(&catalog_digest);
             }
         }
         if self.stored_result_bytes() > MAX_RESULT_STORE_BYTES {
@@ -1039,6 +1080,7 @@ impl ProviderToolBridge {
             call: pending,
             result: result.clone(),
             stored_result: None,
+            checked_catalog: CheckedCatalog::default(),
         };
         let receipt_bytes = retained_result_entry_bytes(&result.call_id, &completed)?;
         let mut next_retained_bytes = self
@@ -1540,6 +1582,7 @@ fn pending_result_reserve_bytes(call: &PendingToolCall) -> Result<usize, Provide
             is_error: false,
         },
         stored_result: None,
+        checked_catalog: CheckedCatalog::default(),
     };
     retained_result_entry_bytes(&call.call_id, &placeholder)?
         .checked_sub(json_size(&Value::Null, "provider tool result reserve")?)
@@ -2238,6 +2281,7 @@ mod tests {
                 is_error: false,
             },
             stored_result: None,
+            checked_catalog: CheckedCatalog::default(),
         };
 
         assert_eq!(
@@ -2340,6 +2384,7 @@ mod tests {
                         is_error: false,
                     },
                     stored_result: None,
+                    checked_catalog: CheckedCatalog::default(),
                 },
             );
         }
@@ -3281,5 +3326,46 @@ mod tests {
         bridge.prune_result_store();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_finished_call_is_checked_once_per_catalog_and_again_after_a_load() {
+        let mut bridge = get_task_bridge();
+        bridge
+            .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        bridge
+            .apply_result(ToolResult {
+                call_id: "call-1".to_owned(),
+                operation_id: "get_task".to_owned(),
+                result: json!({"ok": true}),
+                is_error: false,
+            })
+            .unwrap();
+        let digest = bridge.catalog_digest.clone().unwrap();
+        assert!(!bridge.completed["call-1"].checked_catalog.is(&digest));
+        bridge.validate_recovered().unwrap();
+        assert!(bridge.completed["call-1"].checked_catalog.is(&digest));
+        // A copy holds the same finished call, so it keeps the mark, and the
+        // mark never makes two bridges differ.
+        let copy = bridge.clone();
+        assert!(copy.completed["call-1"].checked_catalog.is(&digest));
+        assert_eq!(copy, bridge);
+        // The mark is not saved. A loaded state checks every call again and
+        // refuses one that does not fit the catalog.
+        let saved = serde_json::to_value(&bridge).unwrap();
+        assert!(!saved.to_string().contains("checkedCatalog"));
+        let loaded: ProviderToolBridge = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!loaded.completed["call-1"].checked_catalog.is(&digest));
+        loaded.validate_recovered().unwrap();
+        assert!(loaded.completed["call-1"].checked_catalog.is(&digest));
+        let changed = saved.to_string().replace(r#""input":{}"#, r#""input":[]"#);
+        assert_ne!(changed, saved.to_string());
+        let changed: ProviderToolBridge = serde_json::from_str(&changed).unwrap();
+        assert!(changed.validate_recovered().is_err());
+        // A call checked against another catalog is checked again.
+        let other = CheckedCatalog::default();
+        other.record("sha256:other");
+        assert!(!other.is(&digest));
     }
 }
