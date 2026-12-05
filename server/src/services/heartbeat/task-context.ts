@@ -23,7 +23,7 @@ import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
 import { caseExecutionMarkdown, getCaseExecutionContext } from "../case-context.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
-import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
+import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatPreparationInputs, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
@@ -241,19 +241,24 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   );
   // Always replace caller-supplied context with the immutable, company-scoped
   // conversation snapshot. It belongs only to the endpoint's assigned agent.
-  const liveVoiceGuidance = issueContext?.chatAssignedAgentId === agent.id && issueContext.chatProvider === "speko"
-    ? await liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
-    : null;
+  const [liveVoiceGuidance, conversationOwnerPreference, chatCompanyRows] = await readHeartbeatPreparationInputs([
+    () => issueContext?.chatAssignedAgentId === agent.id && issueContext.chatProvider === "speko"
+      ? liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
+      : null,
+    // Use the standing chat owner's saved preferences, never worker text.
+    // Recovery retains the admitted choices instead of changing its prompt.
+    () => isConversation(issueContext) && issueContext?.conversationUserId && !input.policy.recovering
+      ? workspacePreferenceService(db).get(issueContext.conversationUserId)
+      : null,
+    () => issueRef?.conversationAgentId && !issueRef.identifier
+      ? db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, agent.companyId))
+      : [],
+  ]);
+  const [chatCompany] = chatCompanyRows;
   context.paperclipTaskCommunicationGuidance =
     issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatCommunicationGuidance
       : null;
-  // Use the standing chat owner's saved preferences, never worker text.
-  // Recovery retains the admitted choices instead of silently changing its prompt.
-  const conversationOwnerPreference = isConversation(issueContext) && issueContext?.conversationUserId
-    && !input.policy.recovering
-    ? await workspacePreferenceService(db).get(issueContext.conversationUserId)
-    : null;
   const coordinatorWorkspace = agent.adapterType === "paperclip_runner" && isConversation(issueContext)
     && issueContext?.conversationUserId
     ? input.policy.recovering
@@ -270,9 +275,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : null;
   if (personTimeZone) context.paperclipConversationTimeZone = personTimeZone;
   else delete context.paperclipConversationTimeZone;
-  const [chatCompany] = issueRef?.conversationAgentId && !issueRef.identifier
-    ? await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, agent.companyId))
-    : [];
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),

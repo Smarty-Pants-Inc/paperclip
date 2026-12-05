@@ -193,6 +193,7 @@ import {
   MANAGED_GITHUB_TOKEN_KEYS,
   configuredPaperclipApiBaseUrl,
   createHeartbeatRunPreparation,
+  readHeartbeatPreparationInputs,
 } from "./heartbeat/run-preparation.js";
 export {
   ConfigurationIncompleteFailure,
@@ -2394,14 +2395,17 @@ export function heartbeatService(
         }
         return readiness;
       });
-      let issueContext = issueId
-        ? await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId))
-        : null;
-      const issueDependencyReadiness = issueId
-        ? await timePreparation("dependency_readiness", () => issuesSvc
-            .listDependencyReadiness(agent.companyId, [issueId])
-            .then((rows) => rows.get(issueId) ?? null))
-        : null;
+      const [initialIssueContext, issueDependencyReadiness] = await readHeartbeatPreparationInputs([
+        () => issueId
+          ? timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId))
+          : null,
+        () => issueId
+          ? timePreparation("dependency_readiness", () => issuesSvc
+              .listDependencyReadiness(agent.companyId, [issueId])
+              .then((rows) => rows.get(issueId) ?? null))
+          : null,
+      ]);
+      let issueContext = initialIssueContext;
       const dependencyResponse = issueId && issueContext?.status === "blocked"
         && context.dependencyBlockedInteraction === true
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
@@ -2529,16 +2533,12 @@ export function heartbeatService(
         experimentalInstanceSettings.enableIsolatedWorkspacesByDefault;
       const providerApiPlacement = resolveProviderApiPlacement({ run, agent });
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
-      const [taskWorkspaceIntentRow] = issueId && !externalProvider ? await timePreparation("workspace_context", () => db.select({ intent: issues.workspaceSelection }).from(issues)
-        .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))) : [];
+      // The issue projection is refreshed after either checkout above. No issue
+      // write intervenes here, so use that same row for its workspace intent.
+      const taskWorkspaceIntent = !externalProvider ? issueContext?.workspaceSelection ?? null : null;
       const contextProjectId = readNonEmptyString(context.projectId);
       const executionWorkspaceId = issueContext?.executionWorkspaceId;
-      const boundSourceWorkspace = !externalProvider && executionWorkspaceId
-        ? await timePreparation("workspace_context", () => executionWorkspacesSvc.getStoredById(agent.companyId, executionWorkspaceId)) : null;
       const projectWorkspaceId = issueContext?.projectWorkspaceId;
-      const [selectedWorkspaceSource] = !externalProvider && !boundSourceWorkspace && projectWorkspaceId
-        ? await timePreparation("workspace_context", () => db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
-          .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId)))) : [];
       const loadProjectContext = async (projectId: string | null | undefined) => projectId
         ? await timePreparation("project_context", () => db
             .select({
@@ -2570,9 +2570,19 @@ export function heartbeatService(
             .then((rows) => rows[0] ?? null))
         : null;
       const taskProjectId = issueContext ? issueContext.projectId : contextProjectId;
-      const taskProjectContext = await loadProjectContext(taskProjectId);
+      const [{ boundSourceWorkspace, selectedWorkspaceSource }, taskProjectContext] = await readHeartbeatPreparationInputs([
+        async () => {
+          const boundSourceWorkspace = !externalProvider && executionWorkspaceId
+            ? await timePreparation("workspace_context", () => executionWorkspacesSvc.getStoredById(agent.companyId, executionWorkspaceId)) : null;
+          const [selectedWorkspaceSource] = !externalProvider && !boundSourceWorkspace && projectWorkspaceId
+            ? await timePreparation("workspace_context", () => db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
+              .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId)))) : [];
+          return { boundSourceWorkspace, selectedWorkspaceSource };
+        },
+        () => loadProjectContext(taskProjectId),
+      ]);
       const executionProjectId = externalProvider ? null : boundSourceWorkspace ? boundSourceWorkspace.projectId
-        : taskWorkspaceIntentRow?.intent?.selection.kind === "task_directory" ? null
+        : taskWorkspaceIntent?.selection.kind === "task_directory" ? null
           : selectedWorkspaceSource?.projectId ?? (taskProjectContext?.hasWorkspace ? taskProjectId : null);
       if (issueContext) {
         if (taskProjectId) context.projectId = taskProjectId;
@@ -2588,16 +2598,22 @@ export function heartbeatService(
               "request_confirmation" &&
             readNonEmptyString(context.interactionStatus) === "accepted")
         : false;
-      const acceptedPlanWakeRoutingDecision = issueContext
-        ? await timePreparation("plan_wake_routing", () => resolveAcceptedPlanWakeRoutingDecision({
-            db,
-            companyId: agent.companyId,
-            agentId: agent.id,
-            issueId,
-            acceptedPlanContinuationWake,
-            contextSnapshot: context,
-          }))
-        : null;
+      const [acceptedPlanWakeRoutingDecision, routineEnvContext] = await readHeartbeatPreparationInputs([
+        () => issueContext
+          ? timePreparation("plan_wake_routing", () => resolveAcceptedPlanWakeRoutingDecision({
+              db,
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId,
+              acceptedPlanContinuationWake,
+              contextSnapshot: context,
+            }))
+          : null,
+        () => timePreparation("routine_environment", () => getRoutineEnvForExecutionIssue(
+          agent.companyId,
+          issueContext,
+        )),
+      ]);
       if (acceptedPlanWakeRoutingDecision) {
         context.forceFreshSession = true;
         context.acceptedPlanWakeRouting = {
@@ -2616,10 +2632,6 @@ export function heartbeatService(
       } else {
         delete context.acceptedPlanWakeRouting;
       }
-      const routineEnvContext = await timePreparation("routine_environment", () => getRoutineEnvForExecutionIssue(
-        agent.companyId,
-        issueContext,
-      ));
       let responsibleUserId: string | null =
         await timePreparation("responsible_user", () => resolveResponsibleUserIdForRun({
           run,
@@ -2704,7 +2716,7 @@ export function heartbeatService(
         issueContext = { ...issueContext, responsibleUserId };
       }
       const workspacePolicyContext = workspaceProjectContext ?? (
-        !boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
+        !boundSourceWorkspace && !taskWorkspaceIntent && !issueContext?.projectWorkspaceId
           ? taskProjectContext : null
       );
       const parsedProjectExecutionWorkspacePolicy = workspacePolicyContext?.hasWorkspace
@@ -2721,7 +2733,7 @@ export function heartbeatService(
           // directory. The operator default cannot turn it into a worktree.
           hasProjectWorkspace: workspaceProjectContext?.hasWorkspace ?? false,
         });
-      const runtimeWorkspaceSelectionEnabled = !externalProvider && (freshWorkspace?.mode === "fresh_isolated_workspace" || taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled || Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId), hasTypedSelection: Boolean(taskWorkspaceIntentRow?.intent), hasBinding: Boolean(issueContext?.executionWorkspaceId) }));
+      const runtimeWorkspaceSelectionEnabled = !externalProvider && (freshWorkspace?.mode === "fresh_isolated_workspace" || taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled || Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId), hasTypedSelection: Boolean(taskWorkspaceIntent), hasBinding: Boolean(issueContext?.executionWorkspaceId) }));
       const parsedIssueExecutionWorkspaceSettings =
         parseIssueExecutionWorkspaceSettings(
           issueContext?.executionWorkspaceSettings,
@@ -2931,7 +2943,7 @@ export function heartbeatService(
         const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
           run, agent,
           task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
-            freshWorkspace, hasSelectedWorkspaceSource: Boolean(selectedWorkspaceSource), taskWorkspaceIntent: taskWorkspaceIntentRow?.intent ?? null, responsibleUserId },
+            freshWorkspace, hasSelectedWorkspaceSource: Boolean(selectedWorkspaceSource), taskWorkspaceIntent, responsibleUserId },
           policy: {
             trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
             projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
@@ -2994,7 +3006,7 @@ export function heartbeatService(
           responsibleUserId,
           previousSessionParams: preparedSession.previousSessionParams,
           retryWorkspaceCandidate,
-          workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
+          workspaceSelection: taskWorkspaceIntent,
           freshWorkspace,
         },
         policy: {

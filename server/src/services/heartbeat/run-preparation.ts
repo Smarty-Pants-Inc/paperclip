@@ -155,6 +155,22 @@ export class ConfigurationIncompleteFailure extends Error {
   }
 }
 
+/** Overlap independent reads, draining siblings and preserving serial error precedence.
+ * Never include writes, claims, or reads that depend on a sibling's result.
+ */
+export async function readHeartbeatPreparationInputs<const Reads extends readonly (() => unknown)[]>(
+  reads: Reads,
+): Promise<{ -readonly [K in keyof Reads]: Awaited<ReturnType<Reads[K]>> }> {
+  // Deferring invocation also observes synchronous throws without leaving any
+  // already-started sibling unhandled. allSettled keeps cleanup after all reads.
+  const results = await Promise.allSettled(reads.map(read => Promise.resolve().then(read)));
+  const values = results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+  return values as { -readonly [K in keyof Reads]: Awaited<ReturnType<Reads[K]>> };
+}
+
 export function classifyManagedProjectAuthFailure(error: unknown, agentId: string): unknown {
   if (!isAiConnectionIncompatible(error)) return error;
   return new ConfigurationIncompleteFailure(error.message, {
@@ -2961,6 +2977,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         executionPolicy: issues.executionPolicy,
         executionState: issues.executionState,
         executionWorkspaceSettings: issues.executionWorkspaceSettings,
+        workspaceSelection: issues.workspaceSelection,
         parentId: issues.parentId,
         createdByUserId: issues.createdByUserId,
         responsibleUserId: issues.responsibleUserId,
