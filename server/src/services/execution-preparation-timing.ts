@@ -186,29 +186,49 @@ const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
 const MAX_RECORDED_RUNS = 256;
+/**
+ * Controller steps (`native.controller.*`) run after the preparation phases
+ * are drained for dispatch, so they are held apart and the controller drains
+ * them into the same run log. Same shape and 50 ms floor; at most 64 per run
+ * between drains.
+ */
+const recordedControllerPhases = new Map<string, RecordedPreparationPhase[]>();
+const MAX_RECORDED_CONTROLLER_PHASES_PER_RUN = 64;
 
 function isPreparationPhaseName(name: string): boolean {
   return name.startsWith("heartbeat.prepare.");
 }
 
-function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase) {
+function isControllerPhaseName(name: string): boolean {
+  return name.startsWith("native.controller.");
+}
+
+function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase,
+  recorded = recordedPreparationPhases, maxPerRun = MAX_RECORDED_PHASES_PER_RUN) {
   if (phase.endedAtMs - phase.startedAtMs < MIN_RECORDED_PHASE_MS) return;
-  let phases = recordedPreparationPhases.get(runId);
+  let phases = recorded.get(runId);
   if (!phases) {
-    if (recordedPreparationPhases.size >= MAX_RECORDED_RUNS) {
-      const oldest = recordedPreparationPhases.keys().next().value;
-      if (oldest !== undefined) recordedPreparationPhases.delete(oldest);
+    if (recorded.size >= MAX_RECORDED_RUNS) {
+      const oldest = recorded.keys().next().value;
+      if (oldest !== undefined) recorded.delete(oldest);
     }
     phases = [];
-    recordedPreparationPhases.set(runId, phases);
+    recorded.set(runId, phases);
   }
-  if (phases.length < MAX_RECORDED_PHASES_PER_RUN) phases.push(phase);
+  if (phases.length < maxPerRun) phases.push(phase);
 }
 
 /** Returns and forgets the recorded preparation phases of a run. */
 export function drainRunPreparationPhases(runId: string): RecordedPreparationPhase[] {
   const phases = recordedPreparationPhases.get(runId) ?? [];
   recordedPreparationPhases.delete(runId);
+  return phases;
+}
+
+/** Returns and forgets the recorded controller steps of a run. */
+export function drainRunControllerPhases(runId: string): RecordedPreparationPhase[] {
+  const phases = recordedControllerPhases.get(runId) ?? [];
+  recordedControllerPhases.delete(runId);
   return phases;
 }
 
@@ -220,6 +240,14 @@ function measure<T>(runId: string, name: string, work: () => T | Promise<T>, ind
   if (isPreparationPhaseName(name)) operation.then(
     () => recordPreparationPhase(runId, { name, startedAtMs, endedAtMs: Date.now(), outcome: "ok" }),
     () => recordPreparationPhase(runId, { name, startedAtMs, endedAtMs: Date.now(), outcome: "failed" }),
+  );
+  // Controller steps are kept for the controller's own drain, never for the
+  // next attempt's prepare.
+  else if (isControllerPhaseName(name)) operation.then(
+    () => recordPreparationPhase(runId, { name, startedAtMs, endedAtMs: Date.now(), outcome: "ok" },
+      recordedControllerPhases, MAX_RECORDED_CONTROLLER_PHASES_PER_RUN),
+    () => recordPreparationPhase(runId, { name, startedAtMs, endedAtMs: Date.now(), outcome: "failed" },
+      recordedControllerPhases, MAX_RECORDED_CONTROLLER_PHASES_PER_RUN),
   );
   return operation;
 }
