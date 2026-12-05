@@ -4,6 +4,7 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -7185,6 +7186,12 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   return Boolean(issue);
 }
 
+const issueByUuidStatement = preparedStatement(db => db
+  .select({ ...getTableColumns(issues), ...issueStatusProjectionFields(), externalConversationState: externalConversationStateSql() })
+  .from(issues)
+  .where(eq(issues.id, sql.placeholder("issueId")))
+  .prepare("issue_by_uuid"));
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -7228,10 +7235,8 @@ export function issueService(db: Db) {
   }
 
   async function getIssueByUuid(id: string) {
-    const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...getTableColumns(issues), ...issueStatusProjectionFields(), externalConversationState: externalConversationStateSql() })
-      .from(issues)
-      .where(eq(issues.id, id))
+    const row = await retryIdempotentDatabaseOperation(() => issueByUuidStatement(db)
+      .execute({ issueId: id })
       .then((rows) => rows[0] ?? null));
     if (!row) return null;
     const [enriched] = await withIssueLabels(db, [row]);

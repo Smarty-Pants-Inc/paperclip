@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { getTableName, type SQL } from "drizzle-orm";
+import { fillPlaceholders, getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { activityToastIdentity } from "../realtime/activity-toast-identity.js";
 import { WebSocket } from "ws";
@@ -32,12 +32,15 @@ function database(onPredicate: (kind: "where" | "join", condition: SQL) => void 
       orderBy: () => query,
       then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(table === "instance_settings"
         ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }] : []).then(resolve),
-      limit: async () => {
-        if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications" }];
-        if (table === "company_memberships") return fields.name ? [{ name: "Alex Example", image: "/alex.png" }] : [{ id: "membership" }];
-        if (table === "issue_comments") return [{ body: "Ready for review" }];
-        if (table === "agents") return [{ name: "Coder", appearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" } }];
-        return [];
+      limit: (): Promise<unknown[]> => {
+        const rows = () => {
+          if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications" }];
+          if (table === "company_memberships") return fields.name ? [{ name: "Alex Example", image: "/alex.png" }] : [{ id: "membership" }];
+          if (table === "issue_comments") return [{ body: "Ready for review" }];
+          if (table === "agents") return [{ name: "Coder", appearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" } }];
+          return [];
+        };
+        return Object.assign(Promise.resolve(rows()), { prepare: () => ({ execute: async () => rows() }) });
       },
     };
     return query;
@@ -338,8 +341,9 @@ describe("activity profile query boundaries", () => {
     })).toMatchObject({ issueIdentifier: "PAP-1234" });
     expect(predicates[0]).toEqual({ sql: '("issues"."company_id" = $1 and "issues"."id" = $2)', params: ["company-A", "task-A"] });
     expect(predicates).toHaveLength(4);
-    expect(predicates[1].params).toEqual(["company-A", "task-A"]);
-    expect(predicates[2].params).toEqual(["company-A", "task-A"]);
+    const bindings = { companyId: "company-A", issueId: "task-A" };
+    expect(fillPlaceholders(predicates[1].params, bindings)).toEqual(["company-A", "task-A"]);
+    expect(fillPlaceholders(predicates[2].params, bindings)).toEqual(["company-A", "task-A"]);
     expect(predicates[3]).toEqual({ sql: '"instance_settings"."singleton_key" = $1', params: ["default"] });
   });
 
