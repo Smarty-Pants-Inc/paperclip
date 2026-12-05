@@ -46,6 +46,22 @@ export function createProviderFailure(input: {
   });
 }
 
+/** The runner's startup stage that failed, as it records it in startupAttempt.failedStage. */
+export type ProviderStartupFailedStage = "initialize" | "thread_open";
+
+/** Evidence for the log only: the startup stage behind a typed provider failure. Read from the Runner's own fixed
+ * phrase ("Codex <method> failed", codex_provider.rs), never from the provider's text. */
+export function providerStartupFailedStage(error: unknown, depth = 0): ProviderStartupFailedStage | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  if (value.providerFailedStage === "initialize" || value.providerFailedStage === "thread_open") return value.providerFailedStage;
+  const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
+  const method = readProviderFailure(detail?.providerFailure) && typeof detail?.message === "string"
+    ? /\bCodex (initialize|thread\/start|thread\/resume) failed: /.exec(detail.message)?.[1] : undefined;
+  if (method) return method === "initialize" ? "initialize" : "thread_open";
+  return providerStartupFailedStage(value.cause, depth + 1);
+}
+
 export function providerFailureFromError(error: unknown, depth = 0): ProviderFailure | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
   const value = error as Record<string, unknown>;

@@ -1,4 +1,5 @@
 import type { NativeRunRuntimeGrant } from "./runtime-context.js";
+import type { ProviderFailure } from "./provider-failure.generated.js";
 import type { DurableRecoveryIdentity } from "./durable-recovery.js";
 import type {
   PrpEvent,
@@ -583,6 +584,11 @@ export interface HarnessSessionRecoveryResult {
    * the checkpoint had no turn or runtime request in flight. */
   resumeStateUnavailable?: true;
   runnerExitConfirmed?: true;
+  /** Evidence only, never the recovery decision: the provider's typed refusal
+   * behind a failed recovery (already masked by its driver) and the startup
+   * stage that failed. The reason text hides both ("Provider request failed"). */
+  providerFailure?: ProviderFailure;
+  providerFailedStage?: "initialize" | "thread_open";
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a

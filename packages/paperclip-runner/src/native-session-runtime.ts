@@ -440,6 +440,9 @@ export interface ExecuteNativeSessionOptions {
     previousProviderSessionId: string | null;
     replacementDriverSessionId: string;
     replacementProviderSessionId: string | null;
+    /** The provider's typed refusal behind the failed resume, when it gave one. */
+    providerFailure?: NativeSessionRecoveryResult["providerFailure"];
+    providerFailedStage?: NativeSessionRecoveryResult["providerFailedStage"];
   }) => Promise<void> | void;
   /**
    * Control-plane policy seam for a provider turn that completed after
@@ -2683,6 +2686,8 @@ export async function executeNativeSession(
     reason: string;
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
+    providerFailure?: NativeSessionRecoveryResult["providerFailure"];
+    providerFailedStage?: NativeSessionRecoveryResult["providerFailedStage"];
   } | null = null;
   let reconciledRecoveryCheckpoint: PersistedNativeSession | null = null;
   const checkpointedInterruption = persistedSession && nativeRestartInterruptedTurnId(persistedSession);
@@ -2803,15 +2808,24 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      // The reason hides a typed provider refusal behind "Provider request
+      // failed". Every failure below carries the typed refusal as evidence for
+      // the host's log and failure record. It is named recoveryProviderFailure,
+      // not providerFailure, so no failure classification reads it.
+      const withProviderFailure = <E extends Error>(failure: E): E => {
+        if (recovery.providerFailure) Object.defineProperty(failure, "recoveryProviderFailure", { value: recovery.providerFailure, enumerable: false });
+        if (recovery.providerFailedStage) Object.defineProperty(failure, "providerFailedStage", { value: recovery.providerFailedStage, enumerable: false });
+        return failure;
+      };
       // A deterministic refusal left the saved state unchanged and repeats on
       // every retry. A replacement would archive that state and, with a pending
       // side-effecting call, could repeat or lose the external action. Stop here
       // for an operator regardless of the checkpoint's replacement policy.
       if (recovery.failureClass === PROVIDER_SIDE_EFFECT_PENDING) {
-        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown");
+        throw withProviderFailure(new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown"));
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
-        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+        throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
       }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
@@ -2823,7 +2837,7 @@ export async function executeNativeSession(
       });
       if (!replacementAllowed && !governedWaitFollowUpLostState) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
-          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+          throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
         }
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
@@ -2831,7 +2845,7 @@ export async function executeNativeSession(
         if (recovery.runnerExitConfirmed === true) {
           Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
         }
-        throw failure;
+        throw withProviderFailure(failure);
       }
       continuityBreak = {
         reason: governedWaitFollowUpLostState
@@ -2840,6 +2854,8 @@ export async function executeNativeSession(
         previousDriverSessionId: providerRecoveryCheckpoint.sessionId,
         previousProviderSessionId:
           providerRecoveryCheckpoint.providerSessionId ?? null,
+        ...(recovery.providerFailure ? { providerFailure: recovery.providerFailure } : {}),
+        ...(recovery.providerFailedStage ? { providerFailedStage: recovery.providerFailedStage } : {}),
       };
       const replacementInput = {
         identity,
