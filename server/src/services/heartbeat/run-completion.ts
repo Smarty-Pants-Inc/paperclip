@@ -3,9 +3,17 @@ import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } 
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { createHash } from "node:crypto";
+import { lstat, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { nativeHarnessStateBase, readNativeHarnessBackupStamp } from "../native-runtime/native-harness-backup-stamp.js";
+import { readNativeHarnessBackupSource } from "../native-runtime/native-harness-backup-source.js";
+import { verifyRecoverableNativeHarnessBackup } from "../native-runtime/native-harness-backup-storage.js";
+import { providerSessionIdentityFromDurableProviderState, verifyNativeHarnessBackupStreamed } from "../native-runtime/native-session-executor.js";
+import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { NativeProviderStateIncompatibleError, parseNativeExecutionInput, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
@@ -48,7 +56,7 @@ import { isConversation, settleConversationTurn } from "../agent-conversations.j
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
@@ -1575,6 +1583,118 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           legacySessionId: runtimeForAdapter.sessionId,
         },
       );
+
+      // A first failed turn has no pre-run pointer. Publish only sealed state
+      // from this run; a checkpoint (or no unsaved-state marker) is not a save.
+      if (continuousPi && !stoppedDuringFailure && taskKey === issueId && issueId &&
+          failedRun.status === "failed" && failedRun.errorCode === "command_journal_full" &&
+          failedRun.nativeSessionId && failedRun.runnerInstanceId &&
+          !goalCheckpointSession.current && !previousSessionParams && !previousSessionDisplayId && !taskSession) {
+        await (async () => {
+          const profile = parseObject(failedRun.runnerProfileJson), snapshot = parseObject(profile.sessionCheckpoint);
+          const identity = parseObject(snapshot.identity), execution = parseNativeExecutionInput(profile.nativeExecutionInput);
+          if (profile.nativeProviderStateUnsaved != null || snapshot.goal != null || snapshot.semanticResult != null ||
+              snapshot.activeTurnId != null || !Array.isArray(snapshot.pendingRuntimeRequests) || snapshot.pendingRuntimeRequests.length ||
+              identity.runId !== failedRun.id || identity.companyId !== failedRun.companyId || identity.agentId !== failedRun.agentId ||
+              identity.issueId !== issueId || identity.sessionId !== failedRun.nativeSessionId || snapshot.driverKind !== "pi_rpc" ||
+              typeof snapshot.providerSessionId !== "string" || !snapshot.providerSessionId ||
+              execution.provider.kind !== "pi_rpc" || execution.binding.runId !== failedRun.id || execution.binding.companyId !== failedRun.companyId ||
+              execution.binding.agentId !== failedRun.agentId || execution.binding.issueId !== issueId ||
+              execution.session.normalizedSessionId !== failedRun.nativeSessionId || !await remoteExecutionHasStopped(db, failedRun.companyId, failedRun.id)) return;
+          const [saved] = await db.select({ backup: nativeHarnessBackups, lease: environmentLeases }).from(nativeHarnessBackups)
+            .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, nativeHarnessBackups.companyId),
+              eq(environmentLeases.heartbeatRunId, nativeHarnessBackups.runId), eq(environmentLeases.issueId, issueId),
+              sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${nativeHarnessBackups.manifestSha256}`))
+            .where(and(eq(nativeHarnessBackups.companyId, failedRun.companyId), eq(nativeHarnessBackups.runId, failedRun.id),
+              eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.status, "current"))).limit(1);
+          const stamp = readNativeHarnessBackupStamp(saved?.lease.metadata?.nativeHarnessBackup, saved?.lease.providerLeaseId ?? "");
+          if (!saved || !stamp || stamp.normalizedSessionId !== failedRun.nativeSessionId || stamp.runnerInstanceId !== failedRun.runnerInstanceId ||
+              stamp.sessionScopeSha256 !== saved.backup.scopeDigest || !failedRun.startedAt || Date.parse(stamp.completedAt) < failedRun.startedAt.getTime()) return;
+          const root = resolve(nativeHarnessStateBase(), stamp.sessionScopeSha256);
+          const backup = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: failedRun.runnerInstanceId! });
+          if (!backup || backup.root !== resolve(root, "failover-backups", "current")) return;
+          const source = await readNativeHarnessBackupSource(backup.root);
+          if (!source || source.state.lifecycle !== "suspended" || source.state.runId !== failedRun.id ||
+              source.state.normalizedSessionId !== failedRun.nativeSessionId || source.state.runnerInstanceId !== failedRun.runnerInstanceId ||
+              `sha256:${createHash("sha256").update(source.manifestBytes).digest("hex")}` !== stamp.manifestSha256 ||
+              !await verifyRecoverableNativeHarnessBackup({ db, companyId: failedRun.companyId, stamp, providerLeaseId: saved.lease.providerLeaseId! })) return;
+          const providerState = parseObject(JSON.parse(await readFile(resolve(backup.root, "runner", "codex-provider-state.json"), "utf8")));
+          const pending = parseObject(providerState.toolBridge).pending;
+          const provider = providerSessionIdentityFromDurableProviderState({ execution, providerState });
+          if (!pending || typeof pending !== "object" || Array.isArray(pending) || Object.keys(pending).length ||
+              !Array.isArray(providerState.pendingEvents) || providerState.pendingEvents.length ||
+              !Array.isArray(providerState.queuedEvents) || providerState.queuedEvents.length ||
+              !Array.isArray(source.state.outbox) || source.state.outbox.length || source.state.pendingTerminalDelivery != null ||
+              provider.providerSessionId !== snapshot.providerSessionId || backup.manifest.providerSessionIdentity == null ||
+              parseObject(backup.manifest.providerSessionIdentity).providerSessionId !== snapshot.providerSessionId) return;
+          const providerSessionId = snapshot.providerSessionId;
+          const piRoot = resolve(backup.root, "runner", "pi-sessions", createHash("sha256").update(failedRun.nativeSessionId!).digest("hex"));
+          const identityPath = resolve(piRoot, "identity.json"), transcriptPath = resolve(piRoot, "session.jsonl");
+          for (const path of [identityPath, transcriptPath]) {
+            const stat = await lstat(path);
+            if (!stat.isFile() || stat.size > 64 * 1024 * 1024) return;
+          }
+          const piIdentity = parseObject(JSON.parse(await readFile(identityPath, "utf8")));
+          const transcript = await readFile(transcriptPath, "utf8");
+          if (piIdentity.sessionId !== providerSessionId || piIdentity.cwd !== execution.workspace.cwd || !transcript.endsWith("\n")) return;
+          const [header, ...entries] = transcript.trimEnd().split("\n").map(line => parseObject(JSON.parse(line)));
+          if (header?.type !== "session" || header.id !== providerSessionId) return;
+          if (!entries.length || entries.some(entry => typeof entry.id !== "string" || !entry.id ||
+              entry.parentId !== null && typeof entry.parentId !== "string")) return;
+          const branch = new Map(entries.map(entry => [entry.id, entry])), visited = new Set<unknown>(), toolResults = new Set<string>();
+          if (branch.size !== entries.length) return;
+          let entry = entries.at(-1), holdsRunInput = false, reachesRoot = false;
+          while (entry && !visited.has(entry.id)) {
+            visited.add(entry.id);
+            const message = parseObject(entry.message), content = message.content;
+            if (message.role === "toolResult") {
+              if (typeof message.toolCallId !== "string" || toolResults.has(message.toolCallId)) return;
+              toolResults.add(message.toolCallId);
+            }
+            if (message.role === "assistant" && Array.isArray(content)) for (const part of content.map(part => parseObject(part))) {
+              if (part.type === "toolCall" && (typeof part.id !== "string" || !toolResults.delete(part.id))) return;
+            }
+            const text = typeof content === "string" ? content : Array.isArray(content)
+              ? content.map(part => parseObject(part)).filter(part => part.type === "text").map(part => part.text).join("") : "";
+            if (entry.type === "message" && message.role === "user" && typeof entry.timestamp === "string" &&
+                Date.parse(entry.timestamp) >= failedRun.startedAt!.getTime() &&
+                (text.includes(execution.task.prompt) || text.includes(JSON.stringify(execution.task.prompt).slice(1, -1)))) holdsRunInput = true;
+            if (entry.parentId === null) { reachesRoot = true; break; }
+            entry = branch.get(entry.parentId);
+          }
+          if (!holdsRunInput || !reachesRoot || toolResults.size) return;
+          // Keep the success publication's lock order and never recreate a
+          // deleted stub, replace a newer selection, or mint a success receipt.
+          await db.transaction(async tx => {
+            const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, failedRun.companyId),
+              eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.runId, failedRun.id))).for("update");
+            const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, failedRun.companyId), eq(issues.id, issueId))).for("update");
+            const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, failedRun.companyId), eq(heartbeatRuns.id, failedRun.id))).for("share");
+            const [currentBackup] = await tx.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.id, saved.backup.id),
+              eq(nativeHarnessBackups.status, "current"), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256))).for("share");
+            const [currentLease] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, saved.lease.id)).for("share");
+            if (!coordinator || coordinator.phase !== "terminal_failure" || coordinator.leaseOwner || coordinator.nextAttemptAt || coordinator.resultId ||
+                !task || task.assigneeAgentId !== failedRun.agentId || task.executionRunId && task.executionRunId !== failedRun.id ||
+                task.checkoutRunId && task.checkoutRunId !== failedRun.id || task.conversationAgentId && (task.conversationAgentId !== failedRun.agentId ||
+                  task.conversationSessionGeneration !== failedRun.contextSnapshot?.conversationSessionGeneration) ||
+                !current || current.status !== "failed" || current.errorCode !== "command_journal_full" ||
+                current.nativeSessionId !== failedRun.nativeSessionId || current.runnerInstanceId !== failedRun.runnerInstanceId ||
+                readRunCancellation(current.resultJson) || JSON.stringify(current.runnerProfileJson) !== JSON.stringify(failedRun.runnerProfileJson) ||
+                !currentBackup || !currentLease || JSON.stringify(currentLease) !== JSON.stringify(saved.lease)) return;
+            const sources = [`${failedRun.runnerInstanceId}:${failedRun.id}`, `${failedRun.runnerInstanceId}:control:${failedRun.id}`];
+            await tx.update(agentTaskSessions).set({ sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+                { sessionId: failedRun.nativeSessionId, cwd: execution.workspace.cwd }, configuredModel, sessionConfigMetadata),
+              sessionDisplayId: providerSessionId, lastRunId: failedRun.id, lastError: message, updatedAt: new Date() })
+              .where(and(eq(agentTaskSessions.companyId, failedRun.companyId), eq(agentTaskSessions.agentId, failedRun.agentId),
+                eq(agentTaskSessions.adapterType, agent.adapterType), eq(agentTaskSessions.taskKey, issueId),
+                inArray(agentTaskSessions.goalSourceId, sources), isNull(agentTaskSessions.sessionParamsJson),
+                isNull(agentTaskSessions.sessionDisplayId), isNull(agentTaskSessions.lastRunId),
+                sql`not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = ${failedRun.companyId}::uuid
+                  and newer.native_issue_id = ${issueId}::uuid and newer.id <> ${failedRun.id}::uuid
+                  and newer.created_at >= ${failedRun.createdAt.toISOString()}::timestamptz)`));
+          });
+        })().catch(() => logger.warn({ runId: failedRun.id }, "journal-full session publication skipped: saved state not proved"));
+      }
 
       if (
         taskKey &&
