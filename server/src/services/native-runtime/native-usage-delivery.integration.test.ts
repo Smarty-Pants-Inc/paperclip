@@ -586,10 +586,13 @@ describe("producer-owned native usage", () => {
   it("names the model that answered on the cost row, not the model the run requested", async () => {
     const input = { ...await seed(), provider: { kind: "pi_rpc" as const, model: "model-requested" } };
     await db.update(heartbeatRuns).set({ runnerInstanceId: input.runnerInstanceId }).where(eq(heartbeatRuns.id, input.runId));
-    const report = event(input, 2, "usage.reported");
-    Object.assign(report.payload as Record<string, unknown>, { model: "model-answered" });
+    // The session's effective model outranks the usage report's response model.
+    const started = event(input, 1, "session.started");
+    Object.assign(started.payload as Record<string, unknown>, { providerDescriptor: { effectiveModel: "model-answered" } });
+    const report = event(input, 3, "usage.reported");
+    Object.assign(report.payload as Record<string, unknown>, { model: "model-answered-20260101" });
     const delivery = await createNativeUsageDelivery(db, input);
-    for (const value of [event(input, 1, "turn.started"), report, event(input, 3, "turn.completed")]) await delivery.capture(value);
+    for (const value of [started, event(input, 2, "turn.started"), report, event(input, 4, "turn.completed")]) await delivery.capture(value);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
     expect(await accountRunCost(db, input.runId)).toBe(true);
     expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, input.runId)))
