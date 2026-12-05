@@ -4078,28 +4078,34 @@ export function heartbeatService(
           const failure = describeReattachPreparationFailure(err,
             failedPreparation && failedPreparation.error === err ? failedPreparation.step : undefined);
           let handBackFailure: ReattachPreparationFailure | undefined;
+          const nextAttemptAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
           const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
             leaseOwner: reattachClaim.leaseOwner, controllerGeneration: reattachClaim.controllerGeneration,
-            providerAttempt: reattachClaim.providerAttempt }).catch(handBackError => {
+            providerAttempt: reattachClaim.providerAttempt, failure, nextAttemptAt }).catch(handBackError => {
             handBackFailure = describeReattachPreparationFailure(handBackError, "hand_back");
             return null;
           });
           if (handBack?.handedBack) {
-            reattachPreparationHandBackAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
+            reattachPreparationHandBackAt = nextAttemptAt;
             nativeSessionResumeScheduled = true;
             logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
               nextAttemptAt: reattachPreparationHandBackAt.toISOString() },
               "preparation failed under a live remote re-attach claim; the same run is handed back to restart recovery");
-            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
-              message: "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
-              payload: { retryReasonCode: "reattach_preparation_failed", handBack: handBack.count,
-                maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, ...failure,
-                nextAttemptAt: reattachPreparationHandBackAt.toISOString() } }).catch(() => undefined);
+            // The event, release and count have committed together. Publish
+            // only now; a failed transaction must never announce a hand-back.
+            try {
+              publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
+                payload: { runId: run.id, agentId: run.agentId, issueId: issueId ?? null,
+                  seq: handBack.event.seq, eventType: handBack.event.eventType,
+                  stream: handBack.event.stream, level: handBack.event.level, color: handBack.event.color,
+                  message: handBack.event.message, payload: handBack.event.payload,
+                  currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
+            } catch { /* Notification remains best-effort; the run event is already durable. */ }
             return;
           }
           // Keep the preparation cause distinct from why hand-back was refused.
-          // A helper exception also gets an error event; appends remain best-effort
-          // and outside the hand-back counter transaction, just as before.
+          // A helper/write exception rolled back the release, count and warn
+          // event. Refusals use the existing best-effort failure event path.
           const handBackReason = handBack?.reason ?? "hand_back_failed";
           const handBackDetails = { handBackReason, ...(handBack ? { handBacks: handBack.count } : {}),
             ...(handBackFailure ? { handBackFailure } : {}) };
