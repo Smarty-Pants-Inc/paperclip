@@ -41,12 +41,12 @@ export class RunnerLaunchPreparationStore {
     validatePreparedRunnerLaunch(requirements, prepared);
     const entries = this.#read();
     const existing = entries.find(entry => sameIdentity(entry.requirements.identity, requirements.identity));
-    // A cold Pi attachment may refresh text, never its saved launch or policy.
+    // A cold Pi attachment may refresh text and model, never its saved launch or policy.
     if (existing && refreshInstructions && requirements.provider === "pi_rpc"
-      && runnerLaunchRequirementsDigest({ ...existing.requirements, instructions: requirements.instructions }) === runnerLaunchRequirementsDigest(requirements)
+      && runnerLaunchRequirementsDigest({ ...existing.requirements, instructions: requirements.instructions, model: requirements.model }) === runnerLaunchRequirementsDigest(requirements)
       && durableRecoveryInternals.canonicalJson({ ...existing.prepared,
         requirementsDigest: prepared.requirementsDigest,
-        provider: { ...existing.prepared.provider, instructions: prepared.provider.instructions },
+        provider: { ...existing.prepared.provider, instructions: prepared.provider.instructions, model: prepared.provider.model },
       }) === durableRecoveryInternals.canonicalJson(prepared)) {
       existing.requirements = requirements;
       existing.prepared = prepared;
