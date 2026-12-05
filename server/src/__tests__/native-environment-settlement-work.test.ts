@@ -477,4 +477,42 @@ describe("native environment release scheduling", () => {
     await environmentService(db).releaseLease(acquired.id, "released", { cleanupStatus: "success" }); await quiet();
   });
 
+  // The run's terminal write notifies this work in the same transaction, and an
+  // active lease is due at once. A run whose own teardown still has work to do
+  // before its release (GitHub launchers, instruction and agent-file copies)
+  // therefore has its lease released HERE, not by its teardown.
+  it.each([
+    ["a per-turn run that ended well", "per_turn", "succeeded", true],
+    ["a warm run", "warm", "succeeded", false],
+    ["a per-turn run that failed", "per_turn", "failed", false],
+  ] as const)("per-turn keep-up when this work reaches the lease before the run's own teardown: %s", async (_name, mode, status, kept) => {
+    const binding = await committed(), sandboxId = randomUUID();
+    const run = await read(binding.runId);
+    await db.update(heartbeatRuns).set({ status, runnerProfileJson: { ...run.runnerProfileJson, nativeResourceDisposition: "stop_and_retain",
+      nativeExecutionInput: { ...(run.runnerProfileJson?.nativeExecutionInput as Record<string, unknown> | undefined),
+        session: { lifecyclePolicy: { mode, idleTimeoutMs: mode === "warm" ? 60_000 : null } } } } })
+      .where(eq(heartbeatRuns.id, binding.runId));
+    await db.insert(environments).values({ id: sandboxId, name: `Kept up ${sandboxId}`, driver: "sandbox" });
+    vi.stubEnv("PAPERCLIP_PER_TURN_KEEPUP_MINUTES", "60");
+    vi.stubEnv("PAPERCLIP_PER_TURN_KEEPUP_ENVIRONMENT_IDS", sandboxId);
+    try {
+      const acquired = await environmentService(db).acquireLease({ companyId, environmentId: sandboxId,
+        heartbeatRunId: binding.runId, issueId: binding.issueId, leasePolicy: "reuse_by_environment", provider: "e2b",
+        providerLeaseId: `kept-${sandboxId}`, metadata: { driver: "sandbox", sandboxProviderPlugin: true, remoteCwd: "/workspace" } });
+      await start();
+      const row = (await environmentService(db).getLeaseById(acquired.id))!;
+      if (kept) {
+        expect(stopOnly).not.toHaveBeenCalled();
+        expect(row.status).toBe("retained");
+        expect(row.metadata?.perTurnKeepUp).toMatchObject({ stopOwed: true, owner: "server", runId: binding.runId, keepUpMinutes: 60 });
+      } else {
+        // Stopped now, exactly as before: the stop is prepared on the row.
+        expect(row.status).toBe("pending_cleanup");
+        expect(row.metadata).toHaveProperty("sandboxStopAndRetain");
+        expect(row.metadata?.perTurnKeepUp).toBeUndefined();
+      }
+      await environmentService(db).releaseLease(acquired.id, "released", { cleanupStatus: "success" }); await quiet();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
 });
