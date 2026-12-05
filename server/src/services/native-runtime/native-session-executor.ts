@@ -18672,21 +18672,31 @@ async function createRunnerdBackendWithinSessionClaim(
       };
     }
     let providerState: Record<string, unknown>;
+    let transientReadRefused = false;
+    const readProviderState = () => readRemoteRunnerProviderState({
+      runner: remoteCommandRunner,
+      stateDirectory: remoteStateDirectory,
+      execution: input.execution,
+    });
     try {
-      providerState = await readRemoteRunnerProviderState({
-        runner: remoteCommandRunner,
-        stateDirectory: remoteStateDirectory,
-        execution: input.execution,
-      });
+      try {
+        providerState = await readProviderState();
+      } catch (error) {
+        transientReadRefused = source === "host_preparation" && (isTransientRemoteCheckpointReadFailure(error) || error instanceof Error && (
+          error.message === "runner_remote_provider_state_unavailable: sync_out_timeout" ||
+          // Boat does not include tar stderr in this envelope; exit 1 can mean
+          // "file changed as we read it", not that the provider state was lost.
+          error.message === "Boat sync command failed (exit 1, timedOut false)"
+        ));
+        if (!transientReadRefused) throw error;
+        // One immediate re-read can keep this run going. The checkpoint helper
+        // makes three attempts with sleeps; resume gets exactly two, no wait.
+        providerState = await readProviderState();
+      }
     } catch (error) {
       logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       const refusal = remoteProviderStateUnreadable(error);
-      if (source === "host_preparation" && (isTransientRemoteCheckpointReadFailure(error) || error instanceof Error && (
-        error.message === "runner_remote_provider_state_unavailable: sync_out_timeout" ||
-        // Boat does not include tar stderr in this envelope; exit 1 can mean
-        // "file changed as we read it", not that the provider state was lost.
-        error.message === "Boat sync command failed (exit 1, timedOut false)"
-      ))) transientResumeProviderStateReadFailure = refusal;
+      if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
     const providerSessionIdentity =

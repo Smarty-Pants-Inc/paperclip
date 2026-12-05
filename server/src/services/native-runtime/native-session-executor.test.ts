@@ -22185,11 +22185,24 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  it.each(["archived", "absent", "sync-out-timeout", "boat-sync-exit-1", "permanent-read"] as const)("prepares a resumed sandbox after a resumed rotation archived its Runner state (%s)", async mode => {
+  it.each((["archived", "absent", "sync-out-timeout", "boat-sync-exit-1", "permanent-read",
+    "sync-out-timeout-once", "boat-sync-exit-1-once", "transport-once", "transient-then-permanent",
+    "boat-sync-exit-2", "boat-sync-timed-out"] as const).flatMap(mode =>
+      (["allow_replacement_after_resume_failure", "allow_replacement_after_governed_wait"] as const)
+        .map(policy => [mode, policy] as const)))("prepares a resumed sandbox after a resumed rotation archived its Runner state (%s, %s)", async (mode, providerRecoveryPolicy) => {
     const archived = mode !== "absent";
-    let readFailure = mode === "sync-out-timeout" ? new Error("runner_remote_provider_state_unavailable: sync_out_timeout")
-      : mode === "boat-sync-exit-1" ? new Error("Boat sync command failed (exit 1, timedOut false)")
+    let readFailure: Error | null = mode.startsWith("sync-out-timeout") || mode === "transient-then-permanent"
+      ? new Error("runner_remote_provider_state_unavailable: sync_out_timeout")
+      : mode.startsWith("boat-sync-exit-1") ? new Error("Boat sync command failed (exit 1, timedOut false)")
+      : mode === "transport-once" ? new Error("socket hang up")
+      : mode === "boat-sync-exit-2" ? new Error("Boat sync command failed (exit 2, timedOut false)")
+      : mode === "boat-sync-timed-out" ? new Error("Boat sync command failed (exit 1, timedOut true)")
       : mode === "permanent-read" ? new SyntaxError("Unexpected token") : null;
+    const transientRead = mode.startsWith("sync-out-timeout") || mode.startsWith("boat-sync-exit-1")
+      || mode === "transport-once" || mode === "transient-then-permanent";
+    const oneShot = mode.endsWith("-once");
+    let providerReads = 0;
+    let recoveryReads = 0;
     const remoteCwd = join(isolatedStateDirectory, "remote-resumed-rotation");
     const current: NativeExecutionInputV1 = { ...execution,
       binding: { ...execution.binding, companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
@@ -22230,7 +22243,13 @@ describe("runnerd provider runtime wiring", () => {
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
         runner: { execute: remoteExecute, syncIn, syncOut: async (...args: Parameters<typeof copySyncedFiles>) => {
-          if (readFailure) throw readFailure;
+          providerReads += 1;
+          recoveryReads += 1;
+          if (readFailure) {
+            const error = mode === "transient-then-permanent" && recoveryReads > 1 ? new SyntaxError("Unexpected token") : readFailure;
+            if (oneShot) readFailure = null;
+            throw error;
+          }
           return copySyncedFiles(...args);
         } },
         getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
@@ -22268,12 +22287,13 @@ describe("runnerd provider runtime wiring", () => {
     if (readFailure) {
       const providerPath = join(remoteSession, "runner/codex-provider-state.json");
       const before = await readFile(providerPath, "utf8");
-      for (const providerRecoveryPolicy of ["allow_replacement_after_resume_failure", "allow_replacement_after_governed_wait"] as const) {
-        const recovery = backend.recoverSession!({ providerRecoveryPolicy } as never, { signal: new AbortController().signal });
-        if (mode === "permanent-read") await expect(recovery).resolves.toMatchObject({ recovered: false,
-          reason: "Error: runner_harness_state_mismatch: provider_state_unreadable" });
-        else await expect(recovery).rejects.toThrow("native_session_recovery_failed: Error: runner_harness_state_mismatch: provider_state_unreadable");
-      }
+      const readsBefore = providerReads;
+      const recovery = backend.recoverSession!({ providerRecoveryPolicy } as never, { signal: new AbortController().signal });
+      if (oneShot) await expect(recovery).resolves.toEqual({ recovered: false, reason: "prepared" });
+      else if (!transientRead) await expect(recovery).resolves.toMatchObject({ recovered: false,
+        reason: "Error: runner_harness_state_mismatch: provider_state_unreadable" });
+      else await expect(recovery).rejects.toThrow("native_session_recovery_failed: Error: runner_harness_state_mismatch: provider_state_unreadable");
+      expect(providerReads - readsBefore).toBe(transientRead ? 2 : 1);
       expect(syncIn).not.toHaveBeenCalled();
       expect(await readFile(providerPath, "utf8")).toBe(before);
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
