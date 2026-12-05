@@ -9700,13 +9700,15 @@ function runnerIngressConnectionFailure(error: unknown, depth = 0): boolean {
 }
 
 const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
-  "The provider process crashed while it opened the saved conversation, so no provider work began. Paperclip kept the conversation and did not replace it, and stopped the sandbox with its files kept, because the sandbox's machine can be the cause. Retry resumes the sandbox and the conversation; if it keeps crashing in the same sandbox, a later run continues in a fresh provider conversation.";
+  "The provider did not start on the saved conversation (it crashed, ended early or gave no answer in time), so no provider work began. Paperclip kept the conversation and did not replace it, and stopped the sandbox with its files kept, because the sandbox's machine can be the cause. Retry resumes the sandbox and the conversation; if it keeps failing to start in the same sandbox, a later run continues in a fresh provider conversation.";
 
 /** The sandbox's machine is not visible to this server (a provider lease and a
  * stop receipt carry only the provider's sandbox id), so crashes are counted
  * per sandbox id: after a crash stopped the sandbox, this many more crashes in
  * a row on the same saved session and sandbox end in today's replacement. A
- * run without a sandbox has no stop: its first repeat is replaced. */
+ * run without a sandbox has no stop: its first repeat is replaced. A crash here
+ * is a provider start failure of any kind (signal, timeout, exit): the kinds
+ * share one count, and each run records its own (providerCrash.kind). */
 export const NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT = 2;
 
 /** Crashes in a row, newest run first, that the runs before this one on the
@@ -20591,6 +20593,7 @@ async function createRunnerdBackendWithinSessionClaim(
           const allowed = providerLeaseId ? NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT : 1;
           const earlier = await input.db.select({ errorCode: heartbeatRuns.errorCode,
             providerLeaseId: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,providerLeaseId}'`,
+            kind: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,kind}'`,
           }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, input.execution.binding.companyId),
             eq(heartbeatRuns.nativeSessionId, snapshot.identity.sessionId),
@@ -20600,9 +20603,12 @@ async function createRunnerdBackendWithinSessionClaim(
           const repeated = crashesBefore >= allowed;
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
             providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
-            providerFailedStage: result.providerFailedStage ?? null, crashesBefore, repeated },
-            repeated ? "provider crashed again on this saved session in the same sandbox; replacement allowed"
-              : "provider crashed on resume; saved session kept, sandbox will be stopped and kept");
+            providerFailedStage: result.providerFailedStage ?? null,
+            // This failure's kind, and the kinds of the counted ones before it (a row written before kinds existed was a signal).
+            providerStartFailureKind: result.providerStartFailureKind ?? "signal",
+            kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal"), crashesBefore, repeated },
+            repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
+              : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
           if (repeated) return { ...result, repeatedProviderCrash: true as const };
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
@@ -20618,12 +20624,12 @@ async function createRunnerdBackendWithinSessionClaim(
     // kept at the run's terminal lease release (stop_and_retain), never here:
     // the runner in it is still being closed. The caller's disposition and the
     // run's error code (releaseEnvironmentLeasesForRun) both ask for that stop.
-    stopSandboxAfterProviderCrash: async ({ signal, failedStage }) => {
+    stopSandboxAfterProviderCrash: async ({ kind, signal, failedStage }) => {
       const providerLeaseId = sandboxProviderLeaseId(input.runnerExecutionTarget);
       if (!providerLeaseId) return { providerLeaseId: null, sandboxStop: "not_requested" as const };
       input.onProviderCrashSandboxStop?.();
-      logger.warn({ runId: input.execution.binding.runId, providerLeaseId, signal, providerFailedStage: failedStage },
-        "provider crashed on resume; sandbox stop requested (stop_and_retain)");
+      logger.warn({ runId: input.execution.binding.runId, providerLeaseId, providerStartFailureKind: kind, signal, providerFailedStage: failedStage },
+        "provider failed to start on resume; sandbox stop requested (stop_and_retain)");
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
     openReplacementSession: async (sessionInput, previous) => {
