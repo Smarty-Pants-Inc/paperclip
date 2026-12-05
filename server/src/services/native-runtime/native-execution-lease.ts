@@ -254,6 +254,58 @@ export async function releaseLapsedNativeRestartClaim(input: {
   return released.length > 0;
 }
 
+/** How often one run may be handed back to restart recovery after a failed re-attach preparation. */
+export const REATTACH_PREPARATION_MAX_HAND_BACKS = 3;
+
+export type ReattachPreparationHandBack =
+  | { handedBack: true; count: number }
+  | { handedBack: false; reason: "bound_reached" | "stop_requested" | "run_not_running" | "claim_moved"; count: number };
+
+/**
+ * A preparation failed under a live remote re-attach claim before the executor
+ * was entered, so nothing has contacted or closed that run's Runner. Failing
+ * the run there keeps its sandbox with the Runner alive and unowned. Release
+ * exactly this claim instead and leave the coordinator `observed` and the run
+ * `running`: the state restart recovery reads after a restart, so it re-attaches
+ * the same run. Counted on the run and bounded; past the bound, after a Stop,
+ * or when the claim, a result or the run's status moved, nothing is changed
+ * and the caller fails the run as before.
+ */
+export async function handBackFailedReattachPreparation(input: {
+  db: Db; companyId: string; runId: string; leaseOwner: string; controllerGeneration: number; providerAttempt: number;
+  maxHandBacks?: number;
+}): Promise<ReattachPreparationHandBack> {
+  const maxHandBacks = input.maxHandBacks ?? REATTACH_PREPARATION_MAX_HAND_BACKS;
+  return input.db.transaction(async tx => {
+    const [coordinator] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)))
+      .for("update");
+    const [run] = await tx.select({ status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot,
+      resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
+    const context = { ...(run?.contextSnapshot ?? {}) } as Record<string, unknown>;
+    const count = typeof context.reattachPreparationHandBacks === "number" ? context.reattachPreparationHandBacks : 0;
+    if (!coordinator || !run || run.status !== "running") return { handedBack: false, reason: "run_not_running", count };
+    const result = (run.resultJson ?? {}) as Record<string, unknown>;
+    // A Stop or cancellation belongs to its own recovery; never keep such a run alive here.
+    if (result.cancellation != null || result.startupCancellation != null || result.nativeCancellation != null)
+      return { handedBack: false, reason: "stop_requested", count };
+    if (count >= maxHandBacks) return { handedBack: false, reason: "bound_reached", count };
+    const released = await tx.update(nativeRunFinalizations)
+      .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+        eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
+        eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
+        eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration),
+        eq(nativeRunFinalizations.attempt, input.providerAttempt)))
+      .returning({ runId: nativeRunFinalizations.runId });
+    if (released.length === 0) return { handedBack: false, reason: "claim_moved", count };
+    await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, reattachPreparationHandBacks: count + 1 }, updatedAt: new Date() })
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+    return { handedBack: true, count: count + 1 };
+  });
+}
+
 /**
  * Preparation failed after a fresh claim and before any provider turn. Release
  * only this exact claim, so ordinary failure settlement can retain the source
