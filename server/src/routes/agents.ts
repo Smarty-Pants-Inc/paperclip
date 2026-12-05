@@ -44,7 +44,7 @@ import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
   aiConnectionBindingSchema,
   aiConnectionMetadataSchema,
-  aiRoutingModel,
+  aiRoutingServesModel,
   aiRuntimeConnectionBindingSchema,
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
@@ -3391,8 +3391,7 @@ export function agentRoutes(
     });
     if (!selection) return undefined;
     const routing = validateModelCatalog ? aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing : undefined;
-    if (validateModelCatalog && routing?.models.length && !routing.models.some(model =>
-      aiRoutingModel(routing, agentHarnessType(adapterType, config), model.id) === config.model)) {
+    if (validateModelCatalog && routing && !aiRoutingServesModel(routing, agentHarnessType(adapterType, config), config.model)) {
       throw unprocessable("Choose a default model available on the selected connection");
     }
     const testEnvironmentId = probe !== "none" || binding.provider === "github"

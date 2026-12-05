@@ -50,7 +50,7 @@ import {
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder, readAcceptedRunUsageCheckpoint } from "../usage-receipts.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { aiProviderRoutingSchema, aiRoutingModel, aiRoutingServesModel, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
 import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-phase";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
@@ -730,6 +730,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
+              // The save-time catalog rule, asked again for this run's model: a kept Pi
+              // conversation takes the model only from a connection that serves it.
+              ...(nativeExecution.provider.kind === "pi_rpc" && managedAiRuntime
+                && (route => route !== undefined
+                  && !aiRoutingServesModel(route, "pi_rpc", aiRoutingModel(route, "pi_rpc", nativeExecution.provider.model)))(
+                  aiProviderRoutingSchema.safeParse(managedAiRuntime.config.managedAiRouting).data)
+                ? { piRpcModelNotServedBy: managedAiRuntime.accountName } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
               managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],

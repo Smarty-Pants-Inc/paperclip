@@ -1786,6 +1786,11 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   acpxPermissionMode?: NativeAcpxPermissionMode;
   acpxMode?: string;
   piRpcModel?: string;
+  /**
+   * Server-decided: the name of the agent's AI connection when that connection
+   * does not serve piRpcModel. A kept conversation then keeps its own model.
+   */
+  piRpcModelNotServedBy?: string;
   piRpcThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   piThinkingLevel?: "off" | "low" | "high" | "max";
   claudeEffort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -7331,9 +7336,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#recordPreparedWorkingDirectory({ provider: record(record(controlPlaneState!.runAttachTemplate).provider) });
     }
     // A model edit reaches a kept continuous Pi conversation with the new
-    // run's authority, never on a reconnect of the same run.
-    const currentPiModel = rotatedAuthority && provider === "pi_rpc"
+    // run's authority, never on a reconnect of the same run, and only when
+    // the agent's AI connection serves the model: Pi refuses an unknown
+    // model at its next start, and that refusal costs the conversation.
+    const adoptablePiModel = rotatedAuthority && provider === "pi_rpc"
       && this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1" ? this.options.piRpcModel : undefined;
+    const currentPiModel = this.options.piRpcModelNotServedBy === undefined ? adoptablePiModel : undefined;
     let environmentPrepared: PreparedRunnerProviderLaunch | undefined;
     if (this.options.recoveryLaunch) {
       const requirements = this.options.recoveryLaunch.requirements;
@@ -7427,6 +7435,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       if (environmentPrepared) {
         runAttachTemplate.provider = environmentPrepared.provider;
+      }
+      // The model named first is the one this attachment carries to the Runner.
+      const keptPiModel = record(runAttachTemplate.provider).model;
+      if (adoptablePiModel !== undefined && currentPiModel === undefined && keptPiModel !== adoptablePiModel) {
+        this.#diagnostic(`pi_model_not_adopted: the kept conversation stays on model ${JSON.stringify(keptPiModel)}; `
+          + `the run's model ${JSON.stringify(adoptablePiModel)} is not served by AI connection ${JSON.stringify(this.options.piRpcModelNotServedBy)}`);
       }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {
@@ -8201,7 +8215,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ...(this.options.recordTimingReceipt ? {performance:true} : {}),
           ...((this.options.provider ?? "codex") === "codex" && params.effort !== undefined ? { effort: params.effort } : {}),
           ...(this.options.provider === "pi_rpc" && !compactionTurn ? {
-            ...(this.options.piRpcModel === undefined ? {} : { model: this.options.piRpcModel }),
+            ...(this.options.piRpcModel === undefined || this.options.piRpcModelNotServedBy !== undefined ? {} : { model: this.options.piRpcModel }),
             ...(this.options.piRpcThinkingLevel === undefined ? {} : { effort: this.options.piRpcThinkingLevel }),
           } : {}),
           ...(reasoningMode === undefined ? {} : { reasoningMode }),
