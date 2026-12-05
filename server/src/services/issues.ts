@@ -5486,6 +5486,27 @@ async function lastActivityStatsForIssues(
   issueIds: string[],
 ): Promise<IssueLastActivityStat[]> {
   const byIssueId = new Map<string, IssueLastActivityStat>();
+  const requestedIssueId = sql<string>`"requested_last_activity_issues"."issue_id"`;
+  const latestLog = dbOrTx
+    .select({ createdAt: activityLog.createdAt })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, requestedIssueId),
+        sql`NOT ${automaticReadRecoveryCleanupCondition()}`,
+        sql`${activityLog.action} NOT IN (${sql.join(
+          ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map(
+            (action) => sql`${action}`,
+          ),
+          sql`, `,
+        )})`,
+      ),
+    )
+    .orderBy(desc(activityLog.createdAt))
+    .limit(1)
+    .as("latest_issue_log");
   for (const issueIdChunk of chunkList(
     issueIds,
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
@@ -5504,27 +5525,16 @@ async function lastActivityStatsForIssues(
           ),
         )
         .groupBy(issueComments.issueId),
+      // The newest counted entry of each task, read from the end of
+      // (company, entity, created_at). MAX over a GROUP BY read every entry
+      // the listed tasks ever logged, so each list read grew with history.
       dbOrTx
         .select({
-          issueId: activityLog.entityId,
-          latestLogAt: sql<Date | null>`MAX(${activityLog.createdAt})`,
+          issueId: requestedIssueId,
+          latestLogAt: sql<Date | null>`${latestLog.createdAt}`,
         })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, companyId),
-            eq(activityLog.entityType, "issue"),
-            inArray(activityLog.entityId, issueIdChunk),
-            sql`NOT ${automaticReadRecoveryCleanupCondition()}`,
-            sql`${activityLog.action} NOT IN (${sql.join(
-              ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map(
-                (action) => sql`${action}`,
-              ),
-              sql`, `,
-            )})`,
-          ),
-        )
-        .groupBy(activityLog.entityId),
+        .from(sql`unnest(${sql.param([...new Set(issueIdChunk)])}::text[]) as requested_last_activity_issues(issue_id)`)
+        .innerJoinLateral(latestLog, sql`true`),
     ]);
 
     for (const row of commentRows) {
