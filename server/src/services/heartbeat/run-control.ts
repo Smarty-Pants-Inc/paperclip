@@ -226,6 +226,19 @@ export function leaseReleaseStatusForRunStatus(
   return status === "failed" || status === "timed_out" ? "failed" : "released";
 }
 
+export function shouldOfferPerTurnKeepUp(input: {
+  status: string | null | undefined;
+  providerResourceDisposition: ProviderResourceDisposition | undefined;
+  respectCleanupDeadlines?: boolean;
+  cancelled?: boolean;
+  nativeLifecycleTelemetry?: { lifecycleMode: "per_turn" | "warm"; sandboxResource: string };
+}): boolean {
+  return input.status === "succeeded" && input.providerResourceDisposition === "stop_and_retain"
+    && input.nativeLifecycleTelemetry?.lifecycleMode === "per_turn"
+    && input.nativeLifecycleTelemetry.sandboxResource === "stop_and_reuse"
+    && input.respectCleanupDeadlines !== true && input.cancelled !== true;
+}
+
 export function providerResourceDispositionForTerminalRun(
   desired: ProviderResourceDisposition | undefined,
   status: string | null | undefined,
@@ -502,6 +515,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return await defer(closeResult.busy > 0 ? "warm_session_busy" : "warm_session_close_failed");
       }
     }
+    // Per-turn keep-up is offered only to the ordinary end of a per-turn run
+    // that committed; the runtime still checks the deploy settings and the lease.
+    const perTurnKeepUp = shouldOfferPerTurnKeepUp({ ...input, status, providerResourceDisposition,
+      cancelled: cancelledRun !== null });
     const releaseResult = await envOrchestrator
       .releaseForRun({
         heartbeatRunId: input.runId,
@@ -511,6 +528,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         failureReason: input.failureReason ?? undefined,
         providerResourceDisposition,
         ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}),
+        ...(perTurnKeepUp ? { perTurnKeepUp: true } : {}),
         nativeLifecycleTelemetry: input.nativeLifecycleTelemetry,
       })
       .catch((err) => {
