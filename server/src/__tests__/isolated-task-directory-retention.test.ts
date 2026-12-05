@@ -22,10 +22,13 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { logger } from "../middleware/logger.js";
 import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
 import {
   expireIsolatedTaskDirectory,
+  readTaskDirectoryDryRunMark,
   readTaskDirectoryRetention,
+  TASK_DIRECTORY_DRY_RUN_KEY,
   sweepIsolatedTaskDirectories,
   TASK_DIRECTORY_RESTORE_POINT_EXPIRED_WARNING,
 } from "../services/isolated-task-directory-retention.js";
@@ -244,6 +247,46 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
     expect(await exists(f.cwd)).toBe(true);
     expect((await f.row()).status).toBe("active");
     expect(await f.ledger()).toEqual([]);
+  });
+
+  it("reads a directory once per closing of its task in dry run, also after a restart, a hint or a row write", async () => {
+    const f = await fixture();
+    const dryRun = { taskDirectoryRetention: { ...settings, dryRun: true }, gitRestorePoints: undefined };
+    const inspected = vi.spyOn(logger, "info");
+    const inspections = () => inspected.mock.calls.filter(call => call[1] === "Isolated task directory retention inspected").length;
+    const marked = async () => (await f.row()).metadata?.[TASK_DIRECTORY_DRY_RUN_KEY] as { cycle: string } | undefined;
+    try {
+      const first = f.service(dryRun);
+      const before = await f.row();
+      expect(await first.sweepTerminalWorkspaces()).toMatchObject({ eligible: 1, archived: 0 });
+      expect(inspections()).toBe(1);
+      const cycle = (await marked())!.cycle;
+      expect(readTaskDirectoryDryRunMark(await f.row(), cycle)).toEqual({ retryAt: null });
+      expect((await f.row()).updatedAt.getTime()).toBe(before.updatedAt.getTime());
+      // The same process, a new one, a hint, a reload of the queue, a write to the row: no further read.
+      expect(await first.sweepTerminalWorkspaces()).toMatchObject({ eligible: 0, archived: 0 });
+      const restarted = f.service(dryRun);
+      expect(await restarted.sweepTerminalWorkspaces()).toMatchObject({ eligible: 0, archived: 0 });
+      restarted.terminalWorkspaceWorkSettled(new Set([`workspace:${f.workspaceId}`, `issue:${f.issueId}`]));
+      expect(await restarted.sweepTerminalWorkspaces()).toMatchObject({ eligible: 0, archived: 0 });
+      restarted.terminalWorkspaceWorkSettled();
+      expect(await restarted.sweepTerminalWorkspaces()).toMatchObject({ eligible: 0, archived: 0 });
+      await db.update(executionWorkspaces).set({ updatedAt: new Date() }).where(eq(executionWorkspaces.id, f.workspaceId));
+      expect(await restarted.sweepTerminalWorkspaces()).toMatchObject({ eligible: 0, archived: 0 });
+      expect(inspections()).toBe(1);
+      // The task closes again at a later time: the directory is read again.
+      await db.update(issues).set({ completedAt: new Date(Date.now() - 3.5 * DAY_MS) }).where(eq(issues.id, f.issueId));
+      restarted.terminalWorkspaceWorkSettled(new Set([`issue:${f.issueId}`]));
+      expect(await restarted.sweepTerminalWorkspaces()).toMatchObject({ eligible: 1, archived: 0 });
+      expect(inspections()).toBe(2);
+      expect((await marked())!.cycle).not.toBe(cycle);
+      expect(await exists(f.cwd)).toBe(true);
+      // A real run does not read the mark: it removes the directory as before.
+      expect(await f.service().sweepTerminalWorkspaces()).toMatchObject({ eligible: 1, archived: 1 });
+      expect(await exists(f.cwd)).toBe(false);
+    } finally {
+      inspected.mockRestore();
+    }
   });
 
   it("rolls back when the directory changes after it was saved", async () => {
