@@ -358,7 +358,7 @@ import {
   type NativeRunSpanScope,
   type NativeRunTrace,
 } from "./native-run-trace.js";
-import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -6575,23 +6575,16 @@ async function priorRemoteSandboxLeasesEnded(db: Db, input: {
   }
 }
 
-async function promoteWarmNativeCheckpoint(input: {
-  db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null;
-  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-}, root: string): Promise<void> {
-  const target = input.runnerExecutionTarget;
-  if (!warmHarnessCheckpointEnabled(input.execution, target) || target?.kind !== "remote" || target.transport !== "sandbox"
-    || !["created", "replacement"].includes(target.sandboxLeaseAcquisition?.outcome ?? "")) return;
-  const identity = readRunnerdDurableIdentity(root);
-  if (!identity || identity.runId === input.execution.binding.runId || !durableIdentityMatchesSession(identity, input.execution)) return;
-  const ended = () => priorRemoteSandboxLeasesEnded(input.db, { companyId: input.execution.binding.companyId,
-    runId: identity.runId, currentProviderLeaseId: target.sandboxLeaseAcquisition?.providerLeaseId });
-  if (!await ended()) return;
+// Admission and promotion must agree on the saved source. Lease-end proof is
+// deliberately separate: admission precedes provider-confirmed destruction.
+async function verifiedWarmNativeCheckpoint(input: {
+  db: Db; execution: NativeExecutionInput; currentRunId: string; currentProviderLeaseId?: string;
+}, root: string, identity: RunnerdDurableIdentity) {
   const privateRoot = resolve(harnessBackupRoot(root), "warm");
   const backup = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId },
     [resolve(privateRoot, "current"), resolve(privateRoot, "previous")]);
   if (!backup || !Number.isFinite(Date.parse(backup.manifest.completedAt))
-    || backup.manifest.sourceProviderLeaseId === target.sandboxLeaseAcquisition?.providerLeaseId) return;
+    || backup.manifest.sourceProviderLeaseId === input.currentProviderLeaseId) return;
   const current = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
   if (current && Date.parse(current.manifest.completedAt) >= Date.parse(backup.manifest.completedAt)) return;
   const runner = record(JSON.parse(readBoundedNativeFile(resolve(backup.root, "runner", "runner-state.json"),
@@ -6604,11 +6597,70 @@ async function promoteWarmNativeCheckpoint(input: {
   const laterWork = async () => (await input.db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
       eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-      eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)), ne(heartbeatRuns.id, input.execution.binding.runId),
+      eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)), ne(heartbeatRuns.id, input.currentRunId),
       inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
       gt(heartbeatRunEvents.createdAt, new Date(backup.manifest.completedAt)),
     )).limit(1)).length > 0;
-  if (await laterWork()) return;
+  if (await laterWork() || canonicalJson(readRunnerdDurableIdentity(root)) !== canonicalJson(identity)) return;
+  return { backup, runner, laterWork };
+}
+
+/** Read-only replacement admission; it neither stamps nor seals the private copy. */
+export async function verifyRecoverableWarmNativeCheckpoint(input: {
+  db: Db; companyId: string; environmentId: string; agentId: string | null; issueId: string | null;
+  executionWorkspaceId: string | null; currentRunId: string | null; leaseId: string; providerLeaseId: string;
+}): Promise<boolean> {
+  if (process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT !== "true" || process.env.PAPERCLIP_EPHEMERAL_SERVER === "true"
+    || !input.currentRunId || !input.agentId || !input.issueId) return false;
+  try {
+    const [source] = await input.db.select({ lease: environmentLeases, run: heartbeatRuns }).from(environmentLeases)
+      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+        eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+      .where(and(eq(environmentLeases.id, input.leaseId), eq(environmentLeases.companyId, input.companyId),
+        eq(environmentLeases.environmentId, input.environmentId), eq(environmentLeases.providerLeaseId, input.providerLeaseId),
+        eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId))).limit(1);
+    if (!source || source.run.id === input.currentRunId || source.run.runtimeMode !== "native"
+      || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(source.run.status) || source.lease.issueId !== input.issueId
+      || source.lease.executionWorkspaceId !== input.executionWorkspaceId || source.lease.metadata?.agentId !== input.agentId) return false;
+    const execution = parseNativeExecutionInput(record(source.run.runnerProfileJson).nativeExecutionInput);
+    if (execution.provider.kind !== "pi_rpc" || execution.session.lifecyclePolicy.mode !== "warm"
+      || execution.binding.companyId !== input.companyId || execution.binding.agentId !== input.agentId
+      || execution.binding.issueId !== input.issueId || execution.binding.runId !== source.run.id
+      || execution.binding.executionWorkspaceId !== (input.executionWorkspaceId ?? source.run.id)
+      || source.run.nativeSessionId !== nativeSessionKey(execution)) return false;
+    const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
+    if (nativeSessionScopeDigestIsBusy(scopeDigest) || nativeSessionStartups.has(source.run.id)) return false;
+    const root = scopedRunnerdStateRoot(execution);
+    const identity = readRunnerdDurableIdentity(root);
+    if (!identity || identity.runId !== source.run.id || !durableIdentityMatchesSession(identity, execution)) return false;
+    const proof = await verifiedWarmNativeCheckpoint({ db: input.db, execution, currentRunId: input.currentRunId }, root, identity);
+    if (!proof || proof.backup.manifest.sourceProviderLeaseId !== input.providerLeaseId) return false;
+    const stampValue = source.lease.metadata?.nativeHarnessBackup;
+    const stamp = readNativeHarnessBackupStamp(stampValue, input.providerLeaseId);
+    if (stampValue != null && (!stamp || stamp.sessionScopeSha256 !== scopeDigest
+      || stamp.normalizedSessionId !== identity.normalizedSessionId || stamp.runnerInstanceId !== identity.runnerInstanceId
+      || Date.parse(stamp.completedAt) >= Date.parse(proof.backup.manifest.completedAt))) return false;
+    return !nativeSessionScopeDigestIsBusy(scopeDigest) && !nativeSessionStartups.has(source.run.id);
+  } catch { return false; }
+}
+
+async function promoteWarmNativeCheckpoint(input: {
+  db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}, root: string): Promise<void> {
+  const target = input.runnerExecutionTarget;
+  if (!warmHarnessCheckpointEnabled(input.execution, target) || target?.kind !== "remote" || target.transport !== "sandbox"
+    || !["created", "replacement"].includes(target.sandboxLeaseAcquisition?.outcome ?? "")) return;
+  const identity = readRunnerdDurableIdentity(root);
+  if (!identity || identity.runId === input.execution.binding.runId || !durableIdentityMatchesSession(identity, input.execution)) return;
+  const ended = () => priorRemoteSandboxLeasesEnded(input.db, { companyId: input.execution.binding.companyId,
+    runId: identity.runId, currentProviderLeaseId: target.sandboxLeaseAcquisition?.providerLeaseId });
+  if (!await ended()) return;
+  const proof = await verifiedWarmNativeCheckpoint({ db: input.db, execution: input.execution,
+    currentRunId: input.execution.binding.runId, currentProviderLeaseId: target.sandboxLeaseAcquisition?.providerLeaseId }, root, identity);
+  if (!proof) return;
+  const { backup, runner, laterWork } = proof;
+  const privateRoot = resolve(harnessBackupRoot(root), "warm");
   const pendingRoot = resolve(harnessBackupRoot(root), `.pending-warm-${randomUUID()}`);
   try {
     await cp(backup.root, pendingRoot, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
