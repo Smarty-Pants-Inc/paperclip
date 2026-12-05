@@ -602,6 +602,53 @@ describe("a skills snapshot left behind by an earlier launch", () => {
     expect((await stat(join(f.codexHome, "skills", "next"))).mode & 0o777).toBe(0o555);
   });
 
+  it("keeps the newest two snapshots moved aside in one home and removes the older ones", async () => {
+    const f = await fixture();
+    // Entries that are not snapshots this module moved aside are never touched.
+    const outside = join(dirname(f.codexHome), "outside");
+    await mkdir(join(f.codexHome, "sessions"), { recursive: true });
+    await mkdir(join(f.codexHome, "skills.stale-kept-by-hand"));
+    await mkdir(outside);
+    await writeFile(join(outside, "keep.txt"), "outside\n");
+    await writeFile(join(f.codexHome, "sessions", "rollout.jsonl"), "{}\n");
+    await writeFile(join(f.codexHome, "skills.stale-kept-by-hand", "note.txt"), "by hand\n");
+    await writeFile(join(f.codexHome, "skills.stale-20200101T000000000Z-0000000a"), "a file\n");
+    await symlink(outside, join(f.codexHome, "skills.stale-20200101T000000000Z-0000000b"));
+    const bystanders = ["skills.stale-20200101T000000000Z-0000000a", "skills.stale-20200101T000000000Z-0000000b",
+      "skills.stale-kept-by-hand"];
+
+    const moved: string[] = [];
+    let staged = createNativeRuntimeSkillsOwner();
+    await prepareIsolatedCodexHome({ context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: staged });
+    for (let start = 1; start <= 4; start += 1) {
+      // The launch that staged the snapshot ended without removing it.
+      staged.release();
+      // The name carries the move time in milliseconds; keep the four apart.
+      await new Promise(resolve => setTimeout(resolve, 5));
+      staged = createNativeRuntimeSkillsOwner();
+      await prepareIsolatedCodexHome({
+        context: context(f.first, f.instructions), codexHome: f.codexHome, skillsOwner: staged,
+        onStaleSkillsMovedAside: path => { moved.push(path); },
+      });
+      const kept = (await f.stale()).filter(name => !bystanders.includes(name)).sort();
+      expect(kept).toEqual(moved.slice(-2).map(path => path.slice(f.codexHome.length + 1)).sort());
+    }
+    staged.release();
+
+    expect(moved).toHaveLength(4);
+    expect(new Set(moved).size).toBe(4);
+    expect((await f.stale()).filter(name => !bystanders.includes(name))).toHaveLength(2);
+    await expect(readFile(join(moved[3]!, "assigned", "SKILL.md"), "utf8")).resolves.toBe("# First\n");
+    await expect(stat(moved[0]!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(moved[1]!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readdir(join(f.codexHome, "skills"))).resolves.toEqual(["assigned"]);
+    await expect(readFile(join(f.codexHome, "sessions", "rollout.jsonl"), "utf8")).resolves.toBe("{}\n");
+    await expect(readFile(join(f.codexHome, "skills.stale-kept-by-hand", "note.txt"), "utf8")).resolves.toBe("by hand\n");
+    await expect(readFile(join(f.codexHome, "skills.stale-20200101T000000000Z-0000000a"), "utf8")).resolves.toBe("a file\n");
+    expect((await lstat(join(f.codexHome, "skills.stale-20200101T000000000Z-0000000b"))).isSymbolicLink()).toBe(true);
+    await expect(readFile(join(outside, "keep.txt"), "utf8")).resolves.toBe("outside\n");
+  });
+
   it("still refuses while the launch that staged it is live", async () => {
     const f = await fixture();
     const live = createNativeRuntimeSkillsOwner();
