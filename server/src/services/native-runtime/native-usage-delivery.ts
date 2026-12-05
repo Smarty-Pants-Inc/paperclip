@@ -8,7 +8,7 @@ import { priceCodexReceipt } from "../codex-pricing.js";
 import { liveRunUsageCostCents } from "../budget-live-usage.js";
 import { receiptFingerprint } from "../receipt-fingerprint.js";
 import { persistUsageReceipt, type UsageReceiptEnvelope } from "../usage-receipts.js";
-import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, NATIVE_TURN_LOST_ON_RESTORE, nativeUsageCostUsd, normalizeNativeUsage } from "./native-usage-accounting.js";
+import { createNativeAnsweringModel, createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, NATIVE_TURN_LOST_ON_RESTORE, nativeEventAnsweringModel, nativeUsageCostUsd, normalizeNativeUsage } from "./native-usage-accounting.js";
 
 const terminal = new Set(["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]);
 const uuid = (identity: string) => {
@@ -58,8 +58,10 @@ export async function createNativeUsageContinuationDelivery(db: Db, input: Omit<
   const recorded = source.usage as Partial<AdapterUsageCheckpoint>;
   if (!receipts.length && !recorded.biller) throw new Error("native_usage_continuation_receipts_missing");
   const billing = classification(receipts[0] ?? recorded as AdapterUsageCheckpoint);
-  if (receipts.some(receipt => receiptFingerprint(classification(receipt)) !== receiptFingerprint(billing)
-    || receipt.model !== (input.provider.model ?? "unknown"))) throw new Error("native_usage_source_conflict");
+  // A receipt names the model that answered, which the source's requested
+  // model cannot prove. Hydration below still verifies each saved receipt.
+  if (receipts.some(receipt => receiptFingerprint(classification(receipt)) !== receiptFingerprint(billing)))
+    throw new Error("native_usage_source_conflict");
   const terminalAcknowledged = source.finishedAt !== null && input.provider.kind === "codex"
     && !saved.some(row => terminal.has((row.receipt as UsageReceiptEnvelope).producerEvent?.eventType ?? ""));
   return createNativeUsageReceiver(db, { ...input, billing }, sourceId, saved, true, terminalAcknowledged);
@@ -84,7 +86,8 @@ const finishedRunStatuses = ["succeeded", "failed", "timed_out", "cancelled", "i
 /** The Runner names a late report's owner when the turn proves it. A session's
  * usage belongs to that session, so an unproven owner is the session's last
  * finished run, recorded as inferred. */
-async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput, event: PrpEvent, payload: Record<string, unknown>) {
+async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput, event: PrpEvent, payload: Record<string, unknown>,
+  answeredModel: string | undefined) {
   const reconciliation = payload.reconciliation;
   if (!reconciliation || typeof reconciliation !== "object" || !isUuid(event.normalizedSessionId)) return false;
   const measured = { runDelta: payload.runDelta };
@@ -101,7 +104,8 @@ async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput,
   // With no finished run in this session, the delivering run is the only owner
   // left. Its own delta already excludes this usage, so it is never counted twice.
   const owner = exact ?? runs[0] ?? { id: input.runId };
-  const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: input.provider.model ?? "unknown", usage, usageBasis: "per_run",
+  // The late report's own model names its owner's usage, not this run's.
+  const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: nativeEventAnsweringModel(event) ?? answeredModel ?? "unknown", usage, usageBasis: "per_run",
     complete: true, costUsd: nativeUsageCostUsd(measured, input.provider) ?? null }));
   await persistUsageReceipt(db, { schema: "paperclip/accounting-receipt/v1", id: uuid(`${owner.id}:${input.runnerInstanceId}:${event.sourceEventId}`),
     companyId: input.companyId, runId: owner.id, adapterType: "paperclip_runner", sourceId: uuid(`late:${owner.id}:${input.runId}:${input.runnerInstanceId}`),
@@ -115,6 +119,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
   saved: Awaited<ReturnType<typeof loadNativeUsageReceipts>>, verifySaved = false, terminalAcknowledged = false) {
   const accepted = new Map<string, UsageReceiptEnvelope>();
   const turnAccounting = ["opencode", "pi_rpc", "acpx"].includes(input.provider.kind) ? createNativeTurnAccounting(input.provider) : null;
+  const answering = createNativeAnsweringModel(input.provider.model);
   let observedUsage: Record<string, unknown> | null = null;
   let observedTurn: string | undefined;
   let activeProviderTurn: string | undefined;
@@ -151,10 +156,14 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
     }
     accepted.set(envelope.producerEvent.sourceEventId, envelope);
     observe(envelope);
+    answering.restore(envelope.receipt.model, envelope.sequence);
   }
   let pending: UsageReceiptEnvelope | undefined;
   let chain = Promise.resolve();
   const capture = async (event: PrpEvent) => {
+    // A session start or restore names the model that answers. A usage report
+    // does too; it is taken below, once it is known to be this run's own.
+    if (event.eventType !== "usage.reported" && event.runId === input.runId && event.sourceInstanceId === input.runnerInstanceId) answering.observe(event);
     // A restore is journaled only for turn-reporting providers with an open
     // turn, so a rebuilt receiver can close that turn as a lower bound.
     // Receivers that predate it replay the receipt as an ignored event.
@@ -166,7 +175,8 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
     } else if (event.eventType !== "usage.reported" && event.eventType !== "turn.started" && !terminal.has(event.eventType)) return;
     if (event.runId !== input.runId || event.sourceInstanceId !== input.runnerInstanceId) throw new Error("native_usage_source_mismatch");
     const payload = event.payload as Record<string, unknown>;
-    if (event.eventType === "usage.reported" && await captureLateUsageForOwner(db, input, event, payload)) return;
+    if (event.eventType === "usage.reported" && await captureLateUsageForOwner(db, input, event, payload, answering.model())) return;
+    if (event.eventType === "usage.reported") answering.observe(event);
     const fact: NonNullable<UsageReceiptEnvelope["producerEvent"]> = {
       sourceEventId: event.sourceEventId, turnId: event.turnId, eventType: event.eventType,
       ...(typeof payload.providerTurnId === "string" ? { providerTurnId: payload.providerTurnId } : {}),
@@ -196,7 +206,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
       const snapshot = observe(envelope);
       const usage = normalizeNativeUsage(snapshot.usage, { inputIncludesCacheReads: input.provider.kind === "codex" });
       envelope.receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing,
-        model: input.provider.model ?? "unknown", usage, usageBasis: "per_run", complete: snapshot.complete && usage !== undefined,
+        model: answering.model() ?? "unknown", usage, usageBasis: "per_run", complete: snapshot.complete && usage !== undefined,
         ...(typeof snapshot.usage?.providerRequestId === "string" ? { providerRequestId: snapshot.usage.providerRequestId } : {}),
         costUsd: usage ? nativeUsageCostUsd(snapshot.usage, input.provider) ?? null : null,
         costUsdExact: typeof snapshot.usage?.accountingCostUsdExact === "string" ? snapshot.usage.accountingCostUsdExact : undefined,
@@ -217,5 +227,5 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
     const result = chain.then(() => capture(event));
     chain = result.catch(() => undefined);
     return result;
-  } };
+  }, answeredModel: answering.answered };
 }
