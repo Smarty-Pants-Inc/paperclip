@@ -1,0 +1,57 @@
+# TEMPORARY: drop before merge
+name: JS test-lint seeded self-test
+on:
+  pull_request:
+    branches: [smarty/main]
+permissions:
+  contents: read
+jobs:
+  seeded-selftest:
+    name: JS test-lint seeded self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare Node 24
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Record Node version for the tool cache
+        id: node
+        run: node -p '"version=" + process.versions.node' >> "$GITHUB_OUTPUT"
+      - name: Restore pinned lint tools
+        id: lint-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/test-lint-tools
+          key: test-lint-linux-x64-node${{ steps.node.outputs.version }}-bun1.4.0-${{ hashFiles('.github/ci/diff-test-lint.py', '.github/ci/test-lint-policy.mjs', '.github/ci/test-lint-node.mjs', '.github/ci/test-lint-tools/package*.json') }}
+      - name: Prepare checksum-verified Bun
+        if: steps.lint-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-linux-x64.zip
+          echo '2d03fb5fb83ac8b567aca0a281b2ce1a1a19d488f56c2968d88c3f25e92fe452  bun.zip' | sha256sum -c -
+          unzip -q -o bun.zip
+          printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Install and build from pinned refs and frozen locks
+        if: steps.lint-cache.outputs.cache-hit != 'true'
+        run: python3 -I -B .github/ci/diff-test-lint.py install --tools "$RUNNER_TEMP/test-lint-tools"
+      - name: Exercise actual CLI against seeded committed diffs
+        run: python3 -I -B .github/ci/js-test-lint-selftest.py --tools "$RUNNER_TEMP/test-lint-tools" --out "$RUNNER_TEMP/js-test-lint-selftest"
+      - name: Retain self-test assertions, selection and per-rule diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: js-test-lint-selftest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/js-test-lint-selftest
+          if-no-files-found: error
+          retention-days: 7
