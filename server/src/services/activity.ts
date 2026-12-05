@@ -497,7 +497,9 @@ export function activityService(db: Db) {
         .where(
           or(
             and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)),
-            and(or(eq(activityLog.action, "project.created"), eq(activityLog.action, "company.skill_created")), sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            // Written as the predicate of activity_log_source_issue_idx, so this
+            // arm is an index probe; without it the whole log was read per call.
+            and(sql`${activityLog.action} in ('project.created', 'company.skill_created')`, sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
               sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`),
           ),
         )

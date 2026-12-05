@@ -228,6 +228,20 @@ export const heartbeatRuns = pgTable(
       table.issueId,
       table.createdAt,
     ),
+    // The latest run of one task, for each of the three ways a run names its
+    // task. The task list asks for it per listed task; without these it reads
+    // and sorts every run the task ever had.
+    companyNativeIssueCreatedIdx: index("heartbeat_runs_company_native_issue_created_idx")
+      .on(table.companyId, table.nativeIssueId, table.createdAt, table.id)
+      .concurrently(),
+    companyIssueUnboundCreatedIdx: index("heartbeat_runs_company_issue_unbound_created_idx")
+      .on(table.companyId, table.issueId, table.createdAt, table.id)
+      .where(sql`${table.nativeIssueId} is null`)
+      .concurrently(),
+    companyCtxIssueUnboundCreatedIdx: index("heartbeat_runs_company_ctx_issue_unbound_created_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`, table.createdAt, table.id)
+      .where(sql`${table.nativeIssueId} is null and ${table.issueId} is null`)
+      .concurrently(),
     companyResponsibleUserIdx: index("heartbeat_runs_company_responsible_user_idx").on(
       table.companyId,
       table.responsibleUserId,
