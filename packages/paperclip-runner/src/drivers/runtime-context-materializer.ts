@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename as pathBasename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { codexObservabilityToml } from "./agent-observability.js";
 
@@ -418,7 +418,45 @@ async function moveAsideOrphanedSkills(skillsHome: string): Promise<string | nul
   await rename(skillsHome, stale);
   // Ordinary removal of the session home must not trip over a sealed tree.
   await unprotectMaterializedTree(stale).catch(() => undefined);
+  // Bounded keep: a home that meets a stale snapshot on every start must not
+  // grow without limit. Never fails the start.
+  await pruneStaleSkills(skillsHome, stale).catch(() => undefined);
   return stale;
+}
+
+/** Stale snapshots kept per Codex home, the one just moved aside included. */
+const STALE_SKILLS_KEPT = 2;
+/** Exactly the suffix `moveAsideOrphanedSkills` gives a snapshot it moves aside. */
+const STALE_SKILLS_SUFFIX = /^\.stale-(\d{8}T\d{9}Z)-[0-9a-f]{8}$/u;
+
+/**
+ * Removes the older `skills.stale-*` snapshots beside `skillsHome`, keeping
+ * the newest `STALE_SKILLS_KEPT`. Only real directories directly in the same
+ * Codex home whose name is exactly one this module gives are candidates. They
+ * hold copies of assigned skill bundles and nothing else, and no code reads
+ * them. One that cannot be removed is left where it is.
+ */
+async function pruneStaleSkills(skillsHome: string, justMoved: string): Promise<void> {
+  const codexHome = dirname(skillsHome);
+  const prefix = pathBasename(skillsHome);
+  const candidates: Array<{ path: string; movedAt: string; changedAtMs: number }> = [];
+  for (const name of await readdir(codexHome)) {
+    if (!name.startsWith(prefix)) continue;
+    const movedAt = STALE_SKILLS_SUFFIX.exec(name.slice(prefix.length))?.[1];
+    if (!movedAt) continue;
+    const path = join(codexHome, name);
+    if (path === justMoved) continue;
+    const stat = await lstat(path).catch(() => null);
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) continue;
+    candidates.push({ path, movedAt, changedAtMs: stat.ctimeMs });
+  }
+  // Newest first: the time in the name, then the rename time, then the name.
+  candidates.sort((a, b) =>
+    b.movedAt.localeCompare(a.movedAt) || b.changedAtMs - a.changedAtMs || b.path.localeCompare(a.path));
+  for (const { path } of candidates.slice(STALE_SKILLS_KEPT - 1)) {
+    await removeMaterializedTree(path, target => rm(target, { recursive: true, force: true }))
+      .catch(() => undefined);
+  }
 }
 
 async function recordSkillsOwner(
