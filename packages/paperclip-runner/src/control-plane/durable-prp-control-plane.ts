@@ -338,6 +338,8 @@ export interface DurablePrpControlPlaneOptions {
     input: Parameters<NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>>[0]
       & { readonly admission: SemanticInputAdmission },
   ) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
+  /** End the owning run when a tool result exhausts the command-count bound. */
+  onCommandJournalFull?: (error: Error) => void;
   /** Stop this exact owner after a proven, authenticated permanent integrity fault. */
   onProtocolIntegrityError?: (
     error: NativeSessionProtocolIntegrityError,
@@ -2200,6 +2202,7 @@ export class DurablePrpControlPlane {
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
+  #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
   readonly #runnerExitListeners = new Set<() => void>();
@@ -2265,6 +2268,7 @@ export class DurablePrpControlPlane {
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
+    this.#onCommandJournalFull = options.onCommandJournalFull;
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
@@ -4812,7 +4816,12 @@ export class DurablePrpControlPlane {
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
           this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
           this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
-          this.disconnectActiveRunner();
+          try {
+            if (stage === "persist_result" && error instanceof CommandJournalLimitError
+              && error.code === "command_journal_full") this.#onCommandJournalFull?.(error);
+          } finally {
+            this.disconnectActiveRunner();
+          }
         };
         const queueResult = (result: unknown, isError: boolean): void => {
           if (this.#semanticCallbacksRetired) return;
@@ -4830,9 +4839,9 @@ export class DurablePrpControlPlane {
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
           } catch (error) {
-            // A result that cannot fit the bounded durable journal cannot be
-            // acknowledged as a usable tool response. Force a reconnect so
-            // the caller can recover or terminate the run explicitly.
+            // Exhausting the command count ends the owning run. Other
+            // persistence failures stay unsettled for explicit recovery;
+            // neither path acknowledges a usable tool response or retries it.
             recordFailure("persist_result", error);
           }
         };
