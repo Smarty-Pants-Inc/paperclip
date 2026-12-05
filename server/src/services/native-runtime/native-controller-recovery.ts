@@ -2,19 +2,37 @@ import { posix } from "node:path";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence, nativeRunHasNoProviderWork } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { logger } from "../../middleware/logger.js";
 
+import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
+import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
+import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+
 export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
+
+/** Present only if the first executor claim installed the locked start-intent
+ * boundary. Never backfill coverage onto a legacy or already-recovering run. */
+export const NATIVE_START_FENCE_COVERAGE = "paperclip.native-start-fence.v1";
+
+export interface NativeUnlaunchedSandboxContinuation {
+  sourceRunId: string;
+  sourceLeaseId: string;
+  targetLeaseId: string;
+  targetProviderLeaseId: string;
+  skippedRunIds: string[];
+  manifestSha256: string;
+}
+
 
 export const NATIVE_CONTROLLER_RECOVERY_MAX_BYTES = 4 * 1024;
 
@@ -265,6 +283,101 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   return { remoteCwd: recordedCwd };
+}
+
+/** Separate from retained binding: the selected committed source NEVER used
+ * this allocation. Every intervening run must be on its complete reciprocal
+ * handoff chain, terminal and covered by the locked pre-spawn event boundary.
+ * This reads evidence only: no source supersession, stop or lease mutation. */
+export async function proveNativeUnlaunchedSandboxContinuation(db: Db, input: {
+  execution: NativeExecutionInput; sourceRunId: string; sourceLeaseId: string;
+  runnerInstanceId: string; normalizedSessionId: string;
+  target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
+}): Promise<NativeUnlaunchedSandboxContinuation | null> {
+  const { execution, target, normalizedSessionId } = input;
+  const binding = execution.binding;
+  if (target.transport !== "sandbox" || target.runnerTask || !target.runner
+    || target.sandboxLeaseAcquisition?.outcome !== "resumed" || !target.providerKey
+    || !target.environmentId || !target.leaseId || !target.reusableLeaseConfigured) return null;
+  return db.transaction(async tx => {
+    const queryDb = tx as unknown as Db;
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, binding.companyId),
+      eq(issues.id, binding.issueId))).for("share");
+    if (task?.executionRunId !== binding.runId) return null;
+    // Include ALL physical holders, including other tasks' released reusable
+    // custody. A filtered history must not manufacture a first allocation.
+    const physical = await tx.select().from(environmentLeases).where(and(
+      eq(environmentLeases.provider, target.providerKey!),
+      eq(environmentLeases.providerLeaseId, target.sandboxLeaseAcquisition!.providerLeaseId))).for("share");
+    const currentLease = physical.find(row => row.id === target.leaseId);
+    if (!currentLease || physical.length < 2 || physical.length > 33
+      || currentLease.status !== "active" || currentLease.heartbeatRunId !== binding.runId
+      || currentLease.environmentId !== target.environmentId || currentLease.metadata?.remoteCwd !== target.remoteCwd
+      || physical.some(row => row.companyId !== binding.companyId || row.issueId !== binding.issueId
+        || row.leasePolicy !== "reuse_by_environment" || row.metadata?.agentId !== binding.agentId)) return null;
+    // This exception is ONLY zero bindings, never a duplicate, bad status or
+    // mismatched directory on the retained-source road.
+    if (await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, binding.companyId), eq(environmentLeases.issueId, binding.issueId),
+      eq(environmentLeases.heartbeatRunId, input.sourceRunId), eq(environmentLeases.environmentId, target.environmentId!),
+      eq(environmentLeases.provider, target.providerKey!), eq(environmentLeases.providerLeaseId, currentLease.providerLeaseId!))).limit(1).then(rows => rows.length)) return null;
+    const predecessors = retiredReusableLeasePredecessors(currentLease, physical.filter(row => row.id !== currentLease.id));
+    if (!predecessors?.length || record(predecessors.at(-1)!.metadata?.sandboxLeaseAcquisition).outcome !== "created") return null;
+    const [sourceLease] = await tx.select().from(environmentLeases).where(and(
+      eq(environmentLeases.id, input.sourceLeaseId), eq(environmentLeases.companyId, binding.companyId),
+      eq(environmentLeases.issueId, binding.issueId), eq(environmentLeases.heartbeatRunId, input.sourceRunId))).for("share");
+    if (!sourceLease?.providerLeaseId || sourceLease.provider !== target.providerKey
+      || sourceLease.providerLeaseId === currentLease.providerLeaseId) return null;
+    const stamp = readNativeHarnessBackupStamp(sourceLease.metadata?.nativeHarnessBackup, sourceLease.providerLeaseId);
+    if (!stamp || stamp.sourceProviderLeaseId !== sourceLease.providerLeaseId
+      || stamp.normalizedSessionId !== normalizedSessionId || stamp.runnerInstanceId !== input.runnerInstanceId) return null;
+    const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.sourceRunId),
+      eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId)));
+    const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+      eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId)));
+    if (!source || !current || current.runtimeMode !== "native" || current.status !== "running"
+      || source.createdAt >= current.createdAt || !source.finishedAt) return null;
+    const skipped = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId),
+      ne(heartbeatRuns.id, binding.runId), sql`${heartbeatRuns.createdAt} > ${source.createdAt}`)).limit(33);
+    const runIds = [source.id, current.id, ...skipped.map(run => run.id)].sort();
+    const owners = await tx.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
+      inArray(nativeRunFinalizations.runId, runIds))).orderBy(nativeRunFinalizations.runId).for("update");
+    const sourceOwner = owners.find(row => row.runId === source.id);
+    const currentOwner = owners.find(row => row.runId === current.id);
+    if (!sourceOwner || sourceOwner.phase !== "committed" || !sourceOwner.resultId || sourceOwner.recoveryState
+      || sourceOwner.leaseOwner || !currentOwner || currentOwner.phase !== "observed" || currentOwner.recoveryState
+      || currentOwner.resultId || (currentOwner.leaseOwner && (!currentOwner.leaseExpiresAt || currentOwner.leaseExpiresAt <= new Date()))
+      || skipped.length !== predecessors.length || !skipped.length || skipped.length > 32) return null;
+    const selected = await resolveNativeControllerRecovery(queryDb, { ...binding, currentRunId: binding.runId, normalizedSessionId });
+    if (selected.kind !== "recoverable" || selected.checkpoint.runId !== input.sourceRunId
+      || selected.metadata.checkpoint?.runnerInstanceId !== input.runnerInstanceId) return null;
+    for (const run of skipped) {
+      const owner = owners.find(row => row.runId === run.id);
+      const leases = predecessors.filter(row => row.heartbeatRunId === run.id);
+      let admitted: NativeExecutionInput;
+      try { admitted = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput); } catch { return null; }
+      if (leases.length !== 1 || run.agentId !== binding.agentId || run.runtimeMode !== "native"
+        || !["failed", "cancelled", "interrupted", "timed_out"].includes(run.status) || !run.finishedAt
+        || run.createdAt >= current.createdAt || run.processPid != null || run.processGroupId != null || run.processStartedAt != null
+        || record(record(run.runnerProfileJson).nativeStartFenceCoverage).schema !== NATIVE_START_FENCE_COVERAGE
+        || record(record(run.runnerProfileJson).nativeStartFenceCoverage).runId !== run.id
+        || admitted.binding.companyId !== binding.companyId || admitted.binding.agentId !== binding.agentId
+        || admitted.binding.issueId !== binding.issueId || admitted.binding.runId !== run.id
+        || admitted.session.normalizedSessionId !== normalizedSessionId
+        || !owner || owner.phase !== "terminal_failure" || owner.leaseOwner || owner.recoveryState || owner.resultId
+        || await hasNativeExecutionStartEvidence(queryDb, run)
+        || !await nativeRunHasNoProviderWork(queryDb, binding, run.id, { allowDispatchHandoff: true, allowProcessStartup: true })) return null;
+    }
+    if (await hasNativeExecutionStartEvidence(queryDb, current)
+      || current.processPid != null || current.processGroupId != null || current.processStartedAt != null) return null;
+    return { sourceRunId: source.id, sourceLeaseId: sourceLease.id, targetLeaseId: currentLease.id,
+      targetProviderLeaseId: currentLease.providerLeaseId!, skippedRunIds: predecessors.map(row => row.heartbeatRunId!),
+      manifestSha256: stamp.manifestSha256 };
+  });
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards
