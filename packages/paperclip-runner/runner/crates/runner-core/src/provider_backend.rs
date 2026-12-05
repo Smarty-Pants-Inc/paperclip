@@ -6331,22 +6331,39 @@ impl CommandExecutor for CodexCommandExecutor {
         }
         let state = self
             .state
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
         if count > state.pending_events.len() {
             return Err(DurableRunnerError::invalid(
                 "provider event acknowledgement exceeded the pending prefix",
             ));
         }
+        if state.tool_bridge.pending_calls().next().is_none() {
+            // No tool call is in flight, so nothing promises a save soon, and
+            // recovery reads this saved queue: a settled session may re-bind
+            // only when it is empty (rebinds_settled_opencode_session), and a
+            // terminal batch must not come back once it was acknowledged.
+            // Save the trimmed queue now, as an acknowledgement always did.
+            let mut next_state = state.clone();
+            next_state.pending_events.drain(..count);
+            next_state.refill_pending_events();
+            self.persist_state(&next_state)?;
+            self.state = Some(next_state);
+            return Ok(());
+        }
+        // A tool call is in flight, and its result is saved before its reply:
+        // that save carries this trim. Dropping the acknowledged prefix only
+        // trims the queue: the runner committed those events to its outbox
+        // first, and its receipt journal recognizes a copy that a crash
+        // leaves here, as it does for a crash between its own save and this
+        // acknowledgement. No reader treats a session with a pending call as
+        // settled. Should the result not come, the trim is saved before the
+        // next event hand-off, the next command that is not a tool result,
+        // and the executor's stop. It is not unsaved frame state: nothing
+        // has to wait for it before a provider write.
+        let state = self.state.as_mut().expect("provider state is present");
         state.pending_events.drain(..count);
         state.refill_pending_events();
-        // Dropping an acknowledged prefix only trims this queue: the runner
-        // committed those events to its outbox first, and its receipt journal
-        // recognizes a copy that a crash leaves here. So this is not a save of
-        // its own. The next save carries it, and one always comes before the
-        // next event hand-off, the next command that is not a tool result,
-        // and the executor's stop. It is not unsaved frame state: nothing has
-        // to wait for it before a provider write.
         self.unsaved_acknowledgement.set(true);
         Ok(())
     }

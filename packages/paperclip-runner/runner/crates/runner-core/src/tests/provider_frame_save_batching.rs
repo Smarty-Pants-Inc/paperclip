@@ -889,17 +889,22 @@ fn acknowledging_a_tool_calls_events_adds_no_provider_state_save() {
         elapsed[calls - 1],
     );
     // One save admits the call before its event leaves, one records the
-    // result before the reply. Trimming the acknowledged events rides on them:
-    // neither the acknowledgement nor the result command's start saves it.
-    // A poll that finds the provider idle saves the trimmed queue before it
-    // hands off; that is the one extra save a call's input may show.
+    // result before the reply, and one follows the acknowledged result event,
+    // when no call is in flight any more. Acknowledging the call's input
+    // while the call is in flight adds none, and neither does the start of
+    // the result command: the result's own save carries that trim. The first
+    // call's input may show one more save, for the turn's opening events.
     assert!(
         per_call.iter().all(
             |(input, acknowledged, reply, result)| (1..=2).contains(input)
                 && acknowledged == input
                 && *reply == input + 1
-                && result == reply
+                && *result == reply + 1
         ),
+        "{per_call:?}"
+    );
+    assert!(
+        per_call[1..].iter().all(|(input, ..)| *input == 1),
         "{per_call:?}"
     );
     // Shutdown still leaves no acknowledged event in the saved state.
