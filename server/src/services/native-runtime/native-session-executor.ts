@@ -22,7 +22,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
-import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
@@ -9388,6 +9388,38 @@ export function nativeRecoveryCommandUnanswered(error: unknown, depth = 0): bool
   return nativeRecoveryCommandUnanswered(value.cause, depth + 1);
 }
 
+/**
+ * A typed provider refusal as log evidence. The error text that reaches the
+ * run and the log is only "Provider request failed" (runnerd-codex-transport.ts,
+ * awaitRunnerCommand); the typed failure travels beside it, already masked by
+ * its driver. Flat string fields, so the same record fits a log line and a span.
+ */
+export function nativeProviderRefusalEvidence(input: { providerFailure?: unknown; providerFailedStage?: unknown }):
+  { attributes: Record<string, string>; text: string } | null {
+  const failure = readProviderFailure(input.providerFailure);
+  if (!failure) return null;
+  const stage = input.providerFailedStage === "initialize" || input.providerFailedStage === "thread_open" ? input.providerFailedStage : null;
+  const message = redactSensitiveText(failure.message).slice(0, 2_000);
+  const attributes = {
+    providerFailureProvider: failure.provider,
+    providerFailurePhase: failure.phase,
+    providerFailureCategory: failure.category,
+    providerFailureRetryability: failure.retryability,
+    ...(failure.providerCode ? { providerFailureCode: failure.providerCode } : {}),
+    ...(stage ? { providerFailedStage: stage } : {}),
+    providerFailureMessage: message,
+  };
+  return { attributes, text: ` [provider failure: category=${failure.category} retryability=${failure.retryability}`
+    + `${failure.providerCode ? ` code=${failure.providerCode}` : ""}${stage ? ` failedStage=${stage}` : ""} message=${message}]` };
+}
+
+/** The typed refusal a failed resume left on its error (evidence only; see native-session-runtime.ts). */
+export function nativeRecoveryProviderFailure(error: unknown, depth = 0): ReturnType<typeof readProviderFailure> {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as { recoveryProviderFailure?: unknown; cause?: unknown };
+  return readProviderFailure(value.recoveryProviderFailure) ?? nativeRecoveryProviderFailure(value.cause, depth + 1);
+}
+
 /** Same provider, category and message (numbers ignored): a retry would meet the same fault. */
 export function nativeStartupFailureSignature(failure: unknown): string | null {
   const value = record(failure);
@@ -13525,11 +13557,12 @@ async function executePaperclipNativeSessionAttempt(
                     continuity.replacementDriverSessionId,
                   replacementProviderSessionId:
                     continuity.replacementProviderSessionId ?? "unavailable",
+                  ...nativeProviderRefusalEvidence(continuity)?.attributes,
                 },
               });
               await input.onLog?.(
                 "stderr",
-                `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason}); old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
+                `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason})${nativeProviderRefusalEvidence(continuity)?.text ?? ""}; old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
               );
             },
             onSession: async (session) => {
@@ -14160,6 +14193,13 @@ async function executePaperclipNativeSessionAttempt(
           ? sourceFailureCode
           : disposition.failureCode;
       const providerFailure = providerFailureFromError(error);
+      // A failed resume carries its typed refusal as evidence only (native-session-runtime.ts); nothing below decides on it.
+      const recoveryProviderFailure = providerFailure ? null : nativeRecoveryProviderFailure(error);
+      const providerFailedStage = providerFailure || recoveryProviderFailure ? providerStartupFailedStage(error) : null;
+      // The run's message says only "Provider request failed": the server log names the typed refusal.
+      const providerRefusal = nativeProviderRefusalEvidence({ providerFailure: providerFailure ?? recoveryProviderFailure, providerFailedStage });
+      if (providerRefusal) logger.warn({ runId: input.execution.binding.runId, failureCode: sourceFailureCode,
+        ...providerRefusal.attributes }, "native run failed on a typed provider failure");
       const startupFailureSignature = recoveryEvidence.recoveryMode === "bootstrap_retry" || remoteStartupRejection
         ? nativeStartupFailureSignature(providerFailure) : null;
       const startupRejectedAction = repeatedRemoteStartupFailure && providerFailure
@@ -14272,6 +14312,8 @@ async function executePaperclipNativeSessionAttempt(
             failureDetail: outputRedactor.redact({
               message,
               ...(providerFailure ? { providerFailure } : {}),
+              ...(recoveryProviderFailure ? { recoveryProviderFailure } : {}),
+              ...(providerFailedStage ? { providerFailedStage } : {}),
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
               originalFailureCode:
@@ -20489,6 +20531,12 @@ async function createRunnerdBackendWithinSessionClaim(
       transientResumeProviderStateReadFailure = undefined;
       try {
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        // The reason says only "Provider request failed" for a typed refusal:
+        // name it in the server log whether the run then fails or replaces.
+        const refusal = result.recovered ? null
+          : nativeProviderRefusalEvidence(result as { providerFailure?: unknown; providerFailedStage?: unknown });
+        if (refusal) logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
+          ...refusal.attributes }, "native session resume refused by provider");
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
         }

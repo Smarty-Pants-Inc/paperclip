@@ -1,5 +1,6 @@
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import { codexProviderFailure } from "./provider-failure.js";
+import { providerFailureFromError, providerStartupFailedStage } from "../provider-failure.js";
 import { writeManagedCodexObservability, redactObservabilityDiagnostic } from "../agent-observability.js";
 import { trustCodexStartupRoot } from "./codex-startup-trust.js";
 import { readCodexThreadState, readCodexTurnMetadata } from "./codex-history.js";
@@ -812,9 +813,15 @@ export class CodexAppServerDriver implements HarnessDriver {
       const resumeStateUnavailable = !classified && isRunnerResumeStateUnavailable(error)
         && !persistedSessionInFlight(snapshot);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE : undefined);
+      // The reason below carries only "Provider request failed" for a typed
+      // refusal. Keep the typed failure beside it so the host can log it.
+      const providerFailure = providerFailureFromError(error);
+      const providerFailedStage = providerFailure ? providerStartupFailedStage(error) : null;
       return {
         recovered: false,
         reason: redactCodexDiagnostic(String(error)),
+        ...(providerFailure ? { providerFailure } : {}),
+        ...(providerFailedStage ? { providerFailedStage } : {}),
         ...(failureClass ? { failureClass } : {}),
         ...(resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(transport.runnerExitConfirmed?.() === true ? { runnerExitConfirmed: true as const } : {}),
