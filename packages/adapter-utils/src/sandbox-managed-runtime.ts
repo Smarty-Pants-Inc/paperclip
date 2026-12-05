@@ -3,6 +3,7 @@ import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedG
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileInHelper } from "./exec-file-helper.js";
 import {
   constants as fsConstants,
   createReadStream,
@@ -929,7 +930,9 @@ async function persistDurableSeedArchive(input: {
 }
 
 async function execTar(args: string[]): Promise<void> {
-  await execFile("tar", args, {
+  // Started by the helper process: a fork from this process blocks its main
+  // thread for a time that grows with its memory (see exec-file-helper.ts).
+  await execFileInHelper("tar", args, {
     env: {
       ...process.env,
       COPYFILE_DISABLE: "1",
