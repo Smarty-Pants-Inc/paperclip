@@ -4,6 +4,8 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRun
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
+import { hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
@@ -246,11 +248,23 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
     eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.environmentId, target.environmentId),
     eq(environmentLeases.provider, target.providerKey), eq(environmentLeases.providerLeaseId, target.sandboxLeaseAcquisition.providerLeaseId)));
+  // An acknowledged pause can settle without a result. Its retained Runner
+  // still has to pass the caller's suspended-state and journal checks.
+  let acknowledgedPauseStop = false;
+  if (owner?.phase === "terminal_failure" && owner.failureCode === "native_retry_cancelled"
+    && owner.resultId === null && owner.recoveryState === null && owner.leaseOwner === null) {
+    const [stoppedRun] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+      nativeIssueId: heartbeatRuns.nativeIssueId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.runtimeMode, "native"))).limit(1);
+    acknowledgedPauseStop = stoppedRun?.status === "cancelled" && hasAcknowledgedNativeRunStopReceipt(stoppedRun)
+      && isGovernancePauseStop(stoppedRun);
+  }
   const recordedCwd = leases.length === 1 ? leases[0].metadata?.remoteCwd : undefined;
-  if (!owner || !owner.resultId || owner.recoveryState || typeof recordedCwd !== "string"
+  if (!owner || (!owner.resultId && !acknowledgedPauseStop) || owner.recoveryState || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
-    warnRetainedSandboxBindingRefusal(!owner ? "c2 finalization_row_missing" : !owner.resultId ? "c3 result_id_null"
+    warnRetainedSandboxBindingRefusal(!owner ? "c2 finalization_row_missing" : !owner.resultId && !acknowledgedPauseStop ? "c3 result_id_null"
       : owner.recoveryState ? "c4 recovery_state_set" : leases.length !== 1 ? "c5 lease_rows_not_one"
       : typeof recordedCwd !== "string" ? "c5 recorded_cwd_not_string"
       : !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd) ? "c6 cwd_mismatch" : "c7 lease_status_not_allowed",
@@ -260,7 +274,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
-  if (owner.leaseOwner || owner.phase !== "committed") {
+  if (owner.leaseOwner || (owner.phase !== "committed" && !acknowledgedPauseStop)) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
