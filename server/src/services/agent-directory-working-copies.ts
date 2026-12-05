@@ -191,7 +191,9 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     // agent shares that lock, and another run can hold it across its own sandbox
     // collection, checkpoint or cleanup for longer than the lock wait.
     const rebindsLiveCopy = row !== null && !disposableRemoteCopy(row) && !row.processStoppedAt
-      && !completed.has(row.state) && row.state !== "preparing";
+      && !completed.has(row.state) && row.state !== "preparing"
+      // A warm successor reuses this copy's roots and writes them under the lock.
+      && row.state !== "warm_saved" && row.state !== "superseded";
     if (row && !serialHeld && !rebindsLiveCopy) {
       // Restart preparation can replace a completed copy under the same run ID.
       // Join cleanup's lock before resetting its receipt or creating new bytes.
