@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test *.test.mjs",
+    "test": "node ../../scripts/ci-profile/node-test.mjs *.test.mjs",
     "init": "node cli.mjs init",
     "serve": "node cli.mjs serve",
     "provision": "node cli.mjs provision",

@@ -412,7 +412,10 @@ describe("durable sandbox creation through the runtime entry point", () => {
   it("does not attach a sandbox to a run stopped during creation", async () => {
     beforeReply = async () => { await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, runId)); };
     await expect(acquire()).rejects.toThrow("run authority changed");
-    expect(await db.select().from(environmentLeases)).toHaveLength(0);
+    expect(await db.select().from(environmentLeases)).toEqual([expect.objectContaining({
+      companyId, environmentId, heartbeatRunId: runId, providerLeaseId: [...resources.values()][0],
+      status: "pending_cleanup", failureReason: "sandbox_stop_pending",
+    })]);
     await due(); await runtime().flushDeferredOrphanCleanups();
     expect(await db.select().from(environmentLeases)).toEqual([expect.objectContaining({ status: "pending_cleanup" })]);
   });

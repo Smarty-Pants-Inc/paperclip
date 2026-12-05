@@ -1,0 +1,6 @@
+# access
+.agents/skills/verify-paperclip/tests/test_ownership.py
+tests/runner-e2e/test_everyday_artifact.py
+
+# pure
+scripts/evals-hub/test_build.py

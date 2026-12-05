@@ -1,0 +1,95 @@
+name: Test waste checks
+on:
+  pull_request:
+    branches: [smarty/main]
+  push:
+    branches: [smarty/main]
+permissions:
+  contents: read
+env:
+  # Use the tested PR merge's first parent or the start of the whole push.
+  RANGE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+jobs:
+  python-test-ratchet:
+    name: Python test ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          # Full history also resolves before for multi-commit / merge pushes.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve fork-authored range
+        run: |
+          upstream=refs/remotes/test-waste/upstream-master
+          git fetch --no-tags https://github.com/paperclipai/paperclip.git "refs/heads/master:$upstream"
+          check_base="$(python3 -I -B .github/ci/fork-test-range.py --base "$RANGE_BASE" --upstream "$upstream")"
+          printf 'CHECK_BASE=%s\n' "$check_base" >> "$GITHUB_ENV"
+      - name: Ratchet changed Python tests
+        run: python3 -I -B .github/ci/python_test_ratchet.py --base "$CHECK_BASE" --head HEAD
+  test-lint:
+    name: test-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve fork-authored range
+        run: |
+          upstream=refs/remotes/test-waste/upstream-master
+          git fetch --no-tags https://github.com/paperclipai/paperclip.git "refs/heads/master:$upstream"
+          check_base="$(python3 -I -B .github/ci/fork-test-range.py --base "$RANGE_BASE" --upstream "$upstream")"
+          printf 'CHECK_BASE=%s\n' "$check_base" >> "$GITHUB_ENV"
+      - name: Select changed test files (no tools for an empty scope)
+        id: test-files
+        run: python3 -I -B .github/ci/diff-test-lint.py select --base "$CHECK_BASE"
+      - name: Prepare Node 24
+        if: steps.test-files.outputs.changed == 'true'
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Record Node version for the tool cache
+        if: steps.test-files.outputs.changed == 'true'
+        id: node
+        run: node -p '"version=" + process.versions.node' >> "$GITHUB_OUTPUT"
+      - name: Restore pinned lint tools
+        if: steps.test-files.outputs.changed == 'true'
+        id: lint-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/test-lint-tools
+          key: test-lint-linux-x64-node${{ steps.node.outputs.version }}-bun1.4.0-${{ hashFiles('.github/ci/diff-test-lint.py', '.github/ci/test-lint-policy.mjs', '.github/ci/test-lint-node.mjs', '.github/ci/test-lint-tools/package*.json') }}
+      - name: Prepare checksum-verified Bun
+        if: steps.test-files.outputs.changed == 'true' && steps.lint-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-linux-x64.zip
+          echo '2d03fb5fb83ac8b567aca0a281b2ce1a1a19d488f56c2968d88c3f25e92fe452  bun.zip' | sha256sum -c -
+          unzip -q -o bun.zip
+          printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Install and build from pinned refs and frozen locks
+        if: steps.test-files.outputs.changed == 'true' && steps.lint-cache.outputs.cache-hit != 'true'
+        run: python3 -I -B .github/ci/diff-test-lint.py install --tools "$RUNNER_TEMP/test-lint-tools"
+      - name: Gate only added-line findings (empty scope passes)
+        run: python3 -I -B .github/ci/diff-test-lint.py check --base "$CHECK_BASE" --tools "$RUNNER_TEMP/test-lint-tools" --out "$RUNNER_TEMP/test-lint-output"
+      - name: Retain lint diagnostics and added-line selection
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-lint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-lint-output
+          if-no-files-found: ignore
+          retention-days: 7

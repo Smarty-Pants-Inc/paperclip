@@ -275,7 +275,7 @@ describe("automatic retained workspace recovery", () => {
       expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("done");
       expect((await request(app).get(`/api/issues/${f.issueId}/queued-comments`).expect(200)).body.entries).toEqual([]);
       expect((await request(app).get(`/api/issues/${f.issueId}`).expect(200)).body.interruption)
-        .toMatchObject({ state: "resolved", canRetry: false });
+        .toBeNull();
       if (mode === "automatic_lost") await heartbeat.resumeRemoteStopComments(await run(f.runId));
       else await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId);
       expect(startTurn).toHaveBeenCalledOnce();

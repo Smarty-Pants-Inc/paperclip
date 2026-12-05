@@ -40,10 +40,11 @@ jobs:
           version: 9.15.4
       - uses: ./.github/actions/setup-ci-dependencies
       - name: Prove conservative graphs, exact partitions, manifests and failure fallbacks
-        run: node --test scripts/ci/test-selection*.test.mjs scripts/ci/vitest-impact-report.integration.test.mjs
+        run: node scripts/ci-profile/node-test.mjs scripts/ci/test-selection*.test.mjs scripts/ci/vitest-impact-report.integration.test.mjs
       - name: Qualify selection against the real Paperclip workspace
         env:
           NODE_ENV: test
+          PAPERCLIP_CI_UNIT_GATE: 'off'
           VITEST: 'true'
         run: |
           node --input-type=module <<'NODE'
@@ -84,11 +85,11 @@ jobs:
       - name: Install isolated qualification tools
         run: npm install --prefix "$RUNNER_TEMP/ci-tools" --no-audit --no-fund turbo@2.11.10 pnpm@9.15.4
       - name: Prove planning and required checks
-        run: node --test .github/scripts/tests/ci-plan.test.mjs .github/scripts/tests/ci-routing.test.mjs
+        run: node scripts/ci-profile/node-test.mjs .github/scripts/tests/ci-plan.test.mjs .github/scripts/tests/ci-routing.test.mjs
       - name: Prove real cache reuse and invalidation
         env:
           PAPERCLIP_CI_TEST_TURBO: ${{ runner.temp }}/ci-tools/node_modules/.bin/turbo
-        run: PATH="$RUNNER_TEMP/ci-tools/node_modules/.bin:$PATH" node --test scripts/ci/cache.integration.test.mjs
+        run: PATH="$RUNNER_TEMP/ci-tools/node_modules/.bin:$PATH" node scripts/ci-profile/node-test.mjs scripts/ci/cache.integration.test.mjs
       - name: Check the real repository task graph
         env:
           CI_TURBO_BIN: ${{ runner.temp }}/ci-tools/node_modules/.bin/turbo

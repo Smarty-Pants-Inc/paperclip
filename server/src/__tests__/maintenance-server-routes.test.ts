@@ -675,7 +675,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
   }, 150_000);
 
   maintenanceTest.concurrent("expires an ordinarily published backup after its ordinary task close without losing run history", async ({ databaseUrl, expect }) => {
-    const server = await startMaintenanceServer(databaseUrl, { enabled: false, clock: true });
+    const server = await startMaintenanceServer(databaseUrl, { enabled: false, clock: true, nativeHarnessBackupExpirationEnabled: true });
     const fixture = createDb(databaseUrl, { maxConnections: 1 });
     try {
       await server.settled();
