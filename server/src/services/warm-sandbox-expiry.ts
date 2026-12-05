@@ -8,11 +8,11 @@ import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
  * Warm sandbox expiry.
  *
  * A warm run ends with its reusable lease `retained` and its sandbox still
- * running, so the next turn on the same task starts warm. Once the run's warm
- * window has passed, nothing needs that sandbox running: the warm runner has
- * already gone idle. Before this, only the provider's own idle auto-stop ever
- * stopped it, and any provider activity (or a provider with no auto-stop) kept
- * it running, and billing, indefinitely.
+ * running, so the next turn on the same task starts warm. Physical stop follows
+ * the runner's idle window by two minutes. The original stop-only path assumes
+ * its controller's in-memory timer already closed and saved the runner; a hard
+ * controller restart loses that timer. The optional close-claim boundary below
+ * is groundwork for recovery, not an installed recover-and-close owner.
  *
  * The warm window is the run's resolved runner idle timeout
  * (`resolveWarmRunnerIdleTimeoutMsForRun`). Acquisition saves it on the lease; the window starts when
@@ -49,12 +49,69 @@ function positiveWindowSql(value: ReturnType<typeof sql>) {
     then (${value})::numeric end`;
 }
 
-/** Epoch ms when the lease's warm window ends. */
-export function warmWindowEndsAtSql() {
+/** Epoch ms when the runner's idle window ends, without the box-stop margin. */
+export function warmRunnerIdleEndsAtSql() {
   const window = sql`least(coalesce(
     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
-  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
+  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window})`;
+}
+
+/** The existing physical-stop deadline remains two minutes after runner close. */
+export function warmWindowEndsAtSql() {
+  return sql`(${warmRunnerIdleEndsAtSql()} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
+}
+
+export const WARM_RUNNER_IDLE_CLOSE_KEY = "warmRunnerIdleClose";
+export const WARM_RUNNER_IDLE_CLOSE_FAILED_KEY = "warmRunnerIdleCloseFailed";
+
+function warmRunnerIdleCloseExpiresAtSql() {
+  return positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_RUNNER_IDLE_CLOSE_KEY}->'expiresAtMs'`);
+}
+
+function warmRunnerIdleCloseHeldSql() {
+  const expires = warmRunnerIdleCloseExpiresAtSql();
+  // A malformed claim is not permission to stop its runner. Its owner must
+  // settle it explicitly; a valid abandoned claim wakes at its saved expiry.
+  return sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${WARM_RUNNER_IDLE_CLOSE_KEY}
+    and (${expires} is null or ${expires} > extract(epoch from clock_timestamp()) * 1000))`;
+}
+
+/** Selection hint only, not proof of ownership or a verified save. The close
+ * owner must revalidate the exact run, checkpoint, journal and backup digest.
+ * Published stamps use canonical UTC ISO strings, so comparison needs no cast
+ * of potentially malformed provider metadata to a PostgreSQL timestamp. */
+export function warmRunnerUnclosedSql() {
+  const stamp = sql`${environmentLeases.metadata}->'nativeHarnessBackup'`;
+  return sql`(jsonb_typeof(${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}) = 'number'
+    and exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
+      and run.company_id = ${environmentLeases.companyId} and run.runtime_mode = 'native' and run.status = 'succeeded'
+      and not coalesce(${stamp}->>'schema' = 'paperclip.native-harness-backup-stamp.v2'
+        and ${stamp}->>'authorizedProviderLeaseId' = ${environmentLeases.providerLeaseId}
+        and ${stamp}->>'normalizedSessionId' = run.native_session_id::text
+        and ${stamp}->>'runnerInstanceId' = run.runner_instance_id::text
+        and ${stamp}->>'completedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$'
+        and ${stamp}->>'completedAt' >= to_char(${environmentLeases.lastUsedAt} at time zone 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), false)))`;
+}
+
+/** This callback claims and registers tracked close work, not provider I/O in
+ * the sweep. It must prove the previous controller gone, serialize with lease
+ * reuse and run admission, and publish a verified save before releasing its
+ * durable claim. A selected lease alone never authorizes session.close(). */
+export type ClaimWarmRunnerIdleClose = (lease: typeof environmentLeases.$inferSelect) => Promise<void>;
+
+export async function closeUnownedWarmRunnersPastWindow(
+  db: Db, claimClose: ClaimWarmRunnerIdleClose, now = new Date(),
+): Promise<{ inspected: number }> {
+  const ends = warmRunnerIdleEndsAtSql();
+  const due = await db.select().from(environmentLeases).where(and(
+    warmSandboxExpiryCandidateCondition(), warmRunnerUnclosedSql(),
+    sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${WARM_RUNNER_IDLE_CLOSE_FAILED_KEY})`,
+    sql`${ends} <= ${now.getTime()}`,
+  )).orderBy(asc(environmentLeases.lastUsedAt)).limit(STOP_PAGE_SIZE);
+  for (const lease of due) await claimClose(lease);
+  return { inspected: due.length };
 }
 
 /**
@@ -67,7 +124,7 @@ export function warmWindowEndsAtSql() {
  * releases through the plugin rather than the verified stop-only contract, so
  * it cannot promise to keep the task's files.
  */
-export function warmSandboxExpiryCandidateCondition() {
+export function warmSandboxExpiryCandidateCondition(includeIdleCloseClaims = false) {
   return and(
     eq(environmentLeases.status, "retained"),
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
@@ -79,6 +136,7 @@ export function warmSandboxExpiryCandidateCondition() {
       'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', 'runnerTaskSourceConsumer',
       'portableTaskSuccessor', 'reusableLeaseSuccessor', 'reusableSandboxLeaseSuperseded',
       ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`,
+    includeIdleCloseClaims ? undefined : sql`not ${warmRunnerIdleCloseHeldSql()}`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
     sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
@@ -93,10 +151,19 @@ export function warmSandboxExpiryCandidateCondition() {
   );
 }
 
-/** When the next retained warm sandbox's window ends, or null when none waits. */
-export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ next: sql<string | null>`min(${warmWindowEndsAtSql()})` })
-    .from(environmentLeases).where(warmSandboxExpiryCandidateCondition());
+/** Next physical stop, or (when explicitly enabled by a close owner) the
+ * earlier unsaved-runner deadline. Do not enable runner-close wakes until the
+ * recover-and-close owner and its admission fence are installed together. */
+export async function nextWarmSandboxStopAt(db: Db, includeRunnerClose = false): Promise<number | null> {
+  const stop = warmWindowEndsAtSql();
+  const deadline = includeRunnerClose ? sql`case when ${warmRunnerUnclosedSql()}
+    and not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${WARM_RUNNER_IDLE_CLOSE_FAILED_KEY})
+    then ${warmRunnerIdleEndsAtSql()} else ${stop} end` : stop;
+  const expires = warmRunnerIdleCloseExpiresAtSql();
+  const [row] = await db.select({ next: sql<string | null>`min(case
+    when ${warmRunnerIdleCloseHeldSql()} and ${expires} is null then null
+    else greatest(${deadline}, coalesce(${expires}, 0)) end)` })
+    .from(environmentLeases).where(warmSandboxExpiryCandidateCondition(true));
   return row?.next == null ? null : Number(row.next);
 }
 

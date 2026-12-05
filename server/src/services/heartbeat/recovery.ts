@@ -34,7 +34,8 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
-import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { closeUnownedWarmRunnersPastWindow, stopWarmSandboxesPastWindowWhenDue,
+  type ClaimWarmRunnerIdleClose } from "../warm-sandbox-expiry.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   hasStopOnlyCleanup,
@@ -169,6 +170,9 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   >;
   getRunWorkspaceSettlement: ReturnType<typeof createHeartbeatRunState>["getRunWorkspaceSettlement"];
   environmentRuntime: ReturnType<typeof environmentRuntimeService>;
+  /** Install only with the native close owner's lease-reuse/admission fence
+   * and the cleanup worker's earlier runner-close deadline enabled together. */
+  claimWarmRunnerIdleClose?: ClaimWarmRunnerIdleClose;
   pluginWorkerManager?: WorkspaceWorkers;
   environmentsSvc: Pick<ReturnType<typeof environmentService>, "getById" | "getLeaseById" | "releaseLease">;
   instructionCopies: Pick<ReturnType<typeof agentInstructionWorkingCopyService>, "recoverStopped" | "recoverCaptured">;
@@ -1894,11 +1898,20 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
       logger.warn({ errorKind: "abandoned_workspace_files_expiry_failed" }, "abandoned workspace file expiry failed; a later sweep retries");
     });
-    // A warm sandbox whose warm window ended is handed to the stop-only cleanup
-    // here, so the rows read below already include its first stop.
-    if (!manualRetry) await stopWarmSandboxesPastWindowWhenDue(db).catch(() => {
-      logger.warn({ errorKind: "warm_sandbox_expiry_failed" }, "warm sandbox expiry failed; a later sweep retries");
-    });
+    // Claim close/save before handing an expired warm box to stop-only cleanup.
+    // The optional owner is deliberately not installed by the partial build:
+    // selecting an ended run alone cannot fence a newly attaching turn.
+    if (!manualRetry) {
+      try {
+        if (dependencies.claimWarmRunnerIdleClose) {
+          await closeUnownedWarmRunnersPastWindow(db, dependencies.claimWarmRunnerIdleClose, now);
+        }
+        await stopWarmSandboxesPastWindowWhenDue(db, now);
+      } catch {
+        // Do not proceed to expiry stops after an uncertain close claim write.
+        logger.warn({ errorKind: "warm_sandbox_expiry_failed" }, "warm sandbox expiry failed; a later sweep retries");
+      }
+    }
 
     const rows = await db
       .select()
