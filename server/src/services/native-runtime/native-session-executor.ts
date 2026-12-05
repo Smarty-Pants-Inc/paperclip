@@ -16905,7 +16905,17 @@ function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provide
     && Array.isArray(provider.pendingEvents) && provider.pendingEvents.length === 0
     && Array.isArray(provider.queuedEvents) && provider.queuedEvents.length === 0
     && Object.keys(record(record(provider.toolBridge).pending)).length === 0
-    && provider.activeProviderResultFingerprint == null;
+    && (provider.activeProviderResultFingerprint == null
+      // A prepared task retains its accepted finish receipt after the turn.
+      // It is not pending work once that exact provider turn is complete.
+      || (record(provider.config).provider === "pi_rpc"
+        && record(provider.config).conversationMode === "prepared"
+        && provider.completedTurnAuthoritative === true
+        && typeof provider.completedProviderTurnId === "string" && provider.completedProviderTurnId.trim().length > 0
+        && record(provider.toolBridge).turnClosed === true
+        && typeof provider.activeProviderResultFingerprint === "string"
+        && /^sha256:[0-9a-f]{64}$/.test(provider.activeProviderResultFingerprint)
+        && ["done", "blocked", "needs_review", "yielded"].includes(String(provider.activeProviderResultDisposition))));
 }
 
 const REMOTE_RUNNER_IDENTITY_FIELDS = [
