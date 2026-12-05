@@ -946,6 +946,52 @@ describe("persistent agent directories", () => {
     } finally { shell.mockRestore(); }
   });
 
+  describe("agent row lock during the preparation copy", () => {
+    // True when another session can take the canonical writers' row lock now.
+    const agentRowLockFree = () => db.transaction(async tx => {
+      await tx.execute(sql`select 1 from agents where id = ${agentId} for no key update nowait`);
+      return true;
+    }).catch((error: { code?: string; cause?: { code?: string } }) => {
+      if ((error.cause?.code ?? error.code) !== "55P03") throw error;
+      return false;
+    });
+    it("holds no agent row lock and no open transaction while it copies", async () => {
+      const original = fs.cp.bind(fs);
+      const observed: Array<{ free: boolean; idleInTransaction: number }> = [];
+      const copy = vi.spyOn(fs, "cp").mockImplementation(async (source, destination, options) => {
+        const free = await agentRowLockFree();
+        const [sessions] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
+          where application_name = 'paperclip-file-storage' and state like 'idle in transaction%' and datname = current_database()`);
+        observed.push({ free, idleInTransaction: sessions!.count });
+        return original(source, destination, options);
+      });
+      try {
+        const row = await run();
+        expect(observed).toEqual([{ free: true, idleInTransaction: 0 }]);
+        expect(row.state).toBe("prepared");
+        expect(await fs.readFile(path.join(row.localRoot, entryFile), "utf8")).toBe(initial);
+        expect(await copies.hasChanges({ companyId, runId: row.runId })).toBe(false);
+      } finally { copy.mockRestore(); }
+    });
+    it("copies again under the agent row lock when the agent files change during the copy", async () => {
+      const original = fs.cp.bind(fs);
+      const free: boolean[] = [];
+      const copy = vi.spyOn(fs, "cp").mockImplementation(async (source, destination, options) => {
+        free.push(await agentRowLockFree());
+        await original(source, destination, options);
+        // A canonical writer finishes after the unlocked copy read the tree.
+        if (free.length === 1) await fs.writeFile(path.join(root, "late.txt"), "late");
+      });
+      try {
+        const row = await run();
+        expect(free).toEqual([true, false]);
+        expect(row.state).toBe("prepared");
+        expect(await fs.readFile(path.join(row.localRoot, "late.txt"), "utf8")).toBe("late");
+        expect(await copies.hasChanges({ companyId, runId: row.runId })).toBe(false);
+      } finally { copy.mockRestore(); }
+    });
+  });
+
   it.each(["succeeded", "failed", "cancelled", "timed_out", "interrupted"])("registers staging ownership before copying and cleans preparation for a %s run after restart", async (status) => {
     const original = fs.cp.bind(fs);
     const copy = vi.spyOn(fs, "cp").mockImplementationOnce(async (source, destination, options) => {
