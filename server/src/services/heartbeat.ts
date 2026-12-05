@@ -53,7 +53,7 @@ import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
-import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
+import { AgentDirectoryPreparationDeferral, agentDirectoryBusyRetryDelayMs, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { testFaultReattachPreparation } from "./heartbeat/test-fault-reattach-preparation.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
@@ -69,7 +69,7 @@ import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
-import { nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim } from "./native-runtime/native-execution-lease.js";
+import { handBackFailedReattachPreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
@@ -2150,6 +2150,9 @@ export function heartbeatService(
       Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
     let nativeSessionResumeScheduled = false;
     let restartClaimLapsed = false;
+    // Set when a failed re-attach preparation handed this same run back to
+    // restart recovery: the time its re-attach is dispatched again.
+    let reattachPreparationHandBackAt: Date | null = null;
     // The executor detached for "the next controller" because its own lease
     // lapsed (for example after a stall), with no shutdown or hot-restart
     // handoff. The next controller is this process: recover the run here once
@@ -4053,6 +4056,46 @@ export function heartbeatService(
           return;
         }
         if (await leaveToNextController(err)) return;
+        // A preparation that failed under a live remote re-attach claim never
+        // entered the executor, so nothing contacted or closed that run's
+        // Runner. Failing the run here keeps its sandbox with that Runner alive
+        // and unowned, and every later run on the sandbox is refused
+        // (runner_port_holder_owner_not_settled). Hand the same run back to
+        // restart recovery instead: only its own re-attach can continue or
+        // close that Runner. Bounded and recorded; past the bound, or after a
+        // Stop, the failure below applies exactly as before.
+        const reattachClaim = runOptions.nativeRestartRecovery;
+        if (reattachClaim?.kind === "reattach_remote_runner" && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
+          const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
+            leaseOwner: reattachClaim.leaseOwner, controllerGeneration: reattachClaim.controllerGeneration,
+            providerAttempt: reattachClaim.providerAttempt }).catch(handBackError => {
+            logger.warn({ err: handBackError, runId: run.id }, "failed re-attach preparation could not be handed back to restart recovery");
+            return null;
+          });
+          const failureCode = typeof (err as { code?: unknown })?.code === "string"
+            && /^[A-Za-z][A-Za-z0-9_]{0,80}$/.test((err as { code: string }).code) ? (err as { code: string }).code : null;
+          if (handBack?.handedBack) {
+            reattachPreparationHandBackAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
+            nativeSessionResumeScheduled = true;
+            logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, failureCode,
+              nextAttemptAt: reattachPreparationHandBackAt.toISOString() },
+              "preparation failed under a live remote re-attach claim; the same run is handed back to restart recovery");
+            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
+              message: "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
+              payload: { retryReasonCode: "reattach_preparation_failed", handBack: handBack.count,
+                maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, failureCode,
+                nextAttemptAt: reattachPreparationHandBackAt.toISOString() } }).catch(() => undefined);
+            return;
+          }
+          if (handBack) {
+            logger.warn({ runId: run.id, reason: handBack.reason, handBacks: handBack.count, failureCode },
+              "failed re-attach preparation was not handed back; the run fails with its Runner unsettled");
+            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "error",
+              message: "Preparation failed while re-attaching to this run's live Runner and the run was not handed back; it fails with that Runner unsettled",
+              payload: { retryReasonCode: "reattach_preparation_failed", handedBack: false, reason: handBack.reason,
+                handBacks: handBack.count, maxHandBacks: REATTACH_PREPARATION_MAX_HAND_BACKS, failureCode } }).catch(() => undefined);
+          }
+        }
         // An unretired predecessor on a reused sandbox: no provider work ran,
         // so the next attempt starts on a fresh sandbox restored from the save.
         const predecessorRetirementFallback = await preparePredecessorRetirementFallback(db, run, err).catch(error => {
@@ -4432,6 +4475,7 @@ export function heartbeatService(
         activeRunExecutions.delete(run.id);
         heartbeatQueue.releaseClaimBackoffsForTask(run);
         if (restartClaimLapsed || detachedWithoutHandoff) scheduleNativeSessionResumeDispatch(run.id, new Date(), "restart");
+        else if (reattachPreparationHandBackAt) scheduleNativeSessionResumeDispatch(run.id, reattachPreparationHandBackAt, "restart");
         // A failed owned Stop remains visible until this exact executor settles,
         // including a graceful exit result arriving after the cancellation error.
         // It is never retained beyond the active execution's cleanup.
