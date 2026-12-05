@@ -78,7 +78,20 @@ const blockerRunFields = {
 export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
   "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
 
-export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
+/**
+ * `ignoreHeldReusableLease` is for one caller, the queue's claim of a run that
+ * continues a SUCCEEDED run which is not the task's execution owner. It leaves
+ * out one kind of lease row and nothing else: a `reuse_by_environment` lease
+ * the run merely still holds (active or retained, not released) with no
+ * cleanup pending, failed or in flight. That lease is the box the task's next
+ * run takes over, so nothing releases it before that run starts. Every other
+ * hold stays: the manual-admission hold, the finalization owner, an owned or
+ * open finalization row, and any lease in `pending_cleanup`, with a pending or
+ * failed cleanup, or with a cleanup in flight.
+ */
+export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
+  ignoreHeldReusableLease?: boolean;
+}): Promise<boolean> {
   if (await nativeManualAdmissionHoldsExecution(db, { companyId, runId })) return true;
   // Recovery saved the files and re-stopped this sandbox before queueing its
   // destroy. That destroy is resource cleanup, not a live owner of the run.
@@ -95,6 +108,10 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
     OR EXISTS (SELECT 1 FROM ${environmentLeases}
       WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${runId}
         ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map(id => sql`${id}`), sql`, `)})` : sql``}
+        ${options?.ignoreHeldReusableLease ? sql`AND NOT (${environmentLeases.releasedAt} IS NULL
+          AND ${environmentLeases.status} IN ('active', 'retained') AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+          AND COALESCE(${environmentLeases.cleanupStatus}, 'success') = 'success'
+          AND COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false')` : sql``}
         AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
             ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
               AND ${environmentLeases.cleanupStatus} = 'success', false))
