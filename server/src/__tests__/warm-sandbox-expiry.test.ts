@@ -352,6 +352,30 @@ suite("warm sandbox expiry", () => {
     expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
   });
 
+  it.each([
+    ["the owed row's due is last", { warmReleasedAgoMs: 10 * MINUTE, keptDeferredAgoMs: 4 * MINUTE, keptMinutes: 3 }, "kept"],
+    ["the warm row's end is last", { warmReleasedAgoMs: 8 * MINUTE, keptDeferredAgoMs: 40 * MINUTE, keptMinutes: 30 }, "warm"],
+  ] as const)("one box with a warm row past its end and a kept-up owed row is stopped once, both rows settled: %s",
+    async (_name, input, carrier) => {
+      const box = `sandbox://fake/mixed-${randomUUID()}`;
+      const warm = await warmRetained({ releasedAgoMs: input.warmReleasedAgoMs, windowMs: 5 * MINUTE, providerLeaseId: box });
+      const kept = await keptUp({ deferredAgoMs: input.keptDeferredAgoMs, minutes: input.keptMinutes, box, task: await secondTask() });
+
+      expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+      expect((await row(carrier === "kept" ? kept.id : warm)).status).toBe("pending_cleanup");
+      const teardown = vi.fn(async ({ lease }: { lease: { providerLeaseId: string | null } }) =>
+        ({ providerLeaseId: lease.providerLeaseId, state: "stopped" }));
+      await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: teardown } as unknown as HeartbeatEnvironmentRuntime })
+        .sweepPendingCleanupLeases({ backoffMs: 5 * MINUTE });
+      expect(teardown).toHaveBeenCalledOnce();
+      for (const id of [warm, kept.id]) {
+        const settled = await row(id);
+        expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+        expect(hasConfirmedSandboxStopAndRetain(settled)).toBe(true);
+      }
+      expect(await nextWarmSandboxStopAt(db)).toBeNull();
+    });
+
   it("per-turn keep-up (B): a take misses while another row's stop of the same box is in flight", async () => {
     const box = `sandbox://fake/shared-${randomUUID()}`;
     const kept = await keptUp({ deferredAgoMs: 2 * MINUTE, box });

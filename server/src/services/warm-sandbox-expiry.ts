@@ -3,8 +3,8 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
-import { PER_TURN_KEEPUP_TAKEN_KEY, owedKeptUpDueSql, owedKeptUpRowSql, perTurnKeepUpDueAtSql,
-  readPerTurnKeepUp } from "./per-turn-keepup.js";
+import { boxStopNonHolderSql, PER_TURN_KEEPUP_TAKEN_KEY, perTurnKeepUpDueAtSql, readPerTurnKeepUp,
+  rowStopDueSql } from "./per-turn-keepup.js";
 import { logger } from "../middleware/logger.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -92,16 +92,17 @@ export function warmSandboxExpiryCandidateCondition() {
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
     sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
       and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
-    // Another row on the same box holds it, except a row that itself only
-    // still owes its per-turn keep-up stop: the box's stop runs once, when its
-    // LAST owed row is due (latest due; ties by id) and no run is starting on
-    // any owed row's task, and settles every owed row on the box.
+    // Another row on the same box holds it, except a row whose own hold has
+    // ended (it owes its per-turn keep-up stop, or its warm window ended): the
+    // box's stop runs once, carried by the row with the LAST due (ties by id),
+    // never while a run is live or starting on any row of the box, and it
+    // settles every such row on the box.
     sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup')
-      and (not ${owedKeptUpRowSql({ status: sql.raw("other.status"), metadata: sql.raw("other.metadata") })}
-        or ${owedKeptUpDueSql(sql.raw("other.metadata"))} > ${warmWindowEndsAtSql()}
-        or (${owedKeptUpDueSql(sql.raw("other.metadata"))} = ${warmWindowEndsAtSql()} and other.id > ${environmentLeases.id})
+      and (not ${boxStopNonHolderSql("other")}
+        or ${rowStopDueSql("other")} > ${warmWindowEndsAtSql()}
+        or (${rowStopDueSql("other")} = ${warmWindowEndsAtSql()} and other.id > ${environmentLeases.id})
         or (other.issue_id is not null and exists (select 1 from heartbeat_runs starting
           where starting.company_id = other.company_id and starting.status = 'running'
           and (starting.issue_id = other.issue_id or starting.native_issue_id = other.issue_id)))))`,

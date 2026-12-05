@@ -4,6 +4,10 @@ import { logger } from "../middleware/logger.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+// Read at call time only (this module and warm-sandbox-expiry import each other).
+import { WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS, WARM_SANDBOX_IDLE_TIMEOUT_KEY } from "./warm-sandbox-expiry.js";
 
 /**
  * Per-turn keep-up.
@@ -170,20 +174,50 @@ export function withoutPerTurnKeepUpKeys<T extends Record<string, unknown> | nul
   return copy as T;
 }
 
+/** Column references of one lease row by SQL alias (`environment_leases` for the unaliased table). */
+function rowColumns(alias: string) {
+  const c = (name: string) => sql.raw(`${alias}.${name}`);
+  return { status: c("status"), metadata: c("metadata"), leasePolicy: c("lease_policy"), heartbeatRunId: c("heartbeat_run_id"),
+    provider: c("provider"), providerLeaseId: c("provider_lease_id"), lastUsedAt: c("last_used_at") };
+}
+
 /**
- * A row that still owes the per-turn keep-up stop and is not live: retained,
- * nothing in flight, and either untaken (`perTurnKeepUp`) or taken by a run
- * that died before recording its own lease (fallback due passed). Such a row
- * never holds its box against a stop: the box's stop settles it too.
+ * Epoch ms at which a row's hold on its box ends: the owed per-turn keep-up
+ * stop (or a dead taker's fallback), else the row's warm window end (the same
+ * expression as `warmWindowEndsAtSql`).
  */
-export function owedKeptUpRowSql(row: { status: SQL | typeof environmentLeases.status;
-  metadata: SQL | typeof environmentLeases.metadata }) {
-  const m = row.metadata;
-  // Never NULL (a row without the keys is simply not owed), so `not` of it is safe.
-  return sql`coalesce((${row.status} = 'retained' and coalesce(${m}->>'pendingCleanupInFlight', 'false') <> 'true'
-    and (jsonb_typeof(${m}->${PER_TURN_KEEPUP_KEY}->'dueAtMs') = 'number'
-      or (jsonb_typeof(${m}->${PER_TURN_KEEPUP_TAKEN_KEY}->'fallbackDueAtMs') = 'number'
-        and (${m}->${PER_TURN_KEEPUP_TAKEN_KEY}->>'fallbackDueAtMs')::numeric <= extract(epoch from now()) * 1000))), false)`;
+export function rowStopDueSql(alias: string) {
+  const r = rowColumns(alias);
+  const windowValue = sql`${r.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`;
+  const window = sql`least(coalesce(case when jsonb_typeof(${windowValue}) = 'number' and (${windowValue})::numeric > 0
+    then (${windowValue})::numeric end, ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
+  return sql`coalesce(${owedKeptUpDueSql(r.metadata)},
+    (extract(epoch from ${r.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS}))`;
+}
+
+/**
+ * One per-box stop rule for warm and kept-up rows: a row no longer holds its
+ * box against a stop when it is an ended run's retained reusable row, nothing
+ * is in flight on it, and either it still owes its per-turn keep-up stop, or
+ * its own stop is due (a warm row past its warm end, or a taken row whose taker
+ * died). Live runs, stops in flight and every other row keep holding the box.
+ * Never NULL.
+ */
+export function boxStopNonHolderSql(alias: string) {
+  const r = rowColumns(alias);
+  return sql`coalesce((${r.status} = 'retained' and ${r.leasePolicy} = 'reuse_by_environment'
+    and coalesce(${r.metadata}->>'driver', '') <> 'plugin' and ${r.heartbeatRunId} is not null
+    and ${r.provider} is not null and ${r.provider} <> 'local' and ${r.providerLeaseId} is not null
+    and not (coalesce(${r.metadata}, '{}'::jsonb) ?| array['nativeWorkspaceExportResume',
+      'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', 'runnerTaskSourceConsumer',
+      'portableTaskSuccessor', 'reusableLeaseSuccessor', 'reusableSandboxLeaseSuperseded',
+      ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])
+    and coalesce(${r.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
+    and coalesce(${r.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'
+    and not exists (select 1 from heartbeat_runs holder_run where holder_run.id = ${r.heartbeatRunId}
+      and holder_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
+    and (jsonb_typeof(${r.metadata}->${PER_TURN_KEEPUP_KEY}->'dueAtMs') = 'number'
+      or ${rowStopDueSql(alias)} <= extract(epoch from now()) * 1000)), false)`;
 }
 
 /** Epoch ms of an owed row's due stop (alias form of `perTurnKeepUpDueAtSql`). */
@@ -206,7 +240,7 @@ export async function settleKeptUpSiblingsAfterStop(tx: Db, lease: { id: string;
   const owed = await tx.select().from(environmentLeases).where(and(ne(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
-    owedKeptUpRowSql({ status: environmentLeases.status, metadata: environmentLeases.metadata }))).for("update");
+    boxStopNonHolderSql("environment_leases"))).for("update");
   const settled: string[] = [];
   const now = new Date();
   for (const sibling of owed) {

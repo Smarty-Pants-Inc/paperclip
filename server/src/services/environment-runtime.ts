@@ -286,7 +286,7 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { owedKeptUpRowSql, PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_RESUMED_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
+import { boxStopNonHolderSql, PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_RESUMED_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
   readPerTurnKeepUp, runCommittedForKeepUp, takeKeptUpLease, waitForKeptUpStopToSettle,
   withoutPerTurnKeepUpKeys } from "./per-turn-keepup.js";
 
@@ -2616,9 +2616,10 @@ function createSandboxEnvironmentDriver(
         const [otherOwner] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
           ne(environmentLeases.id, input.lease.id), eq(environmentLeases.provider, input.lease.provider!),
           eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId!), inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]),
-          // A row that only still owes its per-turn keep-up stop does not hold
-          // the box: this stop settles it too (settleStopOnlyCleanup).
-          sql`not ${owedKeptUpRowSql({ status: environmentLeases.status, metadata: environmentLeases.metadata })}`,
+          // A row whose own hold ended (an owed per-turn keep-up stop, or a
+          // warm row past its warm end) does not hold the box: this stop
+          // settles it too (settleStopOnlyCleanup).
+          sql`not ${boxStopNonHolderSql("environment_leases")}`,
         )).limit(1);
         if (!current || current.status !== "pending_cleanup" || current.companyId !== input.lease.companyId
           || current.metadata?.pendingCleanupAttemptId !== input.lease.metadata?.pendingCleanupAttemptId
