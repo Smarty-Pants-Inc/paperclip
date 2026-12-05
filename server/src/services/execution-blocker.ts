@@ -82,7 +82,12 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
   if (await nativeManualAdmissionHoldsExecution(db, { companyId, runId })) return true;
   // Recovery saved the files and re-stopped this sandbox before queueing its
   // destroy. That destroy is resource cleanup, not a live owner of the run.
-  const recoveredStopped = (await db.select().from(environmentLeases).where(and(
+  // hasRecoveredCleanupStopReceipt reads these eight of the 19 lease columns.
+  const recoveredStopped = (await db.select({
+    id: environmentLeases.id, companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId,
+    provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId,
+    releasedAt: environmentLeases.releasedAt, status: environmentLeases.status, metadata: environmentLeases.metadata,
+  }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId),
     sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
   ))).filter(hasRecoveredCleanupStopReceipt).map(lease => lease.id);

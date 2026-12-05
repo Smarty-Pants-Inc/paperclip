@@ -1142,7 +1142,15 @@ export function secretService(db: Db | DbTransaction) {
 
   async function getSecretVersion(secretId: string, version: number) {
     return db
-      .select()
+      // Readers use these six of the 13 columns; the rest only lengthen the query build.
+      .select({
+        id: companySecretVersions.id,
+        version: companySecretVersions.version,
+        status: companySecretVersions.status,
+        revokedAt: companySecretVersions.revokedAt,
+        material: companySecretVersions.material,
+        providerVersionRef: companySecretVersions.providerVersionRef,
+      })
       .from(companySecretVersions)
       .where(
         and(

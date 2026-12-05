@@ -118,7 +118,10 @@ export async function pendingCaseHandoffForRun(db: Db, runId: string, companyId?
   const scope = companyId ?? await db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, runId)).limit(1).then(rows => rows[0]?.companyId);
   if (!scope) return null;
-  return db.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, scope), eq(caseHandoffs.sourceRunId, runId),
+  // Callers read only these six of the 36 columns; a whole-row select pays the query build for all of them.
+  return db.select({ id: caseHandoffs.id, companyId: caseHandoffs.companyId, issueId: caseHandoffs.issueId,
+    state: caseHandoffs.state, phase: caseHandoffs.phase, createdAt: caseHandoffs.createdAt,
+  }).from(caseHandoffs).where(and(eq(caseHandoffs.companyId, scope), eq(caseHandoffs.sourceRunId, runId),
     eq(caseHandoffs.destinationKind, "agent"),
     inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch", "delivered"])))
     .orderBy(caseHandoffs.createdAt).limit(1).then(rows => rows[0] ?? null);

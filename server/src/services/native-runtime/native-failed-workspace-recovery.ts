@@ -296,6 +296,12 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
   type Entry = { id: string; companyId: string; dueAt: number };
   type Candidate = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId"
     | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">;
+  // check() runs for every waiting entry about every 30 seconds. It reads these
+  // columns, not the whole 82-column run row.
+  const candidateColumns = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode,
+    driverKind: heartbeatRuns.driverKind, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson };
   const eligible = (run: Candidate) => run.nativeIssueId !== null && hasAcknowledgedNativeRunStopRequest(run)
     && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
     && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
@@ -306,10 +312,7 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
     const entries: Entry[] = [];
     let cursor: string | undefined;
     while (canRun() && !signal?.aborted) {
-      const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-        issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode,
-        driverKind: heartbeatRuns.driverKind, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
-        runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(pendingCancelledWorkspace(), scopeCondition(scope),
+      const rows = await db.select(candidateColumns).from(heartbeatRuns).where(and(pendingCancelledWorkspace(), scopeCondition(scope),
         cursor ? gt(heartbeatRuns.id, cursor) : undefined)).orderBy(asc(heartbeatRuns.id)).limit(100);
       for (const row of rows) if (eligible(row)) entries.push({ id: row.id, companyId: row.companyId, dueAt: 0 });
       if (rows.length < 100) return entries;
@@ -319,13 +322,16 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
   }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     if (!await canRecover()) return null;
-    const [run] = await db.select().from(heartbeatRuns)
+    const [run] = await db.select({ ...candidateColumns, contextSnapshot: heartbeatRuns.contextSnapshot,
+      controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt }).from(heartbeatRuns)
       .where(and(pendingCancelledWorkspace(), scopeCondition({ companyId: entry.companyId, runId: entry.id })));
     if (!run || !eligible(run)) return null;
     if (!canRun() || signal?.aborted) throw new Error("Cancelled workspace preservation stopped");
     const controllerDeadline = run.controllerLeaseExpiresAt?.getTime();
     if (controllerDeadline && controllerDeadline > Date.now()) return { ...entry, dueAt: controllerDeadline };
-    const [finalization] = await db.select().from(nativeRunFinalizations).where(and(
+    const [finalization] = await db.select({ resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase,
+      failureCode: nativeRunFinalizations.failureCode, leaseOwner: nativeRunFinalizations.leaseOwner,
+      leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
       eq(nativeRunFinalizations.issueId, run.nativeIssueId!),
     ));
@@ -340,8 +346,8 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
     if (await cancelledWorkspaceSource(db, run)) await preserveNativeFailedWorkspace(db, run, { allowPreterminal: true, requireCancelledStop: true });
     else if (await nativeRunNeverLaunchedRunner(db, run.id, run.companyId)
       && await settleUnchangedNativeWorkspace(db, run.id, run.companyId)) return null;
-    const [current] = await db.select().from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+    const [current] = await db.select({ ...candidateColumns, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
     const currentControllerDeadline = current?.controllerLeaseExpiresAt?.getTime();
     return current && current.status === "cancelled" && eligible(current) ? { ...entry,
       dueAt: currentControllerDeadline && currentControllerDeadline > Date.now() ? currentControllerDeadline : Date.now() + 30_000 } : null;
