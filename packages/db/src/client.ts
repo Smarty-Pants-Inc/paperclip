@@ -444,6 +444,11 @@ export function dedicatedDbConnectionStats(db: Db): DedicatedDbConnectionStats |
   return set ? { ...set.stats } : null;
 }
 
+/** How long this client's dedicated set makes a caller wait for a slot. */
+export function dedicatedDbConnectionWaitMs(db: Db): number {
+  return dedicatedConnectionSets.get(db)?.waitMs ?? DEFAULT_DEDICATED_CONNECTION_WAIT_MS;
+}
+
 function trackClientEnd(client: Db, onEnd: (timeoutSeconds: number | undefined) => Promise<void> | void): void {
   const sql = client.$client;
   const end = sql.end;
