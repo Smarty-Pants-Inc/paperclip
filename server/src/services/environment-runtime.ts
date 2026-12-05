@@ -821,6 +821,32 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Why the stop_and_retain release of a run that ended well (lease status
+ * `released`) on a keep-up environment does not reach the per-turn deferral,
+ * or null when it does, or when the release is none of those. Logged at WARN
+ * by the release, once, on the lease it is about to stop. */
+export function perTurnKeepUpReleaseRefusal(input: {
+  leaseRow: Pick<typeof environmentLeases.$inferSelect, "environmentId">;
+  environment: Pick<Environment, "driver"> | null;
+  leaseSnapshot: Pick<EnvironmentLease, "metadata">;
+  offered: boolean;
+  requestedDisposition: ProviderResourceDisposition | undefined;
+  providerResourceDisposition: ProviderResourceDisposition | undefined;
+  borrowed: boolean;
+  status: string;
+  cancelActiveWork: boolean | undefined;
+}, minutesFor: (environmentId: string | null | undefined) => number = perTurnKeepUpMinutesFor): string | null {
+  if (input.providerResourceDisposition !== "stop_and_retain" || input.status !== "released"
+    || minutesFor(input.leaseRow.environmentId) <= 0) return null;
+  if (input.borrowed) return "borrowed_lease";
+  if (input.requestedDisposition !== "stop_and_retain") return "disposition_not_requested";
+  if (input.cancelActiveWork === true) return "cancel_active_work";
+  if (!input.environment) return "environment_missing";
+  if (getLeaseDriverKey(input.leaseSnapshot, input.environment) !== "sandbox") return "not_sandbox_driver";
+  if (!input.offered) return "not_offered_by_release_road";
+  return null;
+}
+
 function getLeaseDriverKey(
   lease: Pick<EnvironmentLease, "metadata">,
   environment: Pick<Environment, "driver"> | null,
@@ -4090,19 +4116,30 @@ export function environmentRuntimeService(
   async function deferPerTurnStop(leaseRow: typeof environmentLeases.$inferSelect, heartbeatRunId: string) {
     const minutes = perTurnKeepUpMinutesFor(leaseRow.environmentId);
     const metadata = leaseRow.metadata ?? {};
-    if (minutes <= 0 || leaseRow.status !== "active" || leaseRow.leasePolicy !== "reuse_by_environment"
-      || leaseRow.heartbeatRunId !== heartbeatRunId || !leaseRow.provider || leaseRow.provider === "local"
-      || !leaseRow.providerLeaseId || metadata.sandboxProviderPlugin !== true || metadata.driver === "plugin"
-      || hasStopOnlyCleanup(leaseRow) || metadata.pendingCleanupInFlight === true
-      || metadata.legacyShutdownWorkspaceSettlement || abandonedWorkspaceFilesParked(leaseRow)
-      || readPerTurnKeepUp(metadata)) return null;
-    if (await nativeWorkspaceExportPendingForLease(db, leaseRow)) return null;
-    if (!await runCommittedForKeepUp(db, { companyId: leaseRow.companyId, runId: heartbeatRunId })) return null;
+    // Not a listed environment, or a lease whose stop an earlier release already
+    // prepared or owes: nothing is decided here, so nothing is named.
+    if (minutes <= 0 || leaseRow.status !== "active" || hasStopOnlyCleanup(leaseRow)
+      || metadata.pendingCleanupInFlight === true || readPerTurnKeepUp(metadata)) return null;
+    // Every other refusal of an offered run names its failing check, with the
+    // lease, at WARN (the production journal does not carry info lines).
+    const refuse = (reason: string) => {
+      logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, environmentId: leaseRow.environmentId, reason },
+        "per-turn stop not deferred");
+      return null;
+    };
+    if (leaseRow.leasePolicy !== "reuse_by_environment") return refuse("lease_policy_not_reuse_by_environment");
+    if (leaseRow.heartbeatRunId !== heartbeatRunId) return refuse("lease_of_another_run");
+    if (!leaseRow.provider || leaseRow.provider === "local" || !leaseRow.providerLeaseId
+      || metadata.sandboxProviderPlugin !== true || metadata.driver === "plugin") return refuse("not_plugin_sandbox_box");
+    if (metadata.legacyShutdownWorkspaceSettlement) return refuse("legacy_shutdown_workspace_settlement");
+    if (abandonedWorkspaceFilesParked(leaseRow)) return refuse("abandoned_workspace_files_parked");
+    if (await nativeWorkspaceExportPendingForLease(db, leaseRow)) return refuse("workspace_export_pending");
+    if (!await runCommittedForKeepUp(db, { companyId: leaseRow.companyId, runId: heartbeatRunId })) return refuse("run_status_not_succeeded");
     const keepUp = perTurnKeepUpRecord({ runId: heartbeatRunId, minutes });
     const lease = await environmentsSvc.releaseLease(leaseRow.id, "retained", {
       cleanupStatus: "success", expectedStatus: "active", mergeMetadata: { [PER_TURN_KEEPUP_KEY]: keepUp },
     });
-    if (!lease) return null;
+    if (!lease) return refuse("lease_no_longer_active_at_release");
     logger.info({ leaseId: lease.id, runId: heartbeatRunId, dueAt: keepUp.dueAt, keepUpMinutes: minutes },
       "per-turn stop deferred");
     return lease;
@@ -4464,6 +4501,18 @@ export function environmentRuntimeService(
           // released `retained` with the stop owed on the row; the warm
           // sandbox expiry runs the stop at its due time. Anything else, or
           // any failed check, stops now exactly as before.
+          // A release that is about to stop a still-active lease of a run that
+          // ended well on a listed environment, without reaching the deferral,
+          // names why, with the lease, at WARN. Once: a lease whose stop is
+          // already prepared was named by the release that prepared it.
+          const keepUpRefusal = leaseRow.status === "active" && !hasStopOnlyCleanup(leaseRow)
+            ? perTurnKeepUpReleaseRefusal({ leaseRow, environment, leaseSnapshot,
+              offered: releaseOptions?.perTurnKeepUp === true, requestedDisposition, providerResourceDisposition,
+              borrowed: borrowed || failedPreparationBorrow, status, cancelActiveWork }) : null;
+          if (keepUpRefusal) {
+            logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, environmentId: leaseRow.environmentId,
+              reason: keepUpRefusal }, "per-turn stop not deferred");
+          }
           if (releaseOptions?.perTurnKeepUp === true && requestedDisposition === "stop_and_retain"
             && providerResourceDisposition === "stop_and_retain" && !borrowed && !failedPreparationBorrow
             && status === "released" && cancelActiveWork !== true && environment
