@@ -1,6 +1,7 @@
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
+import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { finishedSecretWriteCount } from "./secrets.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
@@ -1909,7 +1910,10 @@ function createSandboxEnvironmentDriver(
         for (let index = reusableCandidateLeases.length - 1; index >= 0; index--) {
           // Protected allocations must stay out of both selection and obsolete cleanup.
           if (await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId)
-            || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!))
+            || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!)
+            || (input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
+              && await nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId,
+                currentRunId: input.heartbeatRunId, lease: reusableCandidateLeases[index]! })))
             reusableCandidateLeases.splice(index, 1);
         }
         const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
@@ -2339,7 +2343,10 @@ function createSandboxEnvironmentDriver(
       for (let index = reusableCandidateLeases.length - 1; index >= 0; index--) {
         // Protected allocations must stay out of both selection and obsolete cleanup.
         if (await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId)
-          || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!))
+          || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!)
+          || (input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
+            && await nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId,
+              currentRunId: input.heartbeatRunId, lease: reusableCandidateLeases[index]! })))
           reusableCandidateLeases.splice(index, 1);
       }
       const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
