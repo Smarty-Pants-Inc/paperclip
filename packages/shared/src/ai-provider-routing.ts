@@ -137,6 +137,17 @@ export function aiRoutingModel(
   return model.startsWith(`${prefix}/`) ? model : `${prefix}/${model}`;
 }
 
+/** Whether the connection serves this harness model. A connection that lists
+ * no models has no catalog to check against, so it refuses none. */
+export function aiRoutingServesModel(
+  route: AiProviderRouting,
+  harness: string,
+  model: unknown,
+): boolean {
+  return !route.models.length
+    || route.models.some(entry => aiRoutingModel(route, harness, entry.id) === model);
+}
+
 /** Catalog identity is derived from routing, including accounts saved before these rows existed. */
 export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol">): string {
   if (routing?.kind === "gateway") {
