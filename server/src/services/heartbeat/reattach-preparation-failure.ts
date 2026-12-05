@@ -1,14 +1,16 @@
+import { createHash } from "node:crypto";
 import { redactSensitiveText } from "../../redaction.js";
+import type { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 
 const MAX_CAUSE_DEPTH = 8;
-const MAX_REASON_CHARS = 240;
 const DIAGNOSTIC_CODE = /^[A-Za-z0-9][A-Za-z0-9_]{0,80}$/;
+type PreparationStep = Parameters<ReturnType<typeof createHeartbeatPreparationTiming>>[0] | "hand_back";
 
 export interface ReattachPreparationFailure {
-  failureCode: string;
-  errorName: string;
-  reason: string;
-  preparationStep?: string;
+  failureCodes: string[];
+  errorNames: string[];
+  preparationStep: PreparationStep | "unknown";
+  messageFingerprint: string;
 }
 
 function field(value: unknown, key: string): unknown {
@@ -24,52 +26,31 @@ function diagnosticCode(value: unknown): string | undefined {
     && redactSensitiveText(value) === value ? value : undefined;
 }
 
-function messageSummary(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined;
-  // Redact BEFORE truncating, so a cut cannot leave half a credential behind.
-  // Only the first diagnostic line is eligible: never serialize the error,
-  // stack, query parameters, request/response body, or its other properties.
-  const summary = redactSensitiveText(value).split(/[\r\n\u2028\u2029]/, 1)[0]!
-    .replace(/\b(body|payload|params|parameters?|query|sql)\s*[:=][\s\S]*/gi, "$1: [redacted details]")
-    .replace(/[\[{<"'`][\s\S]*/g, "[redacted details]")
-    // Locations can contain opaque tokens not recognized as named credentials.
-    // Omit the whole URL/path, not just recognized query-string credentials.
-    .replace(/\S*[\\/]\S*/g, "[redacted location]")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .replace(/\s+/g, " ").trim();
-  return summary || undefined;
-}
-
-/** Safe, bounded diagnostics shared by the run event and the server log. */
+/** Bounded identifiers only: never copy message prose, stack, paths or bodies. */
 export function describeReattachPreparationFailure(
   error: unknown,
-  preparationStep?: string,
+  preparationStep?: PreparationStep,
 ): ReattachPreparationFailure {
-  let failureCode: string | undefined;
-  const summaries: string[] = [];
+  const failureCodes: string[] = [];
+  const errorNames: string[] = [];
   const seen = new Set<unknown>();
   let current = error;
   for (let depth = 0; depth < MAX_CAUSE_DEPTH && current != null && !seen.has(current); depth++) {
     seen.add(current);
-    // SQLSTATEs such as 55P03 and 57014 are codes too; do not require a letter.
-    failureCode ??= diagnosticCode(field(current, "code"));
-    const message = messageSummary(typeof current === "string" ? current : field(current, "message"));
-    const configuration = field(field(current, "resultJson"), "configurationIncomplete");
-    const configurationReason = field(configuration, "reason");
-    // These two domain reasons deliberately share configuration_incomplete.
-    const domainReason = configurationReason === "secret_binding_missing" || configurationReason === "skill_unavailable"
-      ? configurationReason : undefined;
-    if (message || domainReason) summaries.push([domainReason, message].filter(Boolean).join(": "));
+    // Keep every usable code in outer-to-inner order, including SQLSTATEs.
+    const code = diagnosticCode(field(current, "code"));
+    if (code) failureCodes.push(code);
+    errorNames.push(diagnosticCode(field(field(current, "constructor"), "name")) ?? "UnknownError");
     current = field(current, "cause");
   }
-  const errorName = diagnosticCode(field(field(error, "constructor"), "name")) ?? "UnknownError";
-  // Put the deepest cause first so a generic wrapper cannot truncate it away.
-  const reason = [...new Set(summaries.reverse())].join("; ").slice(0, MAX_REASON_CHARS)
-    || "Preparation failed without an error message";
+  const message = typeof error === "string" ? error : field(error, "message");
   return {
-    failureCode: failureCode ?? "uncoded_error",
-    errorName,
-    reason,
-    ...(preparationStep ? { preparationStep } : {}),
+    failureCodes: failureCodes.length ? failureCodes : ["uncoded_error"],
+    errorNames: errorNames.length ? errorNames : ["UnknownError"],
+    preparationStep: preparationStep ?? "unknown",
+    // Hash the original message, not redacted or truncated prose. Missing or
+    // inaccessible messages use SHA-256 of the empty string; never stringify
+    // an arbitrary thrown value or invoke its toString/toJSON.
+    messageFingerprint: createHash("sha256").update(typeof message === "string" ? message : "").digest("hex").slice(0, 12),
   };
 }
