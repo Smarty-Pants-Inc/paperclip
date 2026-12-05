@@ -7254,10 +7254,13 @@ describe("executeNativeSession recovery", () => {
 
     // hq run 3cb129fc (12-05): Pi gave no answer to thread/resume inside the Runner's 25 s startup
     // bound on a healthy box, and the conversation was replaced at once. The same resume answered in
-    // 0.5 s on the next try. The Runner's own result for run.attach, as the driver receives it:
+    // 0.5 s on the next try. The Runner's own result for run.attach, as the driver receives it. The text is
+    // the one recorded for the frozen Pi of gate75 run 08fdf4bd (12-05): run.attach starts the provider through
+    // ensure_provider, which puts its own "failed to start Codex provider: " first. The earlier text here
+    // lacked that phrase, so the real timeout was not read as a start failure and took the interrupted road.
     const attachTimedOut = Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
       value: { status: "failed", commandType: "run.attach", result: { code: "command_execution_failed",
-        message: 'failed to start pi_rpc provider: Codex thread/resume response timed out; stderr: unknown format "uuid" ignored in schema at path "#/properties/id"' } },
+        message: 'failed to start Codex provider: failed to start pi_rpc provider: Codex thread/resume response timed out stderrTail="unknown format \\"uuid\\" ignored in schema at path \\"#/properties/taskId\\""' } },
       enumerable: false,
     });
     // What the driver would have done before with this failure: no class, so the runtime replaced.
@@ -7287,6 +7290,11 @@ describe("executeNativeSession recovery", () => {
       .toEqual({ kind: "signal", signal: "SIGSEGV", failedStage: "thread_open" });
     expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Provider thread/resume exceeded its bounded response deadline")))
       .toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
+    // The Runner's two callers of the start, each with its own fixed phrase first (ensure_provider, restore).
+    expect(providerStartFailure(null, runnerResult("failed to start Codex provider: failed to start pi_rpc provider: Codex initialize process exited before responding (exitCode=Some(1), signal=None)")))
+      .toEqual({ kind: "exit", signal: null, failedStage: "initialize" });
+    expect(providerStartFailure(null, runnerResult("failed to resume Pi provider: failed to start pi_rpc provider: Codex thread/resume response timed out")))
+      .toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
     expect(providerStartFailure(crash.providerFailure)).toEqual({ kind: "signal", signal: "SIGSEGV", failedStage: null });
     expect(providerStartFailure({ ...crash.providerFailure, providerCode: undefined, category: "timeout" })).toMatchObject({ kind: "timeout" });
     expect(providerStartFailure({ ...crash.providerFailure, providerCode: "process_exit:1" })).toMatchObject({ kind: "exit" });
@@ -7295,6 +7303,10 @@ describe("executeNativeSession recovery", () => {
     expect(providerStartFailure(null, runnerResult("failed to start codex provider: Codex thread/resume response timed out"))).toBeNull();
     expect(providerStartFailure(null, new Error("failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
     expect(providerStartFailure(null, runnerResult("saved launch profile changed; failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+    // The outer phrase does not widen it: another provider inside, a phrase the Runner does not write, or the phrase twice.
+    expect(providerStartFailure(null, runnerResult("failed to start Codex provider: failed to start codex provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, runnerResult("failed to start Pi provider: failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, runnerResult("failed to start Codex provider: failed to start Codex provider: failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
   });
 
   it("still replaces a session after an unclassified resume failure when the checkpoint allows it", async () => {
