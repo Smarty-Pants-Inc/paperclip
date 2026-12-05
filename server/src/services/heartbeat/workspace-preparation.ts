@@ -1533,7 +1533,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
       if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
       try {
-        return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: retainedSandbox });
+        return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: retainedSandbox, replaceUncommittedSandbox: true });
       } catch (error) {
         // Only proof that the retained sandbox is gone permits ordinary
         // acquisition. A live lease with another scope keeps the failure.
