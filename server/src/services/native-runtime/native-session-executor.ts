@@ -6935,9 +6935,11 @@ async function migrateRunnerdStateRootForExecution(input: {
         const retryTarget = input.runnerExecutionTarget;
         if (retryTarget.kind === "remote" && retryTarget.transport === "sandbox" && !retryTarget.runnerTask) {
           const stopped = await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity });
-          // The failed attempt's Runner may still hold the port: fail this attempt
-          // as a session replacement does, instead of launching into it.
-          if (stopped === "stop_failed" || stopped === "stop_unproven") {
+          // The failed attempt's Runner is still alive and holds the port: fail this
+          // attempt as a session replacement does, instead of launching into it.
+          // stop_unproven also covers a start that never wrote its state (nothing
+          // holds the port), so it relaunches as before.
+          if (stopped === "stop_failed") {
             throw new Error(`native_runner_replacement_${stopped}`);
           }
         }
