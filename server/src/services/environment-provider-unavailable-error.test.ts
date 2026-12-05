@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isRetryableEnvironmentErrorCode, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
+import { environmentAcquireErrorData, environmentResumeErrorData, isRetryableEnvironmentErrorCode, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import {
+  ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_MAX_MS,
   EnvironmentProviderUnavailableError,
   findEnvironmentProviderUnavailableError,
+  readProviderUnavailableWindow,
   readTransientEnvironmentProviderFailure,
   readTransientLeaseAcquisitionFailure,
 } from "./environment-provider-unavailable-error.js";
@@ -236,5 +238,57 @@ describe("readTransientLeaseAcquisitionFailure", () => {
       evidence: { reason: "database_error" }, cause: null });
     expect(error.providerFailure).toMatchObject({ category: "overloaded", providerCode: "database_error" });
     expect(error.message).toContain("a database query failed while recording the lease");
+  });
+});
+
+describe("a provider that names when it starts sandboxes again", () => {
+  const nowMs = Date.parse("2026-12-05T15:00:00.000Z");
+  const until = "2026-12-05T15:20:00.000Z";
+  // The worker-side envelope for a refused resume, exactly as the SDK builds it.
+  const resumeRefusal = (fields: Record<string, unknown>) => new JsonRpcCallError({ code: -32000, message: "resume refused",
+    data: environmentResumeErrorData(Object.assign(new Error("private"), fields)) });
+
+  it("reads the time from a refused resume, through wrappers", () => {
+    expect(readProviderUnavailableWindow(resumeRefusal({ status: 429, unavailableUntil: until }), nowMs))
+      .toEqual({ httpStatus: 429, unavailableUntil: until });
+    expect(readProviderUnavailableWindow(new Error("wrapped", { cause: resumeRefusal({ unavailableUntil: until }) }), nowMs))
+      .toEqual({ unavailableUntil: until });
+  });
+
+  it.each([
+    ["a refusal with no time", { status: 429 }],
+    ["a time that has passed", { status: 429, unavailableUntil: "2026-12-05T14:59:59.000Z" }],
+    ["a time that is not an ISO instant", { status: 429, unavailableUntil: "in 20 minutes" }],
+    ["an access refusal", { status: 403, unavailableUntil: until }],
+    ["a missing sandbox", { status: 404, unavailableUntil: until }],
+  ])("keeps the existing classification for %s", (_label, fields) => {
+    expect(readProviderUnavailableWindow(resumeRefusal(fields), nowMs)).toBeNull();
+  });
+
+  it("ignores a time outside the validated resume envelope", () => {
+    expect(readProviderUnavailableWindow(Object.assign(new Error("x"), { status: 429, unavailableUntil: until }), nowMs)).toBeNull();
+    expect(readProviderUnavailableWindow(new JsonRpcCallError({ code: -32000, message: `paused until ${until}` }), nowMs)).toBeNull();
+  });
+
+  it("bounds a far or wrong time to the horizon", () => {
+    expect(readProviderUnavailableWindow(resumeRefusal({ status: 429, unavailableUntil: "2099-01-01T00:00:00.000Z" }), nowMs))
+      .toEqual({ httpStatus: 429, unavailableUntil: new Date(nowMs + ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_MAX_MS).toISOString() });
+  });
+
+  it("keeps the time on a refused create", () => {
+    const ahead = new Date(Date.now() + 20 * 60_000).toISOString();
+    const create = new JsonRpcCallError({ code: -32000, message: "create refused",
+      data: environmentAcquireErrorData(new Error("create failed", { cause: Object.assign(new Error("private"), { status: 429, unavailableUntil: ahead }) })) });
+    expect(readTransientEnvironmentProviderFailure(create)).toEqual({ httpStatus: 429, unavailableUntil: ahead });
+  });
+
+  it("tells the person when the task continues, and never names the 30-minute Retry", () => {
+    const error = new EnvironmentProviderUnavailableError({ environmentId: "env-1", environmentName: "Boat", driver: "sandbox",
+      evidence: { httpStatus: 429, unavailableUntil: until }, cause: new Error("x") });
+    expect(error).toMatchObject({ code: "environment_provider_unavailable", unavailableUntil: until });
+    expect(error.providerFailure).toMatchObject({ category: "rate_limit", httpStatus: 429, retryability: "transient", retryAt: until,
+      message: `The provider for "Boat" starts no sandbox before ${until} (HTTP 429). No agent work had started. Paperclip continues this task automatically at that time.` });
+    expect(new EnvironmentProviderUnavailableError({ environmentName: "Boat", driver: "sandbox", evidence: { httpStatus: 429 }, cause: null }))
+      .toMatchObject({ unavailableUntil: null, providerFailure: { message: expect.stringContaining("for 30 minutes, use Retry") } });
   });
 });

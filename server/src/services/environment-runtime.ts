@@ -6,6 +6,7 @@ import { finishedSecretWriteCount } from "./secrets.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
+import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import {
@@ -2032,6 +2033,14 @@ function createSandboxEnvironmentDriver(
                 );
                 break;
               } catch (error) {
+                // The provider named when it starts sandboxes again. Repeating
+                // the resume before then cannot pass, so stop at once and let
+                // the provider wait lane continue this run at that time.
+                const unavailable = readProviderUnavailableWindow(error);
+                if (unavailable) {
+                  throw new EnvironmentProviderUnavailableError({ environmentId: input.environment.id,
+                    environmentName: input.environment.name, driver: input.environment.driver, evidence: unavailable, cause: error });
+                }
                 if (!transientSandboxResumeFailure(error)) throw error;
                 if (!resumeFailureTimedOut(error)) everyResumeTimedOut = false;
                 const retryAt = Date.now() + retryDelayMs * 1.25;
@@ -2067,6 +2076,9 @@ function createSandboxEnvironmentDriver(
                   : "expired";
             }
           } catch (error) {
+            // The provider starts no sandbox before a named time: a new one
+            // would be refused too. Keep the lease untouched for the wait.
+            if (error instanceof EnvironmentProviderUnavailableError) throw error;
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({
