@@ -12458,6 +12458,9 @@ async function executePaperclipNativeSessionAttempt(
     runnerInstanceId: effectiveRunnerInstanceId, provider: input.execution.provider,
     billing: resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),
   }) : undefined;
+  // Only producer delivery receives the Runner's own events, which name the
+  // model that answered. Every other path knows the requested model alone.
+  const answeredModel = () => producerUsage?.answeredModel?.();
   const persistAccountingUsage = async (usage: Record<string, unknown> | null, complete: boolean) => {
     if (producerOwnsUsage) return;
     const accountingUsage = input.execution.provider.kind === "cursor_cloud" ? undefined : normalizeNativeUsage(usage, { inputIncludesCacheReads: input.execution.provider.kind === "codex" });
@@ -15284,13 +15287,15 @@ async function executePaperclipNativeSessionAttempt(
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
       ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
+      // effective is null when the Runner named no model for this run.
+      nativeModel: { requested: input.execution.provider.model ?? null, effective: answeredModel() ?? null },
       planSynchronizations,
     },
     summary: native.result.summary,
     sessionId: native.normalizedSessionId,
     sessionDisplayId: native.providerSessionId ?? native.normalizedSessionId,
     ...resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),
-    model: input.execution.provider.model,
+    model: answeredModel() ?? input.execution.provider.model,
     usage: input.execution.provider.kind === "cursor_cloud" ? undefined : normalizeNativeUsage(native.usage, { inputIncludesCacheReads: input.execution.provider.kind === "codex" }),
     costUsd: input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8" && normalizeNativeUsage(native.usage, { inputIncludesCacheReads: input.execution.provider.kind === "codex" })
       ? nativeUsageCostUsd(native.usage, input.execution.provider) ?? null : null,
