@@ -211,6 +211,7 @@ import type {
   PrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  NativeProviderProcessCrashedError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
   NativeProviderTerminalFailure,
@@ -315,7 +316,7 @@ import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
-import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeSessionProvidersMatch, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeSessionProvidersMatch, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -9389,6 +9390,9 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_provider_output_without_result" ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
     sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING ||
+    // No same-run retry and no timer: this run ends, and the next run on the
+    // session resumes it (or replaces it, when it crashes the same way again).
+    sourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED ||
     sourceFailureCode === NATIVE_CURRENT_WAKE_COMMENTS_UNREAD ||
     sourceFailureCode === NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ ||
     sourceFailureCode === "native_session_cleanup_quarantined" ||
@@ -9628,6 +9632,7 @@ function classifyNativeSessionFailure(
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
   | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING
+  | typeof NATIVE_PROVIDER_PROCESS_CRASHED
   | "native_provider_approval_required"
   | "native_provider_usage_limit"
   | typeof NATIVE_PROVIDER_SESSION_CLOSED
@@ -9676,6 +9681,7 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeGovernedWaitSettlementPendingError) return "native_governed_wait_settlement_pending";
   if (error instanceof NativeProviderStateIncompatibleError) return NATIVE_PROVIDER_STATE_INCOMPATIBLE;
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
+  if (error instanceof NativeProviderProcessCrashedError) return NATIVE_PROVIDER_PROCESS_CRASHED;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
     // Failed terminals retain their security meaning across the provider facade.
@@ -9816,6 +9822,9 @@ function runnerIngressConnectionFailure(error: unknown, depth = 0): boolean {
     && /^runner_ingress_(?:auth_failed|unavailable): (?:Runner ingress did not complete PRP authentication before the deadline|Runner ingress connection failed)\.$/.test(value.message)) return true;
   return runnerIngressConnectionFailure(value.cause, depth + 1);
 }
+
+const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
+  "The provider process crashed while it opened the saved conversation, so no provider work began. Paperclip kept the conversation and did not replace it. Retry resumes it; if it crashes the same way again, that run continues in a fresh provider conversation.";
 
 const NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION =
   "The saved provider session has an unfinished provider turn, or a tool call whose result never reached the runner, so Paperclip did not replace the session or retry it. Reconcile the action: check whether it ran and record the outcome. The task then continues in a fresh provider session in the same workspace. The saved session and workspace are unchanged.";
@@ -14514,6 +14523,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? NATIVE_PROVIDER_STATE_INCOMPATIBLE_ACTION
                   : sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
                     ? NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION
+                  : sourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+                    ? NATIVE_PROVIDER_PROCESS_CRASHED_ACTION
                     : recoveryEvidence.recoveryMode === "ambiguous_state"
                       ? "Inspect the original provider failure and durable events; state is ambiguous and a replacement provider session is forbidden."
                       : integrityFailure
@@ -14814,6 +14825,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_PROVIDER_STATE_INCOMPATIBLE_ACTION
               : sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
                 ? NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION
+              : sourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+                ? NATIVE_PROVIDER_PROCESS_CRASHED_ACTION
                 : recoveryEvidence.recoveryMode === "ambiguous_state"
                   ? "Inspect the original provider failure and explicitly resolve the ambiguous session state; do not open a replacement provider session."
                   : integrityFailure
@@ -20677,6 +20690,21 @@ async function createRunnerdBackendWithinSessionClaim(
           : nativeProviderRefusalEvidence(result as { providerFailure?: unknown; providerFailedStage?: unknown });
         if (refusal) logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
           ...refusal.attributes }, "native session resume refused by provider");
+        // A provider crash keeps the saved session on its first occurrence. It
+        // is a repeat only when the newest earlier run on this same session
+        // ended with the same crash: counted on the session's own run rows
+        // (heartbeat_runs_company_native_session_idx), never on a clock.
+        if (!result.recovered && result.failureClass === "provider_process_crashed") {
+          const [previous] = await input.db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+            eq(heartbeatRuns.nativeSessionId, snapshot.identity.sessionId),
+            sql`${heartbeatRuns.id} <> ${input.execution.binding.runId}`,
+          )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+          const repeated = previous?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED;
+          logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId, repeated },
+            repeated ? "provider crashed again on this saved session; replacement allowed" : "provider crashed on resume; saved session kept");
+          if (repeated) return { ...result, repeatedProviderCrash: true as const };
+        }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
         }

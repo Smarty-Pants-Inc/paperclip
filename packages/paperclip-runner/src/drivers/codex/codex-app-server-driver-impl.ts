@@ -21,7 +21,7 @@ import type {
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
 import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
+import { HarnessReconciliationError, isProviderStartupCrash, isRunnerResumeStateUnavailable, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
 import {
   CODEX_CODEX_PROTOCOL_VERSION,
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -812,10 +812,11 @@ export class CodexAppServerDriver implements HarnessDriver {
       const classified = runnerRecoveryFailureClass(error);
       const resumeStateUnavailable = !classified && isRunnerResumeStateUnavailable(error)
         && !persistedSessionInFlight(snapshot);
-      const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE : undefined);
       // The reason below carries only "Provider request failed" for a typed
       // refusal. Keep the typed failure beside it so the host can log it.
       const providerFailure = providerFailureFromError(error);
+      const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
+        : isProviderStartupCrash(providerFailure) ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = providerFailure ? providerStartupFailedStage(error) : null;
       return {
         recovered: false,

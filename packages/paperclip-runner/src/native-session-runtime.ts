@@ -24,6 +24,7 @@ import type {
 import type { NativeSessionRecoveryResult, PersistedNativeSession } from "./contracts/native-session-backend.js";
 import {
   PROVIDER_ATTACH_REFUSED,
+  PROVIDER_PROCESS_CRASHED,
   NativeRunnerClosedBeforeAttachmentError,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
@@ -31,6 +32,7 @@ import {
 } from "./contracts/harness-driver.js";
 import {
   NativeProviderRecoveryDeadlineError,
+  NativeProviderProcessCrashedError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
   NativeProviderTerminalFailure,
@@ -2826,6 +2828,13 @@ export async function executeNativeSession(
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
         throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
+      }
+      // The provider process crashed on a signal while it opened the saved
+      // session. That is not proof the session is bad: keep it and fail this
+      // run, so the next run resumes it. Only the host can know the previous
+      // run on this session crashed the same way; then replacement is allowed.
+      if (recovery.failureClass === PROVIDER_PROCESS_CRASHED && recovery.repeatedProviderCrash !== true) {
+        throw withProviderFailure(new NativeProviderProcessCrashedError(recovery.reason ?? "unknown"));
       }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
