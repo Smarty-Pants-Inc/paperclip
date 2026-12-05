@@ -7951,6 +7951,37 @@ async function refreshFinishedPerTurnRunnerdProjection(
   });
 }
 
+/** A run whose provider never opened a session (it crashed, froze or exited at
+ * its start) leaves the receipt this server saved for the run before it: only
+ * an opened session removes that receipt (onSession). The folder already names
+ * the failed run, so that receipt is no evidence about it, for or against
+ * (gate75 runs 18d4c01e and f3fd2615, 12-05: the sandbox said `suspended` for
+ * the failed run and was never asked). True only when the receipt is the one
+ * authority read here (no local Runner files), is a whole suspension receipt
+ * of this session, and names a run the database shows was created before the
+ * folder's run. A receipt of the current run (its own failed attachment) or of
+ * a run not shown older stays in force. */
+async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: NativeExecutionInput }, root: string,
+  prior: RunnerdDurableIdentity): Promise<boolean> {
+  try {
+    const runnerRoot = resolve(root, "runner");
+    if (existsSync(runnerRoot) && readdirSync(runnerRoot).length !== 0) return false;
+    const receipt = record(JSON.parse(readBoundedNativeFile(resolve(root, "plugin-runner-state.json"),
+      NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+    const receiptRunId = receipt.runId;
+    if (receipt.schema !== RUNNERD_STATE_SCHEMA || receipt.lifecycle !== "suspended"
+      || receipt.normalizedSessionId !== prior.normalizedSessionId || typeof receiptRunId !== "string"
+      || receiptRunId === prior.runId || receiptRunId === input.execution.binding.runId) return false;
+    const runs = await input.db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+      .where(and(inArray(heartbeatRuns.id, [receiptRunId, prior.runId]),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.agentId, input.execution.binding.agentId)));
+    const createdAt = (runId: string) => runs.find(run => run.id === runId)?.createdAt.getTime();
+    const receiptCreatedAt = createdAt(receiptRunId), priorCreatedAt = createdAt(prior.runId);
+    return receiptCreatedAt !== undefined && priorCreatedAt !== undefined && receiptCreatedAt < priorCreatedAt;
+  } catch { return false; }
+}
+
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
  * Exported for the provider-boundary regression only. */
@@ -7964,8 +7995,13 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // leave a valid PRP projection, so its presence must not suppress this retry.
   // Never overwrite contradictory local Runner evidence with a remote receipt.
   if (target?.kind !== "remote" || target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
-    || !durableIdentityMatchesSession(prior, input.execution) || prior.runId === input.execution.binding.runId
-    || runnerdAuthorityLifecycle(root, prior) !== "absent") return;
+    || !durableIdentityMatchesSession(prior, input.execution) || prior.runId === input.execution.binding.runId) return;
+  // An older run's receipt left by a failed start is read as absent: the
+  // sandbox is asked, and everything below still holds. Its state must name
+  // this prior run exactly and be suspended and settled, or nothing is saved.
+  const authority = runnerdAuthorityLifecycle(root, prior);
+  const leftReceipt = authority === "indeterminate" && await pluginRunnerReceiptNamesOlderRun(input, root, prior);
+  if (authority !== "absent" && !leftReceipt) return;
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
@@ -7980,7 +8016,17 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     if (!target.runner) throw new Error("native_controller_recovery_dependency_unavailable:runner_state_reader");
     // The retained Runner wrote under its own lease's directory, which differs
     // from this target when the workspace moved within the same sandbox.
-    const retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
+    let retained: { remoteCwd: string };
+    try {
+      retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
+    } catch (error) {
+      // With a left receipt a refused binding keeps its earlier answer: the
+      // fence holds the conversation. The binding refusal as this run's error
+      // would call the session lost (continued-session.ts sessionCannotContinue).
+      if (leftReceipt && error instanceof Error
+        && error.message === "native_controller_recovery_missing_evidence:retained_sandbox_binding") return;
+      throw error;
+    }
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });

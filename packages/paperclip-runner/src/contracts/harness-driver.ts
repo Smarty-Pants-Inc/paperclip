@@ -564,8 +564,12 @@ const PROVIDER_PROCESS_EXIT_CODE = /^process_exit(?::-?\d{1,3})?$/;
 /** The Runner's own fixed phrases for a Pi process that did not answer its
  * startup request (codex_provider.rs request_classified_until, wrapped by
  * provider_backend.rs start_observed_provider). Anchored at the start of the
- * Runner's authenticated command result: the provider's text only follows. */
-const RUNNER_PI_START_NO_ANSWER = /^failed to start pi_rpc provider: (?:Codex (initialize|thread\/start|thread\/resume) (response timed out|process exited before responding \(exitCode=(?:None|Some\(-?\d{1,3}\)), signal=(?:None|Some\((\d{1,3})\))\))|Provider (initialize|thread\/start|thread\/resume) exceeded its bounded response deadline)/;
+ * Runner's authenticated command result: the provider's text only follows.
+ * The Runner's two callers of that start put their own fixed phrase first:
+ * ensure_provider "failed to start Codex provider: " (provider_backend.rs,
+ * what run.attach returned for the frozen Pi of gate75 run 08fdf4bd, 12-05,
+ * which this pattern then missed) and restore "failed to resume Pi provider: ". */
+const RUNNER_PI_START_NO_ANSWER = /^(?:failed to start Codex provider: |failed to resume Pi provider: )?failed to start pi_rpc provider: (?:Codex (initialize|thread\/start|thread\/resume) (response timed out|process exited before responding \(exitCode=(?:None|Some\(-?\d{1,3}\)), signal=(?:None|Some\((\d{1,3})\))\))|Provider (initialize|thread\/start|thread\/resume) exceeded its bounded response deadline)/;
 const LINUX_CRASH_SIGNALS: Readonly<Record<string, string>> = { 4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM" };
 
 /** Reads how the provider failed to start, or null when it did not fail that
