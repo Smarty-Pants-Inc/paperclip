@@ -160,45 +160,61 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
   };
 }
 
-/** The model an event says answered: a usage report's own model (the
- * provider's response model), or the model a started or restored provider
- * session runs. Undefined when the event names none. */
+/** The model an event names. A started or restored provider session names
+ * its effective model: the configured id the provider was set to. A usage
+ * report names the provider's response model, whose spelling can differ
+ * (dated ids). Undefined when the event names none. */
 export function nativeEventAnsweringModel(event: Pick<PrpEvent, "eventType" | "payload">) {
   const payload = record(event.payload);
   const value = event.eventType === "usage.reported" ? payload.model
     : event.eventType === "session.started" || event.eventType === "session.resumed"
       ? record(payload.providerDescriptor).effectiveModel : undefined;
-  return typeof value === "string" && value.trim() !== "" && value.length <= 250 ? value : undefined;
+  return typeof value === "string" && value.trim() !== "" && value !== "unknown" && value.length <= 250 ? value : undefined;
 }
 
 /** A kept conversation can answer with another model than its run requested.
- * Cost rows and the run result name the one that answered: the usage
- * report's own model, else the session's effective model, else the requested
- * model. The latest evidence wins, because a report follows the session start
- * it belongs to. */
+ * Cost rows and the run result name the one that answered, in this order:
+ * the session's effective model; the name the run's saved receipts already
+ * carry; a usage report's response model; the requested model. The effective
+ * model comes first because it is the configured id and already names the
+ * model that answers (the provider refuses a mismatch at start), while a
+ * response name can change spelling and would split rate-card keys and
+ * reports. */
 export function createNativeAnsweringModel(requested: string | null | undefined) {
-  let answered: string | undefined;
-  let sequence = -1;
+  let effective: string | undefined;
+  let restored: string | undefined;
+  let response: string | undefined;
   // A replayed earlier event must not rename later usage.
-  const newer = (at: number) => {
+  const newerThan = (last: number) => (at: number) => {
     if (!Number.isSafeInteger(at)) return true;
-    if (at <= sequence) return false;
-    sequence = at;
+    if (at <= last) return false;
+    last = at;
     return true;
   };
+  const newerSession = newerThan(-1), newerReport = newerThan(-1);
+  /** The configured name: the session's effective model, else the name the
+   * saved receipts carry, so one run's rows keep one name across a rebuilt
+   * receiver. */
+  const configured = () => effective ?? restored;
   return {
     observe(event: Pick<PrpEvent, "eventType" | "payload" | "sourceSeq">) {
       const model = nativeEventAnsweringModel(event);
-      if (model && newer(event.sourceSeq)) answered = model;
+      if (!model) return;
+      if (event.eventType === "usage.reported") {
+        if (newerReport(event.sourceSeq)) response = model;
+      } else if (newerSession(event.sourceSeq)) effective = model;
     },
-    /** A saved receipt names the model resolved when it was written. One that
-     * names the requested model does not show the Runner named it. */
+    /** A saved receipt names the model resolved when it was written. */
     restore(model: string | null | undefined, at: number) {
-      if (model && model !== "unknown" && newer(at)) answered = model === requested ? undefined : model;
+      if (model && model !== "unknown" && newerSession(at)) restored = model;
     },
-    /** The model the Runner named, if it named one. */
-    answered: () => answered,
-    model: () => answered ?? requested ?? undefined,
+    configured,
+    /** The effective model the Runner named, if it named one. A saved receipt
+     * that names the requested model does not show the Runner named it. */
+    effective: () => effective ?? (restored === requested ? undefined : restored),
+    /** The response model of the run's usage reports, if one carried it. */
+    response: () => response,
+    model: () => configured() ?? response ?? requested ?? undefined,
   };
 }
 

@@ -87,7 +87,7 @@ const finishedRunStatuses = ["succeeded", "failed", "timed_out", "cancelled", "i
  * usage belongs to that session, so an unproven owner is the session's last
  * finished run, recorded as inferred. */
 async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput, event: PrpEvent, payload: Record<string, unknown>,
-  answeredModel: string | undefined) {
+  answering: ReturnType<typeof createNativeAnsweringModel>) {
   const reconciliation = payload.reconciliation;
   if (!reconciliation || typeof reconciliation !== "object" || !isUuid(event.normalizedSessionId)) return false;
   const measured = { runDelta: payload.runDelta };
@@ -104,8 +104,9 @@ async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput,
   // With no finished run in this session, the delivering run is the only owner
   // left. Its own delta already excludes this usage, so it is never counted twice.
   const owner = exact ?? runs[0] ?? { id: input.runId };
-  // The late report's own model names its owner's usage, not this run's.
-  const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: nativeEventAnsweringModel(event) ?? answeredModel ?? "unknown", usage, usageBasis: "per_run",
+  // Same order as the run's own rows: the session's configured name, else
+  // the late report's own model, which names its owner's usage, not this run's.
+  const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: answering.configured() ?? nativeEventAnsweringModel(event) ?? answering.model() ?? "unknown", usage, usageBasis: "per_run",
     complete: true, costUsd: nativeUsageCostUsd(measured, input.provider) ?? null }));
   await persistUsageReceipt(db, { schema: "paperclip/accounting-receipt/v1", id: uuid(`${owner.id}:${input.runnerInstanceId}:${event.sourceEventId}`),
     companyId: input.companyId, runId: owner.id, adapterType: "paperclip_runner", sourceId: uuid(`late:${owner.id}:${input.runId}:${input.runnerInstanceId}`),
@@ -161,8 +162,9 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
   let pending: UsageReceiptEnvelope | undefined;
   let chain = Promise.resolve();
   const capture = async (event: PrpEvent) => {
-    // A session start or restore names the model that answers. A usage report
-    // does too; it is taken below, once it is known to be this run's own.
+    // A session start or restore names the effective model. A usage report
+    // names a response model; it is taken below, once it is known to be this
+    // run's own.
     if (event.eventType !== "usage.reported" && event.runId === input.runId && event.sourceInstanceId === input.runnerInstanceId) answering.observe(event);
     // A restore is journaled only for turn-reporting providers with an open
     // turn, so a rebuilt receiver can close that turn as a lower bound.
@@ -175,7 +177,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
     } else if (event.eventType !== "usage.reported" && event.eventType !== "turn.started" && !terminal.has(event.eventType)) return;
     if (event.runId !== input.runId || event.sourceInstanceId !== input.runnerInstanceId) throw new Error("native_usage_source_mismatch");
     const payload = event.payload as Record<string, unknown>;
-    if (event.eventType === "usage.reported" && await captureLateUsageForOwner(db, input, event, payload, answering.model())) return;
+    if (event.eventType === "usage.reported" && await captureLateUsageForOwner(db, input, event, payload, answering)) return;
     if (event.eventType === "usage.reported") answering.observe(event);
     const fact: NonNullable<UsageReceiptEnvelope["producerEvent"]> = {
       sourceEventId: event.sourceEventId, turnId: event.turnId, eventType: event.eventType,
@@ -227,5 +229,5 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
     const result = chain.then(() => capture(event));
     chain = result.catch(() => undefined);
     return result;
-  }, answeredModel: answering.answered };
+  }, effectiveModel: answering.effective, responseModel: answering.response, model: answering.model };
 }
