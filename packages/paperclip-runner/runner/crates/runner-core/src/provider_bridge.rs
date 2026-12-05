@@ -192,6 +192,25 @@ impl DurableReplayFilter {
     }
 }
 
+/// B147 observation only (smarty-dev#4605): remembers that this bridge wrote
+/// its one admission-refusal counter line for the current provider turn. It
+/// is never serialized, always compares equal and prints a constant, so it
+/// cannot change durable state, state comparison or admission.
+#[derive(Clone, Copy, Default)]
+struct AdmissionRefusalObserved(bool);
+
+impl PartialEq for AdmissionRefusalObserved {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for AdmissionRefusalObserved {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AdmissionRefusalObserved")
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderToolBridge {
@@ -230,6 +249,9 @@ pub struct ProviderToolBridge {
         skip_serializing_if = "is_false"
     )]
     durable_run_receipt_limit_reached: bool,
+    // B147 observation only; see AdmissionRefusalObserved.
+    #[serde(skip)]
+    admission_refusal_observed: AdmissionRefusalObserved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,6 +382,7 @@ impl ProviderToolBridge {
         self.settled_call_ids.clear();
         self.settled_call_filter = DurableReplayFilter::default();
         self.durable_run_receipt_limit_reached = false;
+        self.admission_refusal_observed = AdmissionRefusalObserved(false);
         Ok(())
     }
 
@@ -433,6 +456,9 @@ impl ProviderToolBridge {
             catalog_digest,
             operations: self.catalog_operations.clone(),
         })?;
+        // The validators below replay recovered receipts; they are not a
+        // provider turn's admission, so they never write the B147 line.
+        expected.admission_refusal_observed = AdmissionRefusalObserved(true);
         if self.authorized != expected.authorized {
             return Err(ProviderBridgeError::invalid(
                 "recovered provider tool bridge changed its authorized catalog",
@@ -620,6 +646,7 @@ impl ProviderToolBridge {
         self.settled_results.clear();
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
+        self.admission_refusal_observed = AdmissionRefusalObserved(false);
         Ok(())
     }
 
@@ -742,16 +769,19 @@ impl ProviderToolBridge {
         // state can admit more work safely in this provider-process epoch. The
         // backend reaps an idle process before establishing a fresh epoch.
         if self.replay_history_blocks_admission() {
+            self.observe_admission_refusal("epoch", &call);
             self.durable_run_receipt_limit_reached = true;
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
         if self.durable_run_receipt_limit_reached {
+            self.observe_admission_refusal("latch", &call);
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
         // Pending and completed calls become exact settled identities when the
         // turn terminates. Reserve that identity capacity before dispatch so
         // every admitted call can be settled without stranding active state.
         if !self.settled_identity_capacity_allows(1) {
+            self.observe_admission_refusal("identity", &call);
             self.durable_run_receipt_limit_reached = true;
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
@@ -761,6 +791,7 @@ impl ProviderToolBridge {
             ));
         }
         if self.total_call_receipts() >= MAX_DURABLE_CALL_RECEIPTS {
+            self.observe_admission_refusal("a", &call);
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
         let input_bytes = json_size(&call.input, "provider tool input")?;
@@ -785,6 +816,7 @@ impl ProviderToolBridge {
             .and_then(|total| total.checked_add(MAX_TOOL_VALUE_BYTES))
             .is_none_or(|total| total > MAX_RETAINED_TOOL_VALUE_BYTES)
         {
+            self.observe_admission_refusal("b", &call);
             self.durable_run_receipt_limit_reached = true;
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
@@ -793,6 +825,7 @@ impl ProviderToolBridge {
             .and_then(|total| total.checked_add(result_reserve))
             .is_none_or(|total| total > MAX_RETAINED_TOOL_VALUE_BYTES)
         {
+            self.observe_admission_refusal("c", &call);
             return Err(ProviderBridgeError::tool_calls_in_flight());
         }
         // Reserve the complete encoded receipt, including this exact input and
@@ -801,14 +834,94 @@ impl ProviderToolBridge {
         if ensure_settled_result_capacity(self.retained_result_bytes, std::iter::once(&call))
             .is_err()
         {
+            self.observe_admission_refusal("d", &call);
             self.durable_run_receipt_limit_reached = true;
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
         if self.ensure_settled_result_capacity(Some(&call)).is_err() {
+            self.observe_admission_refusal("e", &call);
             return Err(ProviderBridgeError::tool_calls_in_flight());
         }
         self.pending.insert(call_id, call.clone());
         Ok(call)
+    }
+
+    /// B147 observation only (smarty-dev#4605). At the first refused
+    /// admission of a provider turn, write one line of counters to stderr.
+    /// It carries the call ID, the branch label and numbers only: no tool
+    /// input, result or other identity. It reads state and never changes what
+    /// admission returns; a failed stderr write is ignored.
+    ///
+    /// branch: epoch, latch and identity are the three receipt-limit checks
+    /// ahead of the byte tests; a = receipt count; b = raw values with one
+    /// result reserve; c = raw values with every in-flight reserve; d =
+    /// encoded receipts with this call's reserve; e = encoded receipts with
+    /// every in-flight reserve. "na" marks a sum that could not be computed.
+    fn observe_admission_refusal(&mut self, branch: &str, call: &PendingToolCall) {
+        use std::io::Write as _;
+
+        fn shown(value: Option<usize>) -> String {
+            value.map_or_else(|| "na".to_owned(), |number| number.to_string())
+        }
+
+        if self.admission_refusal_observed.0 {
+            return;
+        }
+        self.admission_refusal_observed = AdmissionRefusalObserved(true);
+        let input_bytes = json_size(&call.input, "provider tool input").ok();
+        let raw_retained = self.retained_value_bytes().ok();
+        let raw_with_input = raw_retained
+            .zip(input_bytes)
+            .and_then(|(retained, input)| retained.checked_add(input));
+        let raw_projected =
+            raw_with_input.and_then(|total| total.checked_add(MAX_TOOL_VALUE_BYTES));
+        let in_flight_reserve = self
+            .pending
+            .len()
+            .saturating_add(1)
+            .checked_mul(MAX_TOOL_VALUE_BYTES);
+        let raw_projected_in_flight = raw_with_input
+            .zip(in_flight_reserve)
+            .and_then(|(total, reserve)| total.checked_add(reserve));
+        let encoded_recount =
+            retained_result_bytes(self.settled_results.iter().chain(self.completed.iter())).ok();
+        let candidate_reserve = pending_result_reserve_bytes(call).ok();
+        let encoded_projected =
+            candidate_reserve.and_then(|reserve| self.retained_result_bytes.checked_add(reserve));
+        let pending_reserve = self.pending.values().try_fold(0usize, |total, pending| {
+            total.checked_add(pending_result_reserve_bytes(pending).ok()?)
+        });
+        let encoded_projected_in_flight = encoded_projected
+            .zip(pending_reserve)
+            .and_then(|(total, reserve)| total.checked_add(reserve));
+        let line = format!(
+            "paperclip-runnerd: b147-admission-refusal callId={} branch={} latchBefore={} \
+             epochBlocked={} turnClosed={} pending={} completed={} settled={} settledIds={} \
+             rawRetained={} inputBytes={} rawProjected={} rawProjectedInFlight={} rawLimit={} \
+             encodedRetained={} encodedRecount={} candidateReserve={} encodedProjected={} \
+             encodedProjectedInFlight={} encodedLimit={}\n",
+            call.call_id,
+            branch,
+            u8::from(self.durable_run_receipt_limit_reached),
+            u8::from(self.replay_history_blocks_admission()),
+            u8::from(self.turn_closed),
+            self.pending.len(),
+            self.completed.len(),
+            self.settled_results.len(),
+            self.settled_call_ids.len(),
+            shown(raw_retained),
+            shown(input_bytes),
+            shown(raw_projected),
+            shown(raw_projected_in_flight),
+            MAX_RETAINED_TOOL_VALUE_BYTES,
+            self.retained_result_bytes,
+            shown(encoded_recount),
+            shown(candidate_reserve),
+            shown(encoded_projected),
+            shown(encoded_projected_in_flight),
+            MAX_SETTLED_RESULT_BYTES,
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
     }
 
     pub fn apply_result(&mut self, result: ToolResult) -> Result<Value, ProviderBridgeError> {
