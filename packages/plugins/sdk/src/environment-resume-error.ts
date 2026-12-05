@@ -7,6 +7,13 @@
 export interface PluginEnvironmentResumeErrorDiagnostic {
   httpStatus?: number;
   errorCode?: string;
+  /**
+   * The provider said it starts no sandbox before this time (ISO 8601, UTC),
+   * for example a start quota that reopens then. A provider sets
+   * `unavailableUntil` (an ISO 8601 string or a `Date`) on the error it throws.
+   * The host stops repeating the call and continues the run at that time.
+   */
+  unavailableUntil?: string;
 }
 
 const SCHEMA = "paperclip/environment-resume-error/v1";
@@ -48,26 +55,38 @@ function field(value: unknown, key: string): unknown {
   catch { return undefined; }
 }
 
-/** Shared with the acquisition envelope: the same closed status/errno fields. */
-export function sanitizeProviderErrorDiagnostic(input: { httpStatus?: unknown; errorCode?: unknown }): PluginEnvironmentResumeErrorDiagnostic | null {
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+/** A closed time: an ISO 8601 instant or a `Date`, normalized to UTC. No other text crosses. */
+function sanitizeUnavailableUntil(value: unknown): string | undefined {
+  const ms = value instanceof Date ? value.getTime() : typeof value === "string" && ISO_TIME.test(value) ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
+/** Shared with the acquisition envelope: the same closed status/errno/time fields. */
+export function sanitizeProviderErrorDiagnostic(input: { httpStatus?: unknown; errorCode?: unknown; unavailableUntil?: unknown }): PluginEnvironmentResumeErrorDiagnostic | null {
   const httpStatus = Number.isInteger(input.httpStatus) && (input.httpStatus as number) >= 100 && (input.httpStatus as number) <= 599
     ? input.httpStatus as number : undefined;
   const errorCode = typeof input.errorCode === "string" && ERROR_CODES.has(input.errorCode) ? input.errorCode : undefined;
-  if (httpStatus === undefined && errorCode === undefined) return null;
-  return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}) };
+  const unavailableUntil = sanitizeUnavailableUntil(input.unavailableUntil);
+  if (httpStatus === undefined && errorCode === undefined && unavailableUntil === undefined) return null;
+  return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(unavailableUntil !== undefined ? { unavailableUntil } : {}) };
 }
 
-/** Derive the closed status/errno fields from a thrown provider error and its causes. */
+/** Derive the closed status/errno/time fields from a thrown provider error and its causes. */
 export function providerErrorDiagnostic(error: unknown): PluginEnvironmentResumeErrorDiagnostic | null {
   let httpStatus: unknown;
   let errorCode: unknown;
+  let unavailableUntil: unknown;
   for (let cause = error, depth = 0; cause && depth < 4; cause = field(cause, "cause"), depth++) {
     httpStatus ??= [field(cause, "status"), field(cause, "statusCode"), field(field(cause, "response"), "status")]
       .find(value => Number.isInteger(value));
     const code = field(cause, "code");
     if (errorCode === undefined && typeof code === "string" && ERROR_CODES.has(code)) errorCode = code;
+    unavailableUntil ??= sanitizeUnavailableUntil(field(cause, "unavailableUntil"));
   }
-  return sanitizeProviderErrorDiagnostic({ httpStatus, errorCode });
+  return sanitizeProviderErrorDiagnostic({ httpStatus, errorCode, unavailableUntil });
 }
 
 /** Worker side: derive safe fields from a thrown provider error and its causes. */
@@ -81,5 +100,6 @@ export function readEnvironmentResumeErrorDiagnostic(error: unknown): PluginEnvi
   const data = field(error, "data");
   if (field(data, "schema") !== SCHEMA) return null;
   const diagnostic = field(data, "diagnostic");
-  return sanitizeProviderErrorDiagnostic({ httpStatus: field(diagnostic, "httpStatus"), errorCode: field(diagnostic, "errorCode") });
+  return sanitizeProviderErrorDiagnostic({ httpStatus: field(diagnostic, "httpStatus"), errorCode: field(diagnostic, "errorCode"),
+    unavailableUntil: field(diagnostic, "unavailableUntil") });
 }

@@ -49,6 +49,27 @@ describe("environment resume refusal diagnostics", () => {
     expect("error" in response && response.error).not.toHaveProperty("data");
   });
 
+  it("carries the time the provider named for starting sandboxes again, as a closed ISO time", async () => {
+    // What a provider throws when its start quota reopens at a known time.
+    const refusal = Object.assign(new Error("start window paused for private-account"), {
+      status: 429, unavailableUntil: "2026-12-05T16:20:00+01:00" });
+    const response = await invoke("environmentResumeLease", new Error("resume failed", { cause: refusal }));
+    if (!("error" in response) || !response.error) throw new Error("Expected RPC error");
+    expect(readEnvironmentResumeErrorDiagnostic(new JsonRpcCallError(response.error)))
+      .toEqual({ httpStatus: 429, unavailableUntil: "2026-12-05T15:20:00.000Z" });
+    expect(JSON.stringify(response.error.data)).not.toContain("private");
+    expect(environmentResumeErrorData(Object.assign(new Error("x"), { unavailableUntil: new Date("2026-12-05T15:20:00Z") })))
+      .toEqual({ schema: "paperclip/environment-resume-error/v1", diagnostic: { unavailableUntil: "2026-12-05T15:20:00.000Z" } });
+  });
+
+  it.each(["tomorrow", "2026-12-05", "2026-12-05T15:20:00Z private text", 1796483200000, new Date(Number.NaN), null])(
+    "drops an unavailable-until time that is not an ISO instant: %j", (value) => {
+      expect(environmentResumeErrorData(Object.assign(new Error("x"), { status: 429, unavailableUntil: value })))
+        .toEqual({ schema: "paperclip/environment-resume-error/v1", diagnostic: { httpStatus: 429 } });
+      expect(readEnvironmentResumeErrorDiagnostic({ data: { schema: "paperclip/environment-resume-error/v1",
+        diagnostic: { httpStatus: 429, unavailableUntil: value } } })).toEqual({ httpStatus: 429 });
+    });
+
   it("only attaches the envelope to resume calls", async () => {
     const response = await invoke("environmentProbe", Object.assign(new Error("x"), { status: 409 }));
     expect("error" in response && response.error).not.toHaveProperty("data");
