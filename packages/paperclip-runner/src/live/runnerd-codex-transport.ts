@@ -69,7 +69,7 @@ import type {
 } from "../contracts/durable-recovery.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
+import { NativeSessionCloseRetainedError, NativeSessionCloseUnrecoverableError, RETAINED_CLOSE_HOLD_MS } from "../contracts/native-session-backend.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
@@ -836,6 +836,8 @@ function providerDrainStateFromSnapshot(state: Record<string, unknown>): {
 type ProviderDrainState =
   ReturnType<typeof providerDrainStateFromSnapshot> | "unreadable" | null;
 
+type RetainedCloseDrain = { commandId: string | null; receiptConfirmed: boolean; failed: boolean };
+
 async function awaitProviderDrainBarrier(input: {
   readProviderState: () => ProviderDrainState;
   semanticResultsSettled: () => boolean;
@@ -848,8 +850,10 @@ async function awaitProviderDrainBarrier(input: {
   pump: () => void;
   deadline: number;
   pollIntervalMs?: number;
+  retained?: RetainedCloseDrain;
 }): Promise<boolean> {
-  let receiptConfirmed = false;
+  let receiptConfirmed = input.retained?.receiptConfirmed ?? false;
+  if (input.retained?.failed) return false;
   while (Date.now() < input.deadline) {
     input.pump();
     // A callback is not part of the provider FIFO until its result is durably
@@ -872,14 +876,17 @@ async function awaitProviderDrainBarrier(input: {
           state.providerSettled))
     )
       return true;
-    if (state === "unreadable") {
+    if (state === "unreadable" || (input.retained && receiptConfirmed)) {
       await new Promise((resolveWait) =>
         setTimeout(resolveWait, input.pollIntervalMs ?? 5),
       );
       continue;
     }
-    const commandId = `command_close_drain_${randomUUID().replaceAll("-", "")}`;
-    input.queueDrain(commandId);
+    const commandId = input.retained?.commandId ?? `command_close_drain_${randomUUID().replaceAll("-", "")}`;
+    if (!input.retained?.commandId) {
+      input.queueDrain(commandId);
+      if (input.retained) input.retained.commandId = commandId;
+    }
     while (Date.now() < input.deadline) {
       input.pump();
       const command = input
@@ -890,11 +897,22 @@ async function awaitProviderDrainBarrier(input: {
           record(command.result).result,
         ).retainedEventsDrained;
         // Older runners and malformed/truthy values cannot certify closure.
-        if (typeof proof !== "boolean") return false;
+        if (typeof proof !== "boolean") {
+          if (input.retained) input.retained.failed = true;
+          return false;
+        }
         receiptConfirmed = proof;
+        if (input.retained) {
+          input.retained.receiptConfirmed = proof;
+          // Only an explicit completed false permits another finite drain.
+          if (proof === false) input.retained.commandId = null;
+        }
         break;
       }
-      if (command !== undefined && command.status !== "pending") return false;
+      if (command !== undefined && command.status !== "pending") {
+        if (input.retained) input.retained.failed = true;
+        return false;
+      }
       await new Promise((resolveWait) =>
         setTimeout(resolveWait, input.pollIntervalMs ?? 5),
       );
@@ -1166,6 +1184,8 @@ async function awaitRunnerSuspensionBarrier(input: {
     status: string;
   }[];
   queueSuspend: (commandId: string) => void;
+  canSuspend?: () => boolean;
+  retained?: { commandId: string | null; attempts: number };
   readRunnerState: () => Promise<Record<string, unknown>>;
   runnerHasExited: () => Promise<boolean>;
   pump: () => void;
@@ -1227,13 +1247,10 @@ async function awaitRunnerSuspensionBarrier(input: {
       read.catch(() => undefined);
     }
   };
-  let existing = [...input.commands()]
-    .reverse()
-    .find(
-      (command) =>
-        command.type === "runner.suspend" &&
-        (command.status === "pending" || command.status === "completed"),
-    );
+  let existing = input.retained?.commandId
+    ? input.commands().find(command => command.commandId === input.retained!.commandId)
+    : [...input.commands()].reverse().find(command => command.type === "runner.suspend"
+      && (command.status === "pending" || command.status === "completed"));
   if (existing?.status === "completed") {
     // A retained authority may have resumed since this command completed.
     // Reuse its receipt only when the current exact durable state is already
@@ -1248,14 +1265,22 @@ async function awaitRunnerSuspensionBarrier(input: {
     } catch {
       // The normal bounded barrier below handles unavailable state.
     }
+    if (input.retained) return false;
     existing = undefined;
   }
   if (Date.now() >= deadline()) return false;
   let commandId =
     existing?.commandId ??
     `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
-  if (!existing) input.queueSuspend(commandId);
-  let suspendAttempts = 1;
+  if (!existing) {
+    if (input.canSuspend?.() === false || (input.retained?.attempts ?? 0) >= MAX_RUNNER_SUSPEND_ATTEMPTS) return false;
+    input.queueSuspend(commandId);
+    if (input.retained) { input.retained.commandId = commandId; input.retained.attempts += 1; }
+  } else if (input.retained && input.retained.commandId === null) {
+    input.retained.commandId = commandId;
+    input.retained.attempts = 1;
+  }
+  let suspendAttempts = input.retained?.attempts ?? 1;
 
   for (;;) {
     input.pump();
@@ -1284,9 +1309,11 @@ async function awaitRunnerSuspensionBarrier(input: {
         setTimeout(resolveWait, input.pollIntervalMs ?? RUNNER_SUSPEND_RETRY_DELAY_MS),
       );
       if (Date.now() >= deadline()) return false;
+      if (input.canSuspend?.() === false) return false;
       suspendAttempts += 1;
       commandId = `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
       input.queueSuspend(commandId);
+      if (input.retained) { input.retained.commandId = commandId; input.retained.attempts = suspendAttempts; }
       continue;
     }
     // The Runner exits right after it reports a completed suspend, so its exit
@@ -4316,6 +4343,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #closePromise: Promise<void> | null = null;
   #closeTimings: CloseTimings = {};
   #retainUnsettledRemoteRunner = false;
+  #retainSuccessfulClose = false;
+  #retainedCloseAbandoned = false;
+  #retainedCloseDrain: RetainedCloseDrain = { commandId: null, receiptConfirmed: false, failed: false };
+  #retainedCloseSuspend = { commandId: null as string | null, attempts: 0 };
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
   #shutdownSettled = false;
@@ -5649,6 +5680,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         },
         pump: () => this.#pumpEventsSafely(),
         deadline: Date.now() + timeoutMs,
+        ...(this.#retainSuccessfulClose ? { retained: this.#retainedCloseDrain } : {}),
       });
       if (drained) return true;
     } catch {
@@ -5671,12 +5703,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return false;
   }
 
-  close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void> {
+  close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean; retainSuccessfulClose?: boolean }): Promise<void> {
     // Detachment relinquishes process ownership. A late execution finalizer
     // must not suspend or signal the runner now owned by the next controller.
     if (this.#controllerDetachedForRestart)
       return this.#detachPromise ?? Promise.resolve();
-    if (this.#closePromise === null) this.#retainUnsettledRemoteRunner = options?.retainUnsettledRemoteRunner === true;
+    if (this.#closePromise === null) {
+      this.#retainUnsettledRemoteRunner = options?.retainUnsettledRemoteRunner === true;
+      this.#retainSuccessfulClose = options?.retainSuccessfulClose === true;
+    }
     if (reason) {
       this.#diagnostic(
         `runner transport close requested: ${reason.replaceAll(/[\r\n]/g, " ").slice(0, 1_000)}`,
@@ -5836,6 +5871,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#closeAndSettle();
       this.#closeFinished = true;
     } catch (error) {
+      // The runtime records the hold before starting this continuation. Do not
+      // retire the sole route or writer merely to publish its first outcome.
+      if (error instanceof NativeSessionCloseRetainedError) throw error;
       this.#closeFinished = true;
       this.#queue.close();
       try { await this.#retireControllerForRecovery(deadline); }
@@ -5853,12 +5891,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return observed.answered && observed.value === true;
   }
 
-  async #closeAndSettle(): Promise<void> {
+  async #closeAndSettle(retained?: { deadline: number; providerDrained: boolean }): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
     const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
-    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
+    const { preparationDeadline, closeDeadline } = retained
+      ? { preparationDeadline: retained.deadline, closeDeadline: retained.deadline }
+      : runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
     let preparationConfirmed = true;
     const attachmentPending = this.#attachmentOperation !== null;
     if (this.#startupOperation !== null || attachmentPending) {
@@ -5893,7 +5933,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // before process launch; a synchronous launch failure must therefore stay
     // `unsettled` and preserve its original bootstrap diagnostic.
     let runnerSuspended = false;
-    let providerDrained = false;
+    let providerDrained = retained?.providerDrained ?? false;
     let cleanupProviderStopConfirmed = false;
     let suspensionRequired = false;
     // runnerd exited on its own, unsuspended, while the session was open: it
@@ -5903,6 +5943,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const remoteRunnerRetainable = this.#retainUnsettledRemoteRunner
       && this.options.recoveryPurpose !== "stop_cleanup"
       && (this.options.runnerProcessLauncher !== undefined || adoptedRunner !== undefined);
+    const eligible = this.#retainSuccessfulClose && remoteRunnerRetainable && this.#startupComplete && this.#core !== null;
     let lastSuspensionState: Record<string, unknown> | null = null;
     let suspensionExitCommitted = false;
     let proofWindowEnd: string | null = null;
@@ -5924,7 +5965,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       const exitProbeDeadline = this.#core.activeRunnerConnectionCount() > 0
         ? Math.min(preparationDeadline, Date.now() + RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS) : preparationDeadline;
-      if (!(await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe"))) {
+      if (!retained && !(await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe"))) {
         const stopStartedAt = Date.now();
         if (this.options.recoveryPurpose === "stop_cleanup") {
           cleanupProviderStopConfirmed = await this.#stopProviderBeforeSuspend(preparationDeadline);
@@ -5956,6 +5997,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         );
         timings.drainMs = Date.now() - drainStartedAt;
       }
+      if ((eligible || retained) && !providerDrained) {
+        providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(Math.max(0, closeDeadline - Date.now()));
+        // Malformed/failed receipts cannot produce a new drain or a suspend.
+        // Keep the first answer's existing deadline even in those cases.
+        if (!providerDrained && Date.now() < closeDeadline) {
+          await new Promise(resolveWait => setTimeout(resolveWait, closeDeadline - Date.now()));
+        }
+      }
       // Local durable roots are reused too. Process exit alone cannot prove
       // their authority is safe to rotate; require the same exact suspension
       // barrier even when there is no remote checkpoint callback.
@@ -5972,8 +6021,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const stopObservingExit = this.#core.onRunnerExitCommitted(() => this.#quiesceControlPlaneRoutes());
       const suspendStartedAt = Date.now();
       try {
-        runnerSuspended = !lostLocalRunner && await awaitRunnerSuspensionBarrier({
+        runnerSuspended = !lostLocalRunner && (!(eligible || retained) || providerDrained)
+          && await awaitRunnerSuspensionBarrier({
           commands: () => this.#core?.store.state.commands ?? [],
+          ...((eligible || retained) ? { retained: this.#retainedCloseSuspend,
+            canSuspend: () => !this.#retainedCloseAbandoned
+            && Date.now() < closeDeadline && this.#retainedCloseDrain.receiptConfirmed
+            && this.#core?.semanticToolResultsSettled() === true } : {}),
           queueSuspend: (commandId) => {
             timings.suspendQueuedAfterMs ??= Date.now() - closeStartedAt;
             this.#core?.queueCommand("runner.suspend", {}, commandId, true);
@@ -5999,7 +6053,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             this.#quiesceControlPlaneRoutes();
           },
           deadline: closeDeadline,
-          proofWindowMs: this.options.closeProofReadMs ?? RUNNER_SUSPENSION_PROOF_READ_MS,
+          proofWindowMs: retained ? 0 : this.options.closeProofReadMs ?? RUNNER_SUSPENSION_PROOF_READ_MS,
           proofSettleMs: this.options.closeProofSettleMs ?? RUNNER_SUSPENSION_PROOF_SETTLE_MS,
           onProofRefutation: (observed) => { suspensionProofRefutation = observed; },
         });
@@ -6034,8 +6088,68 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           && !(await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "retainProbe"));
         if (runnerRetained) this.#diagnostic("remote runner left alive unsettled for same-run reattachment");
       }
+      if (!retained && eligible && runnerRetained && preparationConfirmed && this.#failure === null
+        && this.#core.activeRunnerConnectionCount() > 0 && suspensionProofRefutation !== "identity") {
+        const identity = structuredClone(this.#core.store.state.identity);
+        const deadlineAtMs = Date.now() + RETAINED_CLOSE_HOLD_MS;
+        const settlement = { runnerSuspended: false, runnerRetained: true, providerDrained, suspensionState,
+          semanticTools: this.#core.semanticToolSettlementDiagnostics(), timings: { ...timings, totalMs: Date.now() - closeStartedAt },
+          proofWindowEnd };
+        this.#diagnostic(`native_session_settlement_incomplete ${JSON.stringify(settlement)}`);
+        this.#diagnostic(`native_session_close_owner_retained ${JSON.stringify({ identity, deadlineAtMs,
+          drainCommandId: this.#retainedCloseDrain.commandId })}`);
+        let continued = false;
+        const abandon = async () => {
+          this.#retainedCloseAbandoned = true;
+          await this.#retireControllerForRecovery(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS);
+          this.#closeFinished = true;
+        };
+        throw new NativeSessionCloseRetainedError(deadlineAtMs, async () => {
+          if (continued || this.#retainedCloseAbandoned || this.#controllerDetachedForRestart
+            || !recoveryIdentityMatches(this.#core!.store.state.identity, identity)) {
+            throw new NativeSessionCloseUnrecoverableError(settlement);
+          }
+          continued = true;
+          try {
+            await this.#closeAndSettle({ deadline: deadlineAtMs, providerDrained });
+            this.#closeFinished = true;
+          } catch (error) {
+            await abandon();
+            throw error;
+          }
+        }, abandon);
+      }
+      if (retained) {
+        // A continuation has no signal or replacement authority. Require a
+        // fresh full runner-owned proof, then observe its actual clean exit.
+        const proof = runnerSuspended && await closeStepWithin(timings, "lateProofRead", async () => {
+          const state = await this.#readDurableRunnerState();
+          assertSuspendedRunnerState(state, this.#core!.store.state.identity);
+          return state;
+        }, closeDeadline).catch(() => ({ answered: false as const }));
+        const state = proof && proof.answered ? proof.value : null;
+        const fullProof = state !== null && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null
+          && state.warmTransition == null && state.stagedRunAttachment == null
+          && Array.isArray(state.outbox) && state.outbox.length === 0
+          && Number.isSafeInteger(state.nextSourceSeq) && state.ackedSourceSeq === Number(state.nextSourceSeq) - 1
+          && state.processedCommands !== null && typeof state.processedCommands === "object" && !Array.isArray(state.processedCommands)
+          && Object.values(record(state.processedCommands)).every(command => !["pending", "indeterminate"].includes(String(record(command).status)))
+          && committedEventWindowComplete(this.#core.store.state) && state.ackedSourceSeq === this.#core.store.state.ackedSourceSeq
+          && this.#core.semanticToolResultsSettled();
+        while (fullProof && !this.#retainedCloseAbandoned && Date.now() < closeDeadline
+          && !(await this.#runnerExitObservedWithin(closeDeadline, "retainProbe"))) {
+          await new Promise(resolveWait => setTimeout(resolveWait, 25));
+        }
+        if (!fullProof || this.#retainedCloseAbandoned || Date.now() >= closeDeadline) {
+          throw new NativeSessionCloseUnrecoverableError({ runnerSuspended, runnerRetained: true, providerDrained, suspensionState });
+        }
+        this.#evidence.runnerExited = true;
+        runnerRetained = false;
+      }
       try {
-        if (runnerRetained) {
+        if (retained) {
+          // Exit was observed above without invoking process containment.
+        } else if (runnerRetained) {
           this.#evidence.runnerExited = false;
         } else if (this.#handle) {
           const result = await waitForProcess(
@@ -6201,7 +6315,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
         forceKill: async () => {
           const handle = this.#handle;
-          if (!handle || this.#evidence.runnerExited || runnerRetained) return;
+          if (retained || !handle || this.#evidence.runnerExited || runnerRetained) return;
           handle.child.kill("SIGKILL");
           // A remote kill dispatches an asynchronous, ownership-fenced RPC.
           // Do not release the session for reuse until its process monitor has

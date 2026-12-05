@@ -186,6 +186,23 @@ export class NativeSessionCloseUnrecoverableError extends Error {
   }
 }
 
+/** The first close is incomplete; only this exact owner may finish it. */
+export class NativeSessionCloseRetainedError extends Error {
+  readonly code = "native_session_close_retained";
+  constructor(
+    readonly deadlineAtMs: number,
+    readonly continueClose: () => Promise<void>,
+    readonly abandon: () => Promise<void>,
+  ) {
+    super("native_session_close_retained: the original owner is finishing suspension");
+    this.name = "NativeSessionCloseRetainedError";
+  }
+}
+
+// Non-renewing from the incomplete answer: the measured frozen runners woke
+// about nine seconds after that answer; sixty seconds leaves test headroom.
+export const RETAINED_CLOSE_HOLD_MS = 60_000;
+
 /** The provider recovery deadline ended a recovery that was still waiting on its Runner. */
 export class NativeProviderRecoveryDeadlineError extends Error {
   readonly code = "native_provider_recovery_deadline";
@@ -332,7 +349,7 @@ export interface NativeSession {
    * observing late cleanup so a contract violation cannot defeat a run timeout
    * or become an unhandled rejection.
    */
-  close(input: { reason: string }): Promise<void>;
+  close(input: { reason: string; retainSuccessfulClose?: boolean }): Promise<void>;
 }
 
 /** Normalized control-plane boundary shared by runner and hosted backends. */

@@ -944,8 +944,10 @@ class HarnessNativeSession implements NativeSession {
     return this.#withProtocolIntegrity(() => this.#session.usage?.() ?? null);
   }
 
-  close(input: { reason: string }) {
-    return this.#session.close({ ...input, retainUnsettledRemoteRunner: !this.#stopRequested && this.#protocolIntegrityFailure === null });
+  close(input: { reason: string; retainSuccessfulClose?: boolean }) {
+    const retainable = !this.#stopRequested && this.#protocolIntegrityFailure === null;
+    return this.#session.close({ ...input, retainUnsettledRemoteRunner: retainable,
+      retainSuccessfulClose: retainable && input.retainSuccessfulClose === true });
   }
 }
 

@@ -36,6 +36,7 @@ import {
   NativeProviderTerminalFailure,
   NativeGovernedWaitSettlementPendingError,
   NativeSessionCloseUnrecoverableError,
+  NativeSessionCloseRetainedError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionProtocolIntegrityError,
   isNativeRestartInterruption,
@@ -2939,8 +2940,13 @@ export async function executeNativeSession(
     quarantineSession("session_close_recovery_retained");
     retainFailedSessionCleanupOwner(cleanup, cleanupDomain);
   };
+  let retainSuccessfulClose = false;
+  let releaseAcceptedCloseOwner: (() => void) | null = null;
+  let retainedCloseHandedOff = false;
+  let publishRetainedClose!: () => void;
+  const retainedClosePublished = new Promise<void>(resolve => { publishRetainedClose = resolve; });
   const startSessionClose = (reason: string) => {
-    const attempt = session.close({ reason });
+    const attempt = session.close({ reason, retainSuccessfulClose });
     sessionClosePromise = attempt;
     return attempt;
   };
@@ -2960,13 +2966,49 @@ export async function executeNativeSession(
         while (true) {
           try {
             await attempt;
+            if (retainSuccessfulClose) {
+              await options.onSessionClosed?.();
+              await options.controlPlane.sessionCloseHold?.({ phase: "settled" });
+            }
             return;
           } catch (error) {
+            if (retainSuccessfulClose && error instanceof NativeSessionCloseRetainedError) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                await options.controlPlane.sessionCloseHold!({ phase: "held", deadlineAtMs: error.deadlineAtMs });
+                const continuation = error.continueClose();
+                continuation.catch(() => undefined);
+                retainedCloseHandedOff = true;
+                publishRetainedClose();
+                await Promise.race([
+                  continuation,
+                  new Promise<never>((_resolve, reject) => {
+                    timer = setTimeout(() => reject(new NativeSessionCloseUnrecoverableError({
+                      reason: "retained_close_hold_expired", deadlineAtMs: error.deadlineAtMs,
+                    })), Math.max(0, error.deadlineAtMs - Date.now()));
+                  }),
+                ]);
+                await options.onSessionClosed?.();
+                await options.controlPlane.sessionCloseHold!({ phase: "settled" });
+                return;
+              } catch (failure) {
+                await error.abandon().catch(() => undefined);
+                await options.controlPlane.sessionCloseHold!({ phase: "quarantined" }).catch(() => undefined);
+                const unrecoverable = failure instanceof NativeSessionCloseUnrecoverableError ? failure
+                  : new NativeSessionCloseUnrecoverableError({ reason: "retained_close_failed" });
+                quarantineSessionCleanup(session, cleanupDomain, true, unrecoverable);
+                throw unrecoverable;
+              } finally {
+                clearTimeout(timer);
+              }
+            }
             if (error instanceof NativeSessionCloseUnrecoverableError) {
+              if (retainSuccessfulClose) await options.controlPlane.sessionCloseHold?.({ phase: "quarantined" }).catch(() => undefined);
               quarantineSessionCleanup(session, cleanupDomain, true, error);
               throw error;
             }
             if (retryCount >= MAX_FAILED_SESSION_CLOSE_RETRIES) {
+              if (retainSuccessfulClose) await options.controlPlane.sessionCloseHold?.({ phase: "quarantined" }).catch(() => undefined);
               quarantineSessionCleanup(session, cleanupDomain, false, error);
               throw error;
             }
@@ -2983,6 +3025,8 @@ export async function executeNativeSession(
       })();
       sessionCloseRecoveryPromise = recovery;
       retainFailedCleanup(recovery);
+      releaseAcceptedCloseOwner?.();
+      releaseAcceptedCloseOwner = null;
       void recovery
         .finally(() => {
           if (sessionCloseRecoveryPromise === recovery) {
@@ -3712,6 +3756,16 @@ export async function executeNativeSession(
     const accountedControlEventSequences = new Set<number>();
     let baselineControlReplayCaptured = false;
     let completionAdmissionStarted = false;
+    // Exact accepted terminal, not a later status row. Warm/failed/cancelled
+    // closes and ports without a durable fence retain their existing path.
+    const successfulCloseEligible = !options.keepSessionOpen && options.requireSessionCloseBeforeReturn === true
+      && options.remoteCleanupScope !== undefined && options.controlPlane.sessionCloseHold !== undefined
+      && preparedFinalization.terminal.runTerminalState === "succeeded"
+      && preparedFinalization.terminal.turnTerminalState === "completed";
+    if (successfulCloseEligible) {
+      const acceptedCloseOwner = new Promise<void>(resolve => { releaseAcceptedCloseOwner = resolve; });
+      retainFailedSessionCleanupOwner(acceptedCloseOwner, cleanupDomain);
+    }
     const durableExecutionResult = await finalizeIdempotentControlPlaneWithin({
       timeoutMs: finalizationTimeoutMs,
       operation: async (signal) => {
@@ -3804,6 +3858,7 @@ export async function executeNativeSession(
             turnId: preparedFinalization.completed.turnId,
             callerResultId: `${options.runnerInstanceId}:${input.binding.runId}:result`,
             callerDedupeKey: `${input.binding.runId}:${input.completionContract.sha256}`,
+            retainSuccessfulClose: successfulCloseEligible,
           },
           { signal },
         );
@@ -3818,6 +3873,7 @@ export async function executeNativeSession(
         };
       },
     });
+    retainSuccessfulClose = successfulCloseEligible;
     const observeEnrichmentFailure = async (
       stage: "checkpoint" | "usage",
       error: unknown,
@@ -3917,7 +3973,7 @@ export async function executeNativeSession(
         // checkpoint persistence. Exhausting its bounded recovery must fail
         // the execution instead of converting the rejection into success.
         try {
-          await requiredClose;
+          await Promise.race([requiredClose, retainedClosePublished]);
         } catch (closeError) {
           // The exact cleanup owner remains retained/quarantined above. Its
           // rejection must not turn permanent integrity failure into a
@@ -3937,7 +3993,7 @@ export async function executeNativeSession(
           }
           throw closeError;
         }
-        await options.onSessionClosed?.();
+        if (!retainedCloseHandedOff && !retainSuccessfulClose) await options.onSessionClosed?.();
       }
     } else if (shouldClose && !failedCleanupDeferred) {
       // A provider that ignores close must not keep execution pending forever.

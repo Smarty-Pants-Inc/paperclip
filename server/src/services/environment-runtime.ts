@@ -46,6 +46,7 @@ import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
+import { retainedCloseHoldsLease } from "./native-runtime/native-retained-close-hold.js";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
@@ -4316,6 +4317,7 @@ export function environmentRuntimeService(
       const requestedDisposition = providerResourceDisposition;
       for (let leaseRow of leaseRows) {
         try {
+          if (await retainedCloseHoldsLease(db, { companyId: leaseRow.companyId, leaseId: leaseRow.id })) continue;
           const borrowed = status === "expired" && await isBorrowedReusableSandboxLease(db, leaseRow);
           // Absence of creation custody alone is not positive inheritance proof.
           const failedPreparationBorrow = unstartedFailedPreparation && leaseRow.status === "active" &&

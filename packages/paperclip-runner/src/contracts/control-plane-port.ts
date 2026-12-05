@@ -78,6 +78,13 @@ export interface CompleteControlPlaneRunInput {
   turnId?: string | null;
   callerResultId?: string | null;
   callerDedupeKey?: string | null;
+  /** The accepted successful per-turn close needs a durable release fence. */
+  retainSuccessfulClose?: boolean;
+}
+
+export interface SessionCloseHoldTransition {
+  phase: "held" | "settled" | "quarantined";
+  deadlineAtMs?: number;
 }
 
 /**
@@ -101,6 +108,8 @@ export interface ControlPlanePort {
   flushStreamingEvents?(): void;
   normalizeReplayPayload?(payload: PrpEvent["payload"]): PrpEvent["payload"];
   openRun(input: OpenControlPlaneRunInput): Promise<void>;
+  /** Persistence only; never sends a command or grants execution authority. */
+  sessionCloseHold?(transition: SessionCloseHoldTransition): Promise<void>;
   loadSessionCheckpoint?(): Promise<PersistedNativeSession | null>;
   checkpointSession?(
     snapshot: PersistedNativeSession,

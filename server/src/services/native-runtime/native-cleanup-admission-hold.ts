@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { retainedCloseAdmissionBlock } from "./native-retained-close-hold.js";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   completeTerminatedRemoteNativeSessionCleanupForTask,
@@ -38,6 +39,8 @@ export async function nativeCleanupHoldsAdmission(
   input: { companyId: string; issueId: string },
 ): Promise<"pending" | "operator_required" | null> {
   let block = nativeSessionCleanupBlock(input);
+  const durableBlock = await retainedCloseAdmissionBlock(db, input, block);
+  if (durableBlock !== null) return durableBlock;
   if (block === null) return null;
   await retireTerminatedRemoteCleanup(db, input);
   block = nativeSessionCleanupBlock(input);

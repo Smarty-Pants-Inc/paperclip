@@ -69,7 +69,9 @@ function exitOnLostLease(reason: "fenced" | "lease_lost") {
 function holdsStampedWorkSql(bootId: string) {
   return sql`(
     exists (select 1 from environment_leases where
-      (status = 'active' and metadata->'leaseController'->>'bootId' = ${bootId})
+      (status = 'active' and (metadata->'leaseController'->>'bootId' = ${bootId}
+        or (metadata->'nativeRetainedCloseHold'->>'ownerBootId' = ${bootId}
+          and metadata->'nativeRetainedCloseHold'->>'phase' in ('closing', 'held'))))
       or (status = 'pending_cleanup' and metadata->>'pendingCleanupInFlight' = 'true'
         and metadata->'pendingCleanupController'->>'bootId' = ${bootId}))
     or exists (select 1 from sandbox_creation_operations where state = 'pending' and metadata->'creationController'->>'bootId' = ${bootId})

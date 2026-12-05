@@ -27,6 +27,7 @@ export type {
   PaperclipQuestionSet,
   PaperclipRuntimeInputRequest,
   CompleteControlPlaneRunInput,
+  SessionCloseHoldTransition,
   ControlPlanePort,
   HarnessRuntimeRequestKind,
   HarnessRuntimeRequestResolution,
@@ -122,6 +123,7 @@ export type StagedRunAttachment = import("@paperclipai/paperclip-runner").Staged
 export const readRunnerdArtifactBinding = runner.readRunnerdArtifactBinding;
 export const readLinuxProcessStartedAt = runner.readLinuxProcessStartedAt;
 export const NativeRunnerClosedBeforeAttachmentError = runner.NativeRunnerClosedBeforeAttachmentError;
+export const RETAINED_CLOSE_HOLD_MS = runner.RETAINED_CLOSE_HOLD_MS;
 export const NativeSessionCloseUnrecoverableError =
   runner.NativeSessionCloseUnrecoverableError;
 export const NativeSessionCleanupQuarantinedError =

@@ -1,3 +1,5 @@
+import { recordSuccessfulCloseHold, transitionSuccessfulCloseHold } from "./native-retained-close-hold.js";
+import type { SessionCloseHoldTransition } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
@@ -285,6 +287,15 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
 
   normalizeReplayPayload(payload: PrpEvent["payload"]): PrpEvent["payload"] {
     return redactRunnerApiPayloads(this.#identityRedactor.redact(payload));
+  }
+
+  async sessionCloseHold(transition: SessionCloseHoldTransition): Promise<void> {
+    this.#assertActive();
+    await transitionSuccessfulCloseHold(this.#db, this.#binding, transition);
+    await appendHeartbeatRunEvent(this.#db, { ...this.#binding, eventType: "native.session_close_hold",
+      stream: "system", level: transition.phase === "quarantined" ? "warn" : "info",
+      message: `Retained session close hold ${transition.phase}.`, payload: { sessionId: this.#binding.sessionId, ...transition },
+    }).catch(() => undefined);
   }
 
   async checkpointSession(snapshot: PersistedNativeSession, options?: { signal: AbortSignal }): Promise<void> {
@@ -889,6 +900,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           ignoredAttentionRequests: normalizationDiagnostics.ignoredAttentionRequests,
         },
       } as unknown as Record<string, unknown>;
+      if (value.retainSuccessfulClose === true && value.terminal.runTerminalState === "succeeded"
+        && value.terminal.turnTerminalState === "completed") {
+        await recordSuccessfulCloseHold(tx as unknown as Db, this.#binding);
+      }
       await notifyNativeResultCommit(tx, this.#binding);
       await notifyNativeWorkspaceFinalization(tx, this.#binding);
       const inserted = await tx.insert(nativeRunResults).values({
