@@ -4,7 +4,8 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { logActivity } from "../activity-log.js";
@@ -293,7 +294,9 @@ function pendingCancelledWorkspace() {
 export function registerCancelledWorkspacePreservationWork(db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean,
   canRecover: () => Promise<boolean>) {
-  type Entry = { id: string; companyId: string; dueAt: number };
+  // `unchanged` is the row revision under which the last check found no file
+  // source and nothing to settle. A reloaded entry never carries one.
+  type Entry = { id: string; companyId: string; dueAt: number; unchanged?: string };
   type Candidate = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId"
     | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">;
   const eligible = (run: Candidate) => run.nativeIssueId !== null && hasAcknowledgedNativeRunStopRequest(run)
@@ -317,8 +320,36 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
     }
     throw new Error("Cancelled workspace preservation reconstruction stopped");
   }
+  /** One read per pass for the whole batch: the revision of every row a
+   * sourceless check reads. That is the run, its finalization, each of its
+   * leases, its bound remote workspace, and whether a runner start event is
+   * kept. A write to any of them changes the revision. A run that has no
+   * usable source under one revision has none while that revision stands, so
+   * its recheck costs this one shared read instead of six reads of its own. */
+  let revisions: Promise<Map<string, string>> = Promise.resolve(new Map());
+  async function readRevisions(batch: readonly Entry[]) {
+    const workspaceId = sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId'`;
+    const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+      revision: sql<string>`concat_ws('|', ${heartbeatRuns}.xmin::text, coalesce(${nativeRunFinalizations}.xmin::text, '-'),
+        coalesce((select string_agg(${environmentLeases.id}::text || ':' || ${environmentLeases}.xmin::text, ',' order by ${environmentLeases.id})
+          from ${environmentLeases} where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
+            and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}), '-'),
+        coalesce((select ${executionWorkspaces}.xmin::text from ${executionWorkspaces}
+          where ${executionWorkspaces.companyId} = ${heartbeatRuns.companyId}
+            and ${executionWorkspaces.id} = case when ${workspaceId} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+              then (${workspaceId})::uuid end), '-'),
+        (exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+          and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id} and ${executionStartedEventPredicate()}))::text)`,
+    }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
+      .where(inArray(heartbeatRuns.id, batch.map(entry => entry.id)));
+    return new Map(rows.map(row => [`${row.companyId}/${row.id}`, row.revision]));
+  }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     if (!await canRecover()) return null;
+    const revision = (await revisions).get(`${entry.companyId}/${entry.id}`);
+    if (revision !== undefined && revision === entry.unchanged) return { ...entry, dueAt: Date.now() + 30_000 };
+    entry = { id: entry.id, companyId: entry.companyId, dueAt: entry.dueAt };
     const [run] = await db.select().from(heartbeatRuns)
       .where(and(pendingCancelledWorkspace(), scopeCondition({ companyId: entry.companyId, runId: entry.id })));
     if (!run || !eligible(run)) return null;
@@ -335,22 +366,30 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
       if (ownerDeadline && ownerDeadline > Date.now()) return { ...entry, dueAt: ownerDeadline };
       if (await nativeRunNeverLaunchedRunner(db, run.id, run.companyId)
         && await settleUnchangedNativeWorkspace(db, run.id, run.companyId)) return null;
-      return { ...entry, dueAt: Date.now() + 30_000 };
+      return { ...entry, dueAt: Date.now() + 30_000, unchanged: revision };
     }
-    if (await cancelledWorkspaceSource(db, run)) await preserveNativeFailedWorkspace(db, run, { allowPreterminal: true, requireCancelledStop: true });
+    const source = await cancelledWorkspaceSource(db, run);
+    if (source) await preserveNativeFailedWorkspace(db, run, { allowPreterminal: true, requireCancelledStop: true });
     else if (await nativeRunNeverLaunchedRunner(db, run.id, run.companyId)
       && await settleUnchangedNativeWorkspace(db, run.id, run.companyId)) return null;
     const [current] = await db.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
     const currentControllerDeadline = current?.controllerLeaseExpiresAt?.getTime();
-    return current && current.status === "cancelled" && eligible(current) ? { ...entry,
-      dueAt: currentControllerDeadline && currentControllerDeadline > Date.now() ? currentControllerDeadline : Date.now() + 30_000 } : null;
+    if (!current || current.status !== "cancelled" || !eligible(current)) return null;
+    if (currentControllerDeadline && currentControllerDeadline > Date.now()) return { ...entry, dueAt: currentControllerDeadline };
+    // A source that was found is retried as before: what keeps it from being
+    // recorded can depend on rows outside the revision.
+    return { ...entry, dueAt: Date.now() + 30_000, unchanged: source ? undefined : revision };
   }
   return registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.cancelledWorkspacePreservation, batchSize: 5,
     decodeScope: (hint: string): CancelledWorkspacePreservationScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches: (entry: Entry, scope?: CancelledWorkspacePreservationScope) => !scope ||
       entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
+    // A failed revision read leaves every entry of the pass on the full check.
+    beforeChecks: batch => {
+      revisions = batch.length ? readRevisions(batch).catch(() => new Map<string, string>()) : Promise.resolve(new Map());
+    },
     load, check,
   }, canRun);
 }
