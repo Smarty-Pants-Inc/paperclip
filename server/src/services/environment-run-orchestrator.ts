@@ -50,7 +50,9 @@ import {
   type EnvironmentRuntimeService,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
-import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall } from "./reusable-sandbox-resume-replacement.js";
+import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retireReplacedReusableSandboxLease, retryTransientResumeCall } from "./reusable-sandbox-resume-replacement.js";
+import { uncommittedNativeSandboxReplacement } from "./native-runtime/native-controller-recovery.js";
+import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { ENVIRONMENT_DRIVER_TRAITS } from "./environment-driver-traits.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
@@ -240,6 +242,7 @@ export function environmentRunOrchestrator(
     adapterType: string | null;
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
+    freshSandbox?: boolean;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -321,6 +324,8 @@ export function environmentRunOrchestrator(
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
     reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
+    /** An inherited process was retired before this attempt launched its own. */
+    replaceUncommittedSandbox?: true;
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
     replacementWorkspaceCreation?: string;
@@ -386,6 +391,38 @@ export function environmentRunOrchestrator(
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;
+    const replaceUncommittedAllocation = async (lease: EnvironmentLease): Promise<EnvironmentRuntimeLeaseRecord | null> => {
+      if (input.adapterType !== "paperclip_runner" || environment.driver !== "sandbox" || !input.issueId) return null;
+      const stamp = await uncommittedNativeSandboxReplacement(db, { companyId: input.companyId, agentId: input.agentId,
+        issueId: input.issueId, currentRunId: input.heartbeatRunId, lease });
+      if (!stamp) return null;
+      const errors: unknown[] = [];
+      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); }, "stop_and_retain", true);
+      const stopped = await environmentsSvc.getLeaseById(lease.id);
+      if (errors.length || !stopped || !hasRemoteTerminationReceipt(stopped)
+        || !["released", "expired"].includes(stopped.status)) {
+        throw new Error("native_controller_recovery_dependency_unavailable:replacement_release_unconfirmed", { cause: errors[0] });
+      }
+      const replacement = await acquireLease({ ...acquisitionInput, freshSandbox: true });
+      if (!replacement.lease.providerLeaseId || replacement.lease.providerLeaseId === lease.providerLeaseId
+        || replacement.lease.providerLeaseId === stamp.sourceProviderLeaseId) {
+        throw new Error("native_controller_recovery_missing_evidence:replacement_allocation");
+      }
+      const receipt: SandboxLeaseAcquisition = { outcome: "replacement", reason: "resume_failed",
+        providerLeaseId: replacement.lease.providerLeaseId };
+      const recorded = await environmentsSvc.updateLeaseMetadata(replacement.lease.id, {
+        ...replacement.lease.metadata, nativeHarnessBackup: stamp, sandboxLeaseAcquisition: receipt,
+      });
+      if (!recorded) throw new Error("native_controller_recovery_missing_evidence:replacement_lease");
+      // Defer destruction to existing cleanup only after replacement custody is
+      // durable. No commit or retained-binding assertion is relaxed.
+      if (stopped.status === "released" && !await retireReplacedReusableSandboxLease({ db, lease: stopped,
+        companyId: input.companyId, heartbeatRunId: input.heartbeatRunId })) {
+        throw new Error("native_controller_recovery_dependency_unavailable:replacement_retirement");
+      }
+      sandboxLeaseAcquisition = receipt;
+      return { ...replacement, lease: recorded };
+    };
     const expected = input.reattachRemoteLease;
     if (expected) {
       // Reattachment keeps the original lease, including ephemeral leases.
@@ -417,7 +454,11 @@ export function environmentRunOrchestrator(
       if (mismatch || !lease) {
         throw remoteRecoveryLeaseMismatch("environment_acquire", mismatch ?? "lease");
       }
-      if (expected.kind !== "plugin_task") {
+      // Live-process reattachment is never a replacement candidate. Only the
+      // preparation retry whose inherited process identity was retired asks.
+      const replacement = expected.kind !== "plugin_task" && input.replaceUncommittedSandbox
+        ? await replaceUncommittedAllocation(lease) : null;
+      if (expected.kind !== "plugin_task" && !replacement) {
         // The provider may have archived this retained sandbox while its
         // controller was offline. Ready the exact lease under its lifecycle
         // budget before short preparation commands (such as project-auth
@@ -444,9 +485,15 @@ export function environmentRunOrchestrator(
         sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
-      leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
+      leaseRecord = replacement ?? { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
     } else {
       leaseRecord = await acquireLease(acquisitionInput);
+      // Ordinary reuse can meet the same cut attempt even without an inherited
+      // process identity. A newly created allocation keeps the ordinary road.
+      if (leaseRecord.lease.metadata?.sandboxLeaseAcquisition
+        && (leaseRecord.lease.metadata.sandboxLeaseAcquisition as { outcome?: unknown }).outcome === "resumed") {
+        leaseRecord = await replaceUncommittedAllocation(leaseRecord.lease) ?? leaseRecord;
+      }
     }
 
     // Step 3: Log lease acquisition activity

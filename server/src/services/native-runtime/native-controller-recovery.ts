@@ -7,8 +7,11 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { readRunCancellation } from "../run-cancellation.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, nativeRunHasNoProviderWork, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { verifyRecoverableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
@@ -265,6 +268,60 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   return { remoteCwd: recordedCwd };
+}
+
+/** A result-less allocation is not retained evidence for a conversation last
+ * committed elsewhere. Only an untouched attempt can return to that committed
+ * backup; a run with its own provider work/checkpoint keeps exact recovery.
+ * Source selection and retirement use the existing recovery/restore owners. */
+export async function uncommittedNativeSandboxReplacement(db: Db, input: {
+  companyId: string; agentId: string; issueId: string; currentRunId: string;
+  lease: { heartbeatRunId: string | null; environmentId: string | null; provider: string | null; providerLeaseId: string | null };
+}): Promise<NativeHarnessBackupStamp | null> {
+  const { lease } = input;
+  if (!lease.heartbeatRunId || !lease.provider || !lease.providerLeaseId) return null;
+  const [owner] = await db.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+    eq(nativeRunFinalizations.runId, lease.heartbeatRunId)));
+  // Missing ownership is not proof that the allocation is uncommitted.
+  if (!owner || owner.resultId) return null;
+  const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.id, input.currentRunId),
+    eq(heartbeatRuns.runtimeMode, "native")));
+  const noWork = (runId: string) => nativeRunHasNoProviderWork(db, input, runId,
+    { allowDispatchHandoff: true, allowProcessStartup: true });
+  if (!run?.nativeSessionId || !await noWork(input.currentRunId)
+    || (lease.heartbeatRunId !== input.currentRunId && !await noWork(lease.heartbeatRunId))) return null;
+  const recovered = await resolveNativeControllerRecovery(db, { ...input, normalizedSessionId: run.nativeSessionId });
+  if (recovered.kind === "waiting_for_owner") throw new NativeControllerRecoveryWaitingError(recovered.deadline);
+  if (recovered.kind !== "recoverable" || !recovered.metadata.checkpoint) return null;
+  const sourceRunId = recovered.metadata.checkpoint.runId;
+  const [sourceOwner] = await db.select({ resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase,
+    recoveryState: nativeRunFinalizations.recoveryState, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+    eq(nativeRunFinalizations.runId, sourceRunId)));
+  if (!sourceOwner?.resultId || sourceOwner.phase !== "committed" || sourceOwner.recoveryState || sourceOwner.leaseOwner) return null;
+  const sources = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
+    eq(environmentLeases.heartbeatRunId, sourceRunId), eq(environmentLeases.provider, lease.provider)));
+  // The committed source really did use this allocation: retain every binding
+  // check, including its recorded workspace directory, exactly as before.
+  if (sources.some(source => source.environmentId === lease.environmentId && source.providerLeaseId === lease.providerLeaseId)) return null;
+  const candidates = sources.flatMap(source => {
+    const stamp = source.providerLeaseId && readNativeHarnessBackupStamp(source.metadata?.nativeHarnessBackup, source.providerLeaseId);
+    return stamp && stamp.normalizedSessionId === run.nativeSessionId
+      && stamp.runnerInstanceId === recovered.metadata.checkpoint!.runnerInstanceId ? [{ source, stamp }] : [];
+  });
+  if (candidates.length !== 1) throw new Error("native_controller_recovery_missing_evidence:replacement_backup_binding");
+  const { source, stamp } = candidates[0]!;
+  if (!await verifyRecoverableNativeHarnessBackup({ db, companyId: input.companyId, stamp, providerLeaseId: source.providerLeaseId! })
+    || !await retiredSourceAuthorizesNativeBackupRestore(db, { companyId: input.companyId, currentRunId: input.currentRunId,
+      normalizedSessionId: run.nativeSessionId, manifest: stamp, manifestSha256: stamp.manifestSha256,
+      targetProviderLeaseId: lease.providerLeaseId })) {
+    throw new Error("native_controller_recovery_missing_evidence:replacement_backup_unavailable");
+  }
+  return stamp;
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards

@@ -500,6 +500,8 @@ export interface EnvironmentDriverAcquireInput {
   runnerTaskProjectIds?: readonly string[];
   runnerTaskResumeSessionId?: string | null;
   replacementWorkspaceCreation?: string;
+  /** A verified uncommitted-allocation replacement must not resume any sandbox. */
+  freshSandbox?: boolean;
   /**
    * The harness/adapter type for this run (the agent's adapter). Drivers that
    * materialize a per-run sandbox use it to select the runtime image so a single
@@ -1883,7 +1885,7 @@ function createSandboxEnvironmentDriver(
             heartbeatRunId: input.heartbeatRunId });
         }
         const reusableCandidateLeases =
-          supportsReusableLeases &&
+          !input.freshSandbox && supportsReusableLeases &&
           parsed.config.reuseLease &&
           input.heartbeatRunId !== null &&
           (input.executionWorkspaceId !== null || input.issueId !== null) &&
@@ -2302,7 +2304,7 @@ function createSandboxEnvironmentDriver(
           heartbeatRunId: input.heartbeatRunId });
       }
       const reusableCandidateLeases =
-        supportsReusableLeases &&
+        !input.freshSandbox && supportsReusableLeases &&
         parsed.config.reuseLease &&
         input.heartbeatRunId !== null &&
         (input.executionWorkspaceId !== null || input.issueId !== null) &&
@@ -4229,6 +4231,8 @@ export function environmentRuntimeService(
       runnerTaskProjectIds?: readonly string[];
       runnerTaskResumeSessionId?: string | null;
       replacementWorkspaceCreation?: string;
+      /** Preserve reuse policy, but allocate a fresh sandbox for verified replacement. */
+      freshSandbox?: boolean;
       /** The agent's adapter type for this run (mixed-harness environments). */
       adapterType?: string | null;
       resolveSnapshotIdentity?: boolean;
@@ -4276,6 +4280,7 @@ export function environmentRuntimeService(
         runnerTaskProjectIds: input.runnerTaskProjectIds,
         runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
         replacementWorkspaceCreation: input.replacementWorkspaceCreation,
+        freshSandbox: input.freshSandbox,
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
