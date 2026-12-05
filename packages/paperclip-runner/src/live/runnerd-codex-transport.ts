@@ -3195,6 +3195,9 @@ async function settleRetainedRunnerdSessionOwned(
       onProtocolIntegrityError: (error) => {
         failure = error;
       },
+      onCommandJournalFull: (error) => {
+        failure = error;
+      },
       onSemanticToolInput: async () => {
         // Never delegate a tool from a cleanup connection.
         throw maintenanceDenied();
@@ -6669,6 +6672,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: resolve(this.#root, "control-plane"),
+      onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
@@ -7231,6 +7235,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: controlPlaneDirectory,
+      onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
