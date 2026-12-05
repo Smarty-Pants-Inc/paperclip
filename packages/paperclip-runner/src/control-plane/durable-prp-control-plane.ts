@@ -2162,6 +2162,22 @@ class AuthorityConnection {
 }
 
 /** Authenticated, replay-safe PRP transport authority. Business operations are caller supplied. */
+
+// TEST-ONLY journal diagnostics (JOURNAL_CAUSE / JOURNAL_RECONNECTED): one content-free JSON line on
+// stderr; no state dump, payload, input, result, token, lease or environment value. Never changes behaviour.
+function journalDiagnostic(kind: string, fields: Record<string, unknown>): void {
+  try { process.stderr.write(`${JSON.stringify({ journalDiagnostic: kind, at: new Date().toISOString(), ...fields })}\n`); } catch { /* never affects the run */ }
+}
+function journalCounts(commands: ReadonlyArray<{ status: string; type: string; controllerSeq?: number }>) {
+  const byStatus: Record<string, number> = {}; const byType: Record<string, number> = {};
+  let lastControllerSeq = 0;
+  for (const c of commands) {
+    byStatus[c.status] = (byStatus[c.status] ?? 0) + 1;
+    byType[c.type] = (byType[c.type] ?? 0) + 1;
+    if (typeof c.controllerSeq === "number" && c.controllerSeq > lastControllerSeq) lastControllerSeq = c.controllerSeq;
+  }
+  return { commandsLength: commands.length, byStatus, byType, lastControllerSeq };
+}
 export class DurablePrpControlPlane {
   #identity: DurableRecoveryIdentity;
   #stagedTargetCheckpointPublished: string | null = null;
@@ -4128,6 +4144,14 @@ export class DurablePrpControlPlane {
     }
 
     this.#store.state.connectionCount += 1;
+    if (this.#semanticResultPersistenceFailed) {
+      const pendingCommands = this.#store.state.commands.filter((entry) => entry.status === "pending");
+      journalDiagnostic("JOURNAL_RECONNECTED", { runId: this.#store.state.identity?.runId ?? null,
+        connectionCount: this.#store.state.connectionCount, ...journalCounts(this.#store.state.commands),
+        pending: pendingCommands.slice(-20).map((entry) => ({ commandId: entry.commandId, type: entry.type, status: entry.status })),
+        liveDispatchedSemanticCalls: this.#liveDispatchedSemanticCalls.size,
+        semanticResultFailures: this.#semanticResultFailures.map(({ callId, operationId, stage, code }) => ({ callId, operationId, stage, code })) });
+    }
     try { this.#onAuthenticatedConnection?.(); } catch { /* Diagnostics never change admission. */ }
     this.#connectionLeaseFailure = null;
     this.#store.state.lastLeaseId = lease.leaseId;
@@ -4812,6 +4836,11 @@ export class DurablePrpControlPlane {
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
           this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
           this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+          journalDiagnostic("JOURNAL_CAUSE", { runId: this.#store.state.identity?.runId ?? null, stage, code,
+            callId: call.callId, operationId: call.operationId, ...journalCounts(this.#store.state.commands),
+            connectionCount: this.#store.state.connectionCount, ackedSourceSeq: this.#store.state.ackedSourceSeq,
+            liveDispatchedSemanticCalls: this.#liveDispatchedSemanticCalls.size,
+            semanticResultFailures: this.#semanticResultFailures.map(({ callId, operationId, stage, code }) => ({ callId, operationId, stage, code })) });
           this.disconnectActiveRunner();
         };
         const queueResult = (result: unknown, isError: boolean): void => {
