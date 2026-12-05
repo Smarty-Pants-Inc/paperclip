@@ -146,15 +146,25 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   let actionPromise: Promise<T> | undefined;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
-    return await withDedicatedDbConnection(input.db, (dedicated) => dedicated.transaction(async (lock) => {
-      const rows = await lock.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${nativeWorkspaceFinalizationLockKey(input.companyId, input.runId)}, 0)) as acquired,
-        (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
-      if (rows[0]?.acquired !== true) return {
-        acquired: false,
-        reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy",
-      } as const;
-      return withWorkspaceLockKeepalive(lock as unknown as Db, Number(rows[0].idle_timeout_ms), async () => {
-        // Reads and durable progress use the ordinary pool, not the lock transaction.
+    return await withDedicatedDbConnection(input.db, async (dedicated) => {
+      // A session lock, so no transaction stays open across the copyback. The
+      // reserved connection is exempt from the driver's idle and lifetime
+      // timers, and it rejects instead of reconnecting once its socket closes.
+      const lock = await dedicated.$client.reserve();
+      // False until this session provably holds no lock on the key.
+      let unlocked = false;
+      try {
+      const rows = await lock<{ acquired: boolean; idle_timeout_ms: string | null }[]>`select pg_try_advisory_lock(hashtextextended(${runKey}, 0)) as acquired,
+        (select setting::bigint from pg_settings where name = 'idle_session_timeout') as idle_timeout_ms`;
+      if (rows[0]?.acquired !== true) {
+        unlocked = rows[0]?.acquired === false;
+        return {
+          acquired: false,
+          reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy",
+        } as const;
+      }
+      return await withWorkspaceLockKeepalive({ execute: () => lock`select 1` } as unknown as Db, Number(rows[0].idle_timeout_ms), async () => {
+        // Reads and durable progress use the ordinary pool, not the lock session.
         const [run] = await input.db.select({ profile: heartbeatRuns.runnerProfileJson,
           issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
           agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(claimScope).limit(1);
@@ -327,8 +337,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           token: owner.token,
           assertHeld: async () => {
             try {
-              // A failed transaction is never transparently reconnected by the DB client.
-              await lock.execute(sql`select 1`);
+              // A closed reserved connection is never transparently reconnected by the DB client.
+              await lock`select 1`;
               const [current] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(owned).limit(1);
               if (!current) throw new Error("owner_replaced");
               if (automaticResultId) {
@@ -356,7 +366,14 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         await ownership.assertHeld();
         return { acquired: true, value } as const;
       });
-    }));
+      } finally {
+        if (!unlocked) unlocked = (await lock<{ released: boolean }[]>`select pg_advisory_unlock(hashtextextended(${runKey}, 0)) as released`
+          .catch(() => []))[0]?.released === true;
+        lock.release();
+        // An unconfirmed release must not return a session that may hold the lock to the idle set.
+        if (!unlocked) await dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
+      }
+    });
   } catch (error) {
     finishAcquisition(true);
     throw error;
