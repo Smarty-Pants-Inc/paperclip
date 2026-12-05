@@ -18581,6 +18581,10 @@ async function createRunnerdBackendWithinSessionClaim(
       })))) return null;
     return provenOwnBootstrapRestart(runId) ? runId : null;
   };
+  // A read refusal is not proof that the saved conversation is lost. Keep the
+  // transient cause across the transport's recovered:false conversion so the
+  // server can take the existing fail-and-product-retry road, under any policy.
+  let transientResumeProviderStateReadFailure: Error | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
   ): Promise<{
@@ -18682,7 +18686,14 @@ async function createRunnerdBackendWithinSessionClaim(
       });
     } catch (error) {
       logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
-      throw remoteProviderStateUnreadable(error);
+      const refusal = remoteProviderStateUnreadable(error);
+      if (source === "host_preparation" && (isTransientRemoteCheckpointReadFailure(error) || error instanceof Error && (
+        error.message === "runner_remote_provider_state_unavailable: sync_out_timeout" ||
+        // Boat does not include tar stderr in this envelope; exit 1 can mean
+        // "file changed as we read it", not that the provider state was lost.
+        error.message === "Boat sync command failed (exit 1, timedOut false)"
+      ))) transientResumeProviderStateReadFailure = refusal;
+      throw refusal;
     }
     const providerSessionIdentity =
       providerSessionIdentityFromDurableProviderState({
@@ -20389,8 +20400,12 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     recoverSession: async (snapshot, options) => {
       cursorCloudRuntime?.register({ cleanupOnly: true });
+      transientResumeProviderStateReadFailure = undefined;
       try {
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        if (!result.recovered && transientResumeProviderStateReadFailure) {
+          throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
+        }
         const session = result.session ? wrapManagedSession(result.session) : undefined;
         if (result.recovered && session) await recordAdmittedProviderPack(session, snapshot.identity, Boolean(adoptedProcess));
         if (!result.recovered || !session) cursorCloudRuntime?.unregister();

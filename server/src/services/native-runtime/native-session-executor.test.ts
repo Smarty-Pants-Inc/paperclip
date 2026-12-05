@@ -22187,7 +22187,11 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
-  it.each([true, false])("prepares a resumed sandbox after a resumed rotation archived its Runner state (archived: %s)", async archived => {
+  it.each(["archived", "absent", "sync-out-timeout", "boat-sync-exit-1", "permanent-read"] as const)("prepares a resumed sandbox after a resumed rotation archived its Runner state (%s)", async mode => {
+    const archived = mode !== "absent";
+    let readFailure = mode === "sync-out-timeout" ? new Error("runner_remote_provider_state_unavailable: sync_out_timeout")
+      : mode === "boat-sync-exit-1" ? new Error("Boat sync command failed (exit 1, timedOut false)")
+      : mode === "permanent-read" ? new SyntaxError("Unexpected token") : null;
     const remoteCwd = join(isolatedStateDirectory, "remote-resumed-rotation");
     const current: NativeExecutionInputV1 = { ...execution,
       binding: { ...execution.binding, companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
@@ -22214,13 +22218,23 @@ describe("runnerd provider runtime wiring", () => {
     const syncIn = vi.fn(async () => undefined);
     const controllerArtifact = join(isolatedStateDirectory, "rotation-fixture-runnerd");
     await writeFile(controllerArtifact, "fixture bootstrap artifact");
-    await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId, runnerIngressAuthorized: true,
+    // The transport turns preparation errors into a recovery refusal. Exercise
+    // that existing boundary, including the server wrapper's decision to throw.
+    const recover = vi.fn(async () => {
+      try { await options.prepareExternalRunnerState(); return { recovered: false, reason: "prepared" }; }
+      catch (error) { return { recovered: false, reason: String(error) }; }
+    });
+    state.createBackend.mockReturnValueOnce({ kind: "test", recoverSession: recover } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId, runnerIngressAuthorized: true,
       runnerRemoteBinaryPath: controllerArtifact, runnerRemoteCodexPath: controllerArtifact,
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment",
         leaseId: priorIdentity.environmentLeaseId, providerKey: "daytona", reusableLeaseConfigured: true,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
-        runner: { execute: remoteExecute, syncIn, syncOut: copySyncedFiles },
+        runner: { execute: remoteExecute, syncIn, syncOut: async (...args: Parameters<typeof copySyncedFiles>) => {
+          if (readFailure) throw readFailure;
+          return copySyncedFiles(...args);
+        } },
         getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
           secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }], generation: "1", refresh: vi.fn(), close: vi.fn(async () => undefined) }),
       } as never,
@@ -22253,6 +22267,24 @@ describe("runnerd provider runtime wiring", () => {
     })));
     const archiveKey = "b".repeat(24);
     const archivedPath = join(remoteSession, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json");
+    if (readFailure) {
+      const providerPath = join(remoteSession, "runner/codex-provider-state.json");
+      const before = await readFile(providerPath, "utf8");
+      for (const providerRecoveryPolicy of ["allow_replacement_after_resume_failure", "allow_replacement_after_governed_wait"] as const) {
+        const recovery = backend.recoverSession!({ providerRecoveryPolicy } as never, { signal: new AbortController().signal });
+        if (mode === "permanent-read") await expect(recovery).resolves.toMatchObject({ recovered: false,
+          reason: "Error: runner_harness_state_mismatch: provider_state_unreadable" });
+        else await expect(recovery).rejects.toThrow("native_session_recovery_failed: Error: runner_harness_state_mismatch: provider_state_unreadable");
+      }
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(await readFile(providerPath, "utf8")).toBe(before);
+      expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
+      expect(await readdir(dirname(remoteSession))).toEqual([basename(remoteSession)]);
+      readFailure = null; // Product retry can inspect the unchanged conversation.
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(await readFile(providerPath, "utf8")).toBe(before);
+      return;
+    }
     if (archived) {
       // A resumed rotation archives the state without preparing the host first.
       await expect(options.archiveExternalRunnerState({ archiveKey, priorIdentity })).resolves.toEqual(runnerState);
