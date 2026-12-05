@@ -38,6 +38,28 @@ export function runnerdStateIsUnconnectedBootstrap(state: Record<string, unknown
       RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)));
 }
 
+/**
+ * The controller record of a Runner that never authenticated: no connection,
+ * no used ticket, no lease, no delivery, no event, and every command still
+ * pending without a result. The controller writes each command here before it
+ * sends it, so nothing reached that Runner, whatever the commands are: a
+ * follow-up on a kept conversation holds its undelivered run.attach here.
+ */
+export function runnerdStateIsNeverAuthenticated(state: Record<string, unknown>): boolean {
+  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
+  if (state.connectionCount !== 0 || state.ackedSourceSeq !== 0) return false;
+  if (!Array.isArray(state.committedEvents) || state.committedEvents.length !== 0) return false;
+  if (state.warmTransition != null || state.completedWarmTransition != null ||
+      state.stagedRunAttachment != null) return false;
+  if (record(state.bootstrapHistory).adopted === true) return false;
+  if (Object.values(record(state.tickets)).some(ticket => record(ticket).usedAt != null)) return false;
+  if (Object.keys(record(state.leases)).length !== 0 || state.lastLeaseId != null) return false;
+  if (Object.keys(record(state.commandDeliveryCounts)).length !== 0) return false;
+  if ((state.replayDeliveries ?? 0) !== 0 || (state.duplicateCommandResults ?? 0) !== 0) return false;
+  return Array.isArray(state.commands) && state.commands.length > 0 &&
+    state.commands.map(record).every(command => command.status === "pending" && command.result == null);
+}
+
 /** Events a runner commits while opening a provider session, before any turn. */
 const SESSION_OPEN_EVENT_TYPES = new Set([
   "harness.ready",

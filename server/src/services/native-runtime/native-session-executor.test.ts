@@ -1199,6 +1199,35 @@ describe("remote controller restart adoption", () => {
     await expect(verifyRemoteRunnerOrSettledExit({ claim: { ...claim, exitedBeforeSessionOpen: true },
       target: exitedRunner(exitedBeforeOpen) as never, identity, runId: "run", normalizedSessionId: "session", providerAttempt: 2 }))
       .resolves.toBeUndefined();
+    // A follow-up on a kept conversation: its first start never authenticated, and the failed attempt's cleanup
+    // ended its Runner. The claim carries no exit flag; this run's controller record holds only its undelivered
+    // run.attach. The same run starts that Runner again instead of failing into a new conversation.
+    const neverAuthenticated = { lifecycle: "connecting", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null };
+    const controllerRoot = async (state: Record<string, unknown>) => {
+      const root = await mkdtemp(join(tmpdir(), "paperclip-never-authenticated-"));
+      onTestFinished(() => rm(root, { recursive: true, force: true }));
+      await mkdir(join(root, "control-plane"), { recursive: true });
+      await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(identity),
+        connectionCount: 0, ackedSourceSeq: 0, committedEvents: [], commandDeliveryCounts: {}, tickets: {}, leases: {},
+        commands: [{ type: "run.attach", status: "pending", result: null }], ...state }));
+      return root;
+    };
+    const followUp = async (state: Record<string, unknown>, runner: Record<string, unknown> = neverAuthenticated) =>
+      verifyRemoteRunnerOrSettledExit({ claim, target: exitedRunner(runner) as never, identity, runId: "run",
+        normalizedSessionId: "session", providerAttempt: 2, controllerRoot: await controllerRoot(state) }).catch(caught => caught);
+    expect(await followUp({})).toBeUndefined();
+    // Anything that reached the Runner, another run's record, or a Runner that is not merely connecting stays refused.
+    for (const refused of [
+      await followUp({ connectionCount: 1 }),
+      await followUp({ commandDeliveryCounts: { command_prp_00000001: 1 } }),
+      await followUp({ commands: [{ type: "run.attach", status: "failed", result: { code: "command_execution_failed" } }] }),
+      await followUp({ committedEvents: [{ sourceSeq: 1, eventType: "session.resumed" }] }),
+      await followUp({ identity: { ...identity, runId: "another-run" } }),
+      await followUp({}, { ...neverAuthenticated, lifecycle: "turn_active" }),
+      await followUp({}, { ...neverAuthenticated, pendingProviderCleanup: { pid: 7 } }),
+      await verifyRemoteRunnerOrSettledExit({ claim, target: exitedRunner(neverAuthenticated) as never, identity, runId: "run",
+        normalizedSessionId: "session", providerAttempt: 2 }).catch(caught => caught),
+    ]) expect(readRemoteRunnerRecoveryError(refused)).toMatchObject({ stage: "process_verification", reason: "process_not_running" });
   });
   it.each([
     ["a pending provider cleanup", { ...exitedBeforeOpen, pendingProviderCleanup: { pid: 7 } }, 2],

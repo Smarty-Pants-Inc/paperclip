@@ -132,7 +132,8 @@ import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
-  runnerdStateHasNoProviderTurn, runnerdStateIsOpenedSessionBeforeTurn, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
+  runnerdStateHasNoProviderTurn, runnerdStateIsNeverAuthenticated, runnerdStateIsOpenedSessionBeforeTurn,
+  runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
@@ -6826,7 +6827,7 @@ async function migrateRunnerdStateRootForExecution(input: {
         await verifyRemoteRunnerOrSettledExit({
           claim: input.restartRecovery, target: input.runnerExecutionTarget, identity,
           runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
-          providerAttempt: input.restartRecovery.providerAttempt,
+          providerAttempt: input.restartRecovery.providerAttempt, controllerRoot: scoped,
         });
       } catch (error) {
         throw withRemoteRunnerTurnProof(error, scoped);
@@ -7522,6 +7523,16 @@ export function runnerdStateProvesNoRemoteProviderTurn(root: string): boolean {
 function runnerdStateProvesUnconnectedBootstrap(root: string): boolean {
   try {
     return runnerdStateIsUnconnectedBootstrap(readRunnerdControlPlaneState(root));
+  } catch {
+    return false;
+  }
+}
+
+/** This run's own controller record proves that its Runner never authenticated, so no command reached it. */
+function runnerdStateProvesRunnerNeverAuthenticated(root: string, runId: string): boolean {
+  try {
+    const state = readRunnerdControlPlaneState(root);
+    return record(state.identity).runId === runId && runnerdStateIsNeverAuthenticated(state);
   } catch {
     return false;
   }
@@ -16877,7 +16888,9 @@ async function observeUnansweredRunnerProgress(input: {
 export async function verifyRemoteRunnerOrSettledExit(
   input: Parameters<typeof verifyRemoteRunnerReattachment>[0] & { providerAttempt: number;
     claim: { exitedBeforeSessionOpen?: true; replaceUnansweredRunner?: true };
-    unansweredRunnerProgress?: UnansweredRunnerProgressProbe; admittedAttemptLimit?: number },
+    unansweredRunnerProgress?: UnansweredRunnerProgressProbe; admittedAttemptLimit?: number;
+    /** The controller's state root for this run, when its record may prove the Runner never authenticated. */
+    controllerRoot?: string },
 ): Promise<Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>> | undefined> {
   const recoveryDeadline = Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY,
     Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS);
@@ -16895,15 +16908,25 @@ export async function verifyRemoteRunnerOrSettledExit(
     const freshBootstrap = diagnostic !== null && exitedRunnerRequestedFreshBootstrap(diagnostic);
     const attemptLimit = Math.max(input.admittedAttemptLimit ?? 0, freshBootstrap && input.claim.replaceUnansweredRunner === true
       ? NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT + 1 : NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT);
+    // A follow-up on a kept conversation whose first start never authenticated
+    // (the failed attempt's own cleanup then ended its Runner) left a Runner
+    // that is gone, still `connecting`, and was sent nothing: the controller
+    // record holds only its undelivered run.attach. Start that Runner again on
+    // this same run, as for a Runner that exited before session.open, so the
+    // attach reaches the previous turn's saved session instead of failing the
+    // run into a new conversation.
+    const neverAuthenticated = !exitedBeforeSessionOpen && !freshBootstrap && input.controllerRoot !== undefined
+      && runnerdStateProvesRunnerNeverAuthenticated(input.controllerRoot, input.runId);
     if (input.providerAttempt > attemptLimit || diagnostic?.stage !== "process_verification" ||
         diagnostic.reason !== "process_not_running" ||
-        (!exitedBeforeSessionOpen && !freshBootstrap &&
+        (!exitedBeforeSessionOpen && !freshBootstrap && !neverAuthenticated &&
           (diagnostic.runnerLifecycle !== "suspended" || diagnostic.runnerSettled !== true)) ||
         target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) throw error;
     const state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, input.normalizedSessionId), recoveryDeadline, stall });
     if (REMOTE_RUNNER_IDENTITY_FIELDS.some(field => state[field] !== input.identity[field])) throw error;
     if (freshBootstrap ? !runnerStateRequestsFreshBootstrap(state) : exitedBeforeSessionOpen ? !runnerStateAllowsFreshStart(state)
+      : neverAuthenticated && state.lifecycle === "connecting" ? !runnerStateAllowsFreshStart(state)
       : state.lifecycle !== "suspended" || !describeExitedRemoteRunner(state).runnerSettled) throw error;
     return undefined;
   }
@@ -17669,7 +17692,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
   const adoptExistingRunner = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await verifyRemoteRunnerOrSettledExit({ claim: input.restartRecovery, target, identity: { ...identity },
         runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
-        providerAttempt: input.restartRecovery.providerAttempt }) : undefined;
+        providerAttempt: input.restartRecovery.providerAttempt, controllerRoot: root }) : undefined;
   if (adoptExistingRunner) { spawned(); identityReady(); }
   const launch = createRemoteRunnerProcessLauncher({ target, runner, remoteBinary,
     processIdentityPath: posix.join(runnerStateDirectory, "runner-process.identity"), stateDirectory: runnerStateDirectory,
@@ -19856,6 +19879,7 @@ async function createRunnerdBackendWithinSessionClaim(
           runId: input.execution.binding.runId,
           normalizedSessionId: nativeSessionKey(input.execution),
           providerAttempt: input.restartRecovery.providerAttempt,
+          controllerRoot: root,
           unansweredRunnerProgress: {
             controllerAckedSourceSeq: readRunnerdControllerAckedSourceSeq(root),
             onReplace: () => { replacesUnansweredLiveRunner = true; },
