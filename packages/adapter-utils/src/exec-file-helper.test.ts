@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileInHelper } from "./exec-file-helper.js";
+import { runLocalGit } from "./git-workspace-sync.js";
 import { createTarballFromDirectory } from "./sandbox-managed-runtime.js";
 
 const execFile = promisify(execFileCallback);
@@ -46,6 +47,108 @@ it.each([
   const actual = await outcome(() => execFileInHelper(file, args, options));
   expect(actual).toEqual(expected);
 });
+
+// The Git call sites that go through the helper, each beside the in-process
+// form it had before. `update-ref --stdin` is not one of them: it writes to
+// Git's stdin in two steps and decides the second from Git's output while Git
+// holds the ref lock, which a helper that answers once at the end cannot do.
+type GitOptions = { timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv };
+type GitCase = { directory: string; args: string[]; options?: GitOptions };
+const routedGitShapes = {
+  // packages/adapter-utils/src/git-workspace-sync.ts, runLocalGit
+  runLocalGit: {
+    routed: (input: GitCase) => runLocalGit(input.directory, input.args, input.options),
+    before: (input: GitCase) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      execFileCallback("git", ["-C", input.directory, ...input.args], {
+        timeout: input.options?.timeout ?? 15_000,
+        maxBuffer: input.options?.maxBuffer ?? 1024 * 128,
+        env: input.options?.env ?? process.env,
+      }, (error, stdout, stderr) => {
+        if (error) reject(Object.assign(error, { stdout: stdout ?? "", stderr: stderr ?? "" }));
+        else resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+      });
+    }),
+  },
+  // server/src/services/execution-workspaces.ts, runGit: working directory only, default limits.
+  runGit: {
+    routed: (input: GitCase) => execFileInHelper("git", ["-C", input.directory, ...input.args], { cwd: input.directory }),
+    before: (input: GitCase) => execFile("git", ["-C", input.directory, ...input.args], { cwd: input.directory }),
+  },
+  // packages/adapter-utils/src/sandbox-managed-runtime.ts, `git check-ref-format`: no options at all.
+  checkRefFormat: {
+    routed: (input: GitCase) => execFileInHelper("git", input.args),
+    before: (input: GitCase) => execFile("git", input.args),
+  },
+} as const;
+
+const gitRepository = async () => {
+  const root = await temporaryDirectory();
+  const repository = path.join(root, "repository"), emptyPath = path.join(root, "empty-path");
+  await execFile("mkdir", [repository, emptyPath]);
+  const git = (...args: string[]) => execFile("git", ["-C", repository, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args]);
+  await git("init", "--quiet", "--initial-branch=main");
+  await writeFile(path.join(repository, "a.txt"), "a\n");
+  await git("add", "."); await git("commit", "--quiet", "-m", "first");
+  const first = (await git("rev-parse", "HEAD")).stdout.trim();
+  await writeFile(path.join(repository, "a.txt"), "b\n");
+  await git("commit", "--quiet", "-am", "second");
+  return { root, repository, emptyPath, first, second: (await git("rev-parse", "HEAD")).stdout.trim() };
+};
+const bigOutput = ["-c", "alias.big=!head -c 1100000 /dev/zero | tr '\\0' x", "big"];
+
+it.each([
+  ["runLocalGit", "success", (r) => ({ directory: r.repository, args: ["rev-parse", "HEAD"] })],
+  ["runLocalGit", "a failing exit code", (r) => ({ directory: r.repository, args: ["rev-parse", "--verify", "refs/heads/none"] })],
+  ["runLocalGit", "a missing program", (r) => ({ directory: r.repository, args: ["rev-parse", "HEAD"], options: { env: { PATH: r.emptyPath } } })],
+  ["runLocalGit", "a timeout", (r) => ({ directory: r.repository, args: ["-c", "alias.wait=!sleep 2", "wait"], options: { timeout: 150 } })],
+  ["runLocalGit", "output over the limit", (r) => ({ directory: r.repository, args: ["rev-parse", "HEAD"], options: { maxBuffer: 16 } })],
+  ["runLocalGit", "output over the default limit", (r) => ({ directory: r.repository, args: bigOutput })],
+  ["runGit", "success", (r) => ({ directory: r.repository, args: ["rev-parse", "--show-toplevel"] })],
+  ["runGit", "a failing exit code", (r) => ({ directory: r.repository, args: ["merge-base", "--is-ancestor", r.second, r.first] })],
+  ["runGit", "a missing working directory", (r) => ({ directory: path.join(r.root, "missing"), args: ["rev-parse", "HEAD"] })],
+  ["runGit", "output over the default limit", (r) => ({ directory: r.repository, args: bigOutput })],
+  ["checkRefFormat", "success", () => ({ directory: "", args: ["check-ref-format", "--branch", "feature/a"] })],
+  ["checkRefFormat", "a failing exit code", () => ({ directory: "", args: ["check-ref-format", "--branch", "a..b"] })],
+] as Array<[keyof typeof routedGitShapes, string, (r: Awaited<ReturnType<typeof gitRepository>>) => GitCase]>)(
+  "%s through the helper returns what its in-process form returned for %s", async (shape, name, build) => {
+    const input = build(await gitRepository());
+    const expected = await outcome(() => routedGitShapes[shape].before(input));
+    const actual = await outcome(() => routedGitShapes[shape].routed(input));
+    expect(actual).toEqual(expected);
+    // Each case is the kind it is named for, not two equal surprises.
+    const fields = (expected.error?.fields ?? {}) as Record<string, unknown>;
+    if (name === "success") expect(expected.result?.stdout).not.toBe("");
+    else if (name === "a failing exit code") expect(typeof fields.code === "number" && fields.code > 0).toBe(true);
+    else if (name === "a timeout") expect(fields).toMatchObject({ killed: true, signal: "SIGTERM" });
+    else if (name.startsWith("output over")) expect(fields.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    else expect(fields.code).toBe("ENOENT");
+  }, 30_000);
+
+it("returns what an in-process execFile returns when no git is on PATH and no environment is given", async () => {
+  // The check-ref-format shape inherits the caller's environment.
+  const { emptyPath } = await gitRepository();
+  const previousPath = process.env.PATH;
+  const input = { directory: "", args: ["check-ref-format", "--branch", "feature/a"] };
+  // Start the helper first: a missing PATH must fail the command, not the helper.
+  await execFileInHelper("true", []);
+  process.env.PATH = emptyPath;
+  let expected, actual;
+  try {
+    expected = await outcome(() => routedGitShapes.checkRefFormat.before(input));
+    actual = await outcome(() => routedGitShapes.checkRefFormat.routed(input));
+  } finally { process.env.PATH = previousPath; }
+  expect(actual).toEqual(expected);
+  expect(expected.error?.fields).toMatchObject({ code: "ENOENT" });
+}, 30_000);
+
+it("starts runLocalGit's git from the helper process", async () => {
+  const { repository } = await gitRepository();
+  const helperPid = (await execFileInHelper("sh", ["-c", "echo $PPID"])).stdout.trim();
+  // The alias runs under git, so its parent's parent is whoever started git.
+  const startedBy = (await runLocalGit(repository, ["-c", "alias.parent=!ps -o ppid= -p $PPID #", "parent"])).stdout.trim();
+  expect(Number(startedBy)).not.toBe(process.pid);
+  expect(startedBy).toBe(helperPid);
+}, 30_000);
 
 it("runs the command in the caller's working directory and environment", async () => {
   const root = await temporaryDirectory();

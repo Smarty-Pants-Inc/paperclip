@@ -3,14 +3,19 @@
 //
 //   BALLAST_GB=2 node --import ./server/node_modules/tsx/dist/loader.mjs scripts/benchmark-sync-spawn.ts
 //
-// `createTarballFromDirectory` is the workspace sync call that starts tar. The
-// two `execFile` rows start the same commands in-process, as a reference.
+// `createTarballFromDirectory` is the workspace sync call that starts tar and
+// `runLocalGit` the one that starts most Git commands. The two `execFile` rows
+// start the same commands in-process, as a reference; the `execFileInHelper`
+// row is the form `runGit` (execution-workspaces.ts) and `git check-ref-format`
+// have once they go through the helper.
 import { execFile as execFileCallback } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { promisify } from "node:util";
+import { execFileInHelper } from "../packages/adapter-utils/src/exec-file-helper.js";
+import { runLocalGit } from "../packages/adapter-utils/src/git-workspace-sync.js";
 import { createTarballFromDirectory } from "../packages/adapter-utils/src/sandbox-managed-runtime.js";
 
 const execFile = promisify(execFileCallback);
@@ -49,6 +54,8 @@ try {
   };
   const rows = [
     await measure("createTarballFromDirectory", () => createTarballFromDirectory({ localDir: source, archivePath: path.join(root, "archive.tar"), exclude: [".git"] })),
+    await measure("runLocalGit rev-parse", () => runLocalGit(source, ["rev-parse", "--is-inside-work-tree"], { timeout: 10_000, maxBuffer: 16 * 1024 })),
+    await measure("execFileInHelper git rev-parse, cwd only (runGit form)", () => execFileInHelper("git", ["-C", source, "rev-parse", "--is-inside-work-tree"], { cwd: source })),
     await measure("execFile tar -cf (in-process reference)", () => execFile("tar", ["-cf", path.join(root, "reference.tar"), "-C", source, "--exclude", ".git", "nested"])),
     await measure("execFile git rev-parse (in-process reference)", () => execFile("git", ["-C", source, "rev-parse", "--is-inside-work-tree"])),
   ];
