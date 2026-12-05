@@ -218,6 +218,7 @@ export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailur
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
+export const NativeProviderProcessCrashedError = runner.NativeProviderProcessCrashedError;
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;
 export const nativeRestartInterruptedTurnId = runner.nativeRestartInterruptedTurnId;
 export const nativeRestartContinuationInFlight = runner.nativeRestartContinuationInFlight;

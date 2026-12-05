@@ -28,7 +28,7 @@ import {
   NativeSessionProtocolIntegrityError,
   nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId,
 } from "./contracts/native-session-backend.js";
-import { PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE } from "./contracts/harness-driver.js";
+import { PROVIDER_ATTACH_REFUSED, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE } from "./contracts/harness-driver.js";
 import type {
   PrpEvent,
   PrpStructuredRunResult,
@@ -7191,6 +7191,55 @@ describe("executeNativeSession recovery", () => {
       expect(openSession, outcome.failureClass).not.toHaveBeenCalled();
       expect(openRun, outcome.failureClass).not.toHaveBeenCalled();
     }
+  });
+
+  // hq run d0ea62cd (12-05): Pi exited on SIGSEGV opening a saved thread on a resume and the
+  // conversation was replaced at once. A crash is not proof that the saved session is bad.
+  it("keeps the saved session when the provider process crashes on a resume, and replaces only on a repeat", async () => {
+    const checkpoint: PersistedNativeSession = {
+      backendKind: "mock", sessionId: "driver-crashed", identity,
+      providerSessionId: "provider-crashed", providerRecoveryPolicy: "allow_replacement_after_resume_failure",
+      cursor: "0", activeTurnId: null, pendingRuntimeRequests: [], lineage: [],
+    };
+    const crash = { recovered: false, failureClass: PROVIDER_PROCESS_CRASHED, providerFailedStage: "thread_open" as const,
+      reason: 'Error: PRP command run.attach failed: {"result":{"code":"command_execution_failed","message":"Provider request failed"}}',
+      providerFailure: { schema: "paperclip.provider-failure.v1" as const, provider: "pi_rpc", phase: "startup" as const,
+        category: "unknown" as const, retryability: "unknown" as const, providerCode: "process_signal:SIGSEGV",
+        message: "pi_startup_refused: Pi exited unexpectedly (SIGSEGV); model set 'paperclip/claude-haiku-5-5', routed as 'anthropic/claude-haiku-5-5'" } };
+    const replacementAttempted = new Error("replacement attempted");
+    const run = async (repeatedProviderCrash: boolean) => {
+      const openSession = vi.fn();
+      const openReplacementSession = vi.fn(async () => { throw replacementAttempted; });
+      const backend: NativeSessionBackend = {
+        descriptor: async () => ({ kind: "mock", name: "crashed", version: "1",
+          capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
+        openSession, openReplacementSession,
+        recoverSession: async () => ({ ...crash, ...(repeatedProviderCrash ? { repeatedProviderCrash: true as const } : {}) }),
+      };
+      const port: ControlPlanePort = {
+        openRun: vi.fn(async () => undefined), appendEvent: vi.fn(), completeRun: vi.fn(),
+        loadSessionCheckpoint: async () => structuredClone(checkpoint),
+        replayEvents: async () => ({ events: [], highestContiguousSourceSeq: 0 }),
+      };
+      const failure = await executeNativeSession({
+        input, backend, controlPlane: port,
+        runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+      }).catch((error: unknown) => error);
+      return { failure, openSession, openReplacementSession };
+    };
+    // First crash: the run fails with the crash class and nothing replaces the saved session.
+    const first = await run(false);
+    expect(first.openReplacementSession).not.toHaveBeenCalled();
+    expect(first.openSession).not.toHaveBeenCalled();
+    expect(first.failure).toMatchObject({ name: "NativeProviderProcessCrashedError", code: "native_provider_process_crashed",
+      message: `native_session_recovery_failed: ${crash.reason}` });
+    // The typed crash rides the error as evidence; the message still hides the provider's text.
+    expect((first.failure as { recoveryProviderFailure?: unknown }).recoveryProviderFailure).toEqual(crash.providerFailure);
+    expect((first.failure as Error).message).not.toContain("SIGSEGV");
+    // The host saw the same crash end the previous run on this session: today's replacement.
+    const repeat = await run(true);
+    expect(repeat.failure).toBe(replacementAttempted);
+    expect(repeat.openReplacementSession).toHaveBeenCalledOnce();
   });
 
   it("still replaces a session after an unclassified resume failure when the checkpoint allows it", async () => {

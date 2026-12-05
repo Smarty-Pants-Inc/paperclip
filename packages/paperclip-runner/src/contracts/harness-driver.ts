@@ -522,10 +522,23 @@ export const PROVIDER_ATTACH_REFUSED = "provider_attach_refused";
  * result. Replacing the session could repeat or lose that external action. */
 export const PROVIDER_SIDE_EFFECT_PENDING = "provider_side_effect_pending";
 
+/** The provider process was killed by a signal (SIGSEGV, SIGBUS, SIGILL,
+ * SIGABRT...) while it started on the saved session: a crash of the provider,
+ * not a refusal of the request and not proof that the saved session is bad.
+ * Read only from the typed failure's providerCode (process_signal:<SIG>),
+ * never from text. The saved session is kept on the first crash; the host
+ * allows replacement only for a repeat on the same session. */
+export const PROVIDER_PROCESS_CRASHED = "provider_process_crashed";
+const PROVIDER_PROCESS_SIGNAL_CODE = /^process_signal:SIG[A-Z0-9]{2,12}$/;
+export function isProviderStartupCrash(failure: ProviderFailure | null | undefined): boolean {
+  return failure?.phase === "startup" && PROVIDER_PROCESS_SIGNAL_CODE.test(failure.providerCode ?? "");
+}
+
 export type RunnerRecoveryFailureClass =
   | typeof PROVIDER_STATE_INCOMPATIBLE
   | typeof PROVIDER_ATTACH_REFUSED
-  | typeof PROVIDER_SIDE_EFFECT_PENDING;
+  | typeof PROVIDER_SIDE_EFFECT_PENDING
+  | typeof PROVIDER_PROCESS_CRASHED;
 
 const RUNNER_RECOVERY_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   PROVIDER_STATE_INCOMPATIBLE,
@@ -589,6 +602,9 @@ export interface HarnessSessionRecoveryResult {
    * stage that failed. The reason text hides both ("Provider request failed"). */
   providerFailure?: ProviderFailure;
   providerFailedStage?: "initialize" | "thread_open";
+  /** Set only by the host, with PROVIDER_PROCESS_CRASHED: the previous run on
+   * this same saved session ended with the same crash, so replacement is allowed. */
+  repeatedProviderCrash?: true;
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a
