@@ -28,7 +28,7 @@ use crate::durable::{
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
     PendingToolCall, ProviderBridgeError, ProviderToolBridge, ToolResult, EXPIRED_RESULT_CODE,
-    MAX_PENDING_CALLS, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
+    MAX_PENDING_CALLS, RESULT_STORE_DIRECTORY, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
 };
 use crate::provider_events::{
     codex_context_usage, normalize_codex_notification, normalize_codex_notification_in,
@@ -2582,6 +2582,9 @@ impl CodexCommandExecutor {
         let mut state: CodexProviderState = serde_json::from_slice(&input).map_err(|error| {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
+        state
+            .tool_bridge
+            .attach_result_store(self.state_dir.join(RESULT_STORE_DIRECTORY));
         state.tool_bridge.attach_existing_run().map_err(|error| {
             DurableRunnerError::invalid(format!(
                 "Codex semantic tool state could not be reattached: {error}"
@@ -3147,6 +3150,7 @@ impl CodexCommandExecutor {
         }
         state.validate()?;
         self.write_state_bytes(&bytes)?;
+        state.tool_bridge.prune_result_store();
         self.unsaved_frame_state.set(false);
         Ok(())
     }
@@ -3186,7 +3190,11 @@ impl CodexCommandExecutor {
     fn persist_state(&self, state: &CodexProviderState) -> Result<(), DurableRunnerError> {
         state.validate()?;
         let bytes = serialize_provider_state(state)?;
-        self.write_state_bytes(&bytes)
+        self.write_state_bytes(&bytes)?;
+        // The saved state is now the only authority for which result bodies
+        // are still needed; files it does not reference are released.
+        state.tool_bridge.prune_result_store();
+        Ok(())
     }
 
     fn write_state_bytes(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
@@ -3294,6 +3302,7 @@ impl CodexCommandExecutor {
             }
         } else {
             let mut tool_bridge = ProviderToolBridge::default();
+            tool_bridge.attach_result_store(self.state_dir.join(RESULT_STORE_DIRECTORY));
             tool_bridge.prepare(tool_set).map_err(|error| {
                 DurableRunnerError::invalid(format!("run.prepare tool contract rejected: {error}"))
             })?;

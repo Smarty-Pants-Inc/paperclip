@@ -580,3 +580,98 @@ fn trace_interpretations_survive_a_provider_exit_in_the_same_poll() {
     fs::remove_dir_all(directory).unwrap();
     let _ = fs::remove_file(trace_path);
 }
+
+#[test]
+fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_them() {
+    let directory = std::env::temp_dir().join(format!(
+        "paperclip-result-store-backend-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let operation = streamed_task_context_operation();
+    let mut bridge = ProviderToolBridge::default();
+    bridge
+        .prepare(AuthorizedToolSet {
+            schema: TOOL_SET_SCHEMA.to_owned(),
+            schema_version: 1,
+            catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                .unwrap(),
+            operations: vec![operation],
+        })
+        .unwrap();
+    bridge
+        .begin_call(
+            "call-1".to_owned(),
+            "get_task_context".to_owned(),
+            json!({}),
+        )
+        .unwrap();
+    // The provider turn ended with the call pending, so its late result
+    // settles without a provider process.
+    bridge.settle_turn("provider_turn_terminated").unwrap();
+    let mut state = frame_test_state();
+    state.config.provider = "codex".to_owned();
+    state.config.driver = "codex_app_server".to_owned();
+    state.config.command = PathBuf::from("/bin/sh");
+    state.config.model = None;
+    state.tool_bridge = bridge;
+    CodexCommandExecutor::new(&directory)
+        .persist_state(&state)
+        .unwrap();
+
+    let mut executor = CodexCommandExecutor::new(&directory);
+    executor.load_state_without_provider().unwrap();
+    executor.event_identity = Some(ProviderEventIdentity {
+        runner_instance_id: "runner-1".to_owned(),
+        run_id: "run-1".to_owned(),
+        normalized_session_id: "session-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        item_id: "item-1".to_owned(),
+    });
+    let body = json!({"body": "x".repeat(20_000)});
+    let execution = executor
+        .deliver_semantic_result(&json!({
+            "callId": "call-1", "operationId": "get_task_context",
+            "result": body, "isError": false,
+        }))
+        .unwrap();
+    assert_eq!(execution.result["status"], "settled_after_turn");
+    let store = directory.join(RESULT_STORE_DIRECTORY);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap())
+            .unwrap();
+    let receipt = &saved["toolBridge"]["settledResults"]["call-1"];
+    assert!(receipt["result"]["result"].is_null(), "{receipt}");
+    assert_eq!(
+        receipt["storedResult"]["bytes"],
+        json!(serde_json::to_vec(&body).unwrap().len())
+    );
+
+    // A restarted runner returns the original result from the file.
+    let mut recovered = CodexCommandExecutor::new(&directory);
+    recovered.load_state_without_provider().unwrap();
+    let replay = recovered
+        .state
+        .as_ref()
+        .unwrap()
+        .tool_bridge
+        .replay_result("call-1", "get_task_context", &json!({}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.result, body);
+    // The file is released only after the next turn's state is saved.
+    recovered
+        .state
+        .as_mut()
+        .unwrap()
+        .tool_bridge
+        .prepare_turn()
+        .unwrap();
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    recovered.save_state().unwrap();
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&directory);
+}
