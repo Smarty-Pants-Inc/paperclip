@@ -583,6 +583,19 @@ describe("producer-owned native usage", () => {
       .toEqual([expect.objectContaining({ providerRequestId: "gen-first", outputTokens: 10 })]);
   });
 
+  it("names the model that answered on the cost row, not the model the run requested", async () => {
+    const input = { ...await seed(), provider: { kind: "pi_rpc" as const, model: "model-requested" } };
+    await db.update(heartbeatRuns).set({ runnerInstanceId: input.runnerInstanceId }).where(eq(heartbeatRuns.id, input.runId));
+    const report = event(input, 2, "usage.reported");
+    Object.assign(report.payload as Record<string, unknown>, { model: "model-answered" });
+    const delivery = await createNativeUsageDelivery(db, input);
+    for (const value of [event(input, 1, "turn.started"), report, event(input, 3, "turn.completed")]) await delivery.capture(value);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
+    expect(await accountRunCost(db, input.runId)).toBe(true);
+    expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, input.runId)))
+      .toEqual([expect.objectContaining({ model: "model-answered", costCents: 25 })]);
+  });
+
   it("replays a report saved before generation IDs existed when the Runner now names one", async () => {
     const input = { ...await seed(), provider: { kind: "opencode" as const, model: "test-model" } };
     await db.update(heartbeatRuns).set({ runnerInstanceId: input.runnerInstanceId }).where(eq(heartbeatRuns.id, input.runId));
