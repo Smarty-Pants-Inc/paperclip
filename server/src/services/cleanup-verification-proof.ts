@@ -9,6 +9,30 @@ export function withoutCleanupVerification(metadata: Record<string, unknown> | n
   return rest;
 }
 
+/**
+ * Cleanup bookkeeping the host writes on ONE lease row: the stop-only intent,
+ * the workspace export resume, and the in-flight cleanup claim with its owner.
+ * Each names the row and run it was written for.
+ */
+export const LEASE_CLEANUP_CLAIM_KEYS = [
+  "sandboxStopAndRetain", "nativeWorkspaceExportResume", "pendingCleanupInFlight", "pendingCleanupAttemptId",
+  "pendingCleanupController", "pendingCleanupLeaseExpiresAtMs", "pendingCleanupRetryAfterMs",
+  "pendingCleanupRetryAttempts", "pendingCleanupRetryCapWarned",
+] as const;
+
+/**
+ * A stop is dispatched with the claimed row as lease metadata, and a provider
+ * may hand that metadata back when the sandbox is resumed. A lease that becomes
+ * active starts with no cleanup claim: an inherited one belongs to the earlier
+ * row, and no release of the new row can ever take or settle it.
+ */
+export function withoutCleanupClaim<T extends Record<string, unknown> | null>(metadata: T): T {
+  if (!metadata || !LEASE_CLEANUP_CLAIM_KEYS.some(key => Object.hasOwn(metadata, key))) return metadata;
+  const rest: Record<string, unknown> = { ...metadata };
+  for (const key of LEASE_CLEANUP_CLAIM_KEYS) delete rest[key];
+  return rest as T;
+}
+
 export function cleanupRowStamp(alias: string): string {
   return `to_char(${alias}.updated_at AT TIME ZONE 'UTC', '${CLEANUP_ROW_STAMP_FORMAT}')`;
 }

@@ -9,6 +9,7 @@ import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
+import { LEASE_CLEANUP_CLAIM_KEYS } from "./cleanup-verification-proof.js";
 
 type Lease = Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">;
@@ -91,6 +92,28 @@ export function readStopOnlyCleanup(lease: Lease) {
   }
   if (typeof intent.pluginId !== "string" || !intent.pluginId || intent.pluginId !== lease.metadata?.pluginId) return null;
   return { ...intent, requestId: intent.requestId, pluginId: intent.pluginId, builtinProvider: null };
+}
+
+/** An active lease can carry the stop intent and in-flight claim of the row its
+ * sandbox was resumed from. They name that other row and run, so no release of
+ * this row can take or settle them, and the lease stays active for good. Remove
+ * them; the row is then released by the ordinary road. Only an intent that
+ * names another lease row or run counts: this row's own intent, valid or not,
+ * is left as it is. A row that changed since it was read is left to the next
+ * attempt. */
+export async function clearForeignCleanupClaim(db: Db, lease: typeof environmentLeases.$inferSelect) {
+  if (lease.status !== "active" || !hasStopOnlyCleanup(lease) || readStopOnlyCleanup(lease)) return null;
+  const intent = lease.metadata?.[stopOnlyCleanupKey(lease)];
+  if (!intent || typeof intent !== "object" || Array.isArray(intent)) return null;
+  const { leaseId, runId } = intent as Record<string, unknown>;
+  if (typeof leaseId !== "string" || typeof runId !== "string" || (leaseId === lease.id && runId === lease.heartbeatRunId)) return null;
+  const [updated] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ updatedAt: new Date(),
+    metadata: sql`${environmentLeases.metadata}${sql.join(LEASE_CLEANUP_CLAIM_KEYS.map(key => sql` - ${key}::text`))}`,
+  }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
+    eq(environmentLeases.status, "active"),
+    sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`,
+  )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
+  return updated ?? null;
 }
 
 /** Persist before provider dispatch so an older worker or a restart cannot turn
