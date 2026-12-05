@@ -130,9 +130,12 @@ export function dashboardService(db: Db) {
           to_char(run.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
           run.status AS status,
           run.error_code AS error_code,
-          (run.id IN (SELECT id FROM recovered_runs)) AS recovered,
+          (recovered_run.id IS NOT NULL) AS recovered,
           count(*)::double precision AS count
         FROM ${heartbeatRuns} AS run
+        -- A join, not a per-row IN: the planner scanned recovered_runs once per
+        -- run in the window (linear in runs x recovered), seconds at load.
+        LEFT JOIN recovered_runs AS recovered_run ON recovered_run.id = run.id
         WHERE run.company_id = ${companyId}
           AND run.created_at >= ${runActivityStart.toISOString()}::timestamptz
         GROUP BY date, run.status, run.error_code, recovered
