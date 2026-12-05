@@ -93,7 +93,7 @@ import {
   settleLiveRunnerGoalBeforeInterrupt,
 } from "../runner-goals.js";
 import type { Db, agents, executionWorkspaces } from "@paperclipai/db";
-import type { AdapterExecutionContext, ServerAdapterModule } from "../../adapters/index.js";
+import type { AdapterExecutionContext, AdapterRuntimeEvent, ServerAdapterModule } from "../../adapters/index.js";
 import type { HeartbeatRuntimeSelectionInput, HeartbeatRuntimeSelectionResult } from "./runtime-selection.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
@@ -195,6 +195,8 @@ export interface HeartbeatRuntimeExecutionInput {
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
+    /** Several ordinary run-log rows of this run in one append. */
+    onAdapterEventBatch?: (events: AdapterRuntimeEvent[]) => Promise<void>;
     onAdapterMeta: AdapterExecutionContext["onMeta"];
     identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
     appendIdentityRedactedLog: AdapterExecutionContext["onLog"];
@@ -719,6 +721,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
+              onEventBatch: input.output.onAdapterEventBatch,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,

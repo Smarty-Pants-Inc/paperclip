@@ -350,6 +350,7 @@ import {
   isNativeRunRootHistoricalSpan,
   nativeRunPreparationStarts,
   recordNativeProviderPerformanceSpans,
+  recordNativeControllerSteps,
   recordNativeRunnerStartupStep,
   resolveNativeTimeToFirstTokenStart,
   type NativeRunHistoricalSpan,
@@ -10972,6 +10973,8 @@ export async function executePaperclipNativeSession(input: {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
+  /** Appends several ordinary run-log rows of this run in one statement. */
+  onEventBatch?: (events: AdapterRuntimeEvent[]) => Promise<void>;
   /** Only this run's registered private instruction entry.
    * Probe at terminal; persist only after owned shutdown. */
   instructionWorkingCopy?: NativeInstructionWorkingCopy;
@@ -11414,27 +11417,22 @@ async function executePaperclipNativeSessionAttempt(
     ? await verifyStagedAttachmentRestart(input) : null;
   const timeControllerPhase = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   // Controller steps of 50 ms or more reach the run log by name
-  // (`native.controller.<step>`), like the preparation phases: written in the
-  // background once the trace exists, after each step and before it finishes.
+  // (`native.controller.<step>`), like the preparation phases. All steps
+  // pending at a flush are written in ONE run-log append, in the background:
+  // before task.prepare closes, before the trace finishes, and when a step
+  // fails (the attempt may end before either).
   let controllerTimingTrace: NativeRunTrace | undefined;
   let taskPrepareEndedAtMs: number | undefined;
   const flushControllerTimings = async (): Promise<void> => {
     if (!controllerTimingTrace) return;
-    try {
-      for (const phase of drainRunControllerPhases(input.execution.binding.runId)) {
-        await controllerTimingTrace.record({
-          name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
-          parentName: taskPrepareEndedAtMs === undefined || phase.endedAtMs <= taskPrepareEndedAtMs
-            ? "task.prepare" : "task.provider_session",
-          ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
-        }, { deferRunLog: true });
-      }
-    } catch {
-      // Timing is diagnostic-only and must never change controller control flow.
-    }
+    await recordNativeControllerSteps(controllerTimingTrace,
+      drainRunControllerPhases(input.execution.binding.runId), taskPrepareEndedAtMs);
   };
   const timeController: typeof timeControllerPhase = (phase, work) =>
-    timeControllerPhase(phase, work).finally(flushControllerTimings);
+    timeControllerPhase(phase, work).catch(async (error: unknown) => {
+      await flushControllerTimings();
+      throw error;
+    });
   const target = input.runnerExecutionTarget;
   const portableTarget = target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask ? target : undefined;
   const companyId = input.execution.binding.companyId;
@@ -11521,6 +11519,7 @@ async function executePaperclipNativeSessionAttempt(
     runId: traceRunId,
     startedAtMs: preparationStarts.runStartedAtMs,
     onEvent: input.onEvent,
+    onEventBatch: input.onEventBatch,
     onFinish: () => {
       if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
     },

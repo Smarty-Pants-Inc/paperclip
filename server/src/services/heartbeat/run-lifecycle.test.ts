@@ -211,6 +211,51 @@ describe.skipIf(!support.supported)("heartbeat lifecycle database wiring", () =>
     expect(persisted?.processPid).toBe(process.pid);
   });
 
+  it("appends a batch of ordinary run events in one statement with one sequence allocation", async () => {
+    /** Every statement the driver sends, transaction control included. */
+    const sentStatements = async (action: () => Promise<unknown>) => {
+      const statements: string[] = [];
+      const options = db.$client.options as { debug?: unknown };
+      const previous = options.debug;
+      options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
+      try { await action(); return statements; } finally { options.debug = previous; }
+    };
+    const allocations = (statements: string[]) => statements.filter(text => /update "?heartbeat_runs"?\s+set "?next_event_seq/i.test(text)).length;
+    const steps = ["github_access", "wake_binding", "backend_setup", "assigned_mcp", "tool_authority", "warm_restore"].map((step, index) => ({
+      eventType: "run.performance.span", stream: "system" as const, level: "info" as const,
+      message: `runner span: native.controller.${step} (${(index + 1) * 100}.0ms)`,
+      payload: { schema: "paperclip.run-performance-span.v1", traceSchemaVersion: 3, span: `native.controller.${step}`,
+        parentSpan: "task.prepare", startOffsetMs: index * 100, durationMs: (index + 1) * 100, outcome: "ok", wallStartedAtMs: 1_000 + index * 100 },
+    }));
+    const stored = async (runId: string) => db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
+    const shape = (rows: Awaited<ReturnType<typeof stored>>) => rows.map(row => ({ eventType: row.eventType,
+      stream: row.stream, level: row.level, color: row.color, message: row.message, payload: row.payload }));
+
+    const { run } = await fixture();
+    const lifecycle = createHeartbeatLifecycle(db, callbacks(db));
+    // One append per step: what a flush cost before.
+    const serialStatements = await sentStatements(async () => { for (const step of steps) await lifecycle.appendRunEvent(run, step); });
+    // One append for all the steps of a flush.
+    vi.mocked(publishLiveEvent).mockClear();
+    const batchedStatements = await sentStatements(() => lifecycle.appendRunEventBatch(run, steps));
+
+    expect({ statements: serialStatements.length, allocations: allocations(serialStatements) }).toEqual({ statements: 6, allocations: 6 });
+    expect({ statements: batchedStatements.length, allocations: allocations(batchedStatements) }).toEqual({ statements: 1, allocations: 1 });
+    const rows = await stored(run.id);
+    expect(rows.map(row => row.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    // The batch stores the rows the single appends store, in the same order.
+    expect(shape(rows.slice(6))).toEqual(shape(rows.slice(0, 6)));
+    expect(rows.slice(6).map(row => (row.payload as { span: string }).span)).toEqual(steps.map(step => step.payload.span));
+    const published = vi.mocked(publishLiveEvent).mock.calls.map(([event]) => event).filter(event => event.type === "heartbeat.run.event");
+    expect(published.map(event => (event.payload as { seq: number }).seq)).toEqual([7, 8, 9, 10, 11, 12]);
+    const [after] = await db.select({ next: heartbeatRuns.nextEventSeq }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(Number(after.next)).toBe(13);
+    // An event that registers a wake keeps the single append path.
+    await expect(lifecycle.appendRunEventBatch(run, [steps[0]!, { eventType: "item.completed" }]))
+      .rejects.toThrow("heartbeat_run_event_batch_unsupported");
+    expect(await stored(run.id)).toHaveLength(12);
+  });
+
   it("keeps one terminal outcome and reports only the winner of competing writes", async () => {
     const { run } = await fixture();
     const deps = callbacks(db);

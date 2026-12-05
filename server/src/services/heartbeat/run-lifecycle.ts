@@ -112,6 +112,7 @@ import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
+  appendHeartbeatRunEventBatch,
   type AppendHeartbeatRunEventInput,
 } from "../heartbeat-run-events.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -2251,20 +2252,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
   }
 
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    event: {
-      eventType: string;
-      stream?: "system" | "stdout" | "stderr";
-      level?: "info" | "warn" | "error";
-      color?: string;
-      message?: string;
-      payload?: Record<string, unknown>;
-      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-    },
+  type RunEventInput = {
+    eventType: string;
+    stream?: "system" | "stdout" | "stderr";
+    level?: "info" | "warn" | "error";
+    color?: string;
+    message?: string;
+    payload?: Record<string, unknown>;
+  };
+
+  /** Bound and redact one event for storage, as every run-log append does. */
+  function sanitizeRunEvent(
+    event: RunEventInput,
+    eventAt: Date,
+    currentUserRedactionOptions: Awaited<ReturnType<typeof getCurrentUserRedactionOptions>>,
   ) {
-    const eventAt = new Date();
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const sanitizedMessage = event.message
       ? redactSensitiveText(
           redactCurrentUserText(event.message, currentUserRedactionOptions),
@@ -2282,28 +2284,25 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           currentUserRedactionOptions,
         )
       : secretSanitizedPayload;
-    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
       message: sanitizedMessage ?? null,
       payload: sanitizedPayload ?? null,
       at: eventAt,
     });
-    const persistedEvent = await appendHeartbeatRunEvent(db, {
-      companyId: run.companyId,
-      runId: run.id,
-      agentId: run.agentId,
-      eventType: event.eventType,
-      stream: event.stream,
-      level: event.level,
-      color: event.color,
-      message: sanitizedMessage,
-      payload: sanitizedPayload,
-      retryExhaustion: event.retryExhaustion,
-    });
-    if (persistedEvent.disposition === "duplicate") return;
-    const seq = persistedEvent.row.seq;
+    return { sanitizedMessage, sanitizedPayload, progress };
+  }
 
+  /** Tell live readers about one stored event. */
+  function publishStoredRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: RunEventInput,
+    sanitized: ReturnType<typeof sanitizeRunEvent>,
+    seq: number,
+    eventAt: Date,
+  ) {
+    const { sanitizedMessage, sanitizedPayload, progress } = sanitized;
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     publishLiveEvent({
       companyId: run.companyId,
       type: "heartbeat.run.event",
@@ -2337,6 +2336,64 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         lastEventAt: progress.lastEventAt,
       });
       if (status) publishHeartbeatRunRuntimeProgress(status);
+    }
+  }
+
+  async function appendRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: RunEventInput & {
+      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
+    },
+  ) {
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const sanitized = sanitizeRunEvent(event, eventAt, currentUserRedactionOptions);
+    const persistedEvent = await appendHeartbeatRunEvent(db, {
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: event.eventType,
+      stream: event.stream,
+      level: event.level,
+      color: event.color,
+      message: sanitized.sanitizedMessage,
+      payload: sanitized.sanitizedPayload,
+      retryExhaustion: event.retryExhaustion,
+    });
+    if (persistedEvent.disposition === "duplicate") return;
+    publishStoredRunEvent(run, event, sanitized, persistedEvent.row.seq, eventAt);
+  }
+
+  /**
+   * Append several ordinary events of one run in ONE statement with one
+   * sequence allocation, in the given order. Each event is bounded, redacted
+   * and published as `appendRunEvent` does. Only for events the store's
+   * ordinary batch accepts (no wake, no run change); it refuses any other.
+   */
+  async function appendRunEventBatch(
+    run: typeof heartbeatRuns.$inferSelect,
+    events: readonly RunEventInput[],
+  ) {
+    if (events.length === 0) return;
+    if (events.length === 1) return appendRunEvent(run, events[0]!);
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const sanitized = events.map(event => sanitizeRunEvent(event, eventAt, currentUserRedactionOptions));
+    const persisted = await appendHeartbeatRunEventBatch(db, events.map((event, index) => ({
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: event.eventType,
+      stream: event.stream,
+      level: event.level,
+      color: event.color,
+      message: sanitized[index]!.sanitizedMessage,
+      payload: sanitized[index]!.sanitizedPayload,
+    })));
+    for (const [index, event] of events.entries()) {
+      const stored = persisted[index];
+      if (!stored || stored.disposition === "duplicate") continue;
+      publishStoredRunEvent(run, event, sanitized[index]!, stored.row.seq, eventAt);
     }
   }
 
@@ -3224,6 +3281,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   return {
     appendRunEvent,
+    appendRunEventBatch,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

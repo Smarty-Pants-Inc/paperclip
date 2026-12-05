@@ -9,6 +9,7 @@ import {
   createNativeRunTrace,
   nativeRunPreparationStarts,
   recordFailedSkillPreparation,
+  recordNativeControllerSteps,
   recordNativeProviderPerformanceSpans,
   recordNativeRunnerStartupStep,
   resolveNativeTimeToFirstTokenStart,
@@ -713,5 +714,107 @@ describe("local runner startup sub-steps", () => {
 
   it("is a no-op without a trace", () => {
     expect(() => recordNativeRunnerStartupStep(undefined, { name: "runner.process.launch", mode: "bootstrap", startedAtMs: 1, endedAtMs: 2, outcome: "ok" })).not.toThrow();
+  });
+});
+
+describe("controller steps on the run log", () => {
+  const steps = ["warm_restore", "github_access", "wake_binding", "backend_setup", "assigned_mcp", "tool_authority", "coordinator_release"]
+    .map((step, index) => ({ name: `native.controller.${step}`, startedAtMs: 1_000 + index * 200,
+      endedAtMs: 1_000 + index * 200 + 120, outcome: step === "github_access" ? "failed" as const : "ok" as const }));
+  const taskPrepareEndedAtMs = 2_150;
+  const beforePrepareCloses = steps.filter(step => step.endedAtMs <= taskPrepareEndedAtMs);
+  const afterPrepareCloses = steps.filter(step => step.endedAtMs > taskPrepareEndedAtMs);
+
+  /** A run-log sink that counts appends (one sequence allocation each) and how many controller appends run at once. */
+  function countingSink(batching: boolean) {
+    const appends: AdapterRuntimeEvent[][] = [];
+    let open = 0, mostOpen = 0;
+    const isController = (event: AdapterRuntimeEvent) => String(event.payload?.span).startsWith("native.controller.");
+    const append = async (events: AdapterRuntimeEvent[]) => {
+      const counted = events.some(isController);
+      if (counted) { open += 1; mostOpen = Math.max(mostOpen, open); }
+      await new Promise(resolve => setTimeout(resolve, 2));
+      appends.push(events);
+      if (counted) open -= 1;
+    };
+    const controllerRows = () => appends.flat().map(event => event.payload as Record<string, unknown>)
+      .filter(payload => String(payload.span).startsWith("native.controller."));
+    return {
+      onEvent: (event: AdapterRuntimeEvent) => append([event]),
+      ...(batching ? { onEventBatch: append } : {}),
+      controllerAppends: () => appends.filter(events => events.some(event => String(event.payload?.span).startsWith("native.controller."))).length,
+      controllerRows,
+      mostOpen: () => mostOpen,
+    };
+  }
+
+  /** One run: a flush before task.prepare closes and one before the trace finishes. */
+  async function run(sink: ReturnType<typeof countingSink>, flush: (trace: ReturnType<typeof createNativeRunTrace>,
+    pending: typeof steps, prepareEndedAtMs: number | undefined) => Promise<void>) {
+    const { traceContext } = createRecordingTraceContext();
+    const trace = createNativeRunTrace({ runId: "controller-steps", startedAtMs: 1_000, traceContext,
+      onEvent: sink.onEvent, ...("onEventBatch" in sink ? { onEventBatch: sink.onEventBatch } : {}) });
+    const prepare = trace.start("task.prepare", { parentName: "task.provider_session", startedAtMs: 1_000 });
+    await flush(trace, beforePrepareCloses, undefined);
+    await trace.end(prepare, { endedAtMs: taskPrepareEndedAtMs });
+    await flush(trace, afterPrepareCloses, taskPrepareEndedAtMs);
+    await trace.finish("ok");
+  }
+
+  it("writes the kept steps of a flush in one append instead of one append per step", async () => {
+    // Before: every kept step was its own deferred row, written one after another.
+    const before = countingSink(true);
+    await run(before, async (trace, pending, prepareEndedAtMs) => {
+      for (const step of pending) {
+        await trace.record({ name: step.name, startedAtMs: step.startedAtMs, endedAtMs: step.endedAtMs,
+          parentName: prepareEndedAtMs === undefined || step.endedAtMs <= prepareEndedAtMs ? "task.prepare" : "task.provider_session",
+          ...(step.outcome === "failed" ? { outcome: "failed" as const } : {}) }, { deferRunLog: true });
+      }
+    });
+    const after = countingSink(true);
+    await run(after, (trace, pending, prepareEndedAtMs) => recordNativeControllerSteps(trace, pending, prepareEndedAtMs));
+
+    expect(steps).toHaveLength(7);
+    expect(before.controllerAppends()).toBe(7);
+    expect(after.controllerAppends()).toBe(2);
+    // The same rows, in the same order.
+    expect(after.controllerRows()).toEqual(before.controllerRows());
+    expect(after.controllerRows().map(row => [row.span, row.parentSpan, row.outcome])).toEqual([
+      ["native.controller.warm_restore", "task.prepare", "ok"],
+      ["native.controller.github_access", "task.prepare", "failed"],
+      ["native.controller.wake_binding", "task.prepare", "ok"],
+      ["native.controller.backend_setup", "task.prepare", "ok"],
+      ["native.controller.assigned_mcp", "task.prepare", "ok"],
+      ["native.controller.tool_authority", "task.prepare", "ok"],
+      ["native.controller.coordinator_release", "task.provider_session", "ok"],
+    ]);
+    expect(after.mostOpen()).toBe(1);
+  });
+
+  it("does not wait for the append, and the trace settles it at finish", async () => {
+    let release!: () => void;
+    const written = new Promise<void>((resolve) => { release = resolve; });
+    const batches: AdapterRuntimeEvent[][] = [];
+    const { traceContext } = createRecordingTraceContext();
+    const trace = createNativeRunTrace({ runId: "controller-steps-detached", startedAtMs: 1_000, traceContext,
+      onEvent: async () => {}, onEventBatch: async (events) => { await written; batches.push(events); } });
+    await recordNativeControllerSteps(trace, steps, undefined);
+    expect(batches).toEqual([]);
+    const finished = trace.finish("ok");
+    release();
+    await finished;
+    expect(batches.map(events => events.length)).toEqual([7]);
+  });
+
+  it("writes one row at a time to a sink that cannot batch, and nothing without steps or a trace", async () => {
+    const serial = countingSink(false);
+    await run(serial, (trace, pending, prepareEndedAtMs) => recordNativeControllerSteps(trace, pending, prepareEndedAtMs));
+    expect(serial.controllerAppends()).toBe(7);
+    expect(serial.mostOpen()).toBe(1);
+
+    const none = countingSink(true);
+    await run(none, (trace) => recordNativeControllerSteps(trace, [], undefined));
+    expect(none.controllerAppends()).toBe(0);
+    await expect(recordNativeControllerSteps(undefined, steps, undefined)).resolves.toBeUndefined();
   });
 });

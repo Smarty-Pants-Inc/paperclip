@@ -189,6 +189,7 @@ export interface NativeRunSpanScope {
 }
 
 type NativeRunTraceSink = (event: AdapterRuntimeEvent) => Promise<void>;
+type NativeRunTraceBatchSink = (events: AdapterRuntimeEvent[]) => Promise<void>;
 
 type SpanHandle = ReturnType<StartupTraceContextHandle["tracer"]["startSpan"]>;
 
@@ -275,6 +276,8 @@ export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
+  /** Writes several run-log rows of this run in one append, in the given order. */
+  onEventBatch?: NativeRunTraceBatchSink;
   traceContext?: StartupTraceContextHandle;
   /** Called once when the trace finishes. */
   onFinish?: () => void;
@@ -417,36 +420,59 @@ export function createNativeRunTrace(input: {
     }
   };
 
-  const emitCompletedSpanEvent = async (
-    span: NativeRunHistoricalSpan,
-  ): Promise<void> => {
+  const completedSpanEvent = (span: NativeRunHistoricalSpan): AdapterRuntimeEvent => {
     const startedAtMs = finiteMs(span.startedAtMs);
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
     const outcome = span.outcome ?? "ok";
     const attributes = safeAttributes(span.attributes);
+    return {
+      eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
+      stream: "system",
+      level: outcome === "failed" ? "warn" : "info",
+      message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
+      payload: {
+        // Keep the persisted schema identifier stable; traceSchemaVersion
+        // describes the OTel hierarchy independently of the run-log shape.
+        schema: "paperclip.run-performance-span.v1",
+        traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
+        span: span.name,
+        parentSpan: span.parentName ?? "task.provider_session",
+        startOffsetMs: startedAtMs - traceStartedAtMs,
+        durationMs,
+        outcome,
+        ...attributes,
+        // The span's own start time. The row can be written late (deferred
+        // diagnostics), so readers must not infer the start from its write time.
+        wallStartedAtMs: startedAtMs,
+      },
+    };
+  };
+
+  const emitCompletedSpanEvent = async (
+    span: NativeRunHistoricalSpan,
+  ): Promise<void> => {
     try {
-      await input.onEvent?.({
-        eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
-        stream: "system",
-        level: outcome === "failed" ? "warn" : "info",
-        message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
-        payload: {
-          // Keep the persisted schema identifier stable; traceSchemaVersion
-          // describes the OTel hierarchy independently of the run-log shape.
-          schema: "paperclip.run-performance-span.v1",
-          traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
-          span: span.name,
-          parentSpan: span.parentName ?? "task.provider_session",
-          startOffsetMs: startedAtMs - traceStartedAtMs,
-          durationMs,
-          outcome,
-          ...attributes,
-          // The span's own start time. The row can be written late (deferred
-          // diagnostics), so readers must not infer the start from its write time.
-          wallStartedAtMs: startedAtMs,
-        },
-      });
+      await input.onEvent?.(completedSpanEvent(span));
+    } catch {
+      // A diagnostic sink failure must not fail the task.
+    }
+  };
+
+  /**
+   * The same rows as `emitCompletedSpanEvent`, written in one append when the
+   * sink can batch. A sink that cannot gets them one at a time, in order.
+   */
+  const emitCompletedSpanEvents = async (
+    spans: readonly NativeRunHistoricalSpan[],
+  ): Promise<void> => {
+    if (spans.length === 0) return;
+    if (!input.onEventBatch || (spans.length === 1 && input.onEvent)) {
+      for (const span of spans) await emitCompletedSpanEvent(span);
+      return;
+    }
+    try {
+      await input.onEventBatch(spans.map(completedSpanEvent));
     } catch {
       // A diagnostic sink failure must not fail the task.
     }
@@ -540,6 +566,8 @@ export function createNativeRunTrace(input: {
       /** Write the run-log row after the caller continues; `finish` settles it. */
       deferRunLog?: boolean;
     } = {},
+    /** Internal: collect the run-log row for one batched write instead of writing it. */
+    batch?: NativeRunHistoricalSpan[],
   ): Promise<void> => {
     const state = scopeState(scope);
     if (state.ended) return;
@@ -567,7 +595,8 @@ export function createNativeRunTrace(input: {
         outcome,
         attributes: state.attributes,
       };
-      if (options.deferRunLog) deferRunLogRow(completed);
+      if (batch) batch.push(completed);
+      else if (options.deferRunLog) deferRunLogRow(completed);
       else await emitCompletedSpanEvent(completed);
     }
     checkSpanBudget(state.name, state.startedAtMs, endedAtMs);
@@ -622,6 +651,30 @@ export function createNativeRunTrace(input: {
     });
   };
 
+  /**
+   * Record several completed spans whose run-log rows are written in ONE
+   * append (one sequence allocation for all of them) when the sink can batch.
+   * Same rows as `record` for each span. With `deferRunLog` the one write is
+   * detached and `finish` settles it.
+   */
+  const recordBatch = async (
+    spans: readonly NativeRunHistoricalSpan[],
+    options: { deferRunLog?: boolean } = {},
+  ): Promise<void> => {
+    const rows: NativeRunHistoricalSpan[] = [];
+    for (const span of spans) {
+      const scope = start(span.name, {
+        parentName: span.parentName,
+        startedAtMs: span.startedAtMs,
+        attributes: span.attributes,
+      });
+      await end(scope, { endedAtMs: span.endedAtMs, outcome: span.outcome }, rows);
+    }
+    if (rows.length === 0) return;
+    if (options.deferRunLog) deferRunLogRows(rows);
+    else await emitCompletedSpanEvents(rows);
+  };
+
   const measure = async <T>(
     name: string,
     fn: () => Promise<T>,
@@ -669,6 +722,14 @@ export function createNativeRunTrace(input: {
   const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
     if (ended) return;
     const written = runLogRows.then(() => emitCompletedSpanEvent(span));
+    runLogRows = written;
+    defer(() => written);
+  };
+
+  /** One deferred write for all the rows, in order after earlier deferred rows. */
+  const deferRunLogRows = (spans: readonly NativeRunHistoricalSpan[]): void => {
+    if (ended) return;
+    const written = runLogRows.then(() => emitCompletedSpanEvents(spans));
     runLogRows = written;
     defer(() => written);
   };
@@ -758,9 +819,10 @@ export function createNativeRunTrace(input: {
     start,
     annotate,
     activate,
-    end,
+    end: (scope: NativeRunSpanScope, options?: Parameters<typeof end>[1]): Promise<void> => end(scope, options),
     run,
     record,
+    recordBatch,
     measure,
     defer,
     finish,
@@ -793,6 +855,38 @@ export async function recordNativeProviderPerformanceSpans(trace: NativeRunTrace
         outcome: spans.some(span => span.outcome === "failed") ? "failed" : "ok" });
     }
   } catch { /* Diagnostics cannot replace the work's result. */ }
+}
+
+/** One kept controller step (`native.controller.<step>`, 50 ms or more). */
+export interface NativeControllerStep {
+  name: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  outcome: NativeRunSpanOutcome;
+}
+
+/**
+ * Write the kept controller steps of one flush to the run log by name: ONE
+ * append for all of them, detached, settled by the trace at finish. A step
+ * that ended while `task.prepare` was open is its child; a later one is a
+ * child of `task.provider_session`.
+ */
+export async function recordNativeControllerSteps(
+  trace: NativeRunTrace | undefined,
+  steps: readonly NativeControllerStep[],
+  taskPrepareEndedAtMs: number | undefined,
+): Promise<void> {
+  if (!trace || steps.length === 0) return;
+  try {
+    await trace.recordBatch(steps.map(step => ({
+      name: step.name, startedAtMs: step.startedAtMs, endedAtMs: step.endedAtMs,
+      parentName: taskPrepareEndedAtMs === undefined || step.endedAtMs <= taskPrepareEndedAtMs
+        ? "task.prepare" : "task.provider_session",
+      ...(step.outcome === "failed" ? { outcome: "failed" as const } : {}),
+    })), { deferRunLog: true });
+  } catch {
+    // Timing is diagnostic-only and must never change controller control flow.
+  }
 }
 
 /** One runner startup sub-step measured by the runner transport. */

@@ -85,6 +85,32 @@ describe("claiming the run log during a storage outage (storage chaos ST1)", () 
       identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
       appendRunEvent: vi.fn(), getCurrentUserRedactionOptions: async () => ({ enabled: false }), signal });
 
+  it("hands a batch of adapter events to one batched append, and appends one by one without it", async () => {
+    const spans = ["github_access", "wake_binding", "backend_setup"].map(step => ({ eventType: " run.performance.span ", stream: "system" as const,
+      level: "info" as const, message: `runner span: native.controller.${step}`, payload: { span: `native.controller.${step}` } }));
+    const withHandlers = async (appendRunEventBatch?: ReturnType<typeof vi.fn>) => {
+      const appendRunEvent = vi.fn(async (_run: unknown, _event: { payload?: { span?: string } }) => undefined);
+      const handlers = await createHeartbeatRunOutput(createRunRowDb({ ...newRunRow }), { run: newRunRow as Run, runId: "run-1", issueId: null,
+        runLogStore: { begin: async () => ({ store: "local_file", logRef: "company/agent/run.ndjson" }), append: async () => 0,
+          enqueue: async () => ({ committed: Promise.resolve(0) }), flush: async () => undefined },
+        identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value }, secretKeys: new Set(),
+        appendRunEvent: appendRunEvent as never, ...(appendRunEventBatch ? { appendRunEventBatch: appendRunEventBatch as never } : {}),
+        getCurrentUserRedactionOptions: async () => ({ enabled: false }) }).begin(newRunRow as Run);
+      await handlers.onAdapterEventBatch([...spans, { eventType: "legacy.case_handoff_cleanup_verified", stream: "system" }, { eventType: " " }]);
+      return appendRunEvent;
+    };
+
+    const appendRunEventBatch = vi.fn(async () => undefined);
+    const single = await withHandlers(appendRunEventBatch);
+    expect(single).not.toHaveBeenCalled();
+    expect(appendRunEventBatch).toHaveBeenCalledTimes(1);
+    const [, rows] = appendRunEventBatch.mock.calls[0] as unknown as [unknown, Array<{ eventType: string; payload?: { span?: string } }>];
+    expect(rows.map(row => [row.eventType, row.payload?.span])).toEqual(spans.map(span => ["run.performance.span", span.payload.span]));
+
+    const oneByOne = await withHandlers();
+    expect(oneByOne.mock.calls.map(([, event]) => event.payload?.span)).toEqual(spans.map(span => span.payload.span));
+  });
+
   it("claims the log once the store is back instead of failing the run", async () => {
     let calls = 0;
     const begin = vi.fn(async () => (++calls < 2 ? outage() : { store: "s3_segments" as const, logRef: "company/agent/run" }));

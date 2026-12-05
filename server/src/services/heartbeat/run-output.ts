@@ -33,6 +33,8 @@ export interface HeartbeatRunOutputInput {
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
+  /** One append for several ordinary rows; without it they are appended one by one. */
+  appendRunEventBatch?: ReturnType<typeof createHeartbeatLifecycle>["appendRunEventBatch"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
@@ -340,6 +342,27 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
 
+    /** `onAdapterEvent` for several ordinary rows of this run, written in one append. */
+    const onAdapterEventBatch = async (events: AdapterRuntimeEvent[]) => {
+      if (!input.appendRunEventBatch) {
+        for (const event of events) await onAdapterEvent(event);
+        return;
+      }
+      const rows = events.map(event => identityRedactor.redact(event)).flatMap((event) => {
+        const eventType = event.eventType.trim();
+        if (!eventType || eventType.startsWith("legacy.case_handoff_")) return [];
+        return [{
+          eventType: eventType.slice(0, 120),
+          stream: event.stream,
+          level: event.level,
+          color: event.color,
+          message: event.message,
+          payload: event.payload,
+        }];
+      });
+      await input.appendRunEventBatch(currentRun, rows);
+    };
+
     return {
       currentUserRedactionOptions,
       appendIdentityRedactedLog,
@@ -347,6 +370,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onPersistedNativeLog,
       onAdapterMeta,
       onAdapterEvent,
+      onAdapterEventBatch,
     };
   }
 
