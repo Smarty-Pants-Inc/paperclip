@@ -4151,8 +4151,14 @@ impl CodexProvider {
                             redact_text(&error.to_string())
                         ))
                         .with_provider_failure(
+                            // The Pi go-between may answer thread/resume before
+                            // Pi is up; a refused Pi start then arrives on
+                            // turn/start with the same data.providerFailure.
                             if self.config.provider == "pi_rpc"
-                                && matches!(method, "initialize" | "thread/start" | "thread/resume")
+                                && matches!(
+                                    method,
+                                    "initialize" | "thread/start" | "thread/resume" | "turn/start"
+                                )
                             {
                                 crate::provider_failure::validated_provider_failure(
                                     error.pointer("/data/providerFailure").cloned(),

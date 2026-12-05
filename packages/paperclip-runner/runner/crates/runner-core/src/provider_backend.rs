@@ -4314,9 +4314,12 @@ impl CodexCommandExecutor {
                 state.last_agent_message = None;
             }
             self.save_state()?;
-            return Err(DurableRunnerError::invalid(format!(
-                "Codex turn/start failed: {error}"
-            )));
+            // Only a Pi turn/start rejection that carries a validated
+            // data.providerFailure has one; every other error has none.
+            return Err(
+                DurableRunnerError::invalid(format!("Codex turn/start failed: {error}"))
+                    .with_provider_failure(error.provider_failure()),
+            );
         }
         let (provider_turn_id, thread_id) = {
             let provider = self

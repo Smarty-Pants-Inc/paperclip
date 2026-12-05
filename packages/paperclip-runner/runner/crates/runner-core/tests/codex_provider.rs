@@ -1279,6 +1279,119 @@ console.log(JSON.stringify(m.method === 'thread/start' ? {{id:m.id,error:{error}
     }
 }
 
+/// Runs a fixture Pi go-between that refuses `refused_method` with `error`
+/// on a resumed session, and returns the command failure for that request.
+#[cfg(unix)]
+fn pi_resumed_session_rejection(
+    label: &str,
+    refused_method: &str,
+    error: &Value,
+) -> DurableRunnerError {
+    let directory = temporary_directory(label);
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    assert!(node.status.success());
+    let source = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+    let node = directory.join("node");
+    fs::copy(source, &node).unwrap();
+    let proxy = directory.join("proxy.cjs");
+    fs::write(
+        &proxy,
+        format!(
+            r#"const rl = require('node:readline').createInterface({{input:process.stdin}});
+rl.on('line', line => {{ const m = JSON.parse(line); if (m.id === undefined) return;
+if (m.method === '{refused_method}') return console.log(JSON.stringify({{id:m.id,error:{error}}}));
+const thread = m.method === 'thread/resume' || m.method === 'thread/read';
+console.log(JSON.stringify({{id:m.id,result:thread ? {{thread:{{id:'pi-thread',turns:[]}}}} : {{}}}})); }});
+"#
+        ),
+    )
+    .unwrap();
+    let config: CodexProviderConfig = serde_json::from_value(json!({
+        "provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
+        "command":node, "args":[proxy], "cwd":directory, "model":"openai/fixture",
+        "providerSessionId":"pi-thread",
+    }))
+    .unwrap();
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider":config}),
+        ))
+        .unwrap();
+    let opened = executor.execute(&command("open", 2, "session.open", json!({})));
+    let rejected = if refused_method == "turn/start" {
+        // The go-between answered thread/resume and thread/read before Pi was
+        // up, so the open succeeded and the refusal arrives on the turn.
+        opened.unwrap();
+        executor
+            .execute(&command(
+                "start",
+                3,
+                "turn.start",
+                json!({"text":"Follow up"}),
+            ))
+            .unwrap_err()
+    } else {
+        opened.unwrap_err()
+    };
+    drop(executor);
+    fs::remove_dir_all(directory).unwrap();
+    rejected
+}
+
+// catch: (Pi start-up refusal that arrives on turn/start keeps its category)
+#[test]
+#[cfg(unix)]
+fn pi_turn_start_rejection_keeps_the_provider_failure_it_has_on_thread_resume() {
+    let failure = json!({"schema":"paperclip.provider-failure.v1", "phase":"startup", "provider":"pi_rpc",
+        "category":"model_unavailable", "message":"model refused", "retryability":"requires_action"});
+    let error = json!({"code":-32000,"message":"model refused","data":{"providerFailure":failure}});
+    let on_resume = pi_resumed_session_rejection("pi-refused-resume", "thread/resume", &error);
+    let on_turn = pi_resumed_session_rejection("pi-refused-turn", "turn/start", &error);
+    assert_eq!(on_resume.provider_failure(), Some(failure));
+    assert_eq!(on_turn.provider_failure(), on_resume.provider_failure());
+    assert_eq!(on_turn.classification(), on_resume.classification());
+    assert_eq!(on_turn.classification(), None);
+    // The message still names the request that carried the refusal.
+    let detail = error.to_string();
+    assert_eq!(
+        on_resume.to_string(),
+        format!(
+            "failed to start Codex provider: failed to start pi_rpc provider: Codex thread/resume failed: {detail}"
+        )
+    );
+    assert_eq!(
+        on_turn.to_string(),
+        format!("Codex turn/start failed: Codex turn/start failed: {detail}")
+    );
+}
+
+// catch: (an ordinary Pi turn/start error stays unclassified)
+#[test]
+#[cfg(unix)]
+fn pi_turn_start_rejection_without_a_valid_provider_failure_is_unchanged() {
+    let plain = json!({"code":-32000,"message":"turn refused"});
+    // Not the provider-failure schema: dropped here as it is on thread/resume.
+    let invalid = json!({"code":-32000,"message":"turn refused",
+        "data":{"providerFailure":{"category":"model_unavailable"}}});
+    for error in [plain, invalid] {
+        let rejected = pi_resumed_session_rejection("pi-plain-turn", "turn/start", &error);
+        assert_eq!(rejected.provider_failure(), None);
+        assert_eq!(rejected.classification(), None);
+        assert_eq!(
+            rejected.to_string(),
+            format!("Codex turn/start failed: Codex turn/start failed: {error}")
+        );
+    }
+}
+
 #[test]
 fn failed_provider_startup_is_persistently_fenced_before_another_process_can_resume() {
     let directory = temporary_directory("failed-startup-fence");
