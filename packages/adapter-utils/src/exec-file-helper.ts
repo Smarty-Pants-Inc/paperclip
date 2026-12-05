@@ -14,6 +14,10 @@ import { promisify } from "node:util";
 // the same fields. If the helper cannot start in this process, every command
 // runs in-process as before. A command the helper already accepted is never run
 // a second time: if the helper dies with commands in flight, they fail.
+//
+// A command is sent only after the helper reported ready; until then it is
+// held here. So a helper that is not ready has run nothing, and its held
+// commands can run in-process without any of them running twice.
 
 const execFile = promisify(execFileCallback);
 
@@ -35,7 +39,17 @@ interface HelperReply {
   stderr?: string;
 }
 
+/**
+ * How long a started helper may take to report ready, counted from its start.
+ * It bounds that one wait and nothing else: no command is delayed by it and
+ * nothing is tried again. A helper that is not ready by then is killed, the
+ * commands it held run in-process, and so does every later command.
+ */
+export const HELPER_READY_BOUND_MS = 5_000;
+
 interface PendingCommand {
+  /** Hands the command to the helper. Called once, when the helper is ready. */
+  send: () => void;
   settle: (reply: HelperReply) => void;
   fail: (error: Error) => void;
   runInProcess: () => void;
@@ -90,6 +104,7 @@ function startHelper(): Helper {
   const close = (reason: string) => {
     if (started.closed) return;
     started.closed = true;
+    clearTimeout(readyBound);
     if (shared.helper === started) shared.helper = null;
     // A helper that never reported ready ran nothing: start those commands
     // in-process, and stop trying to use a helper in this process.
@@ -102,7 +117,13 @@ function startHelper(): Helper {
     }
   };
   child.on("message", (reply: HelperReply) => {
-    if (reply.ready) { started.ready = true; return; }
+    if (reply.ready) {
+      if (started.ready || started.closed) return;
+      started.ready = true;
+      clearTimeout(readyBound);
+      for (const command of [...started.pending.values()]) command.send();
+      return;
+    }
     const command = started.pending.get(reply.id!);
     if (!command) return;
     started.pending.delete(reply.id!);
@@ -113,6 +134,18 @@ function startHelper(): Helper {
   // "disconnect" follows every reply the helper sent, so it decides `ready`.
   child.once("disconnect", () => close("disconnected"));
   child.once("exit", (code, signal) => { if (!child.connected) close(`exit ${signal ?? code}`); });
+  // A helper that started but never reports ready would hold its commands for
+  // ever. Nothing was sent to it, so stop it and run them here.
+  const readyBound = setTimeout(() => {
+    if (started.ready || started.closed) return;
+    console.warn(`[paperclip] The child process helper was not ready ${HELPER_READY_BOUND_MS} ms after its start. It is stopped; commands run in-process for the rest of this process.`);
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    close("not ready in time");
+    try { if (child.connected) child.disconnect(); } catch { /* already closed */ }
+  }, HELPER_READY_BOUND_MS);
+  // The wait matters only while a command is held, and a held command keeps
+  // the channel referenced. The timer alone must not keep this process alive.
+  readyBound.unref();
   // An idle helper must not keep this process alive. The channel is held open
   // only while a command is in flight.
   child.unref();
@@ -145,7 +178,22 @@ export function execFileInHelper(
       return;
     }
     const id = shared.nextCommandId++;
+    // `execFile` inherits the caller's working directory and environment when
+    // none is given. The helper has its own, so send the caller's, as they
+    // are now and not as they are when a held command is sent.
+    const message = {
+      id, file, args,
+      options: { ...options, cwd: options.cwd ?? currentDirectory(), env: options.env ?? { ...process.env } },
+    };
     target.pending.set(id, {
+      send: () => {
+        target.child.send(message, (error) => {
+          if (!error || !target.pending.delete(id)) return;
+          if (target.pending.size === 0) target.child.channel?.unref();
+          // The message never left this process, so the command did not start.
+          resolve(runInProcess());
+        });
+      },
       settle: (reply) => {
         if (reply.error) reject(reviveError(reply));
         else resolve({ stdout: reply.stdout ?? "", stderr: reply.stderr ?? "" });
@@ -154,16 +202,6 @@ export function execFileInHelper(
       runInProcess: () => resolve(runInProcess()),
     });
     if (target.pending.size === 1) target.child.channel?.ref();
-    // `execFile` inherits the caller's working directory and environment when
-    // none is given. The helper has its own, so send the caller's.
-    target.child.send({
-      id, file, args,
-      options: { ...options, cwd: options.cwd ?? currentDirectory(), env: options.env ?? process.env },
-    }, (error) => {
-      if (!error || !target.pending.delete(id)) return;
-      if (target.pending.size === 0) target.child.channel?.unref();
-      // The message never left this process, so the command did not start.
-      resolve(runInProcess());
-    });
+    if (target.ready) target.pending.get(id)!.send();
   });
 }
