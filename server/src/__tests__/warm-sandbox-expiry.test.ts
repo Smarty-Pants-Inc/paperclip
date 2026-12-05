@@ -12,6 +12,9 @@ import {
   WARM_SANDBOX_IDLE_TIMEOUT_KEY,
   warmSandboxWindowMetadata,
 } from "../services/warm-sandbox-expiry.js";
+import { prepareSupersededWarmSandboxStop } from "../services/sandbox-stop-and-retain.js";
+import { PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_TAKEN_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
+  readPerTurnKeepUpSettings, takeKeptUpLease } from "../services/per-turn-keepup.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -193,6 +196,113 @@ suite("warm sandbox expiry", () => {
     expect((await row(recent)).status).toBe("retained");
     const recentRow = await row(recent);
     expect(await nextWarmSandboxStopAt(db)).toBe(recentRow.lastUsedAt.getTime() + 24 * HOUR + WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS);
+  });
+
+  /** The end state of a per-turn run kept up by per-turn keep-up: retained,
+   * its stop owed on the row with a due time and owner. */
+  async function keptUp(input: { deferredAgoMs: number; minutes?: number }) {
+    const id = randomUUID(), now = Date.now();
+    const runId = await run("succeeded");
+    const keepUp = perTurnKeepUpRecord({ runId, minutes: input.minutes ?? 30, now: new Date(now - input.deferredAgoMs) });
+    await db.insert(environmentLeases).values({ id, companyId, environmentId, issueId, heartbeatRunId: runId,
+      status: "retained", cleanupStatus: "success", leasePolicy: "reuse_by_environment", provider: "fake",
+      providerLeaseId: `sandbox://fake/${id}`, acquiredAt: new Date(now - input.deferredAgoMs - MINUTE),
+      lastUsedAt: new Date(now - input.deferredAgoMs),
+      metadata: { provider: "fake", reuseLease: true, [PER_TURN_KEEPUP_KEY]: keepUp } });
+    return { id, keepUp };
+  }
+
+  it("per-turn keep-up: owes the stop at the exact due time on the row, and keeps the box until then", async () => {
+    const { id, keepUp } = await keptUp({ deferredAgoMs: 2 * MINUTE });
+    const before = await row(id);
+    expect(before.metadata?.[PER_TURN_KEEPUP_KEY]).toMatchObject({ stopOwed: true, owner: "server", keepUpMinutes: 30 });
+
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
+    expect(await row(id)).toEqual(before);
+    // Due exactly N minutes after the deferral, not at the warm window.
+    expect(await nextWarmSandboxStopAt(db)).toBe(keepUp.dueAtMs);
+    expect(await nextEnvironmentCleanupAt(db)).toBe(keepUp.dueAtMs);
+  });
+
+  it("per-turn keep-up: runs the same stop at the due time through the cleanup sweep", async () => {
+    const { id } = await keptUp({ deferredAgoMs: 31 * MINUTE });
+
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    const stopping = await row(id);
+    expect(stopping).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending" });
+    expect(stopping.metadata?.sandboxStopAndRetain).toMatchObject({ warmWindowExpired: true, perTurnKeepUpDue: true, leaseId: id });
+    expect(await nextEnvironmentCleanupAt(db)).toBeLessThanOrEqual(Date.now());
+
+    const teardown = vi.fn(async ({ lease }: { lease: { providerLeaseId: string | null } }) =>
+      ({ providerLeaseId: lease.providerLeaseId, state: "stopped" }));
+    await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: teardown } as unknown as HeartbeatEnvironmentRuntime })
+      .sweepPendingCleanupLeases({ backoffMs: 5 * MINUTE });
+    expect(teardown).toHaveBeenCalledOnce();
+    // Stopped and kept, exactly as an immediate per-turn stop leaves it.
+    expect(await row(id)).toMatchObject({ status: "released", cleanupStatus: "success", leasePolicy: "reuse_by_environment" });
+    expect((await row(id)).metadata?.remoteExecutionTermination).toMatchObject({ state: "stopped" });
+  });
+
+  it("per-turn keep-up: after a restart an overdue stop runs in the first (boot) sweep", async () => {
+    const overdue = await keptUp({ deferredAgoMs: 3 * HOUR });
+    const fresh = await keptUp({ deferredAgoMs: MINUTE });
+
+    // At boot the cleanup worker's first pass finds the overdue stop due now.
+    expect(await nextEnvironmentCleanupAt(db)).toBeLessThanOrEqual(Date.now());
+    const teardown = vi.fn(async ({ lease }: { lease: { providerLeaseId: string | null } }) =>
+      ({ providerLeaseId: lease.providerLeaseId, state: "stopped" }));
+    await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: teardown } as unknown as HeartbeatEnvironmentRuntime })
+      .sweepPendingCleanupLeases({ backoffMs: 0 });
+
+    expect(teardown).toHaveBeenCalledOnce();
+    expect(await row(overdue.id)).toMatchObject({ status: "released", cleanupStatus: "success" });
+    expect((await row(fresh.id)).status).toBe("retained");
+    expect(await nextWarmSandboxStopAt(db)).toBe(fresh.keepUp.dueAtMs);
+  });
+
+  it("per-turn keep-up: the next run takes the box atomically, and a due stop that read it first misses", async () => {
+    const { id, keepUp } = await keptUp({ deferredAgoMs: 5 * MINUTE });
+    const stale = await row(id);
+    const nextRun = await run("running");
+
+    const take = await takeKeptUpLease(db, stale, { runId: nextRun });
+    expect(take).toMatchObject({ taken: true });
+    const taken = await row(id);
+    expect(taken.status).toBe("retained");
+    expect(taken.metadata?.[PER_TURN_KEEPUP_KEY]).toBeUndefined();
+    expect(taken.metadata?.[PER_TURN_KEEPUP_TAKEN_KEY]).toMatchObject({ runId: nextRun, dueAt: keepUp.dueAt });
+    expect((taken.metadata?.[PER_TURN_KEEPUP_TAKEN_KEY] as { waitedMs: number }).waitedMs).toBeGreaterThanOrEqual(5 * MINUTE);
+    // A second take of the same owed stop misses.
+    expect(await takeKeptUpLease(db, stale, { runId: randomUUID() })).toEqual({ taken: false });
+    // A due stop that read the row before the take loses its exact swap.
+    expect(await prepareSupersededWarmSandboxStop(db, stale, { warmWindowExpired: true })).toBeNull();
+    expect((await row(id)).status).toBe("retained");
+    // While the next run is on the task nothing stops it; it still has an owed (fallback) stop.
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, nextRun));
+    expect(await nextWarmSandboxStopAt(db)).toBe((taken.metadata?.[PER_TURN_KEEPUP_TAKEN_KEY] as { fallbackDueAtMs: number }).fallbackDueAtMs);
+  });
+
+  it("per-turn keep-up: a take after the due stop claimed the box misses", async () => {
+    const { id } = await keptUp({ deferredAgoMs: 31 * MINUTE });
+    const stale = await row(id);
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    expect(await takeKeptUpLease(db, stale, { runId: randomUUID() })).toEqual({ taken: false });
+    expect((await row(id)).status).toBe("pending_cleanup");
+  });
+
+  it("per-turn keep-up settings: 0, missing or invalid minutes and an empty list mean today's stop", () => {
+    const envId = randomUUID();
+    expect(perTurnKeepUpMinutesFor(envId, readPerTurnKeepUpSettings({}))).toBe(0);
+    expect(perTurnKeepUpMinutesFor(envId, readPerTurnKeepUpSettings({ PAPERCLIP_PER_TURN_KEEPUP_MINUTES: "0",
+      PAPERCLIP_PER_TURN_KEEPUP_ENVIRONMENT_IDS: envId }))).toBe(0);
+    expect(perTurnKeepUpMinutesFor(envId, readPerTurnKeepUpSettings({ PAPERCLIP_PER_TURN_KEEPUP_MINUTES: "30" }))).toBe(0);
+    expect(perTurnKeepUpMinutesFor(envId, readPerTurnKeepUpSettings({ PAPERCLIP_PER_TURN_KEEPUP_MINUTES: "-5",
+      PAPERCLIP_PER_TURN_KEEPUP_ENVIRONMENT_IDS: envId }))).toBe(0);
+    expect(perTurnKeepUpMinutesFor(envId, readPerTurnKeepUpSettings({ PAPERCLIP_PER_TURN_KEEPUP_MINUTES: "30",
+      PAPERCLIP_PER_TURN_KEEPUP_ENVIRONMENT_IDS: ` other, ${envId} ` }))).toBe(30);
+    expect(perTurnKeepUpMinutesFor(randomUUID(), readPerTurnKeepUpSettings({ PAPERCLIP_PER_TURN_KEEPUP_MINUTES: "30",
+      PAPERCLIP_PER_TURN_KEEPUP_ENVIRONMENT_IDS: envId }))).toBe(0);
   });
 
   it("records the run's warm window on the lease only for a warm run", () => {

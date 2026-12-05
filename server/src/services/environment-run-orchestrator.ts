@@ -865,6 +865,8 @@ export function environmentRunOrchestrator(
     cancelActiveWork?: boolean;
 
     respectCleanupDeadlines?: boolean;
+    /** A per-turn run that ended well: a listed environment may defer its stop (per-turn keep-up). */
+    perTurnKeepUp?: boolean;
     /** Explicit paperclip_runner resource lifecycle. Omitted for legacy adapters. */
     providerResourceDisposition?: ProviderResourceDisposition;
     nativeLifecycleTelemetry?: {
@@ -890,6 +892,7 @@ export function environmentRunOrchestrator(
       ];
       if (input.cancelActiveWork) releaseArgs[4] = true;
       if (input.respectCleanupDeadlines) releaseArgs[5] = { respectCleanupDeadlines: true };
+      if (input.perTurnKeepUp) releaseArgs[5] = { ...releaseArgs[5], perTurnKeepUp: true };
       releasedLeases = await environmentRuntime.releaseRunLeases(...releaseArgs);
     } catch (err) {
       result.errors.push({ leaseId: "*", error: err });
