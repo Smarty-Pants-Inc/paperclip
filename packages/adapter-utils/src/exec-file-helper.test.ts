@@ -1,4 +1,4 @@
-import { execFile as execFileCallback } from "node:child_process";
+import { execFile as execFileCallback, spawn } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -218,6 +218,60 @@ it("fails the commands in flight when the helper dies, and does not run them aga
   expect(nextHelperPid).not.toBe(process.pid);
   expect(await readFile(marker, "utf8")).toBe("run\n");
 });
+
+// A shell that starts a sleep and waits for it: a child of the helper with a
+// child of its own, as git and tar have. It records both pids.
+const shellWithChild = (pidFile: string) => `sleep 30 & echo $$ $! > ${pidFile}.part; mv ${pidFile}.part ${pidFile}; wait`;
+const recordedPids = async (pidFile: string) => {
+  let recorded = "";
+  while (!(recorded = await readFile(pidFile, "utf8").catch(() => ""))) await new Promise((resolve) => setTimeout(resolve, 20));
+  return recorded.trim().split(" ").map(Number);
+};
+
+it("leaves nothing running of a command when the helper is killed, before the command fails", async () => {
+  const root = await temporaryDirectory();
+  const helperPid = Number((await execFileInHelper("sh", ["-c", "echo $PPID"])).stdout);
+  const pidFile = path.join(root, "pids");
+  let pids: number[] = [];
+  let aliveAtFailure: boolean[] | null = null;
+  // The rejection handler runs as the failure is handed to the caller.
+  const settled = execFileInHelper("sh", ["-c", shellWithChild(pidFile)]).then(() => "resolved", (error: Error) => {
+    aliveAtFailure = pids.map(alive);
+    return error.message;
+  });
+  pids = await recordedPids(pidFile);
+  expect(pids).toHaveLength(2);
+  expect(pids.map(alive)).toEqual([true, true]);
+  // SIGKILL: the helper gets no chance to stop anything itself.
+  process.kill(helperPid, "SIGKILL");
+  expect(await settled).toBe("Child process helper stopped before the command finished (disconnected)");
+  expect(aliveAtFailure).toEqual([false, false]);
+  expect(alive(helperPid)).toBe(false);
+  // The next command gets a new helper, and that one is not touched.
+  expect((await execFileInHelper("sh", ["-c", "printf ok"])).stdout).toBe("ok");
+}, 30_000);
+
+it("leaves nothing running of a command when the calling process is killed", async () => {
+  const root = await temporaryDirectory();
+  const pidFile = path.join(root, "pids");
+  const script = `import { execFileInHelper } from ${JSON.stringify(new URL("./exec-file-helper.ts", import.meta.url).href)};
+    console.log((await execFileInHelper("sh", ["-c", "echo $PPID"])).stdout.trim());
+    await execFileInHelper("sh", ["-c", ${JSON.stringify(shellWithChild(pidFile))}]);`;
+  const caller = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script],
+    { cwd: path.dirname(new URL(import.meta.url).pathname), stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    let output = "";
+    caller.stdout.on("data", (chunk) => { output += chunk; });
+    const pids = await recordedPids(pidFile);
+    const helperPid = Number(output);
+    expect(helperPid).toBeGreaterThan(0);
+    expect([helperPid, ...pids].map(alive)).toEqual([true, true, true]);
+    // Only the caller is killed: the helper and its commands get no signal.
+    caller.kill("SIGKILL");
+    expect(await gone(helperPid)).toBe(true);
+    expect(await Promise.all(pids.map(gone))).toEqual([true, true]);
+  } finally { caller.kill("SIGKILL"); }
+}, 60_000);
 
 it("keeps a process alive only while a command is in flight, and leaves with it", async () => {
   const script = `import { execFileInHelper } from ${JSON.stringify(new URL("./exec-file-helper.ts", import.meta.url).href)};

@@ -15,6 +15,12 @@ import { promisify } from "node:util";
 // runs in-process as before. A command the helper already accepted is never run
 // a second time: if the helper dies with commands in flight, they fail.
 //
+// The helper leads its own process group, and what it starts stays in that
+// group. A helper that dies cannot stop what it started, so this process does:
+// it kills the helper's group and fails the commands only when the group is
+// gone. A failed command therefore has nothing left running. When this process
+// goes away instead, the helper kills its group itself.
+//
 // A command is sent only after the helper reported ready; until then it is
 // held here. So a helper that is not ready has run nothing, and its held
 // commands can run in-process without any of them running twice.
@@ -47,6 +53,14 @@ interface HelperReply {
  */
 export const HELPER_READY_BOUND_MS = 5_000;
 
+/**
+ * How long the process group of a dead helper may take to disappear after it
+ * was killed, before its commands fail anyway. A killed process is gone once
+ * its new parent has collected it, which takes a moment and nothing more; the
+ * bound is for a system that never collects it.
+ */
+export const HELPER_GROUP_GONE_BOUND_MS = 5_000;
+
 interface PendingCommand {
   /** Hands the command to the helper. Called once, when the helper is ready. */
   send: () => void;
@@ -66,7 +80,12 @@ interface Helper {
 // module, because the server ships as one bundle.
 const HELPER_SOURCE = `
 const { execFile } = require("node:child_process");
-process.on("disconnect", () => process.exit(0));
+// The calling process is gone: take everything this helper started with it.
+// The group exists only when the helper leads it, and the helper is in it.
+process.on("disconnect", () => {
+  try { process.kill(-process.pid, "SIGKILL"); } catch {}
+  process.exit(0);
+});
 process.on("message", (message) => {
   const reply = (error, stdout, stderr) => process.send({
     id: message.id,
@@ -92,6 +111,16 @@ function reviveError(reply: HelperReply): Error {
   return reply.stdout === undefined ? error : Object.assign(error, { stdout: reply.stdout, stderr: reply.stderr ?? "" });
 }
 
+/**
+ * Kills every process in the helper's group: the helper, when it is still
+ * there, and whatever it started. False when no process of the group is left.
+ */
+function killHelperGroup(child: ChildProcess): boolean {
+  // Windows has no process groups; a pid of 0 would name this process's own.
+  if (process.platform === "win32" || !child.pid) return false;
+  try { return process.kill(-child.pid, "SIGKILL"); } catch { return false; }
+}
+
 function startHelper(): Helper {
   const child = spawn(process.execPath, ["-e", HELPER_SOURCE], {
     // The helper's own environment only starts node. Each command carries the
@@ -99,6 +128,10 @@ function startHelper(): Helper {
     env: { ...process.env, NODE_OPTIONS: "" },
     stdio: ["ignore", "ignore", "ignore", "ipc"],
     windowsHide: true,
+    // Its own process group, with the helper's pid as the group's id. The id
+    // is known here before any command is sent, and every process the helper
+    // starts is in the group from its first moment.
+    detached: process.platform !== "win32",
   });
   const started: Helper = { child, ready: false, closed: false, pending: new Map() };
   const close = (reason: string) => {
@@ -111,10 +144,24 @@ function startHelper(): Helper {
     if (!started.ready) shared.unavailable = true;
     const pending = [...started.pending.values()];
     started.pending.clear();
-    for (const command of pending) {
-      if (started.ready) command.fail(new Error(`Child process helper stopped before the command finished (${reason})`));
-      else command.runInProcess();
+    if (!started.ready) {
+      for (const command of pending) command.runInProcess();
+      return;
     }
+    // The helper is gone but what it started is not: kill its group, and fail
+    // the commands only when no process of the group is left, so that a caller
+    // that sees the failure cannot meet a command that is still writing.
+    const deadline = Date.now() + HELPER_GROUP_GONE_BOUND_MS;
+    const failWhenGroupIsGone = () => {
+      const left = killHelperGroup(child);
+      if (left && pending.length > 0 && Date.now() < deadline) {
+        setTimeout(failWhenGroupIsGone, 10);
+        return;
+      }
+      const state = left ? `; its process group ${child.pid} was still there ${HELPER_GROUP_GONE_BOUND_MS} ms after it was killed` : "";
+      for (const command of pending) command.fail(new Error(`Child process helper stopped before the command finished (${reason}${state})`));
+    };
+    failWhenGroupIsGone();
   };
   child.on("message", (reply: HelperReply) => {
     if (reply.ready) {
