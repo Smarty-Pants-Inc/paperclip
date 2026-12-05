@@ -319,6 +319,21 @@ export function claudeOAuthClaimRejectedError(): HttpError {
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+// The number of secret rotations, updates and deletes this process has
+// finished. A holder of resolved secret material reads it before it resolves
+// and drops what it holds when the number has moved.
+let finishedSecretWrites = 0;
+export function finishedSecretWriteCount() {
+  return finishedSecretWrites;
+}
+async function countSecretWrite<T>(write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } finally {
+    finishedSecretWrites += 1;
+  }
+}
 type SecretBindingDb = Pick<Db | DbTransaction, "select" | "delete" | "insert">;
 
 function isUniqueConstraintViolation(error: unknown, constraintName: string) {
@@ -3499,7 +3514,7 @@ export function secretService(db: Db | DbTransaction) {
           .returning({ id: companySecrets.id });
         if (claimed.length === 0) return null;
       }
-      return removeSecretUnlocked(secretId, options);
+      return countSecretWrite(() => removeSecretUnlocked(secretId, options));
     });
   }
 
@@ -4831,7 +4846,7 @@ export function secretService(db: Db | DbTransaction) {
         if (input.value) {
           await assertAccountHomeCacheDirStillValid(undefined, preCheckSecret.companyId, input.value);
         }
-        return rotateUnlocked(secretId, input, actor);
+        return countSecretWrite(() => rotateUnlocked(secretId, input, actor));
       });
     },
 
@@ -4862,7 +4877,7 @@ export function secretService(db: Db | DbTransaction) {
       const preCheckSecret = await getById(secretId);
       if (!preCheckSecret) throw notFound("Secret not found");
       return withAccountHomeSecretMutationLock(undefined, preCheckSecret.companyId, () =>
-        updateUnlocked(secretId, patch),
+        countSecretWrite(() => updateUnlocked(secretId, patch)),
       );
     },
 

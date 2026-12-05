@@ -2,6 +2,7 @@ import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
+import { finishedSecretWriteCount } from "./secrets.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -1157,6 +1158,36 @@ function reusableLeaseCanBeCleanedUp(lease: Pick<EnvironmentLease, "status" | "m
   return lease.status === "released" || lease.status === "retained";
 }
 
+// The resolved sandbox provider config of one lease, kept in this process only.
+// It holds secret material: it is never logged and never written anywhere.
+//
+// Every sandbox command of a lease resolved this config again: the stored
+// rows, the provider call and one access event for each secret in it. One
+// lease now resolves it once. It is resolved again when the environment config
+// or the lease's own config changes, when this process finishes a secret
+// rotation, update or delete, and after 10 minutes, which bounds a write made
+// by another server process. It is dropped when the lease is released or
+// destroyed. A failed resolution is never kept.
+const LEASE_RUNTIME_CONFIG_MAX_AGE_MS = 10 * 60_000;
+const LEASE_RUNTIME_CONFIG_MAX_ENTRIES = 2_000;
+type LeaseRuntimeConfig = { source: string; secretWrites: number; resolvedAt: number; config: Record<string, unknown> };
+const leaseRuntimeConfigs = new Map<string, LeaseRuntimeConfig>();
+
+function keepLeaseRuntimeConfig(leaseId: string, entry: LeaseRuntimeConfig) {
+  leaseRuntimeConfigs.delete(leaseId);
+  // Entries sit in the order they were added, so the first is the oldest.
+  while (leaseRuntimeConfigs.size >= LEASE_RUNTIME_CONFIG_MAX_ENTRIES) {
+    const oldest = leaseRuntimeConfigs.keys().next();
+    if (oldest.done) break;
+    leaseRuntimeConfigs.delete(oldest.value);
+  }
+  leaseRuntimeConfigs.set(leaseId, entry);
+  // The material leaves the store at the age limit, also on an idle server.
+  setTimeout(() => {
+    if (leaseRuntimeConfigs.get(leaseId) === entry) leaseRuntimeConfigs.delete(leaseId);
+  }, LEASE_RUNTIME_CONFIG_MAX_AGE_MS).unref();
+}
+
 export function findReusableSandboxLeaseId(input: {
   config: SandboxEnvironmentConfig;
   leases: Array<Pick<EnvironmentLease, "providerLeaseId" | "metadata">>;
@@ -1593,8 +1624,29 @@ function createSandboxEnvironmentDriver(
     environment: Pick<Environment, "id" | "driver" | "config">;
     lease: EnvironmentLease;
     provider: string;
+    // The release or destroy of the lease: resolve again, keep nothing after.
+    leaseEnding?: boolean;
   }): Promise<Record<string, unknown>> {
     const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
+    // An inspection never reads or fills the kept configs.
+    const keep = !options.readOnlyInspection && !input.leaseEnding;
+    if (input.leaseEnding) leaseRuntimeConfigs.delete(input.lease.id);
+    const source = keep
+      ? JSON.stringify([input.provider, input.environment.id, input.environment.driver, input.environment.config, metadataConfig])
+      : "";
+    const now = Date.now();
+    const secretWrites = finishedSecretWriteCount();
+    const kept = keep ? leaseRuntimeConfigs.get(input.lease.id) : undefined;
+    if (kept && kept.source === source && kept.secretWrites === secretWrites &&
+      now - kept.resolvedAt < LEASE_RUNTIME_CONFIG_MAX_AGE_MS) {
+      return structuredClone(kept.config);
+    }
+    // Only a config that resolved is kept. The lease metadata fallback at the
+    // end follows a failed resolution, so it is never kept.
+    const resolved = (config: Record<string, unknown>) => {
+      if (keep) keepLeaseRuntimeConfig(input.lease.id, { source, secretWrites, resolvedAt: now, config: structuredClone(config) });
+      return config;
+    };
     if (metadataConfig && metadataConfig.provider === input.provider) {
       const parsed = await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, {
         id: input.environment.id,
@@ -1602,7 +1654,7 @@ function createSandboxEnvironmentDriver(
         config: sandboxConfigForLeaseMetadata(metadataConfig),
       }, { readOnlyInspection: options.readOnlyInspection });
       if (parsed.driver === "sandbox") {
-        return dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>);
+        return resolved(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
       }
     }
 
@@ -1615,7 +1667,7 @@ function createSandboxEnvironmentDriver(
           { readOnlyInspection: options.readOnlyInspection },
         );
         if (parsed.driver === "sandbox" && parsed.config.provider === input.provider) {
-          return dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>);
+          return resolved(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
         }
       } catch (error) {
         if (options.readOnlyInspection) throw error;
@@ -3249,6 +3301,7 @@ function createSandboxEnvironmentDriver(
           environment: input.environment,
           lease: input.lease,
           provider: providerKey,
+          leaseEnding: true,
         });
         const receipt = await runLeaseReleaseWithRunParent(input.lease.id, () =>
           pluginWorkerManager.call(pluginId, "environmentReleaseLease", {
@@ -3329,6 +3382,7 @@ function createSandboxEnvironmentDriver(
             environment: input.environment,
             lease: input.lease,
             provider: providerKey,
+            leaseEnding: true,
           });
           const receipt = await runLeaseReleaseWithRunParent(input.lease.id, () =>
             pluginWorkerManager.call(pluginId, "environmentDestroyLease", {
