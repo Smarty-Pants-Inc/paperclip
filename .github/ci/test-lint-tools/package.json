@@ -1,0 +1,12 @@
+{
+  "name": "smarty-test-lint-tools",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "dependencies": {
+    "@oxlint/plugins": "1.78.0",
+    "oxlint": "1.81.0"
+  }
+}
