@@ -71,7 +71,7 @@ import {
 } from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
-import { nativeManualAdmissionHoldsExecution } from "../native-runtime/native-runner-ownership.js";
+import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
@@ -4397,10 +4397,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let activeExecutionAgentNameKey = issue.executionAgentNameKey;
           const manualExecutionHold = activeExecutionRun && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId: activeExecutionRun.id, issueId: issue.id });
+          // A failed native run that waits for its own same-run resume still
+          // owns the task: the stale-lock sweep keeps its locks by the same
+          // test. A run made now would end that resume as superseded, so the
+          // wake is saved behind it, as behind a live run. A closed or
+          // reassigned task releases it as before.
+          const pendingResumeHold = Boolean(activeExecutionRun && activeExecutionRun.status === "failed" &&
+            issue.status !== "done" && issue.status !== "cancelled" && activeExecutionRun.agentId === issue.assigneeAgentId &&
+            await nativePendingResumeHoldsExecution(tx as unknown as Db, { companyId: issue.companyId, runId: activeExecutionRun.id }));
 
           if (
             activeExecutionRun &&
             !manualExecutionHold &&
+            !pendingResumeHold &&
             !EXECUTION_PATH_HEARTBEAT_RUN_STATUSES.includes(
               activeExecutionRun.status as (typeof EXECUTION_PATH_HEARTBEAT_RUN_STATUSES)[number],
             )
@@ -4873,7 +4882,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 contextSnapshot: activeExecutionRun.contextSnapshot,
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
-              allowRunCoalescing: isConversation(issue) ? false : opts.allowRunCoalescing,
+              // The waiting run takes no new input: the wake is saved, never merged into it.
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
