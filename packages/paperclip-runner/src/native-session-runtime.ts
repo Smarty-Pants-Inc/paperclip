@@ -2830,8 +2830,9 @@ export async function executeNativeSession(
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
         throw withProviderFailure(new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown"));
       }
-      // The provider process crashed on a signal while it opened the saved
-      // session. That is not proof the session is bad: keep it and fail this
+      // The provider failed to start on the saved session: killed by a signal,
+      // no answer inside the startup bound, or ended before it answered (the
+      // kind). That is not proof the session is bad: keep it and fail this
       // run, so the next run resumes it. Only the host can count the earlier
       // crashes on this session and sandbox; on a repeat it allows replacement.
       if (recovery.failureClass === PROVIDER_PROCESS_CRASHED && recovery.repeatedProviderCrash !== true) {
@@ -2839,12 +2840,13 @@ export async function executeNativeSession(
         // crashed on the same box). Resuming in the same running sandbox would
         // crash again, so the host stops it and keeps its data. A failed stop
         // request never changes the outcome: the saved session is still kept.
-        const signal = providerStartupCrashSignal(recovery.providerFailure);
+        const signal = providerStartupCrashSignal(recovery.providerFailure) ?? recovery.providerStartFailureSignal ?? null;
+        const kind = recovery.providerStartFailureKind ?? "signal";
         const failedStage = recovery.providerFailedStage ?? null;
-        const sandbox = await options.backend.stopSandboxAfterProviderCrash?.({ snapshot: providerRecoveryCheckpoint, signal, failedStage })
+        const sandbox = await options.backend.stopSandboxAfterProviderCrash?.({ snapshot: providerRecoveryCheckpoint, kind, signal, failedStage })
           .catch(() => null) ?? null;
         throw withProviderFailure(new NativeProviderProcessCrashedError(recovery.reason ?? "unknown", {
-          providerLeaseId: sandbox?.providerLeaseId ?? null, signal, failedStage,
+          providerLeaseId: sandbox?.providerLeaseId ?? null, kind, signal, failedStage,
           sandboxStop: sandbox?.sandboxStop ?? "not_requested",
         }));
       }

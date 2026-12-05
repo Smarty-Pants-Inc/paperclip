@@ -21,7 +21,7 @@ import type {
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
 import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { HarnessReconciliationError, isProviderStartupCrash, isRunnerResumeStateUnavailable, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
+import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, providerStartFailure, runnerRecoveryFailureClass } from "../../contracts/harness-driver.js";
 import {
   CODEX_CODEX_PROTOCOL_VERSION,
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -815,15 +815,23 @@ export class CodexAppServerDriver implements HarnessDriver {
       // The reason below carries only "Provider request failed" for a typed
       // refusal. Keep the typed failure beside it so the host can log it.
       const providerFailure = providerFailureFromError(error);
+      // The provider did not start on the saved session: killed by a signal, no
+      // answer inside the Runner's startup bound, or ended before it answered.
+      // None of them is proof that the saved session is bad, so all take the
+      // road that keeps it. Without this class a timeout was unclassified and
+      // the runtime replaced the conversation at once.
+      const startFailure = classified || resumeStateUnavailable ? null : providerStartFailure(providerFailure, error);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
-        : isProviderStartupCrash(providerFailure) ? PROVIDER_PROCESS_CRASHED : undefined);
-      const providerFailedStage = providerFailure ? providerStartupFailedStage(error) : null;
+        : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
+      const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;
       return {
         recovered: false,
         reason: redactCodexDiagnostic(String(error)),
         ...(providerFailure ? { providerFailure } : {}),
         ...(providerFailedStage ? { providerFailedStage } : {}),
         ...(failureClass ? { failureClass } : {}),
+        ...(startFailure ? { providerStartFailureKind: startFailure.kind } : {}),
+        ...(startFailure?.signal && !providerFailure ? { providerStartFailureSignal: startFailure.signal } : {}),
         ...(resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(transport.runnerExitConfirmed?.() === true ? { runnerExitConfirmed: true as const } : {}),
       };

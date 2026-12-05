@@ -541,6 +541,61 @@ export function providerStartupCrashSignal(failure: ProviderFailure | null | und
   return failure?.phase === "startup" ? PROVIDER_PROCESS_SIGNAL_CODE.exec(failure.providerCode ?? "")?.[1] ?? null : null;
 }
 
+/** How the provider failed to start on the saved session. Every kind is handled
+ * as PROVIDER_PROCESS_CRASHED: the saved session is kept, the run's sandbox is
+ * stopped, and the host counts it toward its limit before replacement.
+ * - signal: the provider process was killed by a signal.
+ * - timeout: the provider gave no answer inside the Runner's startup bound, or
+ *   its own driver's startup deadline passed. hq run 3cb129fc (12-05): Pi's
+ *   `thread/resume` got no answer in the Runner's 25 s on a healthy box, the
+ *   conversation was replaced at once, and the same resume answered in 0.5 s
+ *   on the next try.
+ * - exit: the provider process ended before it answered.
+ * A typed refusal (authentication, model, quota...) is none of these and keeps
+ * its own road. */
+export type ProviderStartFailureKind = "signal" | "timeout" | "exit";
+export interface ProviderStartFailure {
+  kind: ProviderStartFailureKind;
+  /** The signal that killed the process, for kind signal; else null. */
+  signal: string | null;
+  failedStage: "initialize" | "thread_open" | null;
+}
+const PROVIDER_PROCESS_EXIT_CODE = /^process_exit(?::-?\d{1,3})?$/;
+/** The Runner's own fixed phrases for a Pi process that did not answer its
+ * startup request (codex_provider.rs request_classified_until, wrapped by
+ * provider_backend.rs start_observed_provider). Anchored at the start of the
+ * Runner's authenticated command result: the provider's text only follows. */
+const RUNNER_PI_START_NO_ANSWER = /^failed to start pi_rpc provider: (?:Codex (initialize|thread\/start|thread\/resume) (response timed out|process exited before responding \(exitCode=(?:None|Some\(-?\d{1,3}\)), signal=(?:None|Some\((\d{1,3})\))\))|Provider (initialize|thread\/start|thread\/resume) exceeded its bounded response deadline)/;
+const LINUX_CRASH_SIGNALS: Readonly<Record<string, string>> = { 4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM" };
+
+/** Reads how the provider failed to start, or null when it did not fail that
+ * way. Typed evidence first: the provider failure's providerCode
+ * (process_signal:<SIG>, process_exit[:<code>]) or, for Pi, its startup
+ * category timeout. Else the Runner's own fixed phrase in its authenticated
+ * command result. Never the provider's text. */
+export function providerStartFailure(failure: ProviderFailure | null | undefined, error?: unknown): ProviderStartFailure | null {
+  const signal = providerStartupCrashSignal(failure);
+  if (signal) return { kind: "signal", signal, failedStage: null };
+  if (failure?.phase === "startup" && failure.provider === "pi_rpc") {
+    if (PROVIDER_PROCESS_EXIT_CODE.test(failure.providerCode ?? "")) return { kind: "exit", signal: null, failedStage: null };
+    if (failure.category === "timeout") return { kind: "timeout", signal: null, failedStage: null };
+  }
+  return failure ? null : runnerProviderStartFailure(error);
+}
+function runnerProviderStartFailure(error: unknown, depth = 0): ProviderStartFailure | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
+  const match = detail?.code === "command_execution_failed" && typeof detail.message === "string"
+    ? RUNNER_PI_START_NO_ANSWER.exec(detail.message) : null;
+  if (match) {
+    const failedStage = (match[1] ?? match[4]) === "initialize" ? "initialize" as const : "thread_open" as const;
+    if (match[3]) return { kind: "signal", signal: LINUX_CRASH_SIGNALS[match[3]] ?? `SIG${match[3]}`, failedStage };
+    return { kind: match[2]?.startsWith("process exited") ? "exit" : "timeout", signal: null, failedStage };
+  }
+  return runnerProviderStartFailure(value.cause, depth + 1);
+}
+
 export type RunnerRecoveryFailureClass =
   | typeof PROVIDER_STATE_INCOMPATIBLE
   | typeof PROVIDER_ATTACH_REFUSED
@@ -609,6 +664,10 @@ export interface HarnessSessionRecoveryResult {
    * stage that failed. The reason text hides both ("Provider request failed"). */
   providerFailure?: ProviderFailure;
   providerFailedStage?: "initialize" | "thread_open";
+  /** Set only with PROVIDER_PROCESS_CRASHED: how the provider failed to start,
+   * and the signal when the Runner (not the typed failure) named it. */
+  providerStartFailureKind?: ProviderStartFailureKind;
+  providerStartFailureSignal?: string;
   /** Set only by the host, with PROVIDER_PROCESS_CRASHED: the runs before this
    * one on this same saved session ended with the same crash in this same
    * sandbox often enough (the host's count), so replacement is allowed. */

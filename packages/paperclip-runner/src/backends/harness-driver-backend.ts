@@ -173,6 +173,8 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         ...(recovered.runnerExitConfirmed ? { runnerExitConfirmed: true as const } : {}),
         ...(recovered.providerFailure ? { providerFailure: recovered.providerFailure } : {}),
         ...(recovered.providerFailedStage ? { providerFailedStage: recovered.providerFailedStage } : {}),
+        ...(recovered.providerStartFailureKind ? { providerStartFailureKind: recovered.providerStartFailureKind } : {}),
+        ...(recovered.providerStartFailureSignal ? { providerStartFailureSignal: recovered.providerStartFailureSignal } : {}),
       };
     }
     try {
