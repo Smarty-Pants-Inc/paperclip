@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { answeredContinuousHeldRun, retainedChatSessionRecoveryBlocked } from "./native-runtime/continuous-session-input.js";
+import { retainedSandboxContinuation } from "./native-runtime/retained-sandbox-continuation.js";
 import { logActivity } from "./activity-log.js";
 import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
 import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
@@ -55,6 +56,10 @@ export { AUTOMATIC_CONTINUATION_WAKE_REASONS, PERSON_OWNED_FAILURE_CODES, isPers
  *   run restores the last committed save into a new root on a new allocation.
  *   The unverified files stay in the abandoned root (recorded on the
  *   workspace), unapplied.
+ * - A continuous Pi conversation lives on the sandbox its run used, and a new
+ *   workspace would get a new sandbox. When that sandbox can be taken again
+ *   (`retainedSandboxContinuation`), the task keeps its workspace instead, so
+ *   its next run takes the same sandbox and the same conversation.
  * - The opening context of the continuation names the cut-off run and every
  *   action whose outcome is unknown, so the agent checks before repeating a
  *   side effect.
@@ -107,8 +112,13 @@ const EXACT_RECOVERY_STATES = ["scheduled", "running", "awaiting_evidence"];
  * - `fresh_isolated_workspace`: the old local writer is not proven gone, so the
  *   continuation gets a new isolated workspace and never writes the old
  *   directory. Nothing waits for that proof.
+ * - `retained_sandbox`: the old writer is not proven gone either, but it wrote
+ *   only on a sandbox that the task's next run takes again, with the saved
+ *   continuous Pi session. The task keeps its workspace. That run must settle
+ *   the old Runner on the sandbox before it starts a turn, and fails closed
+ *   when it cannot.
  */
-export type FreshContinuationIsolation = "remote_epoch" | "writer_ended" | "fresh_isolated_workspace";
+export type FreshContinuationIsolation = "remote_epoch" | "writer_ended" | "retained_sandbox" | "fresh_isolated_workspace";
 
 export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "continuation_wake" | "assigned_work";
 
@@ -220,14 +230,16 @@ async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): P
 }
 
 /** The opening context of the continuation. It names no person who must act. */
-export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept";
+export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept" | "same_sandbox";
   created?: FreshContinuationCreatedObjects }) {
   const actions = input.unverified.length
     ? `These actions of that run have unverified outcomes: ${input.unverified.join(", ")}. For each one, first check whether it took effect.`
     : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
   const files = input.workspace === "restored_last_save"
     ? "Its unsaved file changes could not be verified, so this run starts from the last saved version of the workspace; those changes were not applied."
-    : "This run starts from the task's saved workspace.";
+    : input.workspace === "same_sandbox"
+      ? "This run continues in the same sandbox, with the files as that attempt left them; check any file it was changing before you rely on it."
+      : "This run starts from the task's saved workspace.";
   // How to proceed. Nobody has to restore the previous attempt: the agent
   // checks, redoes what is missing, and asks only through the normal approval.
   const guidance = "Completed actions with recorded results are still not repeated; this applies only to the actions above, whose outcome is unknown. "
@@ -600,31 +612,53 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (aliveWait) return aliveWait;
   const fenced = await fenceSourceWorkspace(tx, run);
   // Never claim a stop that was not proven: record what isolates the successor.
+  // A sandbox is kept only where a proven end would keep the workspace: inside
+  // the wait bound (past it, holds were settled because the continuation never
+  // uses that workspace) and with no run refused at dispatch.
+  const sandbox = fenced || remoteSource || writer === "ended" || pastBound() || refused ? null
+    : await retainedSandboxContinuation(tx, { issue, run, coordinator });
+  // The cut run's lease is not released yet, or its files are still being
+  // exported from the sandbox: the run's own release and workspace recovery
+  // settle that first, inside the bound every wait here has. Past it, or for a
+  // source too old to wait for, the continuation is isolated as before.
+  const settlingWait = sandbox?.state === "settling" && (pendingMarker || sourceAgeMs <= BACKLOG_CONTINUATION_MAX_AGE_MS)
+    ? pending("retained_sandbox_settling", recheck) : null;
+  if (settlingWait) return settlingWait;
+  const retained = sandbox?.state === "ready"
+    ? { leaseId: sandbox.leaseId, providerLeaseId: sandbox.providerLeaseId, sessionId: sandbox.sessionId } : null;
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
-    : writer === "ended" && !pastBound() && !refused ? "writer_ended" : "fresh_isolated_workspace";
+    : writer === "ended" && !pastBound() && !refused ? "writer_ended"
+    : retained ? "retained_sandbox" : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
   const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
-    workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
-  const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
+    workspace: isolation === "writer_ended" ? "kept" : isolation === "retained_sandbox" ? "same_sandbox" : "restored_last_save" });
+  const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" | "same_sandbox" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent
     // token is refused for writes, and the continuation runs in a new workspace
     // root (a fenced remote epoch or a new local workspace). Nothing more.
-    providerStopProof: isolation === "writer_ended" ? "writer_ended" : "isolated",
+    // `same_sandbox` claims less: the token is refused, and the continuation
+    // takes the old run's own sandbox, where it settles that run's Runner first.
+    providerStopProof: isolation === "writer_ended" ? "writer_ended" : isolation === "retained_sandbox" ? "same_sandbox" : "isolated",
     actionOutcome: "mixed", outcomeEvidence: note,
     workspaceRepairEvidence: fenced
       ? `Paperclip abandoned unverified workspace epoch ${fenced.abandonedEpoch} of run ${run.id}; the continuation restores `
         + `${fenced.snapshotId ? `committed snapshot ${fenced.snapshotId}` : "the workspace source"} into a new root.`
+      : isolation === "retained_sandbox"
+        ? `The previous writer of run ${run.id} is not proven stopped. The continuation takes that run's own sandbox and conversation again `
+          + `and settles its Runner there before any new turn; the files stay as that run left them.`
       : isolation === "fresh_isolated_workspace"
         ? `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, recordedAt: now.toISOString(), isolation,
-    stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
-    unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
+    stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned"
+      : isolation === "retained_sandbox" ? "unproven_same_sandbox" : "unproven_isolated",
+    unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}),
+    ...(retained ? { retainedSandbox: retained } : {}) };
   const reconciliation = { ...decision, actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
   // Who, what, why and when. A fresh run is not a replay: the interrupted turn
   // is not re-sent, no tool call or write is re-executed, and any governed
