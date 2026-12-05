@@ -160,6 +160,48 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
   };
 }
 
+/** The model an event says answered: a usage report's own model (the
+ * provider's response model), or the model a started or restored provider
+ * session runs. Undefined when the event names none. */
+export function nativeEventAnsweringModel(event: Pick<PrpEvent, "eventType" | "payload">) {
+  const payload = record(event.payload);
+  const value = event.eventType === "usage.reported" ? payload.model
+    : event.eventType === "session.started" || event.eventType === "session.resumed"
+      ? record(payload.providerDescriptor).effectiveModel : undefined;
+  return typeof value === "string" && value.trim() !== "" && value.length <= 250 ? value : undefined;
+}
+
+/** A kept conversation can answer with another model than its run requested.
+ * Cost rows and the run result name the one that answered: the usage
+ * report's own model, else the session's effective model, else the requested
+ * model. The latest evidence wins, because a report follows the session start
+ * it belongs to. */
+export function createNativeAnsweringModel(requested: string | null | undefined) {
+  let answered: string | undefined;
+  let sequence = -1;
+  // A replayed earlier event must not rename later usage.
+  const newer = (at: number) => {
+    if (!Number.isSafeInteger(at)) return true;
+    if (at <= sequence) return false;
+    sequence = at;
+    return true;
+  };
+  return {
+    observe(event: Pick<PrpEvent, "eventType" | "payload" | "sourceSeq">) {
+      const model = nativeEventAnsweringModel(event);
+      if (model && newer(event.sourceSeq)) answered = model;
+    },
+    /** A saved receipt names the model resolved when it was written. One that
+     * names the requested model does not show the Runner named it. */
+    restore(model: string | null | undefined, at: number) {
+      if (model && model !== "unknown" && newer(at)) answered = model === requested ? undefined : model;
+    },
+    /** The model the Runner named, if it named one. */
+    answered: () => answered,
+    model: () => answered ?? requested ?? undefined,
+  };
+}
+
 export function nativeUsageCostUsd(
   usage: Record<string, unknown> | null,
   provider?: NativeExecutionInput["provider"],
@@ -227,8 +269,10 @@ export function isNativeUsageAccountingEvent(event: Pick<PrpEvent, "eventType">)
 
 /** Producer delivery for the run itself also needs the session restore: a
  * turn open across it can close as a lower bound (see createNativeTurnAccounting).
+ * A session start or restore also names the model that answers (see
+ * createNativeAnsweringModel).
  * Recovery routing keeps isNativeUsageAccountingEvent: a source run's restore
  * carries no usage and must not require a proven recovery source. */
 export function isNativeUsageDeliveryEvent(event: Pick<PrpEvent, "eventType">) {
-  return isNativeUsageAccountingEvent(event) || event.eventType === "session.resumed";
+  return isNativeUsageAccountingEvent(event) || event.eventType === "session.resumed" || event.eventType === "session.started";
 }
