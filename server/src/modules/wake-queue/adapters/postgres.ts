@@ -918,6 +918,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // A journal limit terminates only this run. Drain distinct queued input, without
+  // installing a task-wide reconciliation hold on the continuing conversation.
+  if (run.status === "failed" && run.errorCode === "command_journal_full") return false;
   // The caller holds the issue lock. A held Pi conversation that already
   // answered every input owes no continuation: do not block it or open an
   // active_run_watchdog incident for the fresh-continuation sweep to restore.
@@ -1491,7 +1494,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and
         // the saved input queued behind it is now the task's next turn.
-        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)) {
+        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
+          && !(run.status === "failed" && run.errorCode === "command_journal_full")) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
                 eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),

@@ -9311,20 +9311,22 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  // A full journal ends this run, not the conversation. Only new input continues it.
+  const requiresRecovery = exhausted && input.failureCode !== "command_journal_full";
   return {
     exhausted,
     issueStatus:
-      exhausted &&
+      requiresRecovery &&
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: exhausted
+    recoveryOwner: requiresRecovery
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
+    recoveryActionOwnerType: requiresRecovery
       ? ("board" as const)
       : ("agent" as const),
-    recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
+    recoveryActionOwnerAgentId: requiresRecovery ? null : input.agentId,
     recoveryActionCause: input.failureCode,
     supersedeOnIdentityChange: true as const,
   };
@@ -14230,7 +14232,8 @@ async function executePaperclipNativeSessionAttempt(
             leaseOwner: null,
             leaseExpiresAt: null,
             recoveryState:
-              phase === "retryable_failure" ? "resuming_session" : "blocked",
+              phase === "retryable_failure" ? "resuming_session"
+                : failureCode === "command_journal_full" ? null : "blocked",
             failureCode,
             failureDetail: outputRedactor.redact({
               message,
@@ -14261,7 +14264,9 @@ async function executePaperclipNativeSessionAttempt(
               ...(providerLimit?.plan.resetAt ? { providerLimitResetAt: providerLimit.plan.resetAt.toISOString() } : {}),
               recoveryOwner: recoveryProjection.recoveryOwner,
               nextAction:
-                providerLimit
+                sourceFailureCode === "command_journal_full"
+                  ? "The previous run ended at the command limit. Send a new message to continue the conversation in a new run. Nothing was retried automatically."
+                  : providerLimit
                   ? providerLimit.nextAction
                   : sourceFailureCode === "native_provider_output_without_result"
                   ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
@@ -14520,6 +14525,14 @@ async function executePaperclipNativeSessionAttempt(
             .where(eq(issues.id, input.execution.binding.issueId));
         }
         if (!stillOwnsTask) return;
+        if (sourceFailureCode === "command_journal_full" && phase === "terminal_failure") {
+          // Commit the notice with the terminal run, without a recovery hold or retry.
+          await issueService(tx as unknown as Db).addComment(input.execution.binding.issueId,
+            "The previous run ended at the command limit. Send a new message to continue the conversation in a new run. Nothing was retried automatically.",
+            {}, { authorType: "system", clientRequestId: `native-command-journal-full:${input.execution.binding.runId}`,
+              presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } }, tx);
+          return;
+        }
         if (sourceFailureCode === "native_provider_output_without_result" && phase === "terminal_failure") {
           // The fenced terminal write and this system notice commit together.
           // It is not an assistant answer and does not consume the question.

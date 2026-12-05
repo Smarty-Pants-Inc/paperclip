@@ -627,7 +627,10 @@ async function runReleaseRecoveryTail(
   // and for a paused agent escalated the issue to `blocked`. The periodic sweep
   // already stands down for operator cancels; this keeps release consistent.
   const operatorStopped = run.status === "cancelled" && run.operatorStopped === true;
-  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || operatorStopped || Boolean(
+  // The journal limit is a terminal turn boundary, not a request to repeat that
+  // turn. Distinct deferred messages were already offered promotion above.
+  const journalFull = run.runtimeMode === "native" && run.status === "failed" && run.errorCode === "command_journal_full";
+  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || operatorStopped || journalFull || Boolean(
     issue.conversationAgentId && issue.conversationUserId &&
     issue.conversationState === "waiting" && issue.status === "in_review"
   );
