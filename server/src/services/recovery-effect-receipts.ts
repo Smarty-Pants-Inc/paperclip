@@ -12,7 +12,7 @@ const UNKNOWN_API_OUTCOME = { ok: false, status: null, error: "api_outcome_unkno
   guidance: "An earlier attempt of this operation may already have applied. Read the current state, and do not repeat the change if it is already there. Independent work and reads remain available." };
 
 async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issueId: string },
-  source: { id: string; finishedAt: Date | null }, callKey: string,
+  source: { id: string; finishedAt: Date | null; result?: Record<string, unknown> | null }, callKey: string,
 ): Promise<"fenced" | "superseded" | "rejected" | { status: number }> {
   const [outcome] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, input.companyId), eq(activityLog.runId, source.id),
@@ -21,7 +21,8 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
   const status = record(outcome?.details).status;
   if (typeof status === "number" && status >= 200 && status < 300) return { status };
   if (typeof status === "number" && status >= 400 && status < 500 && status !== 408) return "rejected";
-  if (!source.finishedAt) return "fenced";
+  // A new message after a resultless cut is not proof the old mutation failed.
+  if (!source.finishedAt || record(source.result?.nativeSessionCutContinuation).replay === "none") return "fenced";
   const [human] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
     eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
     eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"),

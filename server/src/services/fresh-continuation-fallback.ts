@@ -166,7 +166,7 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
 }
 
 /** Actions of the source run that ended with an unknown outcome. */
-async function unverifiedActions(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<string[]> {
+export async function unverifiedActions(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<string[]> {
   const names = new Set<string>();
   for (const receipt of Object.values(object(object(run.resultJson).apiToolReceipts)).map(object)) {
     if (receipt.state !== "completed" || object(receipt.result).outcome === "unknown")
@@ -190,7 +190,7 @@ async function taskHistoryReadsOfRun(tx: Db, run: Pick<typeof heartbeatRuns.$inf
 
 const quoted = (value: string, max = 80) => `"${value.replace(/\s+/g, " ").trim().slice(0, max)}${value.length > max ? "..." : ""}"`;
 
-async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<FreshContinuationCreatedObjects> {
+export async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<FreshContinuationCreatedObjects> {
   const [children, comments, revisions] = await Promise.all([
     tx.select({ identifier: issues.identifier, title: issues.title }).from(issues).where(and(
       eq(issues.companyId, run.companyId), eq(issues.originRunId, run.id), isNull(issues.hiddenAt)))
