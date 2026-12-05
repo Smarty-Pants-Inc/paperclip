@@ -353,6 +353,27 @@ export interface NativeSessionBackend {
     snapshot: PersistedNativeSession,
     options: NativeSessionRecoveryOptions,
   ): Promise<NativeSessionRecoveryResult>;
+  /** The provider process crashed on a signal while it resumed the saved
+   * session, and the session is kept. The crash can be the sandbox's machine,
+   * so the host must end this run with its sandbox stopped and its data kept
+   * (never retired or destroyed): the next run's acquisition resumes it, on
+   * whatever machine the provider then picks. Returns the sandbox the crash
+   * happened in, for the run's failure record. */
+  stopSandboxAfterProviderCrash?(input: {
+    snapshot: PersistedNativeSession;
+    signal: string | null;
+    failedStage: "initialize" | "thread_open" | null;
+  }): Promise<Pick<NativeProviderCrashRecord, "providerLeaseId" | "sandboxStop">>;
+}
+
+/** One provider process crash at startup, as the run's failure record keeps it. */
+export interface NativeProviderCrashRecord {
+  /** The provider's id of the sandbox (box) the crash happened in; null when the run has none. */
+  providerLeaseId: string | null;
+  signal: string | null;
+  failedStage: "initialize" | "thread_open" | null;
+  /** stop_and_retain: the host ends the run with that sandbox stopped and its data kept. */
+  sandboxStop: "stop_and_retain" | "not_requested";
 }
 
 /** Same-session recovery is forbidden here, and the runner proved that the
@@ -379,10 +400,10 @@ export class NativeProviderSideEffectPendingError extends Error {
 
 /** The provider process crashed on a signal while resuming the saved session.
  * The saved session is intact and is not replaced: the next run resumes it.
- * Only a repeat of the crash on the same session allows replacement. */
+ * Only repeats of the crash in the same sandbox allow replacement. */
 export class NativeProviderProcessCrashedError extends Error {
   readonly code = "native_provider_process_crashed";
-  constructor(reason: string) {
+  constructor(reason: string, readonly providerCrash: NativeProviderCrashRecord | null = null) {
     super(`native_session_recovery_failed: ${reason}`);
     this.name = "NativeProviderProcessCrashedError";
   }
