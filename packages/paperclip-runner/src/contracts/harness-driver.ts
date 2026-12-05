@@ -526,12 +526,19 @@ export const PROVIDER_SIDE_EFFECT_PENDING = "provider_side_effect_pending";
  * SIGABRT...) while it started on the saved session: a crash of the provider,
  * not a refusal of the request and not proof that the saved session is bad.
  * Read only from the typed failure's providerCode (process_signal:<SIG>),
- * never from text. The saved session is kept on the first crash; the host
- * allows replacement only for a repeat on the same session. */
+ * never from text. The cause shown on 12-05 is a faulty sandbox machine (plain
+ * node and python loops crashed the same way on it), so the saved session is
+ * kept and the host stops the run's sandbox, keeping its data: the provider
+ * may restore it on another machine. The host allows replacement only for
+ * repeats on the same sandbox. */
 export const PROVIDER_PROCESS_CRASHED = "provider_process_crashed";
-const PROVIDER_PROCESS_SIGNAL_CODE = /^process_signal:SIG[A-Z0-9]{2,12}$/;
+const PROVIDER_PROCESS_SIGNAL_CODE = /^process_signal:(SIG[A-Z0-9]{2,12})$/;
 export function isProviderStartupCrash(failure: ProviderFailure | null | undefined): boolean {
-  return failure?.phase === "startup" && PROVIDER_PROCESS_SIGNAL_CODE.test(failure.providerCode ?? "");
+  return providerStartupCrashSignal(failure) !== null;
+}
+/** The signal that killed the provider process at startup (SIGSEGV...), or null. */
+export function providerStartupCrashSignal(failure: ProviderFailure | null | undefined): string | null {
+  return failure?.phase === "startup" ? PROVIDER_PROCESS_SIGNAL_CODE.exec(failure.providerCode ?? "")?.[1] ?? null : null;
 }
 
 export type RunnerRecoveryFailureClass =
@@ -602,8 +609,9 @@ export interface HarnessSessionRecoveryResult {
    * stage that failed. The reason text hides both ("Provider request failed"). */
   providerFailure?: ProviderFailure;
   providerFailedStage?: "initialize" | "thread_open";
-  /** Set only by the host, with PROVIDER_PROCESS_CRASHED: the previous run on
-   * this same saved session ended with the same crash, so replacement is allowed. */
+  /** Set only by the host, with PROVIDER_PROCESS_CRASHED: the runs before this
+   * one on this same saved session ended with the same crash in this same
+   * sandbox often enough (the host's count), so replacement is allowed. */
   repeatedProviderCrash?: true;
 }
 

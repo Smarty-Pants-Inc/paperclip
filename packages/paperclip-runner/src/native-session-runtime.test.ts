@@ -7194,8 +7194,9 @@ describe("executeNativeSession recovery", () => {
   });
 
   // hq run d0ea62cd (12-05): Pi exited on SIGSEGV opening a saved thread on a resume and the
-  // conversation was replaced at once. A crash is not proof that the saved session is bad.
-  it("keeps the saved session when the provider process crashes on a resume, and replaces only on a repeat", async () => {
+  // conversation was replaced at once. A crash is not proof that the saved session is bad:
+  // the cause shown was the box's machine, so the box is stopped (data kept) and recorded.
+  it("keeps the saved session when the provider process crashes on a resume, stops and records its sandbox, and replaces only on a repeat", async () => {
     const checkpoint: PersistedNativeSession = {
       backendKind: "mock", sessionId: "driver-crashed", identity,
       providerSessionId: "provider-crashed", providerRecoveryPolicy: "allow_replacement_after_resume_failure",
@@ -7210,10 +7211,12 @@ describe("executeNativeSession recovery", () => {
     const run = async (repeatedProviderCrash: boolean) => {
       const openSession = vi.fn();
       const openReplacementSession = vi.fn(async () => { throw replacementAttempted; });
+      const stopSandboxAfterProviderCrash = vi.fn<NonNullable<NativeSessionBackend["stopSandboxAfterProviderCrash"]>>(
+        async () => ({ providerLeaseId: "bx_crashed", sandboxStop: "stop_and_retain" }));
       const backend: NativeSessionBackend = {
         descriptor: async () => ({ kind: "mock", name: "crashed", version: "1",
           capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
-        openSession, openReplacementSession,
+        openSession, openReplacementSession, stopSandboxAfterProviderCrash,
         recoverSession: async () => ({ ...crash, ...(repeatedProviderCrash ? { repeatedProviderCrash: true as const } : {}) }),
       };
       const port: ControlPlanePort = {
@@ -7225,7 +7228,7 @@ describe("executeNativeSession recovery", () => {
         input, backend, controlPlane: port,
         runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
       }).catch((error: unknown) => error);
-      return { failure, openSession, openReplacementSession };
+      return { failure, openSession, openReplacementSession, stopSandboxAfterProviderCrash };
     };
     // First crash: the run fails with the crash class and nothing replaces the saved session.
     const first = await run(false);
@@ -7236,10 +7239,18 @@ describe("executeNativeSession recovery", () => {
     // The typed crash rides the error as evidence; the message still hides the provider's text.
     expect((first.failure as { recoveryProviderFailure?: unknown }).recoveryProviderFailure).toEqual(crash.providerFailure);
     expect((first.failure as Error).message).not.toContain("SIGSEGV");
-    // The host saw the same crash end the previous run on this session: today's replacement.
+    // The host is asked once to stop the run's sandbox, with the signal and the stage that failed,
+    // and the failure records the sandbox the crash happened in.
+    expect(first.stopSandboxAfterProviderCrash).toHaveBeenCalledOnce();
+    expect(first.stopSandboxAfterProviderCrash.mock.calls[0]![0]).toMatchObject({
+      snapshot: { sessionId: "driver-crashed", providerSessionId: "provider-crashed" }, signal: "SIGSEGV", failedStage: "thread_open" });
+    expect((first.failure as { providerCrash?: unknown }).providerCrash).toEqual({
+      providerLeaseId: "bx_crashed", signal: "SIGSEGV", failedStage: "thread_open", sandboxStop: "stop_and_retain" });
+    // The host counted the repeats on this session and sandbox: today's replacement, and no stop.
     const repeat = await run(true);
     expect(repeat.failure).toBe(replacementAttempted);
     expect(repeat.openReplacementSession).toHaveBeenCalledOnce();
+    expect(repeat.stopSandboxAfterProviderCrash).not.toHaveBeenCalled();
   });
 
   it("still replaces a session after an unclassified resume failure when the checkpoint allows it", async () => {
