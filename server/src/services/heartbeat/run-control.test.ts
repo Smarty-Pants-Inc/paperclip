@@ -16,7 +16,7 @@ import { captureException } from "../../sentry.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { publishLiveEvent } from "../live-events.js";
 import { createHeartbeatRunState } from "./run-state.js";
-import { createHeartbeatRunControl } from "./run-control.js";
+import { createHeartbeatRunControl, shouldOfferPerTurnKeepUp } from "./run-control.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import { preserveCancelledNativeWorkspaces } from "../native-runtime/native-failed-workspace-recovery.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
@@ -106,6 +106,38 @@ describe("heartbeat run-control module boundary", () => {
     await createHeartbeatRunControl(database.db, deps).resumeRemoteStopComments(run);
     expect(database.access).not.toHaveBeenCalled();
     expect(deps.enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("offers per-turn keep-up only to the ordinary end of a per-turn run that committed", async () => {
+    const perTurn = { lifecycleMode: "per_turn" as const, sandboxResource: "stop_and_reuse" };
+    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain", nativeLifecycleTelemetry: perTurn })).toBe(true);
+    for (const status of ["failed", "timed_out", "cancelled", "interrupted", "running", null]) {
+      expect(shouldOfferPerTurnKeepUp({ status, providerResourceDisposition: "stop_and_retain", nativeLifecycleTelemetry: perTurn })).toBe(false);
+    }
+    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "keep_running",
+      nativeLifecycleTelemetry: { lifecycleMode: "warm", sandboxResource: "keep_running" } })).toBe(false);
+    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "destroy",
+      nativeLifecycleTelemetry: { lifecycleMode: "per_turn", sandboxResource: "destroy_after_turn" } })).toBe(false);
+    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain" })).toBe(false);
+    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain",
+      nativeLifecycleTelemetry: perTurn, respectCleanupDeadlines: true })).toBe(false);
+    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain",
+      nativeLifecycleTelemetry: perTurn, cancelled: true })).toBe(false);
+
+    const database = guardedDatabase();
+    const deps = callbacks(database.db);
+    deps.getRunCleanupState.mockResolvedValue({ runtimeMode: "legacy", status: "succeeded" } as Run);
+    const control = createHeartbeatRunControl(database.db, deps);
+    await control.releaseEnvironmentLeasesForRun({ runId: "per-turn", companyId: "company", agentId: "agent", status: "succeeded",
+      providerResourceDisposition: "stop_and_retain",
+      nativeLifecycleTelemetry: { provider: "codex", harness: "codex", lifecycleMode: "per_turn", sandboxResource: "stop_and_reuse" } }).catch(() => undefined);
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({ perTurnKeepUp: true, providerResourceDisposition: "stop_and_retain" }));
+    vi.mocked(deps.envOrchestrator.releaseForRun).mockClear();
+    deps.getRunCleanupState.mockResolvedValue({ runtimeMode: "legacy", status: "failed" } as Run);
+    await control.releaseEnvironmentLeasesForRun({ runId: "per-turn-failed", companyId: "company", agentId: "agent", status: "failed",
+      providerResourceDisposition: "stop_and_retain",
+      nativeLifecycleTelemetry: { provider: "codex", harness: "codex", lifecycleMode: "per_turn", sandboxResource: "stop_and_reuse" } }).catch(() => undefined);
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.not.objectContaining({ perTurnKeepUp: true }));
   });
 
   it("retains leases while native execution ownership is unverified", async () => {
