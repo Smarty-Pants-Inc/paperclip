@@ -1340,6 +1340,35 @@ function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): voi
   armWarmNativeSessionIdleTimer(sessionId, entry, WARM_IDLE_CLOSE_RETRY_MS);
 }
 
+/** Close only idle owners while shutdown still has its transports and authority.
+ * Slow closes stay tracked, just as they do after the shared drain times out. */
+export async function closeIdleWarmNativeSessionsForShutdown(input: {
+  abort: AbortSignal;
+}): Promise<void> {
+  const deadline = new AbortController();
+  const abort = AbortSignal.any([input.abort, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), 20_000);
+  timer.unref();
+  let onAbort!: () => void;
+  const aborted = new Promise<void>(resolve => {
+    onAbort = resolve;
+    if (abort.aborted) resolve();
+    else abort.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    await Promise.race([closeIdleWarmNativeSessions({
+      reason: "controller shutdown",
+      detachReleased: true,
+      idleOnly: true,
+      forceStopUnsettled: false,
+      abort,
+    }), aborted]);
+  } finally {
+    clearTimeout(timer);
+    abort.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Detach released owners and checkpoint unreleased owners before a controller
  * exits. Active turns keep their separate authenticated restart handoff. */
 export async function closeIdleWarmNativeSessionsForRestart(input: {
@@ -1365,6 +1394,8 @@ async function closeIdleWarmNativeSessions(input: {
   providerLeaseId?: string;
   reason: string;
   closeBusyOnRelease?: boolean;
+  /** Shutdown must neither fence an attached run nor queue one idle save behind another. */
+  idleOnly?: boolean;
   detachReleased?: boolean;
   parallelSandboxes?: boolean;
   abort?: AbortSignal;
@@ -1379,6 +1410,9 @@ async function closeIdleWarmNativeSessions(input: {
   const retryIdleCloseAfterSweep: [string, WarmNativeSession][] = [];
   const closeEntry = async (sessionId: string, entry: WarmNativeSession, detach: boolean) => {
     if (entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(sessionId)
+      || (input.idleOnly && (entry.instructionPreparationRunId || settlingNativeSessionScopes.has(sessionId)
+        || activeNativeSessions.has(entry.runId) || nativeSessionStartups.has(entry.runId)
+        || closingWarmNativeSessions.has(sessionId)))
       || (input.canRetire && (entry.instructionPreparationRunId || closingWarmNativeSessions.has(sessionId)))) {
       // A busy turn can complete while another idle session is checkpointing.
       // Fence that entry now so its eventual release cannot leave a new idle
@@ -1468,21 +1502,24 @@ async function closeIdleWarmNativeSessions(input: {
   ]);
   // The outer shutdown deadline stops waiting before admitted closes settle.
   // Report at abort, not after their I/O, so a slow save cannot hide queue tails.
+  const describeOwner = (entry: WarmNativeSession) => ({ companyId: entry.companyId, agentId: entry.agentId,
+    runId: entry.runId, issueId: entry.issueId, normalizedSessionId: entry.normalizedSessionId,
+    environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null });
   const reportUnreached = () => logger.warn({ reason: input.reason, unreachedCount: unreached.size,
-    unreached: [...unreached.values()].map(entry => ({ companyId: entry.companyId, agentId: entry.agentId,
-      runId: entry.runId, issueId: entry.issueId, normalizedSessionId: entry.normalizedSessionId,
-      environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null })) },
-  "idle warm native session sweep budget exhausted; owners unreached");
+    unreached: [...unreached.values()].map(describeOwner),
+    stillClosing: owners.filter(([sessionId, entry]) => warmNativeSessions.get(sessionId) === entry
+      && closingWarmNativeSessions.has(sessionId)).map(([, entry]) => describeOwner(entry)) },
+  "idle warm native session sweep budget exhausted; unfinished owners not confirmed closed");
   const activeKeys = new Set<string>();
   const activeCloses = new Set<Promise<void>>();
-  const concurrency = input.canRetire ? 1 : WARM_NATIVE_SESSION_CLOSE_CONCURRENCY;
+  const concurrency = input.idleOnly ? Math.max(1, owners.length) : input.canRetire ? 1 : WARM_NATIVE_SESSION_CLOSE_CONCURRENCY;
   input.abort?.addEventListener("abort", reportUnreached, { once: true });
   try {
     if (input.abort?.aborted) reportUnreached();
     for (const [sessionId, entry] of owners) {
       // Wait for the next fair owner's key, rather than skipping it and letting
       // another agent consume its turn. Refill the pool after any close settles.
-      while (activeCloses.size >= concurrency || activeKeys.has(closeKey(entry, shouldDetach(entry)))) {
+      while (activeCloses.size >= concurrency || (!input.idleOnly && activeKeys.has(closeKey(entry, shouldDetach(entry))))) {
         await Promise.race(activeCloses);
       }
       if (input.abort?.aborted || (input.canRetire && !input.canRetire())) break;
@@ -1503,7 +1540,7 @@ async function closeIdleWarmNativeSessions(input: {
     input.abort?.removeEventListener("abort", reportUnreached);
   }
   if (failures.length > 0) logger.warn({ reason: input.reason, failures }, "idle warm native sessions did not close");
-  for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
+  if (!input.idleOnly) for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
   return { closed, busy, failed, failures };
 }
 

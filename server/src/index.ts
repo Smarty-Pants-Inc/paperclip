@@ -92,7 +92,7 @@ import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
 import { setSentryRunLinkResolver } from "./sentry-links.js";
 import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
 import { waitForPendingRunFailureReports } from "./services/run-failure-report.js";
-import { verifyStoppedNativeSessionForAutomaticReplacement } from "./services/native-runtime/native-session-executor.js";
+import { closeIdleWarmNativeSessionsForShutdown, verifyStoppedNativeSessionForAutomaticReplacement } from "./services/native-runtime/native-session-executor.js";
 import { registerNativeCleanupReleaseWake } from "./services/native-runtime/native-cleanup-release-wake.js";
 import { logNativeCleanupQuarantines } from "./services/native-runtime/native-cleanup-quarantine-log.js";
 import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
@@ -2259,6 +2259,9 @@ async function startServerWithDatabaseTeardown(
     },
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
+    // Save idle warm owners before worker/transport teardown can spend the budget.
+    // Attached runs retain the existing, separate authenticated handoff below.
+    await preDrain.run("idle_warm_native_session_close", abort => closeIdleWarmNativeSessionsForShutdown({ abort }));
     await preDrain.run("run_start_handover_release", async () => {
       await runStartRelease;
       // A failed clear is retried once more before the workers stop.
