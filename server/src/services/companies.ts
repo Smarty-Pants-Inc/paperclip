@@ -17,6 +17,7 @@ import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizz
 import type { Db } from "@paperclipai/db";
 import {
   companies,
+  companyIssueCounters,
   companyLogos,
   assets,
   agents,
@@ -123,7 +124,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
     issuePrefix: companies.issuePrefix,
-    issueCounter: companies.issueCounter,
+    issueCounter: sql<number>`coalesce((select ${companyIssueCounters.nextNumber} from ${companyIssueCounters}
+      where ${companyIssueCounters.companyId} = ${companies.id}), 0)`,
     budgetMonthlyCents: companies.budgetMonthlyCents,
     spentMonthlyCents: companies.spentMonthlyCents,
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
@@ -324,7 +326,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
 
-        const { logoAssetId, ...companyPatch } = data;
+        const { logoAssetId, issueCounter, ...companyPatch } = data;
         const willReactivate = existing.status !== "active" && companyPatch.status === "active";
         const willArchive = existing.status !== "archived" && companyPatch.status === "archived";
 
@@ -434,8 +436,15 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           const [budgetUpdated] = await tx.select().from(companies).where(eq(companies.id, id));
           Object.assign(updated, budgetUpdated);
         }
+        if (issueCounter !== undefined) {
+          await tx.update(companyIssueCounters).set({ nextNumber: issueCounter })
+            .where(eq(companyIssueCounters.companyId, id));
+        }
+        const [counter] = await tx.select({ nextNumber: companyIssueCounters.nextNumber })
+          .from(companyIssueCounters).where(eq(companyIssueCounters.companyId, id));
         const [hydrated] = await hydrateCompanySpend([{
           ...updated,
+          issueCounter: counter.nextNumber,
           logoAssetId: logoAssetId === undefined ? existing.logoAssetId : logoAssetId,
         }], tx);
 

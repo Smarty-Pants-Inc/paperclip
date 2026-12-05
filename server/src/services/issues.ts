@@ -112,6 +112,7 @@ import {
   approvals,
   assets,
   companies,
+  companyIssueCounters,
   companyMemberships,
   documentRevisions,
   documents,
@@ -10681,7 +10682,10 @@ export function issueService(db: Db) {
         throw unprocessable("in_progress issues require an assignee");
       }
       const persist = async (tx: DbTransaction) => {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        // Fence prefix re-keying (FOR UPDATE), not budget/pause writes (NO KEY UPDATE).
+        const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies)
+          .where(eq(companies.id, companyId)).for("key share");
+        if (!company) throw notFound("Company not found");
         if (generateConversationTitle) {
           if (!issueData.conversationAgentId || !issueData.conversationUserId) throw unprocessable("Generated chat titles require a conversation");
           const [conversationAgent] = await tx.select({ name: agents.name }).from(agents).where(and(
@@ -11082,18 +11086,17 @@ export function issueService(db: Db) {
             .where(eq(issues.companyId, companyId));
           const currentMax = maxRow?.maxNum ?? 0;
 
-          const [company] = await tx
-            .update(companies)
+          // UPDATE locks and increments the counter atomically. Do not take it
+          // before the privacy/actor locks: caller-owned transactions may hold them.
+          const [counter] = await tx
+            .update(companyIssueCounters)
             .set({
-              issueCounter: sql`greatest(${companies.issueCounter}, ${currentMax}) + 1`,
+              nextNumber: sql`greatest(${companyIssueCounters.nextNumber}, ${currentMax}) + 1`,
             })
-            .where(eq(companies.id, companyId))
-            .returning({
-              issueCounter: companies.issueCounter,
-              issuePrefix: companies.issuePrefix,
-            });
+            .where(eq(companyIssueCounters.companyId, companyId))
+            .returning({ nextNumber: companyIssueCounters.nextNumber });
 
-          issueNumber = company.issueCounter;
+          issueNumber = counter.nextNumber;
           identifier = `${company.issuePrefix}-${issueNumber}`;
         }
         const responsibleUserId = await resolveResponsibleUserIdForIssueCreate(
@@ -11358,7 +11361,10 @@ export function issueService(db: Db) {
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        // Fence prefix re-keying without blocking budget/pause writes.
+        const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies)
+          .where(eq(companies.id, companyId)).for("key share");
+        if (!company) throw notFound("Target company not found");
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
@@ -11375,19 +11381,12 @@ export function issueService(db: Db) {
           .from(issues)
           .where(eq(issues.companyId, companyId));
         const currentMax = maxRow?.maxNum ?? 0;
-        const [company] = await tx
-          .select({
-            issueCounter: companies.issueCounter,
-            issuePrefix: companies.issuePrefix,
-          })
-          .from(companies)
-          .where(eq(companies.id, companyId));
-        if (!company) throw notFound("Target company not found");
-        const base = Math.max(company.issueCounter ?? 0, currentMax);
-        await tx
-          .update(companies)
-          .set({ issueCounter: base + rows.length })
-          .where(eq(companies.id, companyId));
+        const [reservation] = await tx
+          .update(companyIssueCounters)
+          .set({ nextNumber: sql`greatest(${companyIssueCounters.nextNumber}, ${currentMax}) + ${rows.length}` })
+          .where(eq(companyIssueCounters.companyId, companyId))
+          .returning({ nextNumber: companyIssueCounters.nextNumber });
+        const base = reservation.nextNumber - rows.length;
 
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, companyId);
         const defaultGoalId = defaultCompanyGoal?.id ?? null;

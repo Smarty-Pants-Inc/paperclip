@@ -86,7 +86,7 @@ async function seed(request: APIRequestContext): Promise<WorkspaceFixture> {
     }
     await db.execute(sql`update issues set execution_workspace_id = w.id
       from execution_workspaces w where w.source_issue_id = issues.id and w.company_id = ${company.id}`);
-    await db.execute(sql`update companies set issue_counter = ${firstNumber + LINKED_WORKSPACE_COUNT - 1} where id = ${company.id}`);
+    await db.execute(sql`update company_issue_counters set next_number = ${firstNumber + LINKED_WORKSPACE_COUNT - 1} where company_id = ${company.id}`);
     await db.execute(sql`analyze issues`);
     await db.execute(sql`analyze execution_workspaces`);
     const [counts] = await db.execute(sql`select

@@ -38,6 +38,7 @@ import {
   authUsers,
   assets,
   companies,
+  companyIssueCounters,
   companyMemberships,
   createDb,
   documentRevisions,
@@ -3321,10 +3322,10 @@ async function collectMergePlan(input: {
   ] = await Promise.all([
     input.targetDb
       .select({
-        issueCounter: companies.issueCounter,
+        issueCounter: companyIssueCounters.nextNumber,
       })
-      .from(companies)
-      .where(eq(companies.id, companyId))
+      .from(companyIssueCounters)
+      .where(eq(companyIssueCounters.companyId, companyId))
       .then((rows) => rows[0] ?? null),
     input.sourceDb
       .select()
@@ -3828,12 +3829,13 @@ async function applyMergePlan(input: {
 
     let nextIssueNumber = 0;
     if (issueInserts.length > 0) {
-      const [companyRow] = await tx
-        .update(companies)
-        .set({ issueCounter: sql`${companies.issueCounter} + ${issueInserts.length}` })
-        .where(eq(companies.id, companyId))
-        .returning({ issueCounter: companies.issueCounter });
-      nextIssueNumber = companyRow.issueCounter - issueInserts.length + 1;
+      const [counter] = await tx
+        .update(companyIssueCounters)
+        .set({ nextNumber: sql`greatest(${companyIssueCounters.nextNumber},
+          (select coalesce(max(${issues.issueNumber}), 0) from ${issues} where ${issues.companyId} = ${companyId})) + ${issueInserts.length}` })
+        .where(eq(companyIssueCounters.companyId, companyId))
+        .returning({ nextNumber: companyIssueCounters.nextNumber });
+      nextIssueNumber = counter.nextNumber - issueInserts.length + 1;
     }
 
     const insertedIssueIdentifiers = new Map<string, string>();
