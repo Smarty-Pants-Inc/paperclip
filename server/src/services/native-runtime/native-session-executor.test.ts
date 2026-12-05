@@ -22288,12 +22288,26 @@ describe("runnerd provider runtime wiring", () => {
       const providerPath = join(remoteSession, "runner/codex-provider-state.json");
       const before = await readFile(providerPath, "utf8");
       const readsBefore = providerReads;
+      const { logger } = await import("../../middleware/logger.js");
+      const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+      onTestFinished(() => warn.mockRestore());
+      const firstReadFailure = readFailure;
       const recovery = backend.recoverSession!({ providerRecoveryPolicy } as never, { signal: new AbortController().signal });
       if (oneShot) await expect(recovery).resolves.toEqual({ recovered: false, reason: "prepared" });
       else if (!transientRead) await expect(recovery).resolves.toMatchObject({ recovered: false,
         reason: "Error: runner_harness_state_mismatch: provider_state_unreadable" });
       else await expect(recovery).rejects.toThrow("native_session_recovery_failed: Error: runner_harness_state_mismatch: provider_state_unreadable");
       expect(providerReads - readsBefore).toBe(transientRead ? 2 : 1);
+      const readWarnings = warn.mock.calls.filter(([, message]) => message === "remote provider state read failed");
+      expect(readWarnings).toHaveLength(oneShot || !transientRead ? 1 : 2);
+      expect(readWarnings[0]).toEqual([
+        { err: firstReadFailure, runId: current.binding.runId, ...(transientRead ? { rereading: true } : {}) },
+        "remote provider state read failed",
+      ]);
+      if (transientRead && !oneShot) expect(readWarnings[1]).toEqual([
+        { err: mode === "transient-then-permanent" ? expect.any(SyntaxError) : firstReadFailure, runId: current.binding.runId },
+        "remote provider state read failed",
+      ]);
       expect(syncIn).not.toHaveBeenCalled();
       expect(await readFile(providerPath, "utf8")).toBe(before);
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);

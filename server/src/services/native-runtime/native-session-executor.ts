@@ -18689,6 +18689,7 @@ async function createRunnerdBackendWithinSessionClaim(
           error.message === "Boat sync command failed (exit 1, timedOut false)"
         ));
         if (!transientReadRefused) throw error;
+        logger.warn({ err: error, runId: input.execution.binding.runId, rereading: true }, "remote provider state read failed");
         // One immediate re-read can keep this run going. The checkpoint helper
         // makes three attempts with sleeps; resume gets exactly two, no wait.
         providerState = await readProviderState();
