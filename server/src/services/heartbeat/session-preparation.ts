@@ -194,9 +194,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const historicalInputs: SessionMetadataInput[] = [];
   if (storedFingerprintDiffers && agent.adapterType === "paperclip_runner" && continuousPi) {
     const previousCompositions = [
-      { retainSkillKeys: true },
-      { retainAdapterConfigEnvironment: true, retainSkillKeys: true },
-      { continuousPiFingerprintComposition: "issue_overrides" as const, retainAdapterConfigEnvironment: true, retainSkillKeys: true },
+      // Every shape before the connection's model list left the hash kept it.
+      { retainManagedAiRoutingModels: true },
+      { retainSkillKeys: true, retainManagedAiRoutingModels: true },
+      { retainAdapterConfigEnvironment: true, retainSkillKeys: true, retainManagedAiRoutingModels: true },
+      { continuousPiFingerprintComposition: "issue_overrides" as const, retainAdapterConfigEnvironment: true, retainSkillKeys: true, retainManagedAiRoutingModels: true },
       { continuousPiFingerprintComposition: "model_inputs" as const },
     ];
     // Category compatibility uses only old shapes of the current inputs, never
