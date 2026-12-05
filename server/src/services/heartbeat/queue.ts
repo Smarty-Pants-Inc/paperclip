@@ -1280,6 +1280,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     if (issueId && !run.startedAt && agent.adapterType === "paperclip_runner") {
       const cleanupBlock = await nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId });
+      if (cleanupBlock === "retained_close_refused") {
+        // The bounded wait ended without settlement. Refuse this wake before
+        // any sandbox acquisition; the predecessor's quarantine is not reusable.
+        const now = new Date();
+        const errorCode = "native_continuation_requires_reconciliation";
+        const error = "native_controller_recovery_missing_evidence:runner_not_settled";
+        const refusal = await setRunStatusFromLive(run.id, "failed", ["queued"], {
+          errorCode, error, finishedAt: now,
+        });
+        if (refusal.updated && refusal.run) {
+          await setWakeupStatus(refusal.run.wakeupRequestId, "failed", { finishedAt: now, error });
+          await appendRunEvent(refusal.run, {
+            eventType: "lifecycle", stream: "system", level: "error", message: error,
+            payload: { errorCode, reason: "retained_close_refused", issueId },
+          });
+          await releaseIssueExecutionAndPromote(refusal.run, {
+            suppressImmediateRecovery: true, deferredPostCommitEffects,
+          });
+        }
+        return null;
+      }
       if (cleanupBlock) {
         logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
           reason: "native_session_cleanup_settling", cleanupBlock },

@@ -37,9 +37,11 @@ async function retireTerminatedRemoteCleanup(db: Db, input: { companyId: string;
 export async function nativeCleanupHoldsAdmission(
   db: Db,
   input: { companyId: string; issueId: string },
-): Promise<"pending" | "operator_required" | null> {
+): Promise<"pending" | "operator_required" | "retained_close_refused" | null> {
   let block = nativeSessionCleanupBlock(input);
   const durableBlock = await retainedCloseAdmissionBlock(db, input, block);
+  // A terminal retained-close verdict ends both admission waits for this run.
+  // Keep the local cleanup and durable lease quarantined, not certified settled.
   if (durableBlock !== null) return durableBlock;
   if (block === null) return null;
   await retireTerminatedRemoteCleanup(db, input);

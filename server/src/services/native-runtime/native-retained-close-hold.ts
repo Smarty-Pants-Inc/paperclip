@@ -83,9 +83,9 @@ export async function retainedCloseHoldsLease(db: Db, input: { companyId: string
   return hold === null || hold.phase !== "settled";
 }
 
-/** Durable refusal survives owner loss; a live owner on any replica can wait. */
+/** A live owner can wait; quarantine/expiry refuses admission, never earns reuse. */
 export async function retainedCloseAdmissionBlock(db: Db, input: { companyId: string; issueId: string },
-  localBlock: "pending" | "operator_required" | null): Promise<"pending" | "operator_required" | null> {
+  localBlock: "pending" | "operator_required" | null): Promise<"pending" | "operator_required" | "retained_close_refused" | null> {
   const leases = await db.select({ id: environmentLeases.id, metadata: environmentLeases.metadata }).from(environmentLeases)
     .where(and(eq(environmentLeases.companyId, input.companyId),
       inArray(environmentLeases.status, ["active", "pending_cleanup"]),
@@ -94,8 +94,9 @@ export async function retainedCloseAdmissionBlock(db: Db, input: { companyId: st
   for (const lease of leases) {
     const hold = readHold(lease.metadata?.[KEY]);
     if (hold?.phase === "settled") continue;
-    if (!hold || hold.leaseId !== lease.id || hold.phase === "quarantined"
-      || (hold.deadlineAtMs !== undefined && Date.now() >= hold.deadlineAtMs)) return "operator_required";
+    if (!hold || hold.leaseId !== lease.id) return "operator_required";
+    if (hold.phase === "quarantined"
+      || (hold.deadlineAtMs !== undefined && Date.now() >= hold.deadlineAtMs)) return "retained_close_refused";
     if (hold.ownerBootId === currentControllerBootId()) {
       if (localBlock !== "pending") return "operator_required";
     } else {
