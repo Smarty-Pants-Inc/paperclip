@@ -66,6 +66,10 @@ const maxFrameBytes = 1024 * 1024;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const maxCommands = 500;
+// Exhausting work capacity must not prevent the owning run's bounded teardown.
+// Only existing recovery-maintenance kinds may use these additional entries.
+const maxMaintenanceCommands = 16;
+const maxJournalCommands = maxCommands + maxMaintenanceCommands;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
@@ -609,7 +613,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)));
   const commandKeys = v2 ? keys("command:") : header.commands;
   const eventKeys = v2 ? keys("event:") : header.events;
-  if (!Array.isArray(commandKeys) || commandKeys.length > maxCommands
+  if (!Array.isArray(commandKeys) || commandKeys.length > maxJournalCommands
     || !Array.isArray(eventKeys) || eventKeys.length > maxCommittedEventWindow
     || commandKeys.some(key => typeof key !== "string" || !/^command:\d+$/.test(key))
     || eventKeys.some(key => typeof key !== "string" || !/^event:\d+$/.test(key))
@@ -1191,7 +1195,7 @@ function isStoredCoreState(
     !isRecord(value.tickets) ||
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
-    commands.length > maxCommands ||
+    commands.length > maxJournalCommands ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -1279,6 +1283,7 @@ function isStoredCoreState(
         command.controllerSeq === index + 1 &&
         typeof command.type === "string" &&
         commandTypes.has(command.type) &&
+        (index < maxCommands || isRunnerRecoveryMaintenanceCommand(command.type)) &&
         typeof command.issuedAt === "string" &&
         isRecord(command.payload) &&
         [
@@ -3144,7 +3149,8 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (this.#store.state.commands.length >= maxCommands)
+    if (this.#store.state.commands.length >= maxJournalCommands
+      || (this.#store.state.commands.length >= maxCommands && !isRunnerRecoveryMaintenanceCommand(type)))
       throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
