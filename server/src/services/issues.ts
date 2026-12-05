@@ -1878,8 +1878,9 @@ export type IssueListPhase =
 export interface IssueListOptions {
   /** Wraps each internal read so callers can report per-phase timing. */
   timePhase?: <T>(phase: IssueListPhase, read: () => Promise<T>) => Promise<T>;
-  /** Internal to `listBlockerAttentionRoots`: return `IssueBlockerAttentionRoot` rows. */
-  rows?: "blocker_attention_roots";
+  /** Internal to `listBlockerAttentionRoots`: return `IssueBlockerAttentionRoot` rows.
+   * Internal to `listTaskSearchRows`: return `IssueTaskSearchRow` rows. */
+  rows?: "blocker_attention_roots" | "task_search";
 }
 
 const untimedIssueListPhase = <T>(_phase: IssueListPhase, read: () => Promise<T>) => read();
@@ -3556,6 +3557,12 @@ const blockerAttentionRootSelect = {
   updatedAt: issues.updatedAt,
 };
 export type IssueBlockerAttentionRoot = Pick<IssueRow, keyof typeof blockerAttentionRootSelect>;
+/** What a runner's task search matches on and returns, with the list's own values. */
+const taskSearchColumns = ["id", "companyId", "identifier", "title", "titleNeedsGeneration", "description", "status",
+  "statusVersion", "priority", "workMode", "assigneeAgentId", "assigneeUserId", "executionRunId", "executionPolicy",
+  "executionState", "monitorNextCheckAt", "monitorLastTriggeredAt", "monitorAttemptCount", "monitorNotes",
+  "monitorScheduledBy", "parentId", "projectId", "goalId"] as const;
+export type IssueTaskSearchRow = Pick<IssueRow, typeof taskSearchColumns[number]>;
 
 type IssueBlockerAttentionEdge = {
   issueId: string;
@@ -5383,6 +5390,9 @@ const issueListSelect = {
   createdAt: issues.createdAt,
   updatedAt: issues.updatedAt,
 };
+
+const taskSearchSelect = Object.fromEntries(taskSearchColumns.map((column) => [column, issueListSelect[column]])) as
+  Pick<typeof issueListSelect, typeof taskSearchColumns[number]>;
 
 function withActiveRuns(
   issueRows: IssueWithLabels[],
@@ -8808,6 +8818,16 @@ export function issueService(db: Db) {
           db.select(blockerAttentionRootSelect).from(issues).where(and(...conditions)).orderBy(...orderBy).$dynamic(),
         ) as never;
       }
+      if (options?.rows === "task_search") {
+        // The same tasks in the same order with the list's own column values,
+        // and none of the reads below for each task (labels, runs, activity,
+        // attention). Only `listTaskSearchRows` asks for this page.
+        const found = await paginate(
+          db.select(taskSearchSelect).from(issues).where(and(...conditions)).orderBy(...orderBy).$dynamic(),
+        );
+        for (const row of found) row.description = decodeDatabaseTextPreview(row.description, ISSUE_LIST_DESCRIPTION_MAX_CHARS);
+        return found as never;
+      }
       // Phase 1 of the participation path: the page's ids in final order. The
       // select-list subqueries below then run only for these rows.
       const pageIds = participationCandidates
@@ -9889,6 +9909,17 @@ export function issueService(db: Db) {
     ): Promise<IssueBlockerAttentionRoot[]> => {
       const roots: unknown = await service.list(companyId, filters, { rows: "blocker_attention_roots" });
       return roots as IssueBlockerAttentionRoot[];
+    },
+
+    /**
+     * The tasks that `list` returns for this read condition, in the order of
+     * `list`, as the rows a runner's task search reads. One query: a search
+     * over every task of a company has no use for each task's labels, runs,
+     * activity or attention.
+     */
+    listTaskSearchRows: async (companyId: string, readCondition: SQL<boolean>): Promise<IssueTaskSearchRow[]> => {
+      const rows: unknown = await service.list(companyId, { readCondition }, { rows: "task_search" });
+      return rows as IssueTaskSearchRow[];
     },
 
     listReviewAttention: async (
