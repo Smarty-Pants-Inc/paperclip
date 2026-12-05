@@ -1,8 +1,17 @@
 import type { Db } from "@paperclipai/db";
 import { issues, heartbeatRuns } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql, type Placeholder } from "drizzle-orm";
 import { canActorReadExecutionWorkspace, type AuthorizationActor, type AuthorizationDecision, type authorizationService } from "./authorization.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { preparedStatement } from "./prepared-statements.js";
+
+function existingIssuesQuery(db: Db, companyId: string | Placeholder, issueIds: (string | Placeholder)[]) {
+  return db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+}
+
+// A read decision nearly always concerns one task, so that shape is built one time.
+const existingIssueStatement = preparedStatement(db =>
+  existingIssuesQuery(db, sql.placeholder("companyId"), [sql.placeholder("issueId")]).prepare("heartbeat_run_privacy_existing_issue"));
 
 type RunIssueBinding = {
   companyId: string;
@@ -83,10 +92,9 @@ export async function getHeartbeatRunReadDecisions(
       const ids = [...issueIds];
       for (let offset = 0; offset < ids.length; offset += 500) {
         const chunk = ids.slice(offset, offset + 500);
-        const existing = await retryIdempotentDatabaseOperation(() => db
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk))));
+        const existing = await retryIdempotentDatabaseOperation(async () => chunk.length === 1
+          ? existingIssueStatement(db).execute({ companyId, issueId: chunk[0] })
+          : existingIssuesQuery(db, companyId, chunk));
         for (const { id: issueId } of existing) resources.push({
           type: "issue", companyId, issueId, projectId: null, parentIssueId: null,
           assigneeAgentId: null, assigneeUserId: null,
