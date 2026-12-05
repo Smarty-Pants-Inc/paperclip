@@ -8428,7 +8428,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #coldAdmissionDeadline(coldProcess = true): number | undefined {
     const timeout = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, coldProcess);
     // Preserve the existing independent waits for other providers and live adoption.
-    return timeout === 60_000 ? this.#waitNow() + timeout : undefined;
+    return timeout > 30_000 ? this.#waitNow() + timeout : undefined;
   }
 
   async #waitForProviderIdentity(
@@ -10156,10 +10156,15 @@ export function resolveRunnerdCodexSkillInputs(
  * A cold ACPX Claude session.open timed out at the old 30 s bound on a loaded
  * host (1-minute load 17-43), so it shares Pi's and OpenCode's 60 s cold budget.
  * The runner's sidecar session.open bound matches.
+ * pi_rpc gets 90 s: this deadline starts before the runner is launched and also
+ * covers the barriers after the provider start, so it is the runner's own 60 s
+ * Pi start deadline (codex_provider.rs) plus the ordinary 30 s command bound.
+ * At an equal 60 s the controller gave up first, with the start still pending.
  */
 export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, coldProcess: boolean): number {
   if (!coldProcess) return 30_000;
-  return (provider === "acpx" && (agent === "pi" || agent === "claude")) || provider === "opencode" || provider === "pi_rpc" ? 60_000 : 30_000;
+  if (provider === "pi_rpc") return 90_000;
+  return (provider === "acpx" && (agent === "pi" || agent === "claude")) || provider === "opencode" ? 60_000 : 30_000;
 }
 
 export interface RunnerCommandFailure extends Error {

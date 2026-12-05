@@ -1227,8 +1227,9 @@ impl CodexProvider {
                 launch_args.splice(position..position, extra);
             }
         }
-        // TEST build only: Pi's checked startup gets 60s (the product's documented
-        // start bound) instead of 25s, to test the start-timeout reading.
+        // Pi's checked startup (including thinking policy) gets 60s, the documented
+        // cold-Pi allowance, inside the controller's 90s pi_rpc cold admission
+        // deadline (coldAdmissionTimeoutMs); not OpenCode's 10s health deadline.
         let startup_deadline = (config.provider == "pi_rpc")
             .then(|| std::time::Instant::now() + Duration::from_secs(60));
         let spawn = (|| {
