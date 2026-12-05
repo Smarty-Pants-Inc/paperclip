@@ -103,5 +103,18 @@ describeEmbeddedPostgres("native restart recovery of a completion review run", (
     await answered.db.update(issueThreadInteractions).set({ status: "rejected", resolvedAt: new Date() })
       .where(eq(issueThreadInteractions.id, answered.interactionId));
     expect(await answered.recover()).toEqual({ ...refused, runId: answered.runId });
+
+    // A second review run for the same pending card now holds the task's lock: the stale first one does not recover.
+    const stale = await cutReviewRun("STALE");
+    const [staleRun] = await stale.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stale.runId));
+    const secondRunId = randomUUID();
+    await stale.db.insert(heartbeatRuns).values({ id: secondRunId, companyId: staleRun!.companyId, agentId: reviewerId,
+      nativeIssueId: stale.issueId, runtimeMode: "native", status: "running", contextSnapshot: staleRun!.contextSnapshot });
+    await stale.db.update(issues).set({ executionRunId: secondRunId }).where(eq(issues.id, stale.issueId));
+    const assignment = { companyId: staleRun!.companyId, issueId: stale.issueId, agentId: reviewerId, contextSnapshot: staleRun!.contextSnapshot };
+    expect(await getNativeReviewAssignment(stale.db, { ...assignment, actingRunId: secondRunId, issueExecutionRunId: secondRunId })).not.toBeNull();
+    expect(await getNativeReviewAssignment(stale.db, { ...assignment, actingRunId: stale.runId, issueExecutionRunId: secondRunId })).toBeNull();
+    expect(await stale.recover()).toEqual({ kind: "blocked", reason: "issue_execution_lock_changed", runId: stale.runId });
+    expect((await stale.db.select().from(issues).where(eq(issues.id, stale.issueId)))[0]).toMatchObject({ status: "in_review", executionRunId: secondRunId });
   }, 60_000);
 });
