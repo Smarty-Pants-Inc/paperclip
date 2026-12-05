@@ -224,7 +224,9 @@ class RunnerdExternalSession implements HarnessSession {
     });
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
-    this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
+    // Copies, not the control plane's window objects: its checkpoint capture
+    // reuses committed events by reference, so nothing outside it may edit them.
+    this.#events = core.store.state.committedEvents.map(e => structuredClone(e.envelope.payload) as unknown as PrpEvent);
     const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity) : null;
     this.#release = registration?.release ?? null;
     if (!registration) await core.start();
