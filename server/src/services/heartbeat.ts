@@ -4099,6 +4099,7 @@ export function heartbeatService(
                   seq: handBack.event.seq, eventType: handBack.event.eventType,
                   stream: handBack.event.stream, level: handBack.event.level, color: handBack.event.color,
                   message: handBack.event.message, payload: handBack.event.payload,
+                  ...(handBack.event.payload?.prpEvent == null ? { transcriptBody: false } : {}),
                   currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
             } catch { /* Notification remains best-effort; the run event is already durable. */ }
             return;
