@@ -264,6 +264,8 @@ async function auditAgentKeyMissingResponsibleUser(
 
 interface ActorMiddlewareOptions {
   deploymentMode: DeploymentMode;
+  /** Existing board sessions/keys only; no key touches or tenant provisioning. */
+  boardReadOnly?: boolean;
   resolveSession?: (req: Request) => Promise<BetterAuthSessionResult | null>;
   localAgentProcessBoundary?: LocalAgentProcessBoundary | null;
 }
@@ -317,7 +319,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
 
     if (!hasBearerCredentials) {
       if (opts.deploymentMode === "authenticated" && opts.resolveSession) {
-        const cloudTenantActor = await resolveCloudTenantActor(db, req);
+        const cloudTenantActor = opts.boardReadOnly ? null : await resolveCloudTenantActor(db, req);
         if (cloudTenantActor) {
           req.actor = {
             ...cloudTenantActor,
@@ -382,7 +384,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     if (boardKey) {
       const access = await boardAuth.resolveBoardAccess(boardKey.userId);
       if (access.user) {
-        await boardAuth.touchBoardApiKey(boardKey.id);
+        if (!opts.boardReadOnly) await boardAuth.touchBoardApiKey(boardKey.id);
         req.actor = {
           type: "board",
           userId: boardKey.userId,
@@ -401,6 +403,11 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         next();
         return;
       }
+    }
+
+    if (opts.boardReadOnly) {
+      next(unauthorized("The board-read process accepts only board sessions or board API keys"));
+      return;
     }
 
     const key = verifiedClaims ? null : await db

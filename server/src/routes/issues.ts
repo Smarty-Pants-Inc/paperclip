@@ -11,6 +11,7 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { createBoardReadRouter, deferredReadService } from "../board-read-policy.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
@@ -3654,6 +3655,8 @@ export function issueRoutes(
   db: Db,
   storage: StorageService,
   opts: {
+    /** Only register SQL-backed board reads; no execution service construction. */
+    boardReadOnly?: boolean;
     chatRunRetries?: Pick<
       ChatChannelService,
       "prepareFailedChatRunRetry" | "processFailedChatRunRetry"
@@ -3696,15 +3699,16 @@ export function issueRoutes(
     }) => Promise<unknown>;
   } = {},
 ) {
-  const router = Router();
-  const svc = issueService(db);
+  const router = opts.boardReadOnly ? createBoardReadRouter() : Router();
+  const service = <T extends object>(factory: () => T): T => opts.boardReadOnly ? deferredReadService(factory) : factory();
+  const svc = service(() => issueService(db));
   const attentionVisibility = issueAttentionVisibilityService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
   const secretProposals = createSecretProposalsService(db);
-  const heartbeat = heartbeatService(db, {
+  const heartbeat = service(() => heartbeatService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-  });
+  }));
   const commentWasCreatedByAssigneeRun = async (
     comment: { companyId: string; createdByRunId?: string | null },
     assigneeAgentId: string | null | undefined,
@@ -3738,7 +3742,7 @@ export function issueRoutes(
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
-  const executionWorkspacesSvc = executionWorkspaceServiceDirect(db, { pluginWorkerManager: opts.pluginWorkerManager });
+  const executionWorkspacesSvc = service(() => executionWorkspaceServiceDirect(db, { pluginWorkerManager: opts.pluginWorkerManager }));
   const workProductsSvc = workProductService(db);
   const activitySvc = activityService(db);
   const issueRunPresence = issueRunPresenceService(db, { heartbeat, getAgentById: (id) => agentsSvc.getById(id) });
@@ -3749,15 +3753,15 @@ export function issueRoutes(
   const decisionTrainingSvc = decisionTrainingService(db);
   const issueReferencesSvc = issueReferenceService(db);
   const issueThreadInteractionsSvc = issueThreadInteractionService(db);
-  const questionResponseDeliveries = questionResponseDeliveryService(db, {
+  const questionResponseDeliveries = service(() => questionResponseDeliveryService(db, {
     heartbeat,
     resolveNativeQuestion: (interaction) =>
       deliverNativeQuestionResponse(db, interaction),
-  });
-  const contextCompaction = contextCompactionService(db, {
+  }));
+  const contextCompaction = service(() => contextCompactionService(db, {
     wakeup: (agentId, options) => heartbeat.wakeup(agentId, options),
-  });
-  const runnerGoals = runnerGoalService(db, {
+  }));
+  const runnerGoals = service(() => runnerGoalService(db, {
     enqueueOfflineControl: async ({ issueId, agentId, requestId, control }) => {
       const run = await heartbeat.wakeup(agentId, {
         source: "on_demand",
@@ -3782,7 +3786,7 @@ export function issueRoutes(
         );
       }
     },
-  });
+  }));
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
@@ -3896,29 +3900,29 @@ export function issueRoutes(
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
       ? serviceIndex.taskWatchdogService
       : undefined;
-  const taskWatchdogsSvc =
+  const taskWatchdogsSvc = service(() =>
     taskWatchdogFactory?.(db, {
       enqueueWakeup:
         opts.taskWatchdogEnqueueWakeup === undefined
           ? heartbeat.wakeup
           : (opts.taskWatchdogEnqueueWakeup ?? undefined),
-    }) ?? noopTaskWatchdogService();
-  const externalObjectsSvc = externalObjectService(db, {
+    }) ?? noopTaskWatchdogService());
+  const externalObjectsSvc = service(() => externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
     enabled: async () =>
       (await instanceSettings.getExperimental()).enableExternalObjects === true,
-  });
+  }));
   const queuedCommentQueue = createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
     deleteCommentReferenceSource: (commentId, tx) => issueReferencesSvc.deleteCommentSource(commentId, tx),
     syncCommentExternalObjectsSafely: (commentId, tx) => externalObjectsSvc.syncCommentSafely(commentId, tx),
   });
-  const routinesSvc = routineService(db, {
+  const routinesSvc = service(() => routineService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-  });
-  const environmentRuntime = environmentRuntimeService(db, {
+  }));
+  const environmentRuntime = service(() => environmentRuntimeService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-  });
+  }));
   const issueTreeControlFactory = Object.prototype.hasOwnProperty.call(
     serviceIndex,
     "issueTreeControlService",
@@ -4732,6 +4736,8 @@ export function issueRoutes(
   async function revalidateActiveSourceRecoveryForRead(
     input: Parameters<typeof revalidateActiveSourceRecovery>[0],
   ) {
+    // Recovery is owned by the full process. Render the saved state here.
+    if (opts.boardReadOnly) return input.activeRecoveryAction ?? null;
     try {
       return await revalidateActiveSourceRecovery(input);
     } catch (err) {
@@ -9093,7 +9099,7 @@ export function issueRoutes(
       requestKey,
       // The new collection projections must reflect read/archive/undo mutations
       // immediately. Keep in-flight coalescing and ETags, without a stale TTL body.
-      allowTtlCache: view === "compact" && !inboxArchive,
+      allowTtlCache: !opts.boardReadOnly && view === "compact" && !inboxArchive,
       diagnostics: opts.issueListDiagnostics,
       compute: async () => {
         return prepareIssueListForActor(req, companyId, listFilters, view, { reportPagination: true });

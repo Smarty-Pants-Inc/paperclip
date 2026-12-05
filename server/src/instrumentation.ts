@@ -39,7 +39,7 @@ import { checkExactPeerVersions } from "./peer-version-check.js";
 
 export { checkExactPeerVersions } from "./peer-version-check.js";
 
-const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+const endpoint = process.env.PAPERCLIP_PROCESS_ROLE === "board-read" ? undefined : process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
 
 let sdkShutdown: (() => Promise<void>) | null = null;
 let shutdownPromise: Promise<void> | null = null;

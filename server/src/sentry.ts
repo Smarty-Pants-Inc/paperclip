@@ -121,7 +121,7 @@ let shutdownPromise: Promise<void> | null = null;
  * until ready — but `index.ts` awaits it at startup so the first real error
  * has a live client.
  */
-export const sentryReady: Promise<void> = dsn ? bootstrapSentry(dsn) : Promise.resolve();
+export const sentryReady: Promise<void> = dsn && process.env.PAPERCLIP_PROCESS_ROLE !== "board-read" ? bootstrapSentry(dsn) : Promise.resolve();
 
 /**
  * Report an error to Sentry. A no-op before the gate opens, when the gate

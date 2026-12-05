@@ -1,4 +1,13 @@
 import type { Request, RequestHandler } from "express";
+import type { DeploymentMode, DeploymentExposure } from "@paperclipai/shared";
+
+export function shouldEnablePrivateHostnameGuard(opts: {
+  deploymentMode: DeploymentMode;
+  deploymentExposure: DeploymentExposure;
+}): boolean {
+  return opts.deploymentExposure === "private" &&
+    (opts.deploymentMode === "local_trusted" || opts.deploymentMode === "authenticated");
+}
 import { isIP } from "node:net";
 
 function numericAddress(value: string | undefined): string | null {

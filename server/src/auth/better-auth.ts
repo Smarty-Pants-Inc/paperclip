@@ -243,7 +243,7 @@ export function resolveWorkspaceHandoffIdentity(
   };
 }
 
-export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[]): BetterAuthInstance {
+export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[], opts: { readOnly?: boolean } = {}): BetterAuthInstance {
   const baseUrl = config.authBaseUrlMode === "explicit" ? config.authPublicBaseUrl : undefined;
   const publicUrl = process.env.PAPERCLIP_PUBLIC_URL?.trim() || baseUrl;
   const managedRuntimePublicUrl = process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL?.trim() || undefined;
@@ -289,6 +289,8 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
         },
       },
     },
+    // Session reads on a separate read process must not refresh or prune rows.
+    ...(opts.readOnly ? { session: { deferSessionRefresh: true, disableSessionRefresh: true } } : {}),
     emailAndPassword: {
       enabled: true,
       requireEmailVerification: false,
