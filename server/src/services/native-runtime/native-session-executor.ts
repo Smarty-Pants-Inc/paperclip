@@ -6625,6 +6625,76 @@ async function rollBackUndeliveredAttachRotation(root: string, execution: Native
     `[paperclip-runner] Run ${execution.binding.runId} stopped before its runner received the session; resuming from the previous turn.\n`);
 }
 
+/** Sandbox side of the restore below: keep the failed start's Runner state ($1) beside it as $3, then put the archived state ($2) back. */
+const REMOTE_UNOPENED_FOLLOW_UP_RESTORE_SCRIPT =
+  'set -eu; test -f "$2" && test ! -L "$2" || exit 1; if test -e "$1" || test -L "$1"; then test -f "$1" && test ! -L "$1" || exit 1; mv -- "$1" "$3"; fi; mv -- "$2" "$1"';
+
+/**
+ * A follow-up archived the previous run's controller state (here) and Runner
+ * state (in the sandbox) to `authority-epochs`, then its own Runner start
+ * failed before any provider turn. The same-run retry is a bootstrap claim,
+ * which would quarantine that archive with the failed start and open a new
+ * provider session. Stop this run's own Runner (it can still hold the ingress
+ * port), then put the archived state back on both sides, so the retry sees
+ * what the first attempt saw and resumes the conversation. The failed start's
+ * own state is kept aside; nothing is deleted. Returns false and changes
+ * nothing unless every proof holds; the caller then takes the bootstrap road.
+ */
+async function restoreArchivedEpochAfterUnopenedRemoteStart(input: {
+  root: string;
+  execution: NativeExecutionInput;
+  identity: Record<string, unknown> | null;
+  restartRecovery?: NativeRestartRecoveryClaim;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}): Promise<boolean> {
+  const target = input.runnerExecutionTarget;
+  const failed = input.identity;
+  const runId = input.execution.binding.runId;
+  if (input.restartRecovery?.kind !== "bootstrap_incomplete" || !durableIdentityMatchesExecution(failed, input.execution) || !failed
+    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask || !target.runner
+    // The same proof the bootstrap road needs: a run that opened a provider turn is still refused there.
+    || !(runnerdStateProvesIncompleteBootstrap(input.root) || runnerdStateProvesNoRemoteProviderTurn(input.root))) return false;
+  const archives = resolve(input.root, "authority-epochs");
+  if (!isSafeNativeStateDirectory(archives)) return false;
+  const archivedState = (epoch: string) => resolve(epoch, "control-plane", "control-plane-state.json");
+  const epoch = readdirSync(archives).filter(name => /^epoch-[0-9a-f]{24}$/.test(name)).map(name => resolve(archives, name))
+    .filter(candidate => isSafeNativeStateDirectory(candidate) && existsSync(archivedState(candidate)))
+    .sort((left, right) => lstatSync(archivedState(right)).mtimeMs - lstatSync(archivedState(left)).mtimeMs)[0];
+  const prior = epoch ? readRunnerdDurableIdentity(epoch) : null;
+  if (!epoch || !prior || prior.runId === runId || !durableIdentityMatchesSession(prior, input.execution)
+    || existsSync(resolve(epoch, "runner-state.json"))
+    || ["runnerInstanceId", "environmentLeaseId"].some(key => prior[key] !== failed[key])) return false;
+  const stateDirectory = remoteRunnerStateDirectory(target.remoteCwd, nativeSessionKey(input.execution));
+  const archivedDirectory = posix.join(posix.dirname(stateDirectory), "authority-epochs", basename(epoch));
+  const archived = await readRemoteRunnerState({ runner: target.runner, stateDirectory: archivedDirectory }).catch(() => null);
+  if (!archived || archived.lifecycle !== "suspended"
+    || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => archived[field] !== prior[field])) return false;
+  takeRemoteBootstrapRestartProof(runId);
+  const stopped = await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity: failed });
+  if (stopped !== "absent_confirmed" && stopped !== "stopped" && stopped !== "killed") return false;
+  const restoredAt = Date.now();
+  const live = posix.join(stateDirectory, "runner-state.json");
+  const moved = await target.runner.execute({
+    command: "sh",
+    args: ["-c", REMOTE_UNOPENED_FOLLOW_UP_RESTORE_SCRIPT, "paperclip-runner-unopened-follow-up-restore", live,
+      posix.join(archivedDirectory, "runner-state.json"), `${live}.bootstrap-restart-${restoredAt}-${randomUUID()}`],
+    bypassSession: true,
+    timeoutMs: 10_000,
+  }).catch(() => null);
+  if (moved?.exitCode !== 0 || moved.timedOut) return false;
+  noteNativeRunnerEvidence(restoredAt);
+  const breakRoot = resolve(input.root, "continuity-breaks", `${restoredAt}-${randomUUID()}`);
+  mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
+  renameSync(resolve(input.root, "control-plane"), resolve(breakRoot, "control-plane"));
+  renameSync(resolve(epoch, "control-plane"), resolve(input.root, "control-plane"));
+  if (readdirSync(epoch).length === 0) rmdirSync(epoch);
+  if (readdirSync(archives).length === 0) rmdirSync(archives);
+  await input.onLog?.("stdout",
+    `[paperclip-runner] Run ${runId} failed to start its runner before any provider turn; resuming from the previous turn's saved state.\n`);
+  return true;
+}
+
 /** The fence refused this run before any launch, because another run's saved
  * state could not be proven finished. Retry and new input read this event as
  * proof that the run never had a runner (native-local-process-stop.ts). A
@@ -6751,7 +6821,9 @@ async function migrateRunnerdStateRootForExecution(input: {
       && (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local")) {
       await rollBackUndeliveredAttachRotation(scoped, input.execution, input.onLog);
     }
-    const identity = readRunnerdDurableIdentity(scoped);
+    const failedStart = readRunnerdDurableIdentity(scoped);
+    const identity = await restoreArchivedEpochAfterUnopenedRemoteStart({ ...input, root: scoped, identity: failedStart })
+      ? readRunnerdDurableIdentity(scoped) : failedStart;
     if (!identity && input.restartRecovery?.kind === "bootstrap_incomplete" &&
         !existsSync(resolve(scoped, "control-plane", "control-plane-state.json")) &&
         (input.runnerExecutionTarget?.kind === "remote" || await noLocalRunnerProcessForRun(input.execution.binding.runId))) {
@@ -6840,7 +6912,16 @@ async function migrateRunnerdStateRootForExecution(input: {
         && await admitUnclaimedNativeBootstrapRetry({ db: input.db, execution: input.execution,
           leaseOwner: input.bootstrapRetryLeaseOwner, preparedExecutionAdmission: input.preparedExecutionAdmission,
           localStateContents: readBoundedNativeFile(resolve(scoped, "control-plane", "control-plane-state.json"),
-            8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) return;
+            8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) {
+        // This retry launches again on the same run with no restart claim. The
+        // identity-matched stop otherwise runs only for a claimed retry, and the
+        // port-holder inventory skips this session, so free the port here.
+        const retryTarget = input.runnerExecutionTarget;
+        if (retryTarget.kind === "remote" && retryTarget.transport === "sandbox" && !retryTarget.runnerTask) {
+          await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity });
+        }
+        return;
+      }
       if (
         runnerdAuthorityLifecycleWithVerifiedBackup({
           root: scoped,

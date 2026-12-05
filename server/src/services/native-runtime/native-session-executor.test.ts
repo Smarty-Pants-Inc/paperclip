@@ -25636,6 +25636,75 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
+  it("resumes the kept conversation when a follow-up's first runner start failed before any provider turn", async () => {
+    // The follow-up archived the previous run's state, then its first launch timed out at transport.ready with
+    // its runnerd still alive on the ingress port. The same-run retry arrives as a bootstrap_incomplete claim.
+    const current = scopedNativeExecution("unopened-follow-up");
+    const priorExecution = { ...current, binding: { ...current.binding, runId: "run-previous-kept" } } as NativeExecutionInputV1;
+    const shared = { normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId: "runner-kept", environmentLeaseId: "lease-resumed" };
+    const identityOf = (runId: string) => ({ ...shared, runId, turnId: `turn-${runId}`, itemId: `item-${runId}` });
+    const previous = identityOf(priorExecution.binding.runId);
+    const failed = identityOf(current.binding.runId);
+    const root = await initializeScopedRunnerRoot(current, shared.runnerInstanceId);
+    const epochName = `epoch-${"a".repeat(24)}`;
+    // Server root: the failed start's unconnected controller state, and the archived previous epoch.
+    await writeRunnerAuthority(join(root, "authority-epochs", epochName), previous, "suspended");
+    await rename(join(root, "authority-epochs", epochName, "runner"), join(root, "runner"));
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(failed),
+      connectionCount: 0, ackedSourceSeq: 0, committedEvents: [],
+      commands: [{ type: "run.prepare", status: "pending" }, { type: "session.open", status: "pending" }] }));
+    // Sandbox: this run's live Runner state, the archived previous Runner state and the provider's saved session.
+    const remoteCwd = join(isolatedStateDirectory, "remote");
+    const sessionRoot = join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
+      createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
+    await mkdir(join(sessionRoot, "runner"), { recursive: true });
+    await mkdir(join(sessionRoot, "authority-epochs", epochName), { recursive: true });
+    await writeFile(join(sessionRoot, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(failed, "connecting")));
+    await writeFile(join(sessionRoot, "authority-epochs", epochName, "runner-state.json"), JSON.stringify(durableRunnerState(previous, "suspended")));
+    await writeFile(join(sessionRoot, "runner", "codex-provider-state.json"), "kept-provider-session");
+    let runnerAlive = true;
+    const signals: string[] = [];
+    const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
+      if (command.args?.[2] === "paperclip-runner-recovery-identity") return { exitCode: 0, timedOut: false, stderr: "",
+        stdout: `livenonce\n4242\n2026-12-05T17:08:48.000Z\n${shared.runnerInstanceId}\nlinux:abcd-1234:100\n` };
+      if (command.args?.[2] === "paperclip-runner-recovery-check") {
+        if (command.args[8]) { signals.push(command.args[8]); runnerAlive = false; }
+        return { exitCode: runnerAlive || command.args[8] ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
+      }
+      try { return { exitCode: 0, timedOut: false, stderr: "", stdout: execFileSync(command.command, command.args ?? [], { stdio: "pipe" }).toString("utf8") }; }
+      catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
+    });
+    const controllerProof = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRemoteBootstrapEvidence").mockResolvedValue(null);
+    onTestFinished(() => { controllerProof.mockRestore(); takeRemoteBootstrapRestartProof(current.binding.runId); });
+    await expect(createRunnerdBackend({
+      db: priorNativeRunDb(priorExecution), execution: current, runnerInstanceId: shared.runnerInstanceId,
+      restartRecovery: { kind: "bootstrap_incomplete", runId: current.binding.runId, leaseOwner: "controller", controllerGeneration: 3,
+        providerAttempt: 1, restartKind: "hard", recoveryRequestId: null },
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment", leaseId: "lease-resumed",
+        providerKey: "daytona", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-acquired" },
+        runner: { execute: remoteExecute } } as never,
+    })).resolves.toBeDefined();
+    // This run's own runner is stopped first, so the ingress port is free for the relaunch.
+    expect(signals).toEqual(["TERM"]);
+    // Base: the whole root goes to quarantine and the retry bootstraps a new provider session.
+    await expect(access(join(isolatedStateDirectory, "quarantine"))).rejects.toThrow();
+    const controller = async (path: string) => JSON.parse(await readFile(join(path, "control-plane", "control-plane-state.json"), "utf8"));
+    expect((await controller(root)).identity).toEqual(previous);
+    const breaks = await readdir(join(root, "continuity-breaks"));
+    expect(breaks).toHaveLength(1);
+    expect((await controller(join(root, "continuity-breaks", breaks[0]!))).identity).toEqual(failed);
+    // The sandbox holds the previous run's suspended Runner state again; the failed start's state is kept beside it.
+    const runnerFiles = await readdir(join(sessionRoot, "runner"));
+    expect(JSON.parse(await readFile(join(sessionRoot, "runner", "runner-state.json"), "utf8"))).toEqual(durableRunnerState(previous, "suspended"));
+    const aside = runnerFiles.filter(name => name.startsWith("runner-state.json.bootstrap-restart-"));
+    expect(aside).toHaveLength(1);
+    expect(JSON.parse(await readFile(join(sessionRoot, "runner", aside[0]!), "utf8"))).toEqual(durableRunnerState(failed, "connecting"));
+    expect(await readFile(join(sessionRoot, "runner", "codex-provider-state.json"), "utf8")).toBe("kept-provider-session");
+    expect((await readdir(dirname(sessionRoot))).filter(name => name.includes(".bootstrap-restart-"))).toEqual([]);
+    expect(hasRemoteBootstrapRestartProof(current.binding.runId)).toBe(false);
+  });
+
   it.each([
     { backup: "stale", nextSourceSeq: 120, controlSchema: "paperclip.runner.durable.control-plane-state.v1", registered: false },
     { backup: "stale", nextSourceSeq: 120, controlSchema: "paperclip.runner.durable.control-plane-state.v2", registered: false },
