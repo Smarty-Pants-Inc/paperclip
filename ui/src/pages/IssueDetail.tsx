@@ -9008,7 +9008,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onRefreshLatestComments={refetchLatestComments}
                   composerRef={commentComposerRef}
                   composerAccessory={
-                    hasVisibleMonitorSurface(issue) ? (
+                    hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
                       <IssueMonitorComposerStrip
                         issue={issue}
                         hasActiveRun={hasLiveRuns}

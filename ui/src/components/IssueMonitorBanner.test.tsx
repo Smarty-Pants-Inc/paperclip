@@ -98,11 +98,10 @@ describe("buildMonitorSurfaceCopy", () => {
     expect(copy!.stripTitle).toBe("Resumes in 1h 30m");
   });
 
-  it("keeps blocked checks paused while a run is active", () => {
+  it("keeps blocked checks paused when no run is active", () => {
     const copy = buildMonitorSurfaceCopy(derived({ state: "overdue", nextCheckAt: NOW.toISOString() }),
-      NOW, null, 0, "blocked", true);
+      NOW, null, 0, "blocked", false);
     expect(copy!.bannerTitle).toBe("Automatic checks paused");
-    expect(copy!.executionWait).toBeUndefined();
     expect(copy!.checkUnavailable).toBe(false);
   });
 
@@ -162,24 +161,32 @@ describe("IssueMonitorBanner / IssueMonitorComposerStrip rendering", () => {
     } as unknown as Issue;
   }
 
-  it.each([-120_000, 0, 120_000])("explains the active run hold on both monitor surfaces (offset: %s)", offset => {
+  it.each([-120_000, 0, 120_000])("hides and restores both monitor surfaces during an active run (offset: %s)", offset => {
     const issue = { ...issueWithMonitor(new Date(NOW.getTime() + offset).toISOString()), status: "in_progress" as const };
-    const onCheckNow = vi.fn();
     const root = createRoot(container);
     const render = (hasActiveRun: boolean) => flushSync(() => root.render(<>
-      <IssueMonitorBanner issue={issue} hasActiveRun={hasActiveRun} onCheckNow={onCheckNow} />
-      <IssueMonitorComposerStrip issue={issue} hasActiveRun={hasActiveRun} onCheckNow={onCheckNow} />
+      <IssueMonitorBanner issue={issue} hasActiveRun={hasActiveRun} onCheckNow={vi.fn()} />
+      <IssueMonitorComposerStrip issue={issue} hasActiveRun={hasActiveRun} onCheckNow={vi.fn()} />
     </>));
     try {
-      render(true);
-      expect(container.textContent).toContain("Monitor waits for current run");
-      expect(container.textContent).toContain("The check can start after the current run finishes saving its work.");
-      expect(container.textContent).not.toMatch(/overdue|next tick|Checking momentarily|wakes the agent now/i);
-      expect(Array.from(container.querySelectorAll("button")).some(button => button.textContent === "Check now")).toBe(false);
       render(false);
-      expect(container.textContent).not.toContain("Monitor waits for current run");
-      expect(Array.from(container.querySelectorAll("button")).filter(button => button.textContent === "Check now")).toHaveLength(2);
-      if (offset < 0) expect(container.textContent).toContain("overdue by 2m");
+      const waitingText = container.textContent;
+      expect(hasVisibleMonitorSurface(issue, false)).toBe(true);
+      expect(container.querySelectorAll('[role="note"]')).toHaveLength(2);
+      expect(container.querySelectorAll("button")).toHaveLength(2);
+      if (offset < 0) expect(waitingText).toContain("overdue by 2m");
+      if (offset === 0) expect(waitingText).toContain("due now");
+      if (offset > 0) expect(waitingText).toContain("resumes in 2m");
+
+      render(true);
+      expect(hasVisibleMonitorSurface(issue, true)).toBe(false);
+      expect(container.textContent).toBe("");
+      expect(container.querySelector("button")).toBeNull();
+
+      render(false);
+      expect(container.textContent).toBe(waitingText);
+      expect(container.querySelectorAll('[role="note"]')).toHaveLength(2);
+      expect(container.querySelectorAll("button")).toHaveLength(2);
     } finally { flushSync(() => root.unmount()); }
   });
 
@@ -243,8 +250,8 @@ describe("IssueMonitorBanner / IssueMonitorComposerStrip rendering", () => {
     flushSync(() => root.unmount());
   });
 
-  it.each([-120_000, 120_000])("keeps pending PR links visible during an active run (offset: %s)", offset => {
-    const issue = { ...issueWithMonitor(new Date(NOW.getTime() + offset).toISOString()), status: "in_progress" as const };
+  it("suppresses pending PR monitor surfaces during an active run, then restores links and status checks", () => {
+    const issue = { ...issueWithMonitor(new Date(NOW.getTime() + 2 * 60_000).toISOString()), status: "in_progress" as const };
     issue.executionState!.monitor!.serviceName = "github";
     const product = {
       id: "pr-1", type: "pull_request", title: "Update runtime probe",
@@ -258,15 +265,18 @@ describe("IssueMonitorBanner / IssueMonitorComposerStrip rendering", () => {
     </>));
     try {
       render(true);
-      expect(container.textContent).toContain("Monitor waits for current run");
-      expect(Array.from(container.querySelectorAll("a")).map(link => link.href)).toEqual([product.url, product.url]);
+      expect(hasVisibleMonitorSurface(issue, true)).toBe(false);
+      expect(container.textContent).toBe("");
+      expect(container.querySelector("a")).toBeNull();
       expect(container.querySelector("button")).toBeNull();
-      expect(container.textContent).toContain("Review on GitHub while the current run finishes saving its work.");
-      expect(container.textContent).not.toMatch(/overdue|next tick|then check status/i);
+
       render(false);
       expect(container.textContent).toContain("Pull request review requested");
+      expect(Array.from(container.querySelectorAll("a")).map(link => link.href)).toEqual([product.url, product.url]);
       expect(Array.from(container.querySelectorAll("button")).map(button => button.textContent)).toEqual(["Check status", "Check status"]);
-      render(true, [{ ...product, metadata: { state: "merged" } }]);
+
+      render(false, [{ ...product, metadata: { state: "merged" } }]);
+      expect(container.textContent).not.toContain("Pull request review requested");
       expect(container.querySelector("a")).toBeNull();
     } finally { flushSync(() => root.unmount()); }
   });
@@ -291,6 +301,24 @@ describe("IssueMonitorBanner / IssueMonitorComposerStrip rendering", () => {
     expect(container.textContent).toContain("You can keep sending instructions while the agent waits.");
     expect(container.textContent).not.toContain("wakes the agent now");
     expect(container.querySelector("button")).toBeNull();
+    flushSync(() => root.unmount());
+  });
+
+  it.each(["workspace_busy", "ai_connection_pool_wait"] as const)("keeps the %s retry wait visible when a run is present", reason => {
+    const issue = {
+      status: "in_progress",
+      scheduledRetry: {
+        status: "scheduled_retry",
+        scheduledRetryReason: reason,
+        scheduledRetryAt: new Date(NOW.getTime() + 60_000).toISOString(),
+        scheduledRetryAttempt: 1,
+      },
+    } as Issue;
+    expect(hasVisibleMonitorSurface(issue, true)).toBe(true);
+    const root = createRoot(container);
+    flushSync(() => root.render(<IssueMonitorComposerStrip issue={issue} hasActiveRun />));
+    expect(container.querySelector('[role="note"]')).not.toBeNull();
+    expect(container.textContent).toContain(reason === "workspace_busy" ? "Waiting for workspace" : "Pool exhausted");
     flushSync(() => root.unmount());
   });
 
