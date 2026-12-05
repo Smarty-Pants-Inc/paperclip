@@ -2040,6 +2040,10 @@ pub struct CodexCommandExecutor {
     recovery_pending_effects: Option<usize>,
     awaiting_new_run_attach: bool,
     unsaved_frame_state: std::cell::Cell<bool>,
+    /// The runner acknowledged events that the saved queue still holds. A
+    /// crash replays at most that one batch, and the runner's receipt journal
+    /// recognizes every event in it.
+    unsaved_acknowledgement: std::cell::Cell<bool>,
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
@@ -2061,6 +2065,7 @@ impl CodexCommandExecutor {
             recovery_pending_effects: None,
             awaiting_new_run_attach: false,
             unsaved_frame_state: std::cell::Cell::new(false),
+            unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
@@ -3146,13 +3151,32 @@ impl CodexCommandExecutor {
         let bytes = serialize_provider_state(state)?;
         if fs::read(self.state_path()).is_ok_and(|saved| saved == bytes) {
             self.unsaved_frame_state.set(false);
+            self.unsaved_acknowledgement.set(false);
             return Ok(());
         }
         state.validate()?;
         self.write_state_bytes(&bytes)?;
         state.tool_bridge.prune_result_store();
         self.unsaved_frame_state.set(false);
+        self.unsaved_acknowledgement.set(false);
         Ok(())
+    }
+
+    /// Saves the queue an acknowledgement trimmed, when no save has carried it
+    /// yet. It runs before every event hand-off, so the saved queue never
+    /// holds more acknowledged events than the one batch handed off last,
+    /// which is what the runner's receipt journal can recognize after a crash.
+    /// It also runs before every command except a tool result (whose own save
+    /// precedes its reply) and when the executor stops.
+    fn save_acknowledged_events(&self) -> Result<(), DurableRunnerError> {
+        if !self.unsaved_acknowledgement.get() {
+            return Ok(());
+        }
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
+        self.persist_state(state)
     }
 
     fn record_saved_trace_interpretations(&mut self) {
@@ -3194,6 +3218,9 @@ impl CodexCommandExecutor {
         // The saved state is now the only authority for which result bodies
         // are still needed; files it does not reference are released.
         state.tool_bridge.prune_result_store();
+        // Every saved state is the current one or its successor, so it
+        // carries any queue an acknowledgement trimmed.
+        self.unsaved_acknowledgement.set(false);
         Ok(())
     }
 
@@ -6071,6 +6098,12 @@ impl CommandExecutor for CodexCommandExecutor {
         });
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
+            if command.command_type != "semantic_tool.result" {
+                // A tool result saves the state itself before its reply, and
+                // that save carries the trimmed queue. Every other command
+                // starts from a saved queue with no acknowledged event in it.
+                self.save_acknowledged_events()?;
+            }
             self.restore()?;
             if self.awaiting_new_run_attach
                 && !matches!(
@@ -6209,6 +6242,7 @@ impl CommandExecutor for CodexCommandExecutor {
             return Err(error.clone());
         }
         self.save_before_provider_writes(false)?;
+        self.save_acknowledged_events()?;
         Ok(self
             .state
             .as_ref()
@@ -6310,8 +6344,10 @@ impl CommandExecutor for CodexCommandExecutor {
         // committed those events to its outbox first, and its receipt journal
         // recognizes a copy that a crash leaves here. So this is not a save of
         // its own. The next save carries it, and one always comes before the
-        // next event hand-off, the next provider write and shutdown.
-        self.unsaved_frame_state.set(true);
+        // next event hand-off, the next command that is not a tool result,
+        // and the executor's stop. It is not unsaved frame state: nothing has
+        // to wait for it before a provider write.
+        self.unsaved_acknowledgement.set(true);
         Ok(())
     }
 
@@ -6321,9 +6357,11 @@ impl CommandExecutor for CodexCommandExecutor {
         // attempted against the persisted session instead of reporting a
         // successful no-op from an empty in-memory provider slot.
         self.restore()?;
-        self.save_unsaved_frame_state()?;
+        // A failed save of the trimmed queue must not leave the provider
+        // running: stop it first, then report the save.
+        let saved = self.save_acknowledged_events();
         self.stop_owned_provider()?;
-        Ok(())
+        saved
     }
 
     fn reconcile_terminal_delivery(
@@ -6332,7 +6370,9 @@ impl CommandExecutor for CodexCommandExecutor {
         // A fresh terminal-delivery process has no provider handle. Validate
         // its retained state without starting a provider merely to stop it.
         // If this process already owns a handle, stop only that exact handle.
+        let saved = self.save_acknowledged_events();
         self.stop_owned_provider()?;
+        saved?;
         if self.state.is_none() {
             self.load_state_without_provider()?;
         }
