@@ -287,10 +287,14 @@ describe("sandbox callback bridge", () => {
       answered();
       answered();
       // Released: the short wait in progress ends, then the configured schedule is back.
+      // A request was just served, so the next poll is one poll interval later.
       await vi.advanceTimersByTimeAsync(100);
       const scansAtRelease = scans.length;
-      await vi.advanceTimersByTimeAsync(999);
+      const lastShortScan = scans.at(-1)!;
+      await vi.advanceTimersByTimeAsync(lastShortScan + 999 - Date.now());
       expect(scans).toHaveLength(scansAtRelease);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(scans.slice(scansAtRelease)).toEqual([lastShortScan + 1000]);
 
       // A stop does not wait out the idle sleep: it runs the last poll and returns.
       const stopAt = Date.now();
@@ -307,6 +311,104 @@ describe("sandbox callback bridge", () => {
       await stopping;
       vi.useRealTimers();
     }
+  });
+
+  describe("expected request holds and the idle backoff", () => {
+    // A slow configured poll with idle backoff: 1 s, then doubling to 5 s.
+    async function startSlowPollWorker(queueDir: string, queued: string[] = []) {
+      const scans: number[] = [];
+      const handled: Array<{ id: string; at: number }> = [];
+      const files = new Map<string, string>();
+      const directories = sandboxCallbackBridgeDirectories(queueDir);
+      const queue = (id: string) =>
+        files.set(path.posix.join(directories.requestsDir, `${id}.json`), bridgeRequestJson(id));
+      queued.forEach(queue);
+      const started = Date.now();
+      const client: SandboxCallbackBridgeQueueClient = {
+        makeDir: async () => {}, makeDirs: async () => {},
+        listJsonFiles: async dir => {
+          scans.push(Date.now() - started);
+          return dir === directories.requestsDir
+            ? [...files.keys()].filter(file => file.startsWith(dir + "/")).map(file => path.posix.basename(file)) : [];
+        },
+        readTextFile: async file => { const value = files.get(file); if (value === undefined) throw new Error("missing"); return value; },
+        writeTextFile: async (file, body) => { files.set(file, body); },
+        rename: async (from, to) => { files.set(to, files.get(from)!); files.delete(from); },
+        remove: async file => { files.delete(file); },
+      };
+      const worker = await startSandboxCallbackBridgeWorker({ client, queueDir, pollIntervalMs: 1000, idleMaxMs: 5000,
+        authorizeRequest: async () => null,
+        handleRequest: async request => { handled.push({ id: request.id, at: Date.now() - started }); return { status: 200, body: "OK" }; },
+      });
+      const stop = async () => {
+        const stopping = worker.stop();
+        await vi.advanceTimersByTimeAsync(5000);
+        await stopping;
+      };
+      return { worker, scans, handled, queue, stop };
+    }
+
+    it("does not back off for a hold released during its short wait", async () => {
+      vi.useFakeTimers();
+      try {
+        for (const hold of [false, true]) {
+          const { worker, scans, handled, queue, stop } =
+            await startSlowPollWorker(`/virtual-bridge/hold-release-${hold}`, ["first"]);
+          try {
+            const answered = hold ? worker.expectRequest!() : undefined;
+            // The first request is served at once; release 10 ms into the wait after it.
+            await vi.advanceTimersByTimeAsync(10);
+            answered?.();
+            await vi.advanceTimersByTimeAsync(290);
+            queue("second");
+            await vi.advanceTimersByTimeAsync(2700);
+            // Without a hold: the poll interval after the served request. With a
+            // hold: the 100 ms short wait, then the same poll interval, not a
+            // doubled one (2100).
+            expect(scans).toEqual(hold ? [0, 0, 100, 1100, 1100, 2100] : [0, 0, 1000, 1000, 2000]);
+            expect(handled).toEqual([{ id: "first", at: 0 }, { id: "second", at: hold ? 1100 : 1000 }]);
+          } finally {
+            await stop();
+          }
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the short poll for at most 3 s of a hold, then the idle schedule", async () => {
+      vi.useFakeTimers();
+      try {
+        const { worker, scans, handled, queue, stop } = await startSlowPollWorker("/virtual-bridge/hold-cap");
+        try {
+          await vi.advanceTimersByTimeAsync(0);
+          expect(scans).toEqual([0]);
+          const answered = worker.expectRequest!();
+          await vi.advanceTimersByTimeAsync(10_000);
+          // 31 short polls (the wake-up, then every 100 ms to 3 s), then the
+          // idle backoff resumes from the 1 s it had before the hold.
+          expect(scans.filter(time => time <= 3000)).toEqual([0, ...Array.from({ length: 31 }, (_, poll) => poll * 100)]);
+          expect(scans.filter(time => time > 3000)).toEqual([4000, 6000, 10_000]);
+          // Releasing a hold that no longer counts changes nothing, however often.
+          answered();
+          answered();
+          await vi.advanceTimersByTimeAsync(4999);
+          expect(scans.at(-1)).toBe(10_000);
+          // A new hold still gets the next poll at once, and its request served.
+          const answeredAgain = worker.expectRequest!();
+          await vi.advanceTimersByTimeAsync(50);
+          expect(scans.at(-1)).toBe(14_999);
+          queue("late");
+          await vi.advanceTimersByTimeAsync(50);
+          expect(handled).toEqual([{ id: "late", at: 15_099 }]);
+          answeredAgain();
+        } finally {
+          await stop();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("round-trips localhost bridge requests over the sandbox queue without forwarding the bridge token", async () => {

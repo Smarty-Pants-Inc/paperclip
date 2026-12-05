@@ -345,9 +345,9 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
   /**
    * File bridge only. The caller is about to run something in the sandbox that
    * sends a request over this bridge (a start-up check). Until the returned
-   * function is called, the host polls the queue promptly instead of at the
-   * configured poll interval or idle backoff. The HTTP/2 path has no poll, so
-   * the method is absent there.
+   * function is called, or for 3 s at most, the host polls the queue promptly
+   * instead of at the configured poll interval or idle backoff. The HTTP/2 path
+   * has no poll, so the method is absent there.
    */
   expectRequest?(): () => void;
   /**
