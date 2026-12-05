@@ -13982,7 +13982,14 @@ async function executePaperclipNativeSessionAttempt(
       // Stop before paperclip_finish is normal. Bounded provider teardown has
       // finished; a missing result must not overwrite cancellation or trigger
       // another turn to perform completion bookkeeping.
-      const stoppedBeforeFirstTurn = error instanceof Error && error.message === "native_session_cancelled";
+      const startupAtFailure = nativeSessionStartups.get(input.execution.binding.runId);
+      const stoppedBeforeFirstTurn = error instanceof Error && (
+        error.message === "native_session_cancelled" ||
+        (error instanceof NativeCancellationPendingRecoveryError &&
+          startupAtFailure?.stopRequested === true &&
+          startupAtFailure.sessionPublished !== true &&
+          startupAtFailure.providerWorkMayPrecede !== true)
+      );
       if (!startupUnsettled && protocolIntegrityFailure === null && error instanceof Error &&
           (stoppedBeforeFirstTurn || error instanceof NativePermissionDeclinedError || error instanceof NativeCancellationPendingRecoveryError || error.message === "native_finalization_missing: session returned no semantic result" || error.message.startsWith("native_provider_output_without_result:"))) {
         const [stoppedRun] = await input.db.select().from(heartbeatRuns).where(and(
