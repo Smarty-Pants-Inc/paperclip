@@ -1505,10 +1505,11 @@ fn poll_and_ack(
     Ok(events)
 }
 
-/// An acknowledgement trims the provider's queue in memory; it is not a save
-/// of its own. This is what the runner's next loop pass does before it hands
-/// off anything: the trimmed queue reaches the saved state. A test that reads
-/// the saved state as it is once the runner has moved on calls this first.
+/// While a tool call is in flight, an acknowledgement trims the provider's
+/// queue in memory and the call's result save carries it. This is what the
+/// runner's next loop pass does before it hands off anything: the trimmed
+/// queue reaches the saved state. A test that reads the saved state as it is
+/// once the runner has moved on calls this first.
 fn save_acknowledged_queue(executor: &mut CodexCommandExecutor) {
     let waiting = executor
         .retained_events()
@@ -1520,8 +1521,9 @@ fn save_acknowledged_queue(executor: &mut CodexCommandExecutor) {
 }
 
 /// The runner's receipt journal, for a test that polls an executor directly.
-/// A process that dies right after an acknowledgement leaves that batch in the
-/// saved queue, and the next process hands it out again. The runner drops an
+/// A process that dies right after acknowledging a tool call's input, before
+/// the call's result is saved, leaves that batch in the saved queue, and the
+/// next process hands it out again. The runner drops an
 /// event that is exactly one it already committed (same identity, type,
 /// priority and payload) and refuses an identity reused with other data.
 /// Returns only the events that are new to the runner.
@@ -2769,17 +2771,14 @@ fn post_completion_observation_does_not_hide_same_or_resumed_process_failure() {
         ))
         .expect("start provider turn");
 
-    let mut committed = Vec::new();
     let mut event_types = Vec::new();
     let first_exit_deadline = event_deadline();
     while std::time::Instant::now() < first_exit_deadline {
         event_types.extend(
-            drop_committed_replays(
-                &mut committed,
-                poll_and_ack(&mut executor).expect("poll completion and nonzero exit"),
-            )
-            .into_iter()
-            .map(|event| event.event_type),
+            poll_and_ack(&mut executor)
+                .expect("poll completion and nonzero exit")
+                .into_iter()
+                .map(|event| event.event_type),
         );
         if event_types.iter().any(|event| event == "turn.completed")
             && event_types
@@ -2814,17 +2813,12 @@ fn post_completion_observation_does_not_hide_same_or_resumed_process_failure() {
     // A fresh process restores the durable completed turn, probes it with
     // thread/read, and then exits nonzero. Recovery preserves the completed
     // run outcome, while the later idle provider failure remains visible.
-    // The first process never saved after its last acknowledgement, so the
-    // fresh one first hands that batch out again; the runner's receipt journal
-    // drops it, and only what is new to the runner is recovery's own.
     let mut recovered = CodexCommandExecutor::new(&directory);
     let mut recovered_events = Vec::new();
     let recovered_exit_deadline = event_deadline();
     while std::time::Instant::now() < recovered_exit_deadline {
-        recovered_events.extend(drop_committed_replays(
-            &mut committed,
-            poll_and_ack(&mut recovered).expect("poll restored provider after idle crash"),
-        ));
+        recovered_events
+            .extend(poll_and_ack(&mut recovered).expect("poll restored provider after idle crash"));
         if recovered_events
             .iter()
             .any(|event| event.event_type == "session.failed")
@@ -4689,9 +4683,6 @@ fn durable_backend_replays_completed_results_without_mutating_the_event_queue() 
         1
     );
 
-    // The saved state to compare is the one the runner's next pass leaves:
-    // the result event it just acknowledged is no longer in the saved queue.
-    save_acknowledged_queue(&mut executor);
     let state_path = directory.join("codex-provider-state.json");
     let state_before_replays = fs::read(&state_path).expect("read state before exact replays");
     let expected_response = r#"{"ok":true,"task":{"id":"task-1"}}"#;
@@ -7391,10 +7382,6 @@ fn receipt_limit_recovers_at_capacity_pending_stop_after_expired_unaccepted_chec
     let mut emitted = wait_for_executor_event_batch(&mut recovered, "session.resumed");
     assert_eq!(call_count(&directory, "tool-response:failure"), 1);
     assert_eq!(call_count(&directory, "turn/interrupt"), 1);
-    // The checkpoint shutdown must preserve is the saved state without the
-    // events the runner already acknowledged; shutdown itself saves that
-    // trimmed queue, so take the comparison state after it is saved.
-    save_acknowledged_queue(&mut recovered);
     let pending = read_receipt_limit_state(&directory);
     assert_at_capacity_receipts_preserved_by_stop(&pending["toolBridge"], &saturated_bridge);
     assert_eq!(pending["receiptLimitInterruptPending"], true);
