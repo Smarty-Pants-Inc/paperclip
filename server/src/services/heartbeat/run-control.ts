@@ -226,6 +226,30 @@ export function leaseReleaseStatusForRunStatus(
   return status === "failed" || status === "timed_out" ? "failed" : "released";
 }
 
+/** The lifecycle a run selected, read back from its own row (`getRunCleanupState`).
+ * Runtime selection saves `nativeExecutionInput` and `nativeResourceDisposition`
+ * in one write; `stop_and_retain` is saved only for `stop_and_reuse`. */
+export function savedPerTurnLifecycle(run: { nativeLifecycleMode?: string | null;
+  nativeResourceDisposition?: string | null } | null | undefined) {
+  return run?.nativeLifecycleMode === "per_turn" && run.nativeResourceDisposition === "stop_and_retain"
+    ? { lifecycleMode: "per_turn" as const, sandboxResource: "stop_and_reuse" as const } : undefined;
+}
+
+/**
+ * Whether the release of a run's leases may defer the per-turn stop.
+ *
+ * The answer must not depend on which road releases the lease. A native run's
+ * terminal write notifies the native environment settlement work in the same
+ * transaction, and that work releases the run's still-active lease at once
+ * (`respectCleanupDeadlines`, no lifecycle passed). It reaches the lease before
+ * the run's own teardown whenever that teardown still has work to do between
+ * the terminal write and its release (GitHub launchers, instruction and
+ * agent-file copies), which is every run that does file work. So the lifecycle
+ * is read from the run row when the caller passes none, and
+ * `respectCleanupDeadlines` does not refuse: the deadline governs leases that
+ * are already stopping, and the runtime defers only a lease that is still
+ * `active` with no stop prepared.
+ */
 export function shouldOfferPerTurnKeepUp(input: {
   status: string | null | undefined;
   providerResourceDisposition: ProviderResourceDisposition | undefined;
@@ -236,7 +260,7 @@ export function shouldOfferPerTurnKeepUp(input: {
   return input.status === "succeeded" && input.providerResourceDisposition === "stop_and_retain"
     && input.nativeLifecycleTelemetry?.lifecycleMode === "per_turn"
     && input.nativeLifecycleTelemetry.sandboxResource === "stop_and_reuse"
-    && input.respectCleanupDeadlines !== true && input.cancelled !== true;
+    && input.cancelled !== true;
 }
 
 export function providerResourceDispositionForTerminalRun(
@@ -409,7 +433,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       sandboxResource: "keep_running" | "stop_and_reuse" | "destroy_after_turn";
     };
   }) {
-    let leaseOwnerRun = await getRunCleanupState(input.runId);
+    const cleanupState = await getRunCleanupState(input.runId);
+    let leaseOwnerRun: Omit<NonNullable<typeof cleanupState>, "nativeLifecycleMode" | "nativeResourceDisposition"> | null = cleanupState;
     if (leaseOwnerRun && isNativeRunnerOwnershipHeld(leaseOwnerRun)) return;
     const cancelledRun = leaseOwnerRun?.status === "cancelled" ? await getRun(input.runId) : null;
     if (cancelledRun) leaseOwnerRun = cancelledRun;
@@ -517,8 +542,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
     // Per-turn keep-up is offered only to the ordinary end of a per-turn run
     // that committed; the runtime still checks the deploy settings and the lease.
+    const savedLifecycle = input.nativeLifecycleTelemetry ? undefined : savedPerTurnLifecycle(cleanupState);
     const perTurnKeepUp = shouldOfferPerTurnKeepUp({ ...input, status, providerResourceDisposition,
-      cancelled: cancelledRun !== null });
+      nativeLifecycleTelemetry: input.nativeLifecycleTelemetry ?? savedLifecycle, cancelled: cancelledRun !== null });
+    // Names the road on the journal (info is dropped in production): a release
+    // that beat the run's own teardown to the lease, and what it decided.
+    if (savedLifecycle && status === "succeeded" && providerResourceDisposition === "stop_and_retain") {
+      logger.warn({ runId: input.runId, offered: perTurnKeepUp,
+        road: input.respectCleanupDeadlines ? "native_environment_settlement" : input.trigger ?? "not_run_teardown" },
+        "per-turn keep-up decided from the run's saved lifecycle (release road is not the run's own teardown)");
+    }
     const releaseResult = await envOrchestrator
       .releaseForRun({
         heartbeatRunId: input.runId,
