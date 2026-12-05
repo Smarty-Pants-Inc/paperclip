@@ -246,6 +246,16 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
     expect(await f.ledger()).toEqual([]);
   });
 
+  it("names in dry run the reason a save would skip, without saving", async () => {
+    const f = await fixture();
+    expect(await f.expire({ dryRun: true, restorePoint: { storage: getStorageService(), keyDurable: true, limits: { maxFiles: 2, maxFileBytes: 1024, maxTotalBytes: 4096 } } }))
+      .toMatchObject({ candidate: false, expired: false, skipReason: "task_directory_too_many_files" });
+    expect(await f.expire({ dryRun: true })).toMatchObject({ candidate: true, expired: false, restorePoint: false, skipReason: null });
+    expect(await exists(f.cwd)).toBe(true);
+    expect((await f.row()).status).toBe("active");
+    expect(await f.ledger()).toEqual([]);
+  });
+
   it("rolls back when the directory changes after it was saved", async () => {
     const f = await fixture();
     const result = await f.expire({ beforeDelete: async () => { await fs.writeFile(path.join(f.cwd, "late.txt"), "late work\n"); } });
