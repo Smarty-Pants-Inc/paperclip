@@ -6,7 +6,7 @@ import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cl
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
-import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
+import { withoutCleanupClaim, withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
@@ -1613,7 +1613,7 @@ export function environmentService(db: Db) {
         failureReason: null,
         cleanupStatus: null,
         // The holder stamp is written with the row that makes the lease active.
-        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata))),
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupClaim(withoutCleanupVerification(input.metadata)))),
         createdAt: now,
         updatedAt: now,
       };
@@ -1711,7 +1711,7 @@ export function environmentService(db: Db) {
                     failureReason: null,
                     cleanupStatus: null,
                     metadata: withEnvironmentLeaseController(
-                      preserveReusableLeaseHandoff(previous?.metadata ?? null, withoutCleanupVerification(input.metadata))),
+                      preserveReusableLeaseHandoff(previous?.metadata ?? null, withoutCleanupClaim(withoutCleanupVerification(input.metadata)))),
                     updatedAt: now,
                   })
                   .where(

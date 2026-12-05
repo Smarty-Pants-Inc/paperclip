@@ -39,7 +39,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { clearForeignCleanupClaim, acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -4351,6 +4351,8 @@ export function environmentRuntimeService(
       const requestedDisposition = providerResourceDisposition;
       for (let leaseRow of leaseRows) {
         try {
+          // A claim handed back with a resumed sandbox belongs to the earlier lease row.
+          leaseRow = await clearForeignCleanupClaim(db, leaseRow) ?? leaseRow;
           const borrowed = status === "expired" && await isBorrowedReusableSandboxLease(db, leaseRow);
           // Absence of creation custody alone is not positive inheritance proof.
           const failedPreparationBorrow = unstartedFailedPreparation && leaseRow.status === "active" &&
