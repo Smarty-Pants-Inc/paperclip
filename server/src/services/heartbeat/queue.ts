@@ -20,7 +20,7 @@ import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -2213,6 +2213,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (err instanceof PersistedExecutionWaitRefusal) return;
         scope.onError?.(err);
         logger.warn({ err, requestId: wake.id }, "a message saved during a pause could not resume");
+      });
+    }
+
+    // Existing durable work also repairs the one waiting-agent notice after
+    // restart. Actor selection and run admission below remain unchanged.
+    const parkedAgentTasks = await db.selectDistinct({ companyId: issues.companyId, issueId: issues.id })
+      .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
+        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`))
+      .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
+        scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        eq(agentWakeupRequests.requestedByActorType, "agent"),
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
+    for (const task of parkedAgentTasks) {
+      await upsertParkedAgentMessageNotice(db, task).catch(err => {
+        scope.onError?.(err);
+        logger.warn({ err, ...task }, "waiting-agent notice could not be refreshed");
       });
     }
 
