@@ -4358,6 +4358,13 @@ export function heartbeatService(
           crashPoint("environment.lease.after_release_before_runtime_services");
           await releaseRuntimeServicesForRun(run.id).catch(() => undefined);
           caseHandoffCleanupSettled = true;
+        } else if (latestRun?.status === "succeeded") {
+          // A run that ended well whose lease this teardown does not release:
+          // name the road it is left to, so a missing per-turn keep-up is read
+          // from the journal (WARN; info is not kept there).
+          logger.warn({ runId: run.id, nativeSessionResumeScheduled, nativeWorkspaceFinalizeScheduled,
+            nativeOwnershipHeld, nativeStartupCleanupScheduled, nativeStartupCleanupError: Boolean(nativeStartupCleanupError) },
+            "environment lease release of a succeeded run left to another road");
         }
         if (
           runScratch &&

@@ -32,6 +32,8 @@ import { nativeSha256 } from "../native-runtime/canonical.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 import { LEASE_RELEASE_FAST_ATTEMPTS, LEASE_RELEASE_SLOW_RETRY_MS } from "../environment-lease-release-deferral.js";
 import { agentExecutionStopBlocker } from "../agent-execution-stop.js";
+import { logger } from "../../middleware/logger.js";
+import { perTurnKeepUpReleaseRefusal } from "../environment-runtime.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../acknowledged-native-stop.js", async (importOriginal) => {
@@ -178,6 +180,56 @@ describe("heartbeat run-control module boundary", () => {
       const called = await release(runId, state, input);
       if (called.mock.calls.length) expect(called, runId).toHaveBeenCalledWith(expect.not.objectContaining({ perTurnKeepUp: true }));
     }
+  });
+
+  it("names a succeeded stop_and_retain run that is not offered per-turn keep-up at WARN, with the failing input", async () => {
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      for (const [runId, state, reason] of [
+        ["unknown-lifecycle", { runtimeMode: "native", status: "succeeded" }, "lifecycle_unknown"],
+        ["destroy-saved", { runtimeMode: "native", status: "succeeded", nativeLifecycleMode: "per_turn", nativeResourceDisposition: "destroy" }, "saved_disposition_not_stop_and_retain"],
+      ] as const) {
+        const database = guardedDatabase();
+        const deps = callbacks(database.db);
+        deps.getRunCleanupState.mockResolvedValue(state as never);
+        await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId, companyId: "company", agentId: "agent",
+          status: "succeeded", providerResourceDisposition: "stop_and_retain" }).catch(() => undefined);
+        expect(warn, runId).toHaveBeenCalledWith(expect.objectContaining({ runId, reason }),
+          "per-turn keep-up not offered to a succeeded run");
+      }
+      // An offered run, a warm run and a failed run are not named.
+      warn.mockClear();
+      for (const [runId, state, status] of [
+        ["offered", { runtimeMode: "native", status: "succeeded", nativeLifecycleMode: "per_turn", nativeResourceDisposition: "stop_and_retain" }, "succeeded"],
+        ["warm-saved", { runtimeMode: "native", status: "succeeded", nativeLifecycleMode: "warm", nativeResourceDisposition: "stop_and_retain" }, "succeeded"],
+        ["failed", { runtimeMode: "native", status: "failed" }, "failed"],
+      ] as const) {
+        const database = guardedDatabase();
+        const deps = callbacks(database.db);
+        deps.getRunCleanupState.mockResolvedValue(state as never);
+        await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId, companyId: "company", agentId: "agent",
+          status, providerResourceDisposition: "stop_and_retain" }).catch(() => undefined);
+      }
+      expect(warn).not.toHaveBeenCalledWith(expect.anything(), "per-turn keep-up not offered to a succeeded run");
+    } finally { warn.mockRestore(); }
+  });
+
+  it("names why a stop_and_retain release of a run that ended well on a keep-up environment does not reach the deferral", () => {
+    const listed = (id: string | null | undefined) => id === "listed" ? 10 : 0;
+    const base = { leaseRow: { environmentId: "listed" }, environment: { driver: "sandbox" as const },
+      leaseSnapshot: { metadata: { driver: "sandbox" } }, offered: true, requestedDisposition: "stop_and_retain" as const,
+      providerResourceDisposition: "stop_and_retain" as const, borrowed: false, status: "released", cancelActiveWork: undefined };
+    const refusal = (over: Record<string, unknown>) => perTurnKeepUpReleaseRefusal({ ...base, ...over } as never, listed);
+    expect(refusal({})).toBeNull();
+    expect(refusal({ offered: false })).toBe("not_offered_by_release_road");
+    expect(refusal({ borrowed: true })).toBe("borrowed_lease");
+    expect(refusal({ cancelActiveWork: true })).toBe("cancel_active_work");
+    expect(refusal({ environment: null })).toBe("environment_missing");
+    expect(refusal({ environment: { driver: "ssh" }, leaseSnapshot: { metadata: { driver: "ssh" } } })).toBe("not_sandbox_driver");
+    // Not named: an unlisted environment, a run that did not end well, another disposition.
+    expect(refusal({ offered: false, leaseRow: { environmentId: "other" } })).toBeNull();
+    expect(refusal({ offered: false, status: "failed" })).toBeNull();
+    expect(refusal({ offered: false, providerResourceDisposition: "destroy", requestedDisposition: "destroy" })).toBeNull();
   });
 
   it("retains leases while native execution ownership is unverified", async () => {

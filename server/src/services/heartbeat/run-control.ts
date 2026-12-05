@@ -552,6 +552,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         road: input.respectCleanupDeadlines ? "native_environment_settlement" : input.trigger ?? "not_run_teardown" },
         "per-turn keep-up decided from the run's saved lifecycle (release road is not the run's own teardown)");
     }
+    // A run that ended well with a stop_and_retain release and is not offered
+    // keep-up names the failing input at WARN (warm runs never are; skip them).
+    const offeredLifecycle = input.nativeLifecycleTelemetry ?? savedLifecycle;
+    if (!perTurnKeepUp && status === "succeeded" && providerResourceDisposition === "stop_and_retain"
+      && offeredLifecycle?.lifecycleMode !== "warm" && cleanupState?.nativeLifecycleMode !== "warm") {
+      logger.warn({ runId: input.runId, trigger: input.trigger ?? null,
+        road: input.respectCleanupDeadlines ? "native_environment_settlement" : input.trigger ?? "run_teardown_or_retry",
+        reason: !offeredLifecycle ? (cleanupState?.nativeLifecycleMode === "per_turn" ? "saved_disposition_not_stop_and_retain" : "lifecycle_unknown")
+          : offeredLifecycle.sandboxResource !== "stop_and_reuse" ? "not_stop_and_reuse"
+          : cancelledRun !== null ? "cancelled" : "unknown",
+        savedLifecycleMode: cleanupState?.nativeLifecycleMode ?? null,
+        savedResourceDisposition: cleanupState?.nativeResourceDisposition ?? null },
+        "per-turn keep-up not offered to a succeeded run");
+    }
     const releaseResult = await envOrchestrator
       .releaseForRun({
         heartbeatRunId: input.runId,
