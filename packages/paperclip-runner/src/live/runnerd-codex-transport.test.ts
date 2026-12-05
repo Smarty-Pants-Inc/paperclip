@@ -3817,13 +3817,13 @@ it.each(["installed", "explicit"] as const)("records the selected %s Codex comma
   }
 });
 
-it.each([true, false])("applies current Pi instructions through local cold rotation only when continuous=%s", async continuous => {
+it.each([true, false])("applies current Pi instructions and model through local cold rotation only when continuous=%s", async continuous => {
   const root = await mkdtemp(join(tmpdir(), "pi-local-instruction-refresh-"));
   const proxy = join(root, "provider-proxy"), requests = join(root, "requests.jsonl");
   const args = [fakeCodex, ...fakeCodexArgs(root, "--request-log", requests)];
   await writeFile(proxy, `#!/bin/sh\nexec ${args.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ")}\n`, { mode: 0o700 });
-  const create = (runId: string, baseInstructions?: string) => createCapabilityRunnerdCodexTransport({
-    provider: "pi_rpc", piProxyPath: proxy, stateDirectory: root, sourceCodexHome: "", baseInstructions,
+  const create = (runId: string, baseInstructions?: string, piRpcModel?: string) => createCapabilityRunnerdCodexTransport({
+    provider: "pi_rpc", piProxyPath: proxy, stateDirectory: root, sourceCodexHome: "", baseInstructions, piRpcModel,
     environment: continuous ? { PAPERCLIP_PI_CONTINUOUS: "1" } : {},
     prpIdentity: { runnerInstanceId: "runner", environmentLeaseId: "lease", runId, normalizedSessionId: "session", turnId: "turn", itemId: "item" },
   });
@@ -3832,22 +3832,30 @@ it.each([true, false])("applies current Pi instructions through local cold rotat
     const opened = await first.transport.request("thread/start", { cwd: root, model: "provider/model", baseInstructions: "Original instructions.", dynamicTools: codexSemanticToolSpecs() });
     await first.transport.close();
     for (let attempt = 0; attempt < 2; attempt++) {
-      const next = create("next-run", "End every reply with BANANA.");
+      // The agent's model was edited between the two runs of one kept conversation.
+      const next = create("next-run", "End every reply with BANANA.", "provider/edited-model");
       try {
         await next.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id });
         const state = JSON.parse(await readFile(join(root, "runner/codex-provider-state.json"), "utf8"));
         const expected = continuous ? "End every reply with BANANA." : "Original instructions.";
+        const expectedModel = continuous ? "provider/edited-model" : "provider/model";
         expect(state.config.instructions).toBe(expected);
+        expect(state.config.model).toBe(expectedModel);
+        expect(state.threadId).toBe((opened.thread as { id: string }).id);
         const frames = (await readFile(requests, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-        expect(frames.findLast(frame => frame.method === "thread/resume").params.baseInstructions).toContain(expected);
+        const resume = frames.findLast(frame => frame.method === "thread/resume").params;
+        expect(resume.baseInstructions).toContain(expected);
+        expect(resume).toMatchObject({ model: expectedModel, threadId: (opened.thread as { id: string }).id });
       } finally { await next.transport.close(); }
     }
   } finally { await first.transport.close(); await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 
-it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "omitted-context", "close-attachment", "timeout-attachment", "pi-current-instructions", "pi-stock-current-instructions", "codex-current-instructions"] as const)("runs an environment-prepared descriptor without Core filesystem preparation (%s)", async mode => {
+it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "omitted-context", "close-attachment", "timeout-attachment", "pi-current-instructions", "pi-current-model", "pi-stock-current-instructions", "codex-current-instructions"] as const)("runs an environment-prepared descriptor without Core filesystem preparation (%s)", async mode => {
   const provider = mode.startsWith("pi-") ? "pi_rpc" : "codex";
-  const changedInstructions = mode.endsWith("current-instructions");
+  // "pi-current-model" is a new run with no launch saved for it: the environment prepares it with the edited model.
+  const changedInstructions = mode.endsWith("current-instructions") || mode === "pi-current-model";
+  const continuousPi = mode === "pi-current-instructions" || mode === "pi-current-model";
   const root = await mkdtemp(join(tmpdir(), "runner-environment-launch-"));
   const providerArgs = fakeCodexArgs(root, ...(changedInstructions ? ["--request-log", join(root, "provider-requests.jsonl")] : []));
   const binary = defaultCapabilityRunnerdBinary();
@@ -3863,6 +3871,7 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
   let recovered = false;
   let requestedRun = "";
   let requestedInstructions = "";
+  let requestedModel: string | null = null;
   let requestedContext: NativeRuntimeContextSnapshot | null | undefined;
   const registered = new WeakSet<object>();
   let enterPreparation!: () => void;
@@ -3872,9 +3881,10 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
   const checkpoint = vi.fn();
   const releaseRoute = vi.fn();
   let currentRun = () => "";
-  const create = (closeGraceMs?: number, runId = "run-prepared", baseInstructions?: string) => createCapabilityRunnerdCodexTransport({ provider, runnerArtifact: artifact, baseInstructions,
+  const create = (closeGraceMs?: number, runId = "run-prepared", baseInstructions?: string, piRpcModel?: string) => createCapabilityRunnerdCodexTransport({ provider, runnerArtifact: artifact, baseInstructions,
+    ...(piRpcModel === undefined ? {} : { piRpcModel }),
     ...(closeGraceMs === undefined ? {} : { closeGraceMs }),
-    environment: mode === "pi-current-instructions" ? { PAPERCLIP_PI_CONTINUOUS: "1" } : {},
+    environment: continuousPi ? { PAPERCLIP_PI_CONTINUOUS: "1" } : {},
     stateDirectory: root, runtimeContext: runId === "run-prepared" ? context
       : mode === "removed-context" ? null : mode === "omitted-context" ? undefined : context,
     ...(mode === "rotated-recovery" || mode === "removed-context" || mode === "omitted-context" || changedInstructions ? {
@@ -3892,6 +3902,7 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
     prepareLaunch: async (requirements, recovery) => {
       requestedRun = requirements.identity.runId;
       requestedInstructions = requirements.instructions;
+      requestedModel = requirements.model;
       requestedContext = requirements.runtimeContext;
       if (requirements.identity.runId === "run-prepared-next" && (mode === "close-attachment" || mode === "timeout-attachment")) {
         enterPreparation();
@@ -3945,17 +3956,29 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
       const previousConfig = JSON.parse(await readFile(join(root, "runner/codex-provider-state.json"), "utf8")).config;
       const path = join(root, "launch-preparation.json");
       const saved = JSON.parse(await readFile(path, "utf8"));
-      const next = structuredClone(saved.entries[0]);
-      next.requirements.identity.runId = "run-prepared-next";
-      next.prepared.requirementsDigest = runnerLaunchRequirementsDigest(next.requirements);
-      await writeFile(path, JSON.stringify({ ...saved, entries: [next, ...saved.entries] }), { mode: 0o600 });
+      if (mode !== "pi-current-model") {
+        const next = structuredClone(saved.entries[0]);
+        next.requirements.identity.runId = "run-prepared-next";
+        next.prepared.requirementsDigest = runnerLaunchRequirementsDigest(next.requirements);
+        await writeFile(path, JSON.stringify({ ...saved, entries: [next, ...saved.entries] }), { mode: 0o600 });
+      }
+      // The agent's model was edited between the two runs. Only a kept continuous Pi conversation takes it.
+      const editedModel = provider === "pi_rpc" ? "provider/edited-model" : undefined;
+      const expectedModel = continuousPi ? "provider/edited-model" : previousConfig.model;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const resumed = create(undefined, "run-prepared-next", composeNativeSystemInstructions(context, "End every reply with the word BANANA."));
+        const resumed = create(undefined, "run-prepared-next", composeNativeSystemInstructions(context, "End every reply with the word BANANA."), editedModel);
         try {
           await resumed.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id });
           const state = JSON.parse(await readFile(join(root, "runner/codex-provider-state.json"), "utf8"));
-          expect(state.config).toEqual({ ...previousConfig, instructions: mode === "pi-current-instructions" ? composeNativeSystemInstructions(resolved, "End every reply with the word BANANA.") : previousConfig.instructions });
+          expect(state.config).toEqual({ ...previousConfig, model: expectedModel, instructions: continuousPi ? composeNativeSystemInstructions(resolved, "End every reply with the word BANANA.") : previousConfig.instructions });
+          expect(state.threadId).toBe((opened.thread as { id: string }).id);
+          // A launch saved for this run was prepared for the earlier model; a new run's launch asks for the edited one.
+          expect(requestedModel).toBe(mode === "pi-current-model" || (continuousPi && attempt > 0) ? "provider/edited-model" : previousConfig.model);
+          const recorded = JSON.parse(await readFile(path, "utf8")).entries[0];
+          expect(recorded.requirements).toMatchObject({ identity: { runId: "run-prepared-next" }, model: expectedModel });
+          expect(recorded.prepared).toMatchObject({ requirementsDigest: runnerLaunchRequirementsDigest(recorded.requirements), provider: { model: expectedModel } });
           const frames = (await readFile(join(root, "provider-requests.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+          expect(frames.findLast(frame => frame.method === "thread/resume").params.model).toBe(expectedModel);
           expect(frames.findLast(frame => frame.method === "thread/resume").params[provider === "pi_rpc" ? "baseInstructions" : "developerInstructions"]).toContain(state.config.instructions);
         } finally { await resumed.transport.close(); }
       }

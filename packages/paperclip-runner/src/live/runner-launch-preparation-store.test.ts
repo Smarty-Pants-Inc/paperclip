@@ -78,3 +78,28 @@ it("keeps the active run when multiple new attachment attempts fail", () => {
     expect(JSON.parse(readFileSync(join(root, "launch-preparation.json"), "utf8")).entries).toHaveLength(2);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+it("lets a cold Pi refresh change the model and text of a saved launch, nothing else", () => {
+  const root = mkdtempSync(join(tmpdir(), "runner-preparation-pi-model-"));
+  try {
+    const store = new RunnerLaunchPreparationStore(root);
+    const requirements = runnerProviderLaunchRequirements({ provider: "pi_rpc" },
+      { runnerInstanceId: "runner", environmentLeaseId: "lease", normalizedSessionId: "session", runId: "run",
+        turnId: "turn", itemId: "item" }, { model: "provider/model-a", conversationMode: "conversation" }, null, "Core instructions");
+    const prepared = { configurationId: "run", requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+      provider: createRunnerProviderLaunch(requirements, { options: { codexArgs: [] }, root: "/guest/state", cwd: "/guest/work",
+        codexHome: "/guest/.codex", providerNodeCommand: "", piProxyPath: "/guest/pi-proxy", opencodeProxyPath: "", acpxSidecarPath: "" }) };
+    store.save(requirements, prepared, requirements.identity);
+    const edited = { ...requirements, model: "provider/model-b" };
+    const editedPrepared = { ...prepared, requirementsDigest: runnerLaunchRequirementsDigest(edited),
+      provider: { ...prepared.provider, model: "provider/model-b" } };
+    // Without the cold refresh the saved launch stays exact.
+    expect(() => store.save(edited, editedPrepared, requirements.identity)).toThrow("runner_prepared_launch_recovery_changed");
+    // The refresh never moves the launch itself.
+    expect(() => store.save(edited, { ...editedPrepared, provider: { ...editedPrepared.provider, cwd: "/guest/other" } },
+      requirements.identity, true)).toThrow("runner_prepared_launch_recovery_changed");
+    expect(store.load(requirements.identity)).toEqual({ requirements, prepared });
+    store.save(edited, editedPrepared, requirements.identity, true);
+    expect(new RunnerLaunchPreparationStore(root).load(requirements.identity)).toEqual({ requirements: edited, prepared: editedPrepared });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
