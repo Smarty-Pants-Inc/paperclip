@@ -629,6 +629,22 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   };
   let originalWake = locate();
   if (!originalWake) { assignmentMarkdown = ""; originalWake = locate(); }
+  // Not found: the prompt is not this continuation's render. The kept session's
+  // prepare cut it for a session that had read the messages it left out, and
+  // the prompt names each one (coverage.omitted). This fresh session has read
+  // nothing. An agent's old comment may stay cut; a person's message may not.
+  // Its body cannot be put back into a prompt cut elsewhere, so refuse by name.
+  const leftOut = originalWake ? [] : continuation.messages.filter(message => message.authorType === "user" && !message.createdByRunId && !message.deleted
+    && originalPrompt.includes(JSON.stringify({ id: message.id, updatedAt: message.updatedAt })));
+  if (leftOut.length > 0) {
+    const bytes = leftOut.map(message => Buffer.byteLength(message.body));
+    throw new NativeTurnPromptExceedsCommandBoundError(recordNativePromptRefusalMeasure({ kind: "unread_messages", count: leftOut.length,
+      bytes: bytes.reduce((sum, size) => sum + size, 0), remedies: nativePromptRefusalRemedies("unread_messages") }, {
+      totalBytes: commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES,
+      // copies 0: these parts are a person's messages that are NOT in the turn.
+      parts: bytes.sort((a, b) => b - a).slice(0, 8).map(size => ({ kind: "unread_message", bytes: size, encodedBytes: 0, copies: 0 })),
+    }));
+  }
   // An opaque/older bootstrap is still a fresh turn: budget it WHOLE rather
   // than treating a failed substring match as a terminal, causeless refusal.
   const cause = () => protectedNativePromptCause(execution.task.description ?? "", originalWake ? originalPrompt.replace(originalWake, "") : originalPrompt,

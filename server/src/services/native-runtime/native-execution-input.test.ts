@@ -1168,6 +1168,28 @@ describe("native serialized-command budget", () => {
     expect(retained.messages.map(m => m.id)).not.toContain(c.messages[1]!.id);
     expect(retained.coverage).toMatchObject({ omitted: expect.arrayContaining([{ id: c.messages[1]!.id, updatedAt: c.messages[1]!.updatedAt }]) });
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
+    // The resume then fails: the saved wake is still whole, and this prompt, cut
+    // for the kept session, would go to a fresh session that has read nothing.
+    // Left-out agent comments may stay cut. A left-out person's message refuses
+    // the turn by name; nothing is sent and the prompt is not changed.
+    for (const author of ["agent", "user"] as const) {
+      const saved = shape(3, 100);
+      saved.messages[0]!.authorType = author;
+      saved.messages[1]!.body = c.messages[1]!.body;
+      saved.originCommentIds = [saved.messages.at(-1)!.id];
+      const kept = prepare(saved);
+      expect(kept.retained.coverage).toMatchObject({ omitted: [saved.messages[0], saved.messages[1]].map(m => ({ id: m!.id, updatedAt: m!.updatedAt })) });
+      const cut = kept.input.task.prompt, resumeFails = () => budgetNativeFreshFallback(kept.input, { executionContinuation: saved });
+      if (author === "agent") expect(resumeFails()).toBe(saved);
+      else {
+        const error = (() => { try { resumeFails(); } catch (caught) { return caught as Error & { promptMeasure?: unknown }; } })();
+        expect(error).toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_messages", count: 1,
+          bytes: Buffer.byteLength(saved.messages[0]!.body), remedies: ["edit_message", "delete_own_message", "new_followup_task"] } });
+        expect(String(error)).toMatch(/^Error: native_turn_prompt_exceeds_command_bound: 1 unread messages total 1 KB\..*\[native_prompt_cause=unread_messages:\d+:count=1:/);
+        expect(error!.promptMeasure).toMatchObject({ limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES, parts: [{ kind: "unread_message", bytes: Buffer.byteLength(saved.messages[0]!.body), copies: 0 }] });
+      }
+      expect(kept.input.task.prompt).toBe(cut);
+    }
   });
   it("C31 fresh fallback refuses a snapshot already missing old-generation omitted bodies", () => {
     const c = shape(3, 100);
