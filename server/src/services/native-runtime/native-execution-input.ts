@@ -2,7 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
+import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
@@ -518,18 +518,33 @@ function protectedNativePromptCause(description: string, assignment: string, con
     const sanitized = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
     const encoded = JSON.stringify(sanitized).slice(1, -1).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
     // Byte search avoids quadratic near-matches in long repeated person text.
-    let saving = 0;
-    if (sanitized.length > 0) for (const value of new Set([JSON.stringify(encoded).slice(1, -1), encoded, sanitized])) {
+    // The last two forms are the assignment section's copy: there < and > stay
+    // literal and control characters are escaped, not removed.
+    let saving = 0, encodedBytes = 0, copies = 0;
+    if (sanitized.length > 0) for (const value of new Set([JSON.stringify(encoded).slice(1, -1), encoded, sanitized,
+      JSON.stringify(sanitized).slice(1, -1), JSON.stringify(text.trim()).slice(1, -1)])) {
       const needle = Buffer.from(value);
-      if (renderedBuffer.indexOf(needle) < 0) continue;
+      let at = needle.length > 0 ? renderedBuffer.indexOf(needle) : -1;
+      if (at < 0) continue;
       // JSON string encoding is additive across these UTF-8 substring boundaries.
       // Count the removed slice's encoded bytes, not the whole envelope twice
       // per candidate (quadratic work on a large unread message set).
-      saving = Buffer.byteLength(JSON.stringify(value)) - 2;
-      break;
+      const one = Buffer.byteLength(JSON.stringify(value)) - 2;
+      if (saving === 0) saving = one;
+      // Only the brief and the assignment are carried more than once, each copy
+      // at its own escape depth. Count those for the saved measurement; a
+      // message body is rendered once, so do not rescan the turn for each.
+      if (kind !== "task_description" && kind !== "protected_input") { encodedBytes = one; copies = 1; break; }
+      for (; at >= 0; at = renderedBuffer.indexOf(needle, at + needle.length)) { encodedBytes += one; copies += 1; }
     }
-    return { kind, bytes: Buffer.byteLength(text), saving, unread };
+    return { kind, bytes: Buffer.byteLength(text), saving, unread, encodedBytes, copies };
   };
+  // Saved beside the cause: the whole turn and the largest located parts.
+  const measured = (cause: NativePromptRefusalCause) => Number.isFinite(totalBytes) ? recordNativePromptRefusalMeasure(cause, {
+    totalBytes, limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES,
+    parts: [...candidates].sort((a, b) => b.encodedBytes - a.encodedBytes).slice(0, 8)
+      .map(candidate => ({ kind: candidate.kind, bytes: candidate.bytes, encodedBytes: candidate.encodedBytes, copies: candidate.copies })),
+  }) : cause;
   const candidates = [
     part("task_description", description), part("protected_input", description ? assignment.replace(description, "") : assignment),
     ...[...(continuation?.humanResponses ?? []).map(answer => answer.result), ...(interactionResponses ?? []).map(answer => answer.response.result)]
@@ -540,13 +555,13 @@ function protectedNativePromptCause(description: string, assignment: string, con
       part(message === newest ? "newest_message" : !read.has(message.id) ? "unread_message" : "protected_input", message.body, !read.has(message.id))) ?? []),
   ].filter(candidate => candidate.saving > 0).sort((a, b) => b.bytes - a.bytes);
   const single = candidates.find(candidate => totalBytes - candidate.saving <= NATIVE_TURN_KNOWN_MAX_BYTES);
-  if (single) return { kind: single.kind, bytes: single.bytes, remedies: nativePromptRefusalRemedies(single.kind) };
+  if (single) return measured({ kind: single.kind, bytes: single.bytes, remedies: nativePromptRefusalRemedies(single.kind) });
   const unread = candidates.filter(candidate => candidate.unread);
   if (unread.length > 1 && totalBytes - unread.reduce((sum, candidate) => sum + candidate.saving, 0) <= NATIVE_TURN_KNOWN_MAX_BYTES)
-    return { kind: "unread_messages", bytes: unread.reduce((sum, candidate) => sum + candidate.bytes, 0), count: unread.length, remedies: nativePromptRefusalRemedies("unread_messages") };
+    return measured({ kind: "unread_messages", bytes: unread.reduce((sum, candidate) => sum + candidate.bytes, 0), count: unread.length, remedies: nativePromptRefusalRemedies("unread_messages") });
   const locatedBytes = candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
-  return { kind: "protected_inputs", bytes: locatedBytes || totalBytes,
-    measure: locatedBytes ? "protected_parts" : "envelope_with_reserve", remedies: nativePromptRefusalRemedies("protected_inputs") };
+  return measured({ kind: "protected_inputs", bytes: locatedBytes || totalBytes,
+    measure: locatedBytes ? "protected_parts" : "envelope_with_reserve", remedies: nativePromptRefusalRemedies("protected_inputs") });
 }
 
 /** Match rendered JSON data without depending on PostgreSQL JSONB key order.
@@ -589,17 +604,24 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
       measure: "envelope_with_reserve", remedies: nativePromptRefusalRemedies("protected_inputs") });
   }
   const payload = caseWakeWithInstructionReference(wakePayload, caseContext);
+  const originalPrompt = execution.task.prompt;
+  // The bootstrap leaves a description objective to its assignment section when
+  // that section carries the text. Attest from the same prompt so this render
+  // finds it; a bootstrap that carried both copies is found by the second try.
+  let assignmentMarkdown = originalPrompt;
   const render = (value: ExecutionContinuationEnvelope) => selectPaperclipPromptSections({
     paperclipWake: { ...(payload as Record<string, unknown>), executionContinuation: value },
     paperclipTaskMarkdownAssignment: "Task assignment is already in the full prompt.",
     conversationMode: execution.provider.kind === "pi_rpc" && execution.provider.conversationMode === true,
-  }, { resumedSession: false, includeCommunicationGuidance: false, nativeWakeReaderAvailable: true }).wakePrompt;
-  const originalPrompt = execution.task.prompt;
-  let originalWake = render(continuation);
-  if (originalWake && !originalPrompt.includes(originalWake)) {
-    const index = orderIndependentWakeMatch(originalPrompt).indexOf(orderIndependentWakeMatch(originalWake));
-    originalWake = index < 0 ? "" : originalPrompt.slice(index, index + originalWake.length);
-  }
+  }, { resumedSession: false, includeCommunicationGuidance: false, nativeWakeReaderAvailable: true, assignmentMarkdown }).wakePrompt;
+  const locate = () => {
+    const wake = render(continuation);
+    if (!wake || originalPrompt.includes(wake)) return wake;
+    const index = orderIndependentWakeMatch(originalPrompt).indexOf(orderIndependentWakeMatch(wake));
+    return index < 0 ? "" : originalPrompt.slice(index, index + wake.length);
+  };
+  let originalWake = locate();
+  if (!originalWake) { assignmentMarkdown = ""; originalWake = locate(); }
   // An opaque/older bootstrap is still a fresh turn: budget it WHOLE rather
   // than treating a failed substring match as a terminal, causeless refusal.
   const cause = () => protectedNativePromptCause(execution.task.description ?? "", originalWake ? originalPrompt.replace(originalWake, "") : originalPrompt,
