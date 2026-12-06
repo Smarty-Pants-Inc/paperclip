@@ -844,14 +844,70 @@ describe("native serialized-command budget", () => {
   it.each(["task_description", "newest_message"] as const)("reports the protected %s cause without suggesting a fresh session", kind => {
     const c = shape(3, 100);
     if (kind === "newest_message") c.messages.at(-1)!.body = "x".repeat(600000);
+    let refused: unknown;
     try {
       prepare(c, kind === "task_description" ? { issue: { ...args.issue, description: "x".repeat(600000) }, taskPrompt: "x".repeat(600000) } : {});
       throw new Error("oversized protected input was accepted");
     } catch (error) {
       expect(error).toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind, bytes: 600000, remedies: kind === "task_description" ? ["edit_task_description", "new_followup_task"] : ["edit_message", "delete_own_message", "new_followup_task"] } });
       expect(String(error)).not.toMatch(/new session|compact/);
+      refused = error;
     }
+    if (kind === "task_description") for (const size of [72_853, 100_000]) longBriefGoesOnce(size);
+    // The refusal also keeps the whole turn's size and each located part's bytes.
+    expect(refused).toMatchObject({ promptMeasure: { limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES, totalBytes: expect.any(Number),
+      parts: expect.arrayContaining([{ kind, bytes: 600000, encodedBytes: 600000, copies: 1 }]) } });
+    expect((refused as { promptMeasure: { totalBytes: number } }).promptMeasure.totalBytes).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
   });
+  function longBriefGoesOnce(size: number) {
+    // SMA-5632 (72,853 B) and 100 KB: a first turn with no person message. The
+    // wake's own copy of a brief is cut at 12,000 chars, so the objective went
+    // out as a SECOND whole copy, escaped one level deeper. The brief here is a
+    // pasted session export (JSON inside JSON strings). It must go once, complete.
+    const line = JSON.stringify(JSON.stringify({ type: "tool_result", content: JSON.stringify({ ok: false, args: { path: "a\\b", text: "<x>\n\"q\"" } }) })) + "\n";
+    const description = ("# Brief\n" + line.repeat(Math.ceil(size / line.length))).slice(0, size - 1) + ".";
+    expect(Buffer.byteLength(description)).toBe(size);
+    const bootstrap = (text: string, actions = 0, bound = true) => {
+      const issue = { ...args.issue, description: text };
+      const continuation: ExecutionContinuationEnvelope = { ...shape(2, 10, actions), messages: [], originCommentIds: [], objective: text,
+        objectiveSource: { kind: "description", id: issue.id, revision: createHash("sha256").update(text.trim()).digest("hex") },
+        trigger: { reason: "issue_assigned", interactionId: null, sourceRunId: null },
+        coverage: { kind: "full_task_history", throughCommentId: null, summaryThroughCommentId: null } };
+      const wakePayload = { reason: "issue_assigned", executionContinuation: continuation, truncated: true, fallbackFetchNeeded: true,
+        issue: { id: issue.id, identifier: issue.identifier, title: issue.title, description: text.slice(0, 12_000), descriptionTruncated: true, status: "todo", priority: "medium", workMode: "standard" } };
+      return { wakePayload, input: buildNativeExecutionInput({ ...args, issue, boundCommandBytes: bound, normalizedSessionId: null,
+        taskPrompt: "# BUDGET-1: Continue\n\nIssue description:\n```text\n" + text + "\n```", wakePayload }) };
+    };
+    const carried = (prompt: string) => prompt.split(description).length - 1;
+    const { input } = bootstrap(description);
+    const oneCopy = Buffer.byteLength(JSON.stringify(JSON.stringify(description))) - 6;
+    // The second copy was the wake's fenced JSON: one more JSON pass, < and > as \u003c.
+    const objectiveCopy = Buffer.byteLength(JSON.stringify(JSON.stringify(JSON.stringify(description).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")))) - 6;
+    expect(oneCopy + objectiveCopy).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(oneCopy + 16_000);
+    expect(carried(input.task.prompt)).toBe(1);
+    expect(input.task.prompt).not.toContain('"objective":');
+    expect(input.task.prompt).toContain('"objectiveSource":{"kind":"description","id":"task"');
+    // History beside the long brief is still cut around it, in prepare and in a failed-resume bootstrap.
+    const cut = bootstrap(description, 200);
+    expect(cut.input.task.prompt).toContain("History was cut for this turn:");
+    expect(carried(cut.input.task.prompt)).toBe(1);
+    const stock = bootstrap(description, 200, false);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock.input))).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
+    budgetNativeFreshFallback(stock.input, stock.wakePayload);
+    expect(stock.input.task.prompt).toContain("History was cut for this turn:");
+    expect(carried(stock.input.task.prompt)).toBe(1);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock.input))).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
+    // A changed brief is not attested by an older objective: both stay, nothing is dropped.
+    const stale = bootstrap(description.slice(0, 20_000));
+    const staleWake = stale.wakePayload.executionContinuation;
+    staleWake.objective = "An earlier brief. " + "e".repeat(13_000);
+    expect(buildNativeExecutionInput({ ...args, issue: { ...args.issue, description: description.slice(0, 20_000) }, boundCommandBytes: true, normalizedSessionId: null,
+      taskPrompt: stale.input.task.prompt, wakePayload: stale.wakePayload }).task.prompt).toContain('"objective":"An earlier brief. ');
+    // One copy of 1 MB still cannot fit the journal frame: refused by name with its sizes, never cut.
+    if (size === 100_000) expect(() => bootstrap("m".repeat(1_000_000))).toThrow(expect.objectContaining({ promptCause: { kind: "task_description", bytes: 1_000_000, remedies: ["edit_task_description", "new_followup_task"] },
+      promptMeasure: { totalBytes: expect.any(Number), limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES, parts: [expect.objectContaining({ kind: "task_description", bytes: 1_000_000, encodedBytes: 1_000_000, copies: 1 })] } }));
+  }
   it("attributes a selected delta message to its source, not the equal unsent description", () => {
     const c = shape(3, 100), body = "n".repeat(480000);
     c.messages.at(-1)!.body = body;

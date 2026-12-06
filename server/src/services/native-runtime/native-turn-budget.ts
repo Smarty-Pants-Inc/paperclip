@@ -156,11 +156,27 @@ export function nativeInputRevision(issue: { title: string; description: string 
   };
   return { ...revision, fingerprint: createHash("sha256").update(JSON.stringify(revision)).digest("hex") };
 }
+/** Sizes behind a refusal, kept BESIDE the cause: a saved cause is compared
+ * whole and names one part only. totalBytes, limitBytes and encodedBytes are
+ * command-encoded bytes (all located copies of that part); bytes is the part's
+ * raw UTF-8 size. At most the eight largest located parts are kept. */
+export type NativePromptRefusalMeasure = {
+  totalBytes: number; limitBytes: number;
+  parts: Array<{ kind: string; bytes: number; encodedBytes: number; copies: number }>;
+};
+const refusalMeasures = new WeakMap<object, NativePromptRefusalMeasure>();
+export function recordNativePromptRefusalMeasure<T extends NativePromptRefusalCause>(cause: T, measure: NativePromptRefusalMeasure): T {
+  refusalMeasures.set(cause, measure);
+  return cause;
+}
 export class NativeTurnPromptExceedsCommandBoundError extends Error {
   inputRevision?: NativeInputRevision;
+  promptMeasure?: NativePromptRefusalMeasure;
   readonly code = NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
   constructor(readonly promptCause?: NativePromptRefusalCause) {
     super(`${NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND}: ${nativePromptRefusalDetail(promptCause)}${promptCause ? ` [native_prompt_cause=${promptCause.kind}:${promptCause.bytes}${promptCause.count === undefined ? "" : `:count=${promptCause.count}`}${promptCause.measure === undefined ? "" : `:measure=${promptCause.measure}`}:remedies=${promptCause.remedies.join(",")}]` : ""}`);
+    const measure = promptCause && refusalMeasures.get(promptCause);
+    if (measure) this.promptMeasure = measure;
   }
 }
 
