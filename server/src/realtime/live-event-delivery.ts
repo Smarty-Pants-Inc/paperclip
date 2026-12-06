@@ -32,6 +32,8 @@ export function createLiveEventDelivery(input: {
   socket: Socket;
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
+  observe?(event: LiveEvent): void;
+  admit?(event: LiveEvent): boolean;
   onError(error: unknown): void;
 }) {
   const { socket } = input;
@@ -57,6 +59,7 @@ export function createLiveEventDelivery(input: {
   let retainedItems = 0;
   let epoch = 0;
   let draining = false;
+  let accessRevision = 0;
   let disposed = false;
   let needsResync = false;
   let resyncReason = "delivery_overflow";
@@ -126,22 +129,34 @@ export function createLiveEventDelivery(input: {
         const item = queued.shift()!;
         try {
           if (item.epoch !== epoch || !wants(item.event)) continue;
+          // Invalidate at both observation and the ordered mutation boundary:
+          // earlier queued items may have populated fresh facts in between.
+          input.observe?.(item.event);
           pendingReadTimer = setTimeout(closeBacklog, CONGESTION_DEADLINE_MS);
           pendingReadTimer.unref?.();
-          const visible = await input.authorize(item.event, readsFor(item.seq));
-          if (!visible || item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
-          const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
-            ? visible : await input.decorate(visible);
-          if (item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
-          const encoded = JSON.stringify(decorated);
-          const bytes = Buffer.byteLength(encoded);
-          if (bytes > LIVE_DELIVERY_MAX_BYTES || retainedBytes - item.bytes + bytes + (socket.bufferedAmount ?? 0) > LIVE_DELIVERY_MAX_BYTES) {
-            overflow(); continue;
+          // A mutation observed while any awaited read/decorator is in flight
+          // fences its result. Reauthorize the SAME item, preserving the line
+          // and its original 5 s deadline; never send an obsolete allow.
+          while (item.epoch === epoch && wants(item.event) && isOpen()) {
+            const revision = accessRevision;
+            const visible = await input.authorize(item.event, readsFor(item.seq));
+            if (revision !== accessRevision) continue;
+            if (!visible || item.epoch !== epoch || !wants(item.event) || !isOpen()) break;
+            const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
+              ? visible : await input.decorate(visible);
+            if (revision !== accessRevision) continue;
+            if (item.epoch !== epoch || !wants(item.event) || !isOpen()) break;
+            const encoded = JSON.stringify(decorated);
+            const bytes = Buffer.byteLength(encoded);
+            if (bytes > LIVE_DELIVERY_MAX_BYTES || retainedBytes - item.bytes + bytes + (socket.bufferedAmount ?? 0) > LIVE_DELIVERY_MAX_BYTES) {
+              overflow(); break;
+            }
+            socket.send(encoded, error => {
+              if (error) socket.close(1011, "live delivery failed");
+              else resync();
+            });
+            break;
           }
-          socket.send(encoded, error => {
-            if (error) socket.close(1011, "live delivery failed");
-            else resync();
-          });
         } catch (error) {
           if (!isOpen()) continue;
           input.onError(error);
@@ -190,15 +205,17 @@ export function createLiveEventDelivery(input: {
     },
     enqueue(source: LiveEvent) {
       if (!isOpen()) return;
+      input.observe?.(source);
       if (source.type === "heartbeat.run.status") activityAt.delete(runId(source) ?? "");
       if (needsResync) return;
       const event = project(source);
-      if (!event) return;
+      if (!event || input.admit?.(event) === false) return;
       const bytes = Buffer.byteLength(JSON.stringify(event));
       if (!room(bytes)) { overflow(); return; }
       queued.push({ event, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
       void drain();
     },
+    invalidateAccess() { accessRevision += 1; closeReads(); },
     requestResync: () => overflow("controller_change"),
     dispose,
     metrics: () => ({ retainedBytes, retainedItems, negotiated, revision, needsResync }),
