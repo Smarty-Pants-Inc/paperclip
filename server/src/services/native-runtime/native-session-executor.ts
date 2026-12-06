@@ -11396,6 +11396,8 @@ export async function executePaperclipNativeSession(input: {
   managedAiCredentialHome?: string;
   managedAiCredentialIdentity?: string;
   managedAiAccountIdentity?: string;
+  /** Name of the selected AI connection when it lists models and not this run's Pi model. */
+  piRpcModelNotServedBy?: string;
   managedAiCredentialWriteback?: ManagedAiCredentialWritebackBinding;
   billingIdentity?: Pick<AdapterExecutionResult, "provider" | "biller" | "billingType">;
   onTaskDispatched?: () => Promise<void> | void;
@@ -17915,6 +17917,8 @@ export async function createRunnerdBackend(input: {
   managedAiCredentialHome?: string;
   managedAiCredentialIdentity?: string;
   managedAiAccountIdentity?: string;
+  /** Name of the selected AI connection when it lists models and not this run's Pi model. */
+  piRpcModelNotServedBy?: string;
   managedAiCredentialWriteback?: ManagedAiCredentialWritebackBinding;
   onTaskDispatched?: () => Promise<void> | void;
   /** The provider process crashed on a signal on a resume and the saved session is kept: this run must end with its sandbox stopped and kept. */
@@ -20488,6 +20492,7 @@ async function createRunnerdBackendWithinSessionClaim(
             }
           : {}),
         ...(input.execution.provider.kind === "pi_rpc" ? { piRpcModel: input.execution.provider.model,
+          ...(input.piRpcModelNotServedBy === undefined ? {} : { piRpcModelNotServedBy: input.piRpcModelNotServedBy }),
           piRpcThinkingLevel: input.execution.provider.piRpcThinkingLevel,
           piRuntimeDirectory: remoteStateDirectory ?? root } : {}),
         ...(nativeProviderStartedTurns(input.execution.provider) ? { providerStartedTurns: true } : {}),
@@ -20594,9 +20599,16 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerProcessReconnectGraceMs: remoteTarget ? null : localRunnerProcessReconnectGraceMs(input.execution.session.lifecyclePolicy),
         environment: effectiveRunnerEnvironment,
         observability: input.observability,
-        onDiagnostic: message => diagnostics.record(
-          `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
-        ),
+        onDiagnostic: message => {
+          // The one line for a model edit that a kept conversation did not take: run log below, server log here.
+          if (message.startsWith("pi_model_not_adopted:")) {
+            logger.warn({ companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
+              runId: input.execution.binding.runId }, redactSensitiveText(message));
+          }
+          diagnostics.record(
+            `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
+          );
+        },
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution

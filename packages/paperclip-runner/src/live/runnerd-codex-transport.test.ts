@@ -3881,8 +3881,9 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
   const checkpoint = vi.fn();
   const releaseRoute = vi.fn();
   let currentRun = () => "";
-  const create = (closeGraceMs?: number, runId = "run-prepared", baseInstructions?: string, piRpcModel?: string) => createCapabilityRunnerdCodexTransport({ provider, runnerArtifact: artifact, baseInstructions,
-    ...(piRpcModel === undefined ? {} : { piRpcModel }),
+  const create = (closeGraceMs?: number, runId = "run-prepared", baseInstructions?: string, piRpcModel?: string,
+    served?: { piRpcModelNotServedBy: string; onDiagnostic: (message: string) => void }) => createCapabilityRunnerdCodexTransport({ provider, runnerArtifact: artifact, baseInstructions,
+    ...(piRpcModel === undefined ? {} : { piRpcModel }), ...served,
     ...(closeGraceMs === undefined ? {} : { closeGraceMs }),
     environment: continuousPi ? { PAPERCLIP_PI_CONTINUOUS: "1" } : {},
     stateDirectory: root, runtimeContext: runId === "run-prepared" ? context
@@ -3981,6 +3982,36 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
           expect(frames.findLast(frame => frame.method === "thread/resume").params.model).toBe(expectedModel);
           expect(frames.findLast(frame => frame.method === "thread/resume").params[provider === "pi_rpc" ? "baseInstructions" : "developerInstructions"]).toContain(state.config.instructions);
         } finally { await resumed.transport.close(); }
+      }
+      if (mode === "pi-current-model") {
+        // The next edit names a model the agent's AI connection does not serve. The conversation keeps its model,
+        // Pi is never asked for the other one, and one line says so.
+        const diagnostics: string[] = [];
+        const requestLog = join(root, "provider-requests.jsonl");
+        const resumes = async () => (await readFile(requestLog, "utf8")).trim().split("\n").map(line => JSON.parse(line)).filter(frame => frame.method === "thread/resume");
+        const resumesBefore = (await resumes()).length;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const kept = create(undefined, "run-prepared-unserved", composeNativeSystemInstructions(context, "End every reply with the word BANANA."), "provider/unserved-model",
+            { piRpcModelNotServedBy: "Test connection", onDiagnostic: message => { diagnostics.push(message); } });
+          try {
+            await kept.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id });
+            const state = JSON.parse(await readFile(join(root, "runner/codex-provider-state.json"), "utf8"));
+            expect(state.config).toEqual({ ...previousConfig, model: "provider/edited-model", instructions: composeNativeSystemInstructions(resolved, "End every reply with the word BANANA.") });
+            expect(state.threadId).toBe((opened.thread as { id: string }).id);
+            expect(requestedRun).toBe("run-prepared-unserved");
+            expect(requestedModel).toBe("provider/edited-model");
+            const recorded = JSON.parse(await readFile(path, "utf8")).entries[0];
+            expect(recorded.requirements).toMatchObject({ identity: { runId: "run-prepared-unserved" }, model: "provider/edited-model" });
+            expect(recorded.prepared).toMatchObject({ requirementsDigest: runnerLaunchRequirementsDigest(recorded.requirements), provider: { model: "provider/edited-model" } });
+            const resumed = await resumes();
+            expect(resumed.length).toBeGreaterThan(resumesBefore);
+            expect(resumed.at(-1).params).toMatchObject({ model: "provider/edited-model", threadId: (opened.thread as { id: string }).id });
+            expect(await readFile(requestLog, "utf8")).not.toContain("provider/unserved-model");
+          } finally { await kept.transport.close(); }
+        }
+        expect(diagnostics.filter(message => message.startsWith("pi_model_not_adopted:"))).toEqual([
+          "pi_model_not_adopted: the kept conversation stays on model \"provider/edited-model\"; the run's model \"provider/unserved-model\" is not served by AI connection \"Test connection\"",
+        ]);
       }
       return;
     }
