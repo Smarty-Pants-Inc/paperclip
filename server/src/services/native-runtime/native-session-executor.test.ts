@@ -22344,6 +22344,140 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
+  // F140 run c240995d (hq 12-06 00:39Z): the resumed box's harness inspection
+  // (a read-only `test -f ... && base64 <` command, timeoutMs 10_000) timed out
+  // in the Boat add-on, whose own command history then did not hold it. The
+  // add-on throws "result_unconfirmed, evidence=not_recorded (possibly ran)"
+  // and only its message crosses the plug-in RPC (JsonRpcCallError). The
+  // driver turned it into recovered:false, and allow_replacement_after_resume_failure
+  // archived the saved session and replaced the conversation.
+  it.each(([
+    ["not_recorded", true],
+    ["not_recorded", false],
+    ["unknown", false],
+    ["ran", false],
+  ] as const))("keeps the saved conversation when the resumed box's harness inspection is unconfirmed (evidence=%s, answers on re-run %s)", async (evidence, answersOnReRun) => {
+    const remoteCwd = join(isolatedStateDirectory, `remote-unconfirmed-${evidence}-${answersOnReRun}`);
+    const current: NativeExecutionInputV1 = { ...execution,
+      binding: { ...execution.binding, companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: randomUUID(), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    };
+    const runnerInstanceId = "unconfirmed-inspection-runner";
+    const priorIdentity = { runnerInstanceId, environmentLeaseId: "lease-unconfirmed", runId: randomUUID(),
+      normalizedSessionId: current.session.normalizedSessionId!, turnId: "turn-prior", itemId: "item-prior" };
+    const unconfirmed = () => new JsonRpcCallError({ code: -32002,
+      message: `Boat command result_unconfirmed, evidence=${evidence} (possibly ran).` });
+    let inspections = 0;
+    const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
+      if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+        packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+        durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+      }) };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.170.0", stderr: "" };
+      if (command.args?.[1]?.includes("base64")) {
+        inspections += 1;
+        if (inspections === 1 || !answersOnReRun) throw unconfirmed();
+        try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8" }), stderr: "" }; }
+        catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
+      }
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+    const syncIn = vi.fn(async () => undefined);
+    const controllerArtifact = join(isolatedStateDirectory, `unconfirmed-fixture-runnerd-${evidence}-${answersOnReRun}`);
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    // The driver turns a preparation error into recovered:false with
+    // String(error) as its reason (codex-app-server-driver-impl.ts recoverSession).
+    const recover = vi.fn(async () => {
+      try { await options.prepareExternalRunnerState(); return { recovered: false, reason: "prepared" }; }
+      catch (error) { return { recovered: false, reason: String(error) }; }
+    });
+    state.createBackend.mockReturnValueOnce({ kind: "test", recoverSession: recover } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId, runnerIngressAuthorized: true,
+      runnerRemoteBinaryPath: controllerArtifact, runnerRemoteCodexPath: controllerArtifact,
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment",
+        leaseId: priorIdentity.environmentLeaseId, providerKey: "boat", reusableLeaseConfigured: true,
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
+        runner: { execute: remoteExecute, syncIn, syncOut: async (...args: Parameters<typeof copySyncedFiles>) => copySyncedFiles(...args) },
+        getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+          secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }], generation: "1", refresh: vi.fn(), close: vi.fn(async () => undefined) }),
+      } as never,
+    });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+      prepareExternalRunnerState: () => Promise<void>;
+    };
+    // The resumed sandbox keeps the prior run's suspended Runner and provider state.
+    const remoteSession = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions",
+      createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
+    const runnerState = durableRunnerState(priorIdentity, "suspended");
+    await mkdir(join(remoteSession, "runner"), { recursive: true });
+    await mkdir(join(remoteSession, "filesystem/codex-home"), { recursive: true });
+    await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState));
+    const providerPath = join(remoteSession, "runner/codex-provider-state.json");
+    await writeFile(providerPath, JSON.stringify({
+      schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared", threadId: "retained-provider-thread",
+      providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" },
+    }));
+    const before = await readFile(providerPath, "utf8");
+    const { logger } = await import("../../middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+    const recovery = backend.recoverSession!({ providerRecoveryPolicy: "allow_replacement_after_resume_failure" } as never,
+      { signal: new AbortController().signal });
+    if (answersOnReRun) {
+      // Boat's history showed the read-only inspection never ran: one re-run, inside the run's own recovery bound.
+      await expect(recovery).resolves.toEqual({ recovered: false, reason: "prepared" });
+    } else {
+      // Still unconfirmed (or ran/unknown, never re-run): the run fails and the
+      // saved conversation is kept for the product retry; it is never replaced.
+      await expect(recovery).rejects.toThrow(
+        `native_session_recovery_failed: JsonRpcCallError: Boat command result_unconfirmed, evidence=${evidence} (possibly ran).`);
+    }
+    expect(inspections).toBe(evidence === "not_recorded" ? 2 : 1);
+    expect(warn.mock.calls.filter(([, message]) => message === "remote harness state inspection unconfirmed")[0]).toEqual([
+      { err: expect.any(JsonRpcCallError), runId: current.binding.runId, rereading: evidence === "not_recorded" },
+      "remote harness state inspection unconfirmed",
+    ]);
+    expect(syncIn).not.toHaveBeenCalled();
+    expect(await readFile(providerPath, "utf8")).toBe(before);
+    expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
+  });
+
+  it.each([
+    ["JsonRpcCallError: Boat command result_unconfirmed, evidence=not_recorded (possibly ran).", true],
+    ["JsonRpcCallError: Boat command result_unconfirmed, evidence=unknown (possibly ran). Boat box archived.", true],
+    ["Error: Boat command result_unconfirmed, evidence=ran (possibly ran).", true],
+    ["Error: provider resumed a different session: Boat command result_unconfirmed, evidence=ran (possibly ran).", false],
+    ["provider resumed a different session", false],
+  ] as const)("keeps the saved conversation when any Boat command of the recovery is unconfirmed (%s)", async (reason, kept) => {
+    const remoteCwd = join(isolatedStateDirectory, `remote-unconfirmed-recovery-${randomUUID()}`);
+    const current: NativeExecutionInputV1 = { ...execution,
+      binding: { ...execution.binding, companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: randomUUID(), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    };
+    const controllerArtifact = join(isolatedStateDirectory, `unconfirmed-recovery-runnerd-${randomUUID()}`);
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    // The Runner's stage or launch command failed inside the driver's recovery.
+    state.createBackend.mockReturnValueOnce({ kind: "test", recoverSession: vi.fn(async () => ({ recovered: false, reason })) } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: "unconfirmed-recovery-runner",
+      runnerIngressAuthorized: true, runnerRemoteBinaryPath: controllerArtifact, runnerRemoteCodexPath: controllerArtifact,
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment",
+        leaseId: "lease-unconfirmed-recovery", providerKey: "boat", reusableLeaseConfigured: true,
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
+        runner: { execute: vi.fn(async () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })), syncIn: vi.fn(), syncOut: vi.fn() },
+        getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+          secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }], generation: "1", refresh: vi.fn(), close: vi.fn(async () => undefined) }),
+      } as never,
+    });
+    const recovery = backend.recoverSession!({ providerRecoveryPolicy: "allow_replacement_after_resume_failure" } as never,
+      { signal: new AbortController().signal });
+    if (kept) await expect(recovery).rejects.toThrow(`native_session_recovery_failed: ${reason}`);
+    else await expect(recovery).resolves.toMatchObject({ recovered: false, reason });
+  });
+
   it.each([
     ["a per-turn sandbox", false, true],
     ["a retained sandbox", true, false],
