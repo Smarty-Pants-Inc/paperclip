@@ -707,8 +707,9 @@ export async function applyRunnerGoalPrpEvent(
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
       const priorGoal = storedGoal(session);
+      // A comment on a task in review runs without checking it out, so its own current run may hand the row over, too.
       const currentFreshSession = issue?.executionRunId === nextRunId &&
-        issue.assigneeAgentId === binding.agentId && issue.status === "in_progress" &&
+        issue.assigneeAgentId === binding.agentId && (issue.status === "in_progress" || issue.status === "in_review") &&
         next?.runtimeMode === "native" && prior?.runtimeMode === "native" &&
         !!prior.nativeSessionId && (session.goalJson === null || priorGoal?.status === "complete");
       if (
