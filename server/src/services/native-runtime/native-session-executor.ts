@@ -16882,6 +16882,10 @@ export const REMOTE_RUNNER_PROCESS_POLL_MS = (() => {
   const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS);
   return Number.isInteger(value) && value >= 250 && value <= 60_000 ? value : 1_000;
 })();
+const REMOTE_RUNNER_PROCESS_EXIT_POLL_MS = (() => {
+  const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_EXIT_POLL_MS);
+  return Number.isInteger(value) && value >= 250 && value <= 60_000 ? value : null;
+})();
 
 // Linux boot identity plus start ticks identifies a process generation across
 // PID reuse. exec preserves both the launch shell's PID and its start ticks.
@@ -17548,6 +17552,48 @@ export function createRemoteRunnerProcessLauncher(input: {
     // Every later launch replaces a runner that was lost, possibly to a full disk.
     const relaunch = launches++ > 0;
     let exitConfirmed = false;
+    let exitHinted = false;
+    let exitPollMs: number | null = null;
+    let exitPollDueAt: number | null = null;
+    let ordinaryPollDueAt: number | null = null;
+    let wakeMonitor: (() => void) | null = null;
+    const expectExit = () => {
+      if (REMOTE_RUNNER_PROCESS_EXIT_POLL_MS === null || exitHinted || exitConfirmed) return;
+      // A hint only, latched per process so duplicate close/kill notices cannot
+      // restart the burst. Only the existing process probe can confirm exit.
+      exitHinted = true;
+      if (REMOTE_RUNNER_PROCESS_EXIT_POLL_MS >= REMOTE_RUNNER_PROCESS_POLL_MS) return;
+      exitPollMs = REMOTE_RUNNER_PROCESS_EXIT_POLL_MS;
+      exitPollDueAt = Date.now() + exitPollMs;
+      wakeMonitor?.();
+    };
+    const pauseMonitor = () => {
+      if (REMOTE_RUNNER_PROCESS_EXIT_POLL_MS === null) {
+        return new Promise<void>((resolve) => setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS));
+      }
+      ordinaryPollDueAt ??= Date.now() + REMOTE_RUNNER_PROCESS_POLL_MS;
+      if (exitPollMs !== null) exitPollDueAt ??= Date.now() + exitPollMs;
+      return new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout>;
+        const schedule = () => {
+          // Keep the ordinary deadline even across expedited probes. A hint
+          // during a sleep or an in-flight probe must never postpone it.
+          const dueAt = Math.min(ordinaryPollDueAt!, exitPollDueAt ?? Infinity);
+          timer = setTimeout(() => {
+            wakeMonitor = null;
+            if (ordinaryPollDueAt === dueAt) ordinaryPollDueAt = null;
+            if (exitPollDueAt === dueAt) {
+              exitPollDueAt = null;
+              const next = exitPollMs! * 2;
+              exitPollMs = next < REMOTE_RUNNER_PROCESS_POLL_MS ? next : null;
+            }
+            resolve();
+          }, Math.max(0, dueAt - Date.now()));
+        };
+        wakeMonitor = () => { clearTimeout(timer); schedule(); };
+        schedule();
+      });
+    };
     // Set immediately before the launch RPC. Until then no sandbox command
     // could have started runnerd, so a staging failure proves no process.
     let launchDispatched = false;
@@ -17595,7 +17641,7 @@ export function createRemoteRunnerProcessLauncher(input: {
           ],
           bypassSession: true,
           timeoutMs: 10_000,
-        }).catch(async () => {
+        }).then(() => expectExit()).catch(async () => {
           // kill() follows Node's synchronous child-process contract. A deleted
           // sandbox or failed signal RPC must not reject outside that boundary
           // and crash the controller. This is not a termination receipt: the
@@ -17796,16 +17842,12 @@ export function createRemoteRunnerProcessLauncher(input: {
             spec.isRunnerConnected?.() !== true ||
             Date.now() - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS
           ) throw error;
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
-          );
+          await pauseMonitor();
           continue;
         }
         supervisionUnknownSince = null;
         if (observed.exitCode === 0 && !observed.timedOut) {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
-          );
+          await pauseMonitor();
           continue;
         }
         if (observed.exitCode !== 45) {
@@ -17875,6 +17917,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       completion,
       get startedAt() { return launchedIdentity?.startedAt; },
       isExitConfirmed: () => exitConfirmed,
+      ...(REMOTE_RUNNER_PROCESS_EXIT_POLL_MS === null ? {} : { expectExit }),
     };
   };
 }

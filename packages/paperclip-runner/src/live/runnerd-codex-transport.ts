@@ -5979,7 +5979,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // Runner exits on that acknowledgement, possibly while the barrier is
       // still reading durable state, and a Core-dialed route would otherwise
       // redial it. The release path quiesces its route the same way.
-      const stopObservingExit = this.#core.onRunnerExitCommitted(() => this.#quiesceControlPlaneRoutes());
+      const closingHandle = this.#handle;
+      const onExitCommitted = () => {
+        this.#quiesceControlPlaneRoutes();
+        closingHandle?.expectExit?.();
+      };
+      const stopObservingExit = this.#core.onRunnerExitCommitted(onExitCommitted);
       const suspendStartedAt = Date.now();
       try {
         runnerSuspended = !lostLocalRunner && await awaitRunnerSuspensionBarrier({
@@ -6006,7 +6011,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           onExitCommitted: () => {
             suspensionExitCommitted = true;
             suspensionProofRefutation = null;
-            this.#quiesceControlPlaneRoutes();
+            onExitCommitted();
           },
           deadline: closeDeadline,
           proofWindowMs: this.options.closeProofReadMs ?? RUNNER_SUSPENSION_PROOF_READ_MS,
