@@ -14,6 +14,13 @@ import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type Na
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
+export type NativeSessionCheckpointRefusal = {
+  reason: "workspace_scope";
+  previousRunId: string;
+  previousWorkspaceId: string;
+  currentWorkspaceId: string;
+};
+
 /** Fence live ACPX owners when shared runtime semantics change, even if the
  * underlying native executable/profile did not change. Undefined preserves
  * the existing configuration digest for other provider transports.
@@ -605,6 +612,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   execution: NativeExecutionInput;
   checkpoint: PersistedNativeSession | null;
   normalizedSessionId: string;
+  checkpointRefusal?: NativeSessionCheckpointRefusal;
 } {
   const execution = input.buildExecution({
     normalizedSessionId: input.normalizedSessionId,
@@ -629,6 +637,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
   }
+  let checkpointRefusal: NativeSessionCheckpointRefusal | undefined;
   const checkpoint = input.previousRun
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
@@ -637,6 +646,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        onRefusal: (refusal) => { checkpointRefusal = refusal; },
       })
     : null;
   if (checkpoint)
@@ -655,6 +665,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     }),
     checkpoint: null,
     normalizedSessionId,
+    ...(checkpointRefusal ? { checkpointRefusal } : {}),
   };
 }
 
@@ -698,6 +709,7 @@ export function rebindNativeSessionCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  onRefusal?: (refusal: NativeSessionCheckpointRefusal) => void;
 }): PersistedNativeSession | null {
   if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
   // The source is still the progress barrier. Its provider session cannot be
@@ -758,8 +770,20 @@ export function rebindNativeSessionCheckpoint(input: {
     previousExecution.binding.issueId !== current.binding.issueId ||
     previousExecution.binding.agentId !== current.binding.agentId ||
     previousExecution.session.normalizedSessionId !== normalizedSessionId ||
-    previousExecution.session.driverKind !== current.session.driverKind ||
-    (workspaceChanged && !workspaceContinuation) ||
+    previousExecution.session.driverKind !== current.session.driverKind
+  )
+    return null;
+  if (workspaceChanged && !workspaceContinuation) {
+    // Name the existing fence; do not make a changed workspace resumable.
+    input.onRefusal?.({
+      reason: "workspace_scope",
+      previousRunId: input.previousRun.id,
+      previousWorkspaceId: previousExecution.binding.executionWorkspaceId,
+      currentWorkspaceId: current.binding.executionWorkspaceId,
+    });
+    return null;
+  }
+  if (
     previousExecution.task.workMode !== current.task.workMode ||
     ("executionMode" in previousExecution
       ? previousExecution.executionMode

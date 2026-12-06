@@ -603,6 +603,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
+    let nativeCheckpointRefusal: ReturnType<typeof buildNativeExecutionWithCheckpoint>["checkpointRefusal"];
     const effectiveLifecyclePolicy = input.config.nativeLifecyclePolicy ?? resolveRuntimeLifecyclePolicy(input)!;
     if (
       effectiveLifecyclePolicy.mode === "warm" &&
@@ -976,6 +977,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      nativeCheckpointRefusal = nativeExecutionWithCheckpoint.checkpointRefusal;
       if (
         nativeSessionId !==
         nativeExecutionWithCheckpoint.normalizedSessionId
@@ -1128,6 +1130,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : {}),
             nativeExecutionInput:
               lockedProfile.nativeExecutionInput ?? nativeExecution,
+            // Only the final new admission owns this break, not a failed probe
+            // or same-run recovery. Keep the existing confirmed-start notice.
+            ...(!lockedProfile.nativeExecutionInput && lockedProfile.sessionCheckpoint == null
+              && !lockedProfile.continuityBreak && nativeCheckpointRefusal
+              && persistedNativeSessionId === nativeSessionId ? {
+                continuityBreak: {
+                  ...nativeCheckpointRefusal,
+                  previousNativeSessionId: previousNativeRun?.nativeSessionId ?? null,
+                  previousProviderSessionId,
+                  replacementNativeSessionId: persistedNativeSessionId,
+                },
+              } : {}),
             nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
             ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
