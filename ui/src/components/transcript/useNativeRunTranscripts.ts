@@ -124,10 +124,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
 
   useEffect(() => {
-    // Reconnecting changes delivery, not already hydrated terminal history.
-    // Live runs below still reconcile on health/epoch changes, as do gaps,
-    // interrupted reads and a run whose terminal status has not been read yet.
-    const context = [retryGeneration, options.enabled, options.companyId];
+    // Finished runs can gain late persisted rows. Catch them once after a
+    // real resync/reconnect acknowledgement or tab wake, not health flicker.
+    const context = [retryGeneration, options.enabled, options.companyId, stream.recoveryEpoch];
     const refreshExisting = context.some((value, index) => value !== refreshContextRef.current[index]);
     refreshContextRef.current = context;
     if (options.enabled === false) return;
@@ -290,7 +289,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       }
       for (const timer of timers.values()) window.clearTimeout(timer);
     };
-  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
+  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, stream.recoveryEpoch, queryClient, savedHistory]);
 
   const { transcriptByRun, activityLabelByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();

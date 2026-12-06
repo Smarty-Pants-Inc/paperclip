@@ -14,7 +14,7 @@ import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useHasHealthyCompanyLiveConnection, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
-import { liveRunRefetchInterval } from "../lib/live-runs-cache";
+import { CONNECTED_ACTIVE_RUN_REFETCH_MS, liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { grokBotApi } from "@/api/grokBot";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
@@ -1588,8 +1588,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queryKey: queryKeys.issues.liveRuns(issueQueryRef),
     queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueQueryRef), issueQueryRef, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueQueryRef)),
     enabled: !!issueId,
-    refetchInterval: (query) => hasHealthyLiveConnection && query.state.status === "success"
-      ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
+    refetchInterval: (query) => hasLiveConnection && query.state.status === "success" && issueStatus === "in_progress"
+      ? CONNECTED_ACTIVE_RUN_REFETCH_MS : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData:
       keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(issueQueryRef),
   });
@@ -1606,8 +1606,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queryKey: queryKeys.issues.activeRun(issueQueryRef),
     queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.activeRun(issueQueryRef), issueQueryRef, (item) => item.activeRun, () => heartbeatsApi.activeRunForIssue(issueQueryRef)),
     enabled: activeRunQueryEnabled,
-    refetchInterval: (query) => liveRunCount > 0 || hasHealthyLiveConnection && query.state.status === "success"
-      ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
+    refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
       issueQueryRef,
     ),
@@ -1699,10 +1698,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       ? activityApi.runsForIssue(issueQueryRef)
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
-    // Lifecycle events invalidate receipts; the socket supplies live progress.
-    // Keep the foreground timer only as the disconnected fallback.
+    // Events supply progress; bounded receipt reads also cover a silent open
+    // socket, including terminal failure and return after a failed attempt.
+    // Failed reads retain the one-second fallback.
     refetchInterval: (query) => (hasLiveRuns || issueStatus === "in_progress")
-      && (!hasLiveConnection || query.state.status !== "success") ? 1000 : false,
+      ? hasLiveConnection && query.state.status === "success" ? CONNECTED_ACTIVE_RUN_REFETCH_MS : 1000 : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   const observedRunIds = useMemo(() => [...new Set([
@@ -1802,9 +1802,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     if (resolvedActiveRun) ids.add(resolvedActiveRun.id);
     return ids;
   }, [resolvedActiveRun, resolvedLiveRuns]);
-  // The live-run records keep their first execution projection between status
-  // events; the run history the page polls every second while live has the
-  // current execution and runtime mode. Both status and transcript selection need them.
+  // Live-run records keep their first execution projection between status
+  // events; the bounded receipt refresh supplies current execution and runtime
+  // mode even when the open socket is silent. Both selectors need these fields.
   const polledRunMetaById = useMemo(() => new Map((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => [run.runId, {
     ...(run.execution ? { execution: run.execution } : {}),
     ...(run.runtimeMode ? { runtimeMode: run.runtimeMode } : {}),
@@ -3774,8 +3774,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       // its own request while the page's bootstrap is loading.
       queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueId!), issueId!, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueId!)),
       enabled: !!issueId,
-      refetchInterval: (query) => hasHealthyLiveConnection && query.state.status === "success"
-        ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
+      refetchInterval: (query) => hasLiveConnection && query.state.status === "success" && issue?.status === "in_progress"
+        ? CONNECTED_ACTIVE_RUN_REFETCH_MS : liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
       select: summarizeLiveRuns,
       placeholderData: keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(
         issueId ?? "pending",
@@ -3793,8 +3793,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => heartbeatsApi.activeRunForIssue(issueId!),
     enabled:
       !!issueId && (!!issue?.executionRunId || issue?.status === "in_progress"),
-    refetchInterval: (query) => liveRunCount > 0 || hasHealthyLiveConnection && query.state.status === "success"
-      ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
+    refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
     select: (run) => summarizeLiveRuns(run ? [run] : []),
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
       issueId ?? "pending",

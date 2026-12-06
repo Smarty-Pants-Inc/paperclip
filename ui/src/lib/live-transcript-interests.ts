@@ -1,7 +1,7 @@
 import type { LiveDeliveryClientMessage } from "@paperclipai/shared";
 
-export interface TranscriptStreamState { healthy: boolean; epoch: number; subscribedRunIds: ReadonlySet<string> }
-export const DISCONNECTED_TRANSCRIPT_STREAM: TranscriptStreamState = { healthy: false, epoch: 0, subscribedRunIds: new Set() };
+export interface TranscriptStreamState { healthy: boolean; epoch: number; recoveryEpoch: number; subscribedRunIds: ReadonlySet<string> }
+export const DISCONNECTED_TRANSCRIPT_STREAM: TranscriptStreamState = { healthy: false, epoch: 0, recoveryEpoch: 0, subscribedRunIds: new Set() };
 interface Sender { send(data: string): void }
 
 export class LiveTranscriptInterests {
@@ -13,13 +13,15 @@ export class LiveTranscriptInterests {
   #acknowledged = 0;
   #lastResyncRevision = 0;
   #recovering = false;
+  #historyRecoveryPending = false;
   #subscribedRunIds = new Set<string>();
   #sentRunIds: string[] = [];
   #snapshot: TranscriptStreamState = DISCONNECTED_TRANSCRIPT_STREAM;
   readonly snapshot = () => this.#snapshot;
   readonly subscribe = (listener: () => void) => { this.#listeners.add(listener); return () => { this.#listeners.delete(listener); }; };
-  #publish(healthy: boolean, resync = false) {
-    this.#snapshot = { healthy, epoch: this.#snapshot.epoch + (resync ? 1 : 0), subscribedRunIds: this.#subscribedRunIds };
+  #publish(healthy: boolean, resync = false, recovered = false) {
+    this.#snapshot = { healthy, epoch: this.#snapshot.epoch + (resync ? 1 : 0),
+      recoveryEpoch: this.#snapshot.recoveryEpoch + (recovered ? 1 : 0), subscribedRunIds: this.#subscribedRunIds };
     for (const listener of this.#listeners) listener();
   }
   #send(message: LiveDeliveryClientMessage) {
@@ -54,11 +56,11 @@ export class LiveTranscriptInterests {
   }
   open(socket: Sender) {
     this.#socket = socket; this.#capable = false; this.#revision = 0; this.#acknowledged = 0; this.#lastResyncRevision = 0;
-    this.#subscribedRunIds = new Set(); this.#recovering = false;
+    this.#subscribedRunIds = new Set(); this.#recovering = false; this.#historyRecoveryPending = true;
     this.#publish(false, true);
     this.#send({ type: "live.hello", version: 1, capabilities: ["run-interests"] });
   }
-  close() { this.#socket = null; this.#capable = false; this.#recovering = false; this.#subscribedRunIds = new Set(); this.#publish(false, true); }
+  close() { this.#socket = null; this.#capable = false; this.#recovering = false; this.#historyRecoveryPending = false; this.#subscribedRunIds = new Set(); this.#publish(false, true); }
   receive(value: unknown, onRecoveryAcknowledged?: () => void): boolean {
     if (!value || typeof value !== "object") return false;
     const frame = value as { type?: string; version?: number; capabilities?: unknown; revision?: number };
@@ -69,12 +71,17 @@ export class LiveTranscriptInterests {
     } else if (frame.type === "live.subscribed" && frame.revision === this.#revision && this.#acknowledged !== frame.revision) {
       this.#acknowledged = frame.revision;
       this.#subscribedRunIds = new Set(this.#sentRunIds);
-      this.#publish(this.#counts.size <= 1_000);
+      // Recover settled history once per real gap, after the replacement is
+      // acknowledged; ordinary interest/health changes are not history gaps.
+      const recovered = this.#historyRecoveryPending;
+      this.#historyRecoveryPending = false;
+      this.#publish(this.#counts.size <= 1_000, false, recovered);
       if (this.#recovering) { this.#recovering = false; onRecoveryAcknowledged?.(); }
     } else if (frame.type === "live.resync" && Number.isSafeInteger(frame.revision)
       && Number(frame.revision) > this.#lastResyncRevision && Number(frame.revision) <= this.#revision) {
       this.#lastResyncRevision = Number(frame.revision);
       this.#recovering = true;
+      this.#historyRecoveryPending = true;
       this.#subscribedRunIds = new Set();
       this.#publish(false, true);
       this.#replace();

@@ -76,6 +76,8 @@ const RECONNECT_SUPPRESS_MS = 2000;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
+const SOCKET_IDLE_PROBE_MS = 30_000;
+const SOCKET_PROBE_TIMEOUT_MS = 10_000;
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const TERMINAL_RUN_STATUSES = new Set([
@@ -238,7 +240,8 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     // A frozen page may retain its socket but miss delivery. Re-read on wake.
     epoch: state.epoch + resumeEpoch,
-  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
+    recoveryEpoch: state.recoveryEpoch + resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch, recoveryEpoch: resumeEpoch };
 }
 
 function readString(value: unknown): string | null {
@@ -1634,7 +1637,12 @@ function invalidateActivityQueries(
     // Audit views show read receipts, while unread state belongs to one person.
     if (entityId) {
       for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, entityId, details, options)) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.issues.activity(ref),
+          // Read markers change the audit, not saved comment input facts.
+          // The prefix also contains every retained input-fact batch.
+          predicate: (query) => query.queryKey[3] !== "comment-inputs",
+        });
       }
     }
     const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
@@ -2594,7 +2602,12 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     let reconnectAttempt = 0;
     let reconnectTimer: number | null = null;
     let pollTimer: number | null = null;
+    let livenessTimer: number | null = null;
     let socket: WebSocket | null = null;
+    const stopLiveness = () => {
+      if (livenessTimer !== null) window.clearTimeout(livenessTimer);
+      livenessTimer = null;
+    };
 
     const clearReconnect = () => {
       if (reconnectTimer !== null) {
@@ -2653,6 +2666,27 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isPageGapQuery });
 
+      const armLiveness = () => {
+        stopLiveness();
+        livenessTimer = window.setTimeout(() => {
+          if (closed || socket !== nextSocket) return;
+          // Browser WebSocket does not expose the server's protocol ping.
+          // The existing hello/capabilities exchange is idempotent and probes
+          // application delivery without changing interests or history epochs.
+          livenessTimer = window.setTimeout(() => {
+            if (closed || socket !== nextSocket) return;
+            closeSocketQuietly(nextSocket, "idle_timeout");
+            handleDisconnect();
+          }, SOCKET_PROBE_TIMEOUT_MS);
+          try {
+            nextSocket.send(JSON.stringify({ type: "live.hello", version: 1, capabilities: ["run-interests"] }));
+          } catch {
+            closeSocketQuietly(nextSocket, "probe_failed");
+            handleDisconnect();
+          }
+        }, SOCKET_IDLE_PROBE_MS);
+      };
+
       nextSocket.onopen = () => {
         if (closed || socket !== nextSocket) {
           closeSocketQuietly(nextSocket, "stale_connection");
@@ -2661,6 +2695,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         setConnectedScopeKey(socketScopeKey);
         stopPolling();
         connectivity.reportSocketStatus("open");
+        armLiveness();
         transcripts.open(nextSocket);
         if (reconnectAttempt > 0) {
           gateRef.current.suppressUntil = Date.now() + RECONNECT_SUPPRESS_MS;
@@ -2686,6 +2721,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
       nextSocket.onmessage = (message) => {
         if (closed || socket !== nextSocket) return;
+        armLiveness();
         const raw = typeof message.data === "string" ? message.data : "";
         if (!raw) return;
 
@@ -2732,6 +2768,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       const handleDisconnect = () => {
         if (socket !== nextSocket) return;
         recoveryActive = false;
+        stopLiveness();
         socket = null;
         transcripts.close();
         if (closed) return;
@@ -2763,6 +2800,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(connectTimer);
       clearReconnect();
       stopPolling();
+      stopLiveness();
       const activeSocket = socket;
       socket = null;
       transcripts.close();

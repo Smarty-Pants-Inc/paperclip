@@ -451,7 +451,12 @@ export function useLiveRunTranscripts({
         }
   });
 
+  const historyRecoveryEpochRef = useRef(stream.recoveryEpoch);
   useEffect(() => {
+    if (historyRecoveryEpochRef.current !== stream.recoveryEpoch) {
+      historyRecoveryEpochRef.current = stream.recoveryEpoch;
+      missingTerminalLogRunIdsRef.current.clear();
+    }
     for (const run of normalizedRuns) {
       if (!isTerminalStatus(run.status)) successfulTerminalHydrationsRef.current.delete(run.id);
     }
@@ -467,6 +472,9 @@ export function useLiveRunTranscripts({
     const hydrationKey = (run: RunTranscriptSource) => JSON.stringify([
       companyId, run.id, run.status, run.logRef, logIdentityRef.current.get(run.id),
       run.logBytes, run.lastOutputBytes, run.hasStoredOutput, logReadLimitBytes,
+      // Settled native history recovers through its event cursor, not both
+      // transcript transports. Legacy/fallback logs still reconcile real gaps.
+      settledNativeRunIds?.has(run.id) ? 0 : stream.recoveryEpoch,
     ]);
 
     const readRunLog = async (run: RunTranscriptSource) => {
@@ -609,6 +617,8 @@ export function useLiveRunTranscripts({
       // live hydration within the same subscription epoch; a real gap/resume,
       // new identity, terminal transition, failure or explicit retry still reads.
       const subscribed = subscribedHydrationsRef.current.get(run.id);
+      // A real gap/wake changes hydrationKey for finished legacy logs;
+      // subscription health alone must not re-read settled history.
       const completeTerminal = (settledNativeRunIds?.has(run.id) ||
         isTerminalStatus(run.status) && subscribed !== undefined) &&
         successfulTerminalHydrationsRef.current.get(run.id) === hydrationKey(run);
@@ -639,7 +649,7 @@ export function useLiveRunTranscripts({
       for (const timer of retryTimers.values()) window.clearTimeout(timer);
       if (interval !== null) window.clearInterval(interval);
     };
-  }, [enableRealtimeUpdates, logPollIntervalMs, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId, settledNativeRunsKey, stream.healthy, stream.epoch]);
+  }, [enableRealtimeUpdates, logPollIntervalMs, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId, settledNativeRunsKey, stream.healthy, stream.epoch, stream.recoveryEpoch]);
 
 
   const transcriptByRun = useMemo(() => {
