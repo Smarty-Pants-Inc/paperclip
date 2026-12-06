@@ -45,6 +45,30 @@ const notificationRegistryStatements = preparedStatements((db: Db, shape: "issue
     .prepare(`notification_redaction_${shape}`);
 });
 
+// Keep the same per-shape cap as the single-issue notification lookup, rather
+// than allowing a busy conversation to consume another conversation's budget.
+const notificationRegistryBatchStatements = preparedStatements((db: Db, shape: "issue" | "paperclipIssue") => {
+  const issueId = shape === "issue"
+    ? sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`
+    : sql<string>`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id'`;
+  const order = shape === "issue" ? desc(heartbeatRuns.createdAt) : sql`${heartbeatRuns.createdAt} desc nulls last`;
+  const ranked = db.select({
+    id: heartbeatRuns.id,
+    issueId: issueId.as("issue_id"),
+    contextSnapshot: sql`case when octet_length(coalesce((${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions')::text, '')) <= 16384
+      then ${registrySnapshot} else null end`.as("registry_snapshot"),
+    position: sql<number>`row_number() over (partition by ${issueId} order by ${order})`.as("position"),
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    sql`${issueId} = any(${sql.placeholder("issueIds")}::text[])`,
+    hasRegisteredSecrets,
+  )).as("notification_registry");
+  return db.select({ id: ranked.id, issueId: ranked.issueId, contextSnapshot: ranked.contextSnapshot })
+    .from(ranked).where(sql`${ranked.position} <= ${NOTIFICATION_MAX_RUNS + 1}`)
+    .orderBy(ranked.issueId, ranked.position)
+    .prepare(`notification_redaction_batch_${shape}`);
+});
+
 export function runSecretRedactionVersionSql() {
   return sql<string>`md5(coalesce((${heartbeatRuns.contextSnapshot}->${REGISTRY_KEY})::text, ''))`;
 }
@@ -206,7 +230,50 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return valuesForRuns(rows);
   }
 
+  async function notificationValuesForIssues(companyId: string, issueIds: string[]): Promise<Map<string, string[] | null>> {
+    const histories = new Map([...new Set(issueIds)].map(issueId =>
+      [issueId, new Map<string, { contextSnapshot: unknown }>()] as const));
+    if (histories.size === 0) return new Map();
+    const failed = new Set<string>();
+    for (const shape of ["issue", "paperclipIssue"] as const) {
+      const rows = await notificationRegistryBatchStatements(db, shape).execute({ companyId, issueIds: [...histories.keys()] });
+      for (const row of rows) {
+        const history = histories.get(row.issueId)!;
+        if (failed.has(row.issueId)) continue;
+        history.set(row.id, row);
+        if (row.contextSnapshot === null || history.size > NOTIFICATION_MAX_RUNS) {
+          failed.add(row.issueId);
+          history.clear();
+        }
+      }
+    }
+    // Request-local only: shared fingerprints resolve once, but each issue is
+    // checked independently before resolution and sees only its own values.
+    const resolved = new Map<string, Promise<string>>();
+    return new Map(await Promise.all([...histories].map(async ([issueId, history]) => {
+      if (failed.has(issueId)) return [issueId, null] as const;
+      const entries = new Map([...history.values()].flatMap(row => registryEntries(row.contextSnapshot))
+        .map(entry => [entry.fingerprintSha256, entry]));
+      if (entries.size > 64 || [...entries.values()].reduce((bytes, entry) =>
+        bytes + Buffer.byteLength(JSON.stringify(entry.material)), 0) > 64 * 1024) return [issueId, null] as const;
+      try {
+        const values = await Promise.all([...entries.values()].map(entry => {
+          let value = resolved.get(entry.fingerprintSha256);
+          if (!value) {
+            value = provider.resolveVersion({ material: entry.material, externalRef: null });
+            resolved.set(entry.fingerprintSha256, value);
+          }
+          return value;
+        }));
+        return [issueId, values.sort((left, right) => right.length - left.length)] as const;
+      } catch {
+        return [issueId, null] as const;
+      }
+    })));
+  }
+
   return {
+    notificationValuesForIssues,
     redactionValuesForRun: async (companyId: string, runId: string) => valuesForRuns(await db
       .select({ contextSnapshot: registrySnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))),

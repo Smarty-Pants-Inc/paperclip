@@ -3,7 +3,7 @@ import { issueComments, issueReadStates, type Db } from "@paperclipai/db";
 import { markdownToPlainText } from "chat";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 
 export async function withConversationReadState<T extends { id: string }>(db: Db, companyId: string, userId: string, conversations: T[]) {
   if (!conversations.length) return [] as Array<T & { isUnreadForMe: boolean; unreadMessageCount: number; lastExternalCommentAt: Date | null; latestMessagePreview: string | null }>;
@@ -31,13 +31,18 @@ export async function withConversationReadState<T extends { id: string }>(db: Db
   // Settled once; a failed settings read only omits previews (inside the fail-closed try below).
   const general = instanceSettingsService(db).getGeneral().then(settings => settings, () => null);
   const redactions = createRunSecretRedactionRegistry(db);
+  const notificationValues = general.then(settings => settings
+    ? redactions.notificationValuesForIssues(companyId, rows.map(row => row.issueId))
+    : null).catch(() => null);
   const previews = new Map(await Promise.all(rows.map(async row => {
     try {
       // Stock's notification order: exact registry values on the untouched body, then the
       // username mask; flatten the complete text before cutting (a cut can split a secret).
       const settings = await general;
       if (!settings) return [row.issueId, null] as const;
-      const redacted = await redactions.redactForIssueNotification(companyId, row.issueId, row.latestMessageBody ?? "");
+      const values = (await notificationValues)?.get(row.issueId);
+      if (!values) return [row.issueId, null] as const;
+      const redacted = redactRegisteredSecretValues(row.latestMessageBody ?? "", values);
       const masked = redactCurrentUserText(redacted, { enabled: settings.censorUsernameInLogs });
       const plain = markdownToPlainText(masked).replace(/\s+/g, " ").trim();
       return [row.issueId, [...plain].slice(0, 240).join("")] as const;
