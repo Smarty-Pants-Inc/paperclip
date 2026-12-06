@@ -427,6 +427,45 @@ type CapturedEvents = { readonly records: readonly CheckpointPart[]; readonly hi
 type WindowEntry = { readonly event: DurableRecoveryCommittedEvent; readonly kind: number; readonly sequence: number; record: CheckpointRecord | undefined };
 
 /**
+ * One event's record. An event never changes once it is in the window, so its
+ * JSON is the same text each time it is written. The text is kept only until
+ * a saved checkpoint holds it. A later reader (a full rewrite after a failed
+ * save or for a new run, or the record map) gets the same text written again.
+ */
+class EventCheckpointRecord implements CheckpointRecord {
+  readonly #event: object;
+  #json: string | undefined;
+
+  constructor(readonly key: string, event: object, readonly fields: readonly unknown[]) {
+    this.#event = event;
+    this.#json = JSON.stringify(event);
+  }
+
+  get json(): string {
+    return this.#json ?? JSON.stringify(this.#event);
+  }
+
+  /** Drops the kept text. Returns false when it was already dropped. */
+  release(): boolean {
+    if (this.#json === undefined) return false;
+    this.#json = undefined;
+    return true;
+  }
+}
+
+/**
+ * Drops the text of the event records that a saved checkpoint now holds. New
+ * records are at the end of the list, so this stops at the first record whose
+ * text was dropped before. A record it does not reach only keeps its text.
+ */
+function releaseSavedEventText(events: readonly CheckpointPart[]): void {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const record = events[index];
+    if (!(record instanceof EventCheckpointRecord) || !record.release()) return;
+  }
+}
+
+/**
  * One capture's records as ordered lists. The next capture reuses the object
  * of every record that did not change, so two captures are compared by
  * reference and the record map is built only for a reader that asks for it.
@@ -484,6 +523,17 @@ class CheckpointRecordCache {
     for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
     const created = { key: `${prefix}${sequence}`, json: JSON.stringify(value), fields };
     this.#entries.set(value, created);
+    return created;
+  }
+
+  /** An event's record, with text that a saved checkpoint lets go of. */
+  eventRecord(sequence: number, event: object): CheckpointRecord {
+    const entry = this.#entries.get(event);
+    if (entry && sameRecordFields(event, entry.fields)) return entry;
+    const fields: unknown[] = [];
+    for (const key in event) fields.push(key, (event as Record<string, unknown>)[key]);
+    const created = new EventCheckpointRecord(`event:${sequence}`, event, fields);
+    this.#entries.set(event, created);
     return created;
   }
 
@@ -567,7 +617,7 @@ class CheckpointRecordCache {
         const entry = seen[index];
         highestSourceSeq = entry.sequence;
         if (entry.kind & recoveryEvent || index === latest) {
-          records.push(entry.record ??= this.record("event:", entry.sequence, entry.event));
+          records.push(entry.record ??= this.eventRecord(entry.sequence, entry.event));
         }
       }
     } else {
@@ -579,7 +629,7 @@ class CheckpointRecordCache {
         if (entry.sequence > highestSourceSeq) highestSourceSeq = entry.sequence;
         else rising = false;
         if (entry.kind & recoveryEvent || entry.event === latestUsage) {
-          records.push(entry.record ??= this.record("event:", entry.sequence, entry.event));
+          records.push(entry.record ??= this.eventRecord(entry.sequence, entry.event));
         }
       }
     }
@@ -2656,6 +2706,7 @@ export class DurablePrpControlPlane {
       try {
         await persist(checkpoint);
         this.#lastCheckpoint = { runId: snapshot.core.runId, parts: snapshot.parts };
+        releaseSavedEventText(snapshot.parts.events);
         this.#publishedState = published;
         this.#persistedRevision = revision;
         this.#checkpointPersistenceFailed = false;
