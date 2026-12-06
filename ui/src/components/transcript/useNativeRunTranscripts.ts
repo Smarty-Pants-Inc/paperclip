@@ -205,7 +205,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       let timer: number | undefined;
       let pendingRefresh = false;
       const refreshRun = async () => {
-        if (cancelled || historyReadsRef.current.has(run.id)) return;
+        if (cancelled) return;
+        // A row that arrives while a read is in flight may be newer than that
+        // read: re-read right after it instead of waiting for the poll timer.
+        if (historyReadsRef.current.has(run.id)) { pendingRefresh = true; return; }
         pendingRefresh = false;
         window.clearTimeout(timer);
         timer = undefined;
