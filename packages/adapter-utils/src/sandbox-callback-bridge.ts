@@ -22,6 +22,7 @@ import {
   type StartupSpanContext,
 } from "./acpx-engine/startup-timing.js";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
+import { assertSyncOperationsConfined, type SandboxSyncOperation } from "./sandbox-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import type { RunProcessResult } from "./server-utils.js";
 
@@ -660,11 +661,58 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
   remoteCwd: string;
   timeoutMs?: number | null;
   shellCommand?: "bash" | "sh" | null;
+  // When set, request files in this directory must use native sync; never fall back to stdout.
+  nativeRequestFilesDir?: string;
 }): SandboxCallbackBridgeQueueClient {
   const timeoutMs = normalizeTimeoutMs(input.timeoutMs, DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS);
   const shellCommand = preferredShellForSandbox(input.shellCommand);
   const runChecked = async (action: string, script: string) =>
     requireSuccessfulResult(action, await runShell(input.runner, input.remoteCwd, script, timeoutMs, shellCommand));
+
+  const readNativeRequestFile = async (remotePath: string, requestsDir: string, maxBytes?: number) => {
+    const action = `read ${remotePath}`;
+    const syncOut = input.runner.syncOut?.bind(input.runner);
+    if (!syncOut) throw new Error(`${action} failed: native sandbox file transfer is unavailable.`);
+    if (maxBytes === undefined || !Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+      throw new Error(`${action} failed: native sandbox file transfer requires a bounded read.`);
+    }
+    if (path.posix.dirname(remotePath) !== path.posix.normalize(requestsDir) || !path.posix.isAbsolute(remotePath)) {
+      throw new Error(`${action} failed: request path is outside the bridge queue.`);
+    }
+    const operationId = randomUUID();
+    const stagedDir = `/tmp/paperclip-bridge-request-${operationId}`;
+    const stagedFile = path.posix.join(stagedDir, "request");
+    const transferAndRead = async () => {
+      const localDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "paperclip-bridge-request-"));
+      const localFile = path.join(localDir, "request");
+      try {
+        // Native sync archives the whole source. Cap the staged copy before transfer,
+        // keeping a one-byte overflow sentinel; no request bytes go to command stdout.
+        await runChecked(action, [
+          "set -eu; umask 077",
+          `test -f ${shellQuote(remotePath)}; test ! -L ${shellQuote(remotePath)}`,
+          `mkdir -m 700 -- ${shellQuote(stagedDir)}`,
+          `head -c ${maxBytes + 1} -- ${shellQuote(remotePath)} > ${shellQuote(stagedFile)}`,
+        ].join("\n"));
+        const operations: SandboxSyncOperation[] = [{
+          operationId,
+          files: [{ sourcePath: stagedFile, targetPath: localFile, kind: "file", mode: 0o600 }],
+        }];
+        assertSyncOperationsConfined(operations, { sourceRoots: [stagedDir], targetRoots: [localDir] });
+        await syncOut(operations).catch((cause) => {
+          throw new Error(`${action} failed during native sandbox file transfer.`, { cause });
+        });
+        return await createFileSystemSandboxCallbackBridgeQueueClient().readTextFile(localFile, maxBytes);
+      } finally {
+        // Cleanup belongs to this transfer, not the deadline race: a late sync
+        // must land only in its own private scratch, then have that scratch removed.
+        void runChecked(`clean ${stagedDir}`, `rm -f -- ${shellQuote(stagedFile)}; rmdir -- ${shellQuote(stagedDir)}`)
+          .catch(() => undefined);
+        await fs.rm(localDir, { recursive: true, force: true });
+      }
+    };
+    return await withTimeout(transferAndRead(), Math.min(timeoutMs, MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS), action);
+  };
 
   return {
     makeDir: async (remotePath) => {
@@ -704,6 +752,9 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
       return Number(result.stdout.trim());
     },
     readTextFile: async (remotePath, maxBytes) => {
+      if (input.nativeRequestFilesDir !== undefined) {
+        return await readNativeRequestFile(remotePath, input.nativeRequestFilesDir, maxBytes);
+      }
       const command = maxBytes === undefined
         ? `base64 < ${shellQuote(remotePath)}`
         : `head -c ${Math.trunc(maxBytes) + 1} ${shellQuote(remotePath)} | base64`;
@@ -1416,7 +1467,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       let responseId = requestId;
       try {
         const raw = await withTimeout(
-          input.client.readTextFile(requestPath),
+          input.client.readTextFile(requestPath, maxEnvelopeBytes),
           iterationTimeoutMs,
           `Sandbox callback bridge read pending request ${requestId}`,
         );

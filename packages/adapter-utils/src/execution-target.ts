@@ -5019,6 +5019,11 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       remoteCwd: target.remoteCwd,
       timeoutMs: bridgeTimeoutMs,
       shellCommand,
+      // Boat records command output. Even if its native sync hook is unavailable,
+      // do not read a request through stdout on this provider.
+      nativeRequestFilesDir: target.transport === "sandbox" && target.providerKey === "boat"
+        ? sandboxCallbackBridgeDirectories(queueDir).requestsDir
+        : undefined,
     });
     // `startSandboxCallbackBridgeWorker` keeps its awaited queue-directory
     // setup on the active `bridge.paperclip` step, and runs each request under
