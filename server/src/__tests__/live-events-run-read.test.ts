@@ -557,4 +557,72 @@ describe("live-event run read boundaries", () => {
     }
   });
 
+  // These are the service entry points used by the six access routes. Stopping
+  // at their return deliberately tests before the route's separate audit write.
+  it.each([
+    "archiveMember", "updateMember", "updateMemberAndPermissions",
+    "setMemberPermissions", "setUserCompanyAccess", "demoteInstanceAdmin",
+  ] as const)("withholds the very next frame at %s commit before any audit", async operation => {
+    const { accessService } = await import("../services/access.js");
+    const { instanceUserRoles } = await import("@paperclipai/db");
+    const { idleWorkSnapshot, subscribeIdleWorkSettled } = await import("../services/task-admission.js");
+    const companyId = randomUUID(), viewer = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Commit revocation", issuePrefix: `CR${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: viewer, name: "Commit reader", email: `${viewer}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    const [member] = await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, membershipRole: "operator", status: "active" }).returning();
+    const [agent] = await db.insert(agents).values({ companyId, name: "Commit worker", adapterType: "process" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, scopeKind: "company", status: "running" }).returning();
+    if (operation === "demoteInstanceAdmin") {
+      await db.update(companyMemberships).set({ status: "archived" }).where(eq(companyMemberships.id, member.id));
+      await db.insert(instanceUserRoles).values({ userId: viewer, role: "instance_admin" });
+    }
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated",
+      resolveSessionFromHeaders: async () => ({ user: { id: viewer } }) as never });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    const settled = async () => {
+      if (idleWorkSnapshot().active) await new Promise<void>(resolve => {
+        const stop = subscribeIdleWorkSettled(() => { stop(); resolve(); });
+      });
+      // A pong is ordered behind all frames already written by the server.
+      const pong = once(socket, "pong"); socket.ping(); await pong;
+    };
+    const send = (seq: number) => publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId: run.id, seq, chunk: `frame-${seq}` } });
+    // Keep this check inside the carried facts' age window without sleeps or
+    // relying on the host finishing the transaction within a wall-clock second.
+    const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await once(socket, "open");
+      send(1); await settled();
+      expect(messages.filter(message => message.type === "heartbeat.run.log")).toHaveLength(1);
+      const access = accessService(db);
+      switch (operation) {
+        case "archiveMember": await access.archiveMember(companyId, member.id); break;
+        case "updateMember": await access.updateMember(companyId, member.id, { status: "suspended" }); break;
+        case "updateMemberAndPermissions": await access.updateMemberAndPermissions(companyId, member.id, { status: "suspended", grants: [] }, null); break;
+        case "setMemberPermissions":
+          // Grant-only changes do not revoke transcript scope in current policy.
+          // Pair the actual revocation in the SAME outer transaction to test
+          // this writer's commit hint, including its nested-savepoint behavior.
+          await db.transaction(async tx => {
+            await tx.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.id, member.id));
+            await accessService(tx as unknown as Db).setMemberPermissions(companyId, member.id, [], null);
+          });
+          break;
+        case "setUserCompanyAccess": await access.setUserCompanyAccess(viewer, []); break;
+        case "demoteInstanceAdmin": await access.demoteInstanceAdmin(viewer); break;
+      }
+      send(2); await settled();
+      expect(messages.filter(message => message.type === "heartbeat.run.log").map(message => message.payload.seq)).toEqual([1]);
+    } finally {
+      clock.mockRestore(); socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
 });

@@ -3,6 +3,7 @@ import { createLiveEventFacts } from "./live-event-facts.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { RUN_SECRET_REDACTIONS_CHANGED_TOPIC } from "../services/run-secret-redaction.js";
 import { INSTANCE_SETTINGS_CHANGED_TOPIC } from "../services/instance-settings-cache.js";
+import { ACCESS_CHANGED_TOPIC } from "../services/access-change-notifications.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -434,6 +435,20 @@ export function setupLiveEventsWebSocketServer(
     const invalidateFacts = () => { facts.invalidate(); delivery.invalidateAccess(); };
     const factSubscriptions: Array<() => void> = [];
     try {
+      factSubscriptions.push(subscribeDatabaseWork(db, ACCESS_CHANGED_TOPIC, (_event, hints) => {
+        if (!hints) { invalidateFacts(); return; }
+        for (const hint of hints) {
+          let scope: { companyId?: unknown; userId?: unknown } | null;
+          try { scope = JSON.parse(hint); } catch { invalidateFacts(); return; }
+          // Missing/unknown scope (including reconnect hints) fails closed.
+          if (!scope || typeof scope !== "object"
+            || (typeof scope.companyId !== "string" && typeof scope.userId !== "string")
+            || scope.companyId === context.companyId
+            || (context.actor.type === "board" && scope.userId === context.actorId)) {
+            invalidateFacts(); return;
+          }
+        }
+      }));
       factSubscriptions.push(subscribeDatabaseWork(db, INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateFacts));
       factSubscriptions.push(subscribeDatabaseWork(db, RUN_SECRET_REDACTIONS_CHANGED_TOPIC, (_event, hints) => {
         if (!hints) { invalidateFacts(); return; }

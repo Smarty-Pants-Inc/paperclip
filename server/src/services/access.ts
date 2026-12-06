@@ -31,6 +31,7 @@ import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, readInstanceAdmin, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { readOncePerRequest } from "./authorization-read-scope.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
+import { publishAccessChanged } from "./access-change-notifications.js";
 
 type MembershipRow = typeof companyMemberships.$inferSelect;
 type GrantInput = {
@@ -520,6 +521,7 @@ export function accessService(db: Db) {
           })),
         );
       }
+      publishAccessChanged(tx, { companyId });
       return member;
     });
   }
@@ -628,6 +630,7 @@ export function accessService(db: Db) {
         );
       }
 
+      publishAccessChanged(tx, { companyId });
       return updated;
     });
   }
@@ -789,6 +792,7 @@ export function accessService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? existing);
 
+      publishAccessChanged(tx, { companyId });
       return {
         member: archived,
         reassignedIssueCount: resetInProgress.length + reassigned.length,
@@ -814,11 +818,15 @@ export function accessService(db: Db) {
   }
 
   async function demoteInstanceAdmin(userId: string) {
-    return db
-      .delete(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-      .returning()
-      .then((rows) => rows[0] ?? null);
+    return db.transaction(async tx => {
+      const removed = await tx
+        .delete(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+        .returning()
+        .then((rows) => rows[0] ?? null);
+      if (removed) publishAccessChanged(tx, { userId });
+      return removed;
+    });
   }
 
   async function listUserCompanyAccess(userId: string) {
@@ -928,6 +936,9 @@ export function accessService(db: Db) {
           status: "active",
           membershipRole: "operator",
         });
+      }
+      for (const companyId of new Set([...existingByCompany.keys(), ...target])) {
+        publishAccessChanged(tx, { companyId });
       }
     });
 
@@ -1203,7 +1214,7 @@ export function accessService(db: Db) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
 
-      return tx
+      const updated = await tx
         .update(companyMemberships)
         .set({
           membershipRole: nextMembershipRole,
@@ -1213,6 +1224,8 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      publishAccessChanged(tx, { companyId });
+      return updated;
     });
   }
 
