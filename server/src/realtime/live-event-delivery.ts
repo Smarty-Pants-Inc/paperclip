@@ -1,3 +1,5 @@
+import { createDebugLiveEventDelivery } from "./live-event-delivery-debug.js";
+import { LIVE_DELIVERY_DEBUG, measureSharedRead } from "./live-delivery-debug.js";
 import type { LiveEvent } from "@paperclipai/shared";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 
@@ -7,7 +9,7 @@ const CONGESTION_DEADLINE_MS = 5_000;
 const SHARED_READS_MAX_AGE_MS = 250;
 const SHARED_READS_MAX_EVENTS = 100;
 export type LiveDeliveryReads = Map<string, Promise<unknown>>;
-export function sharedDeliveryRead<T>(reads: LiveDeliveryReads | undefined, key: string, read: () => Promise<T>): Promise<T> {
+function uninstrumentedSharedDeliveryRead<T>(reads: LiveDeliveryReads | undefined, key: string, read: () => Promise<T>): Promise<T> {
   if (!reads) return read();
   const existing = reads.get(key);
   if (existing) return existing as Promise<T>;
@@ -28,8 +30,9 @@ interface Socket {
   close(code?: number, reason?: string): void;
 }
 
-export function createLiveEventDelivery(input: {
+function createUninstrumentedLiveEventDelivery(input: {
   socket: Socket;
+  debugCompanyId?: string;
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
   onError(error: unknown): void;
@@ -204,3 +207,9 @@ export function createLiveEventDelivery(input: {
     metrics: () => ({ retainedBytes, retainedItems, negotiated, revision, needsResync }),
   };
 }
+
+// TEST-only selection: no diagnostics branches, clocks, maps or timers on the disabled hot path.
+export const createLiveEventDelivery = LIVE_DELIVERY_DEBUG ? createDebugLiveEventDelivery : createUninstrumentedLiveEventDelivery;
+export const sharedDeliveryRead: typeof uninstrumentedSharedDeliveryRead = LIVE_DELIVERY_DEBUG
+  ? (reads, key, read) => measureSharedRead(key, () => uninstrumentedSharedDeliveryRead(reads, key, read))
+  : uninstrumentedSharedDeliveryRead;
