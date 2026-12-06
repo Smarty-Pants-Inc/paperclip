@@ -36,15 +36,16 @@ export function isLiveReconciledQuery(query: Pick<Query, "queryKey">) {
 }
 
 /**
- * Transport recovery is not a change to the viewer's permissions or a model
- * catalog. Their own mutation/focus/error paths still refresh them.
+ * Transport recovery must recheck the sign-in session: a disconnected page
+ * may have missed sign-out. Board permissions and catalogs retain their own
+ * mutation/focus/error refresh paths.
  * Keep mutable visible reads, including late output metadata for finished runs:
  * an overflow carries no lost entity IDs.
  */
 export function isLiveGapReconciledQuery(query: Pick<Query, "queryKey">) {
   if (!isLiveReconciledQuery(query)) return false;
   const key = query.queryKey;
-  if (startsWith(key, queryKeys.auth.session) || startsWith(key, queryKeys.health)
+  if (startsWith(key, queryKeys.health)
     || startsWith(key, queryKeys.access.currentBoardAccess)
     || key[0] === "agents" && key[2] === "adapter-models"
     || key[0] === "tools" && key[2] === "provider-icons") return false;

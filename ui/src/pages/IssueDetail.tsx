@@ -1606,7 +1606,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queryKey: queryKeys.issues.activeRun(issueQueryRef),
     queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.activeRun(issueQueryRef), issueQueryRef, (item) => item.activeRun, () => heartbeatsApi.activeRunForIssue(issueQueryRef)),
     enabled: activeRunQueryEnabled,
-    refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
+    refetchInterval: (query) => liveRunCount > 0 ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
       issueQueryRef,
     ),
@@ -1644,12 +1644,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         issueId,
       ),
     enabled: queuedCommentQueueEnabled,
-    refetchInterval: (query) => hasHealthyLiveConnection && query.state.status === "success"
-      ? false
-      : queuedCommentQueueEnabled && query.state.data?.entries.length
-        ? 1000
-        : queuedCommentQueueEnabled && liveRuntimeRun
-          ? (hasLiveConnection ? 30000 : 1000) : false,
+    // An acknowledged socket can still go silent after a mid-run send.
+    // Keep its queued pin bounded, including after the target run settles.
+    refetchInterval: (query) => queuedCommentQueueEnabled && (
+      query.state.status !== "success" || query.state.data?.entries.length || liveRuntimeRun
+    ) ? (hasLiveConnection || hasHealthyLiveConnection) && query.state.status === "success" ? CONNECTED_ACTIVE_RUN_REFETCH_MS : 1000 : false,
   });
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
@@ -3736,8 +3735,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!issueId,
     // A review can be committed between the initial fetch and live-socket
     // subscription. Reconcile even after its originating run has ended.
-    refetchInterval: (query) => hasHealthyLiveConnection && query.state.status === "success"
-      ? false : interactionReadinessRefetchInterval(query.state.data, 20_000),
+    refetchInterval: (query) => query.state.status === "error" ? 1000
+      : interactionReadinessRefetchInterval(query.state.data, hasLiveConnection || hasHealthyLiveConnection ? CONNECTED_ACTIVE_RUN_REFETCH_MS : 20_000),
     placeholderData: keepPreviousDataForSameQueryTail<IssueThreadInteraction[]>(
       issueId ?? "pending",
     ),
@@ -3793,7 +3792,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => heartbeatsApi.activeRunForIssue(issueId!),
     enabled:
       !!issueId && (!!issue?.executionRunId || issue?.status === "in_progress"),
-    refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
+    refetchInterval: (query) => liveRunCount > 0 ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
     select: (run) => summarizeLiveRuns(run ? [run] : []),
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
       issueId ?? "pending",

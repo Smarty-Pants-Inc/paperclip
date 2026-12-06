@@ -2600,6 +2600,11 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     if (!canConnectSocket || !liveCompanyId) return;
     let closed = false;
     let reconnectAttempt = 0;
+    // A transport open does not prove that an application probe was answered.
+    // Preserve this backoff across our own reconnects; only a timely frame in
+    // response to a probe resets it.
+    let livenessFailures = 0;
+    let armCurrentLiveness: (() => void) | null = null;
     let reconnectTimer: number | null = null;
     let pollTimer: number | null = null;
     let livenessTimer: number | null = null;
@@ -2637,8 +2642,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       hasNeededSocketRecovery.current = true;
       const delayMs = Math.min(
         15000,
-        1000 * 2 ** Math.min(reconnectAttempt - 1, 4),
-      );
+        1000 * 2 ** Math.min(Math.max(reconnectAttempt, livenessFailures) - 1, 4),
+      ) * (livenessFailures > 0 ? 0.5 + Math.random() : 1);
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
         connect();
@@ -2666,26 +2671,43 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isPageGapQuery });
 
+      let lastFrameAt = Date.now();
+      let probePending = false;
       const armLiveness = () => {
         stopLiveness();
+        probePending = false;
+        if (!getPageVisibility().visible) return;
+        // Spread idle tabs out, then grow the quiet period after each failed
+        // probe. Reopening this socket must not restore the shortest period.
+        const idleMs = SOCKET_IDLE_PROBE_MS * 2 ** Math.min(livenessFailures, 3)
+          * (1 + Math.random() * 0.5);
         livenessTimer = window.setTimeout(() => {
-          if (closed || socket !== nextSocket) return;
+          if (closed || socket !== nextSocket || !getPageVisibility().visible) return;
           // Browser WebSocket does not expose the server's protocol ping.
           // The existing hello/capabilities exchange is idempotent and probes
           // application delivery without changing interests or history epochs.
+          probePending = true;
           livenessTimer = window.setTimeout(() => {
-            if (closed || socket !== nextSocket) return;
+            if (closed || socket !== nextSocket || !getPageVisibility().visible) return;
+            // Any frame counts, even one we cannot parse or do not subscribe to.
+            if (Date.now() - lastFrameAt < SOCKET_PROBE_TIMEOUT_MS) {
+              armLiveness();
+              return;
+            }
+            livenessFailures += 1;
             closeSocketQuietly(nextSocket, "idle_timeout");
             handleDisconnect();
           }, SOCKET_PROBE_TIMEOUT_MS);
           try {
             nextSocket.send(JSON.stringify({ type: "live.hello", version: 1, capabilities: ["run-interests"] }));
           } catch {
+            livenessFailures += 1;
             closeSocketQuietly(nextSocket, "probe_failed");
             handleDisconnect();
           }
-        }, SOCKET_IDLE_PROBE_MS);
+        }, idleMs);
       };
+      armCurrentLiveness = armLiveness;
 
       nextSocket.onopen = () => {
         if (closed || socket !== nextSocket) {
@@ -2721,6 +2743,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
       nextSocket.onmessage = (message) => {
         if (closed || socket !== nextSocket) return;
+        lastFrameAt = Date.now();
+        if (probePending) livenessFailures = 0;
         armLiveness();
         const raw = typeof message.data === "string" ? message.data : "";
         if (!raw) return;
@@ -2769,6 +2793,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         if (socket !== nextSocket) return;
         recoveryActive = false;
         stopLiveness();
+        armCurrentLiveness = null;
         socket = null;
         transcripts.close();
         if (closed) return;
@@ -2793,6 +2818,11 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     // cleanup fires before the WebSocket is created, avoiding the
     // "WebSocket closed before connection established" dev-mode error.
     const connectTimer = window.setTimeout(connect, 0);
+    const onVisibilityChange = () => {
+      stopLiveness();
+      if (getPageVisibility().visible) armCurrentLiveness?.();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       closed = true;
@@ -2801,6 +2831,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       clearReconnect();
       stopPolling();
       stopLiveness();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       const activeSocket = socket;
       socket = null;
       transcripts.close();

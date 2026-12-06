@@ -67,6 +67,8 @@ const taskLiveConnection = vi.hoisted(() => ({ connected: false }));
 vi.mock("../context/LiveUpdatesProvider", async importOriginal => ({
   ...await importOriginal<typeof import("../context/LiveUpdatesProvider")>(),
   useTaskRunLiveUpdates: () => taskLiveConnection.connected,
+  // Connected cases represent a subscribed/acknowledged socket, not merely open.
+  useHasHealthyCompanyLiveConnection: () => taskLiveConnection.connected,
 }));
 // Reads deferred until the page settles start at once in these tests.
 vi.mock("@/hooks/usePageSettled", () => ({ usePageSettled: () => true, PAGE_SETTLED_MAX_WAIT_MS: 0 }));
@@ -5608,11 +5610,11 @@ describe("IssueDetail", () => {
   it.each([
     { liveRun: false, connected: true, hasEntries: false, interval: false as const },
     { liveRun: false, connected: false, hasEntries: false, interval: false as const },
-    { liveRun: false, connected: true, hasEntries: true, interval: 1000 },
+    { liveRun: false, connected: true, hasEntries: true, interval: 15000 },
     { liveRun: false, connected: false, hasEntries: true, interval: 1000 },
-    { liveRun: true, connected: true, hasEntries: false, interval: 30000 },
+    { liveRun: true, connected: true, hasEntries: false, interval: 15000 },
     { liveRun: true, connected: false, hasEntries: false, interval: 1000 },
-    { liveRun: true, connected: true, hasEntries: true, interval: 1000 },
+    { liveRun: true, connected: true, hasEntries: true, interval: 15000 },
     { liveRun: true, connected: false, hasEntries: true, interval: 1000 },
   ])("refreshes the queue at $interval ms (liveRun=$liveRun, connection=$connected, entries=$hasEntries)", async ({ liveRun, connected, hasEntries, interval }) => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });

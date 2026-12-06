@@ -106,13 +106,17 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const cursor = sequence(runId);
     const envelope = row.payload?.prpEvent;
     const hasTranscriptBody = envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
+    const newCommit = !hasTranscriptBody && row.seq > cursor.observed;
     if (!hasTranscriptBody) cursor.requireHistory(row.seq);
-    if (cursor.observe(row.seq) && !gapPendingRef.current.has(runId)) {
-      gapPendingRef.current.add(runId);
-      // A stream watermark ahead of persistence requests catch-up, not an
-      // error. Only a failed read or a completed run's missing history fails.
-      setCatchingUpRunIds(new Set(gapPendingRef.current));
-      refreshByRunRef.current.get(runId)?.();
+    if (cursor.observe(row.seq) && (!gapPendingRef.current.has(runId) || newCommit)) {
+      if (!gapPendingRef.current.has(runId)) {
+        gapPendingRef.current.add(runId);
+        // A watermark ahead of persistence requests catch-up, not an error.
+        setCatchingUpRunIds(new Set(gapPendingRef.current));
+      }
+      // A newer committed watermark can advance an existing gap. Coalesce
+      // one follow-up behind a pending read rather than waiting for polling.
+      refreshByRunRef.current.get(runId)?.(newCommit);
     }
     if (!hasTranscriptBody) return;
     if (cursor.needsCatchup) {
@@ -276,7 +280,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         if (force) pendingRefresh.add(run.id);
         void refreshRun(run);
       });
-      if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || isLive(run.status)
+      // healthy includes acknowledgement of every requested live run. Once
+      // hydrated, its frames own progress; array/health effect passes alone
+      // are not gaps. Keep initial/status/recovery reads and failed fallback.
+      if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || (isLive(run.status) && !stream.healthy)
         || hydratedStatusByRun.get(run.id) !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun(run);
     }
     return () => {
