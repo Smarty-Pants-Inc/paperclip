@@ -2320,6 +2320,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         currentToolName: progress?.currentToolName ?? null,
         lastAssistantSnippet: progress?.lastAssistantSnippet ?? null,
         lastEventAt: (progress?.lastEventAt ?? eventAt).toISOString(),
+        // Mark the stored row, before transport can strip a paintable body.
+        // Lifecycle rows share event types with canonical transcript events.
+        ...(persistedEvent.row.payload?.prpEvent == null ? { transcriptBody: false } : {}),
         payload: sanitizedPayload ?? null,
       },
     });
