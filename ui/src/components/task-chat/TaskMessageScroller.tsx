@@ -39,18 +39,18 @@ interface TaskMessageScrollerProps {
 /**
  * Scroll container that owns the redesign's auto-follow vs. hold-position rule.
  *
- * Explicit rule: while the viewport is pinned to the bottom (within a small
- * threshold) new content auto-follows with INSTANT scroll; the moment the user
- * scrolls up we hold their position and surface a scroll-to-latest pill
- * instead of yanking them down.
+ * Thresholded growth-follow: while pinned, small streaming updates follow
+ * instantly; growth larger than the pin threshold glides to the new bottom.
+ * A reader above the bottom keeps their reading anchor and sees the
+ * scroll-to-latest pill instead of being pulled down.
  *
  * Re-follow is easing-aware: clicking the pill glides down smoothly, and while
  * that glide is in flight (`easingRef`) the scroll handler must not unpin —
  * the smooth scroll fires intermediate scroll events that would otherwise
  * re-show the pill mid-glide (the known stick-to-bottom failure mode). Arrival
  * within the pin threshold re-pins and hides the pill; a wheel/touch during
- * the glide cancels it and treats the user as unpinned. Content-driven follow
- * while pinned stays instant, so no reflow/jump happens during streaming.
+ * the glide cancels it and treats the user as unpinned. Content-driven glides
+ * survive repeated layout notifications; ordinary word streaming stays instant.
  */
 export function TaskMessageScroller({ children, contentKey, className, scrollingHistory }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
@@ -62,6 +62,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
   const easingRef = useRef(false);
+  const contentEasingRef = useRef(false);
   const clientHeightRef = useRef<number | null>(null);
   const clientWidthRef = useRef<number | null>(null);
   const scrollbarIdleTimerRef = useRef<number | null>(null);
@@ -184,13 +185,24 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     // Clicking latest is an explicit follow intent. If content or the composer
     // changes during its glide, finish at the new bottom instead of restoring
     // the old reading anchor and cancelling the browser's smooth scroll.
-    if (easingRef.current) {
+    if (easingRef.current && !contentEasingRef.current) {
       easingRef.current = false;
       pinnedRef.current = true;
       hidePill();
     }
-    if (pinnedRef.current) scrollToBottom();
-    else {
+    if (pinnedRef.current) {
+      const growth = el.scrollHeight - previousScrollHeight.current;
+      const largeGrowth = previousScrollHeight.current > 0 && growth > PIN_THRESHOLD_PX;
+      if ((contentEasingRef.current || largeGrowth) && typeof el.scrollTo === "function" && !motionDisabled()) {
+        // Do not turn a second observer notification into an instant jump, or
+        // restart a glide to the same target. New chunks retarget it smoothly.
+        easingRef.current = true;
+        if (!contentEasingRef.current || growth !== 0) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+        contentEasingRef.current = true;
+      } else {
+        scrollToBottom();
+      }
+    } else {
       const delta = threadScrollAnchorDelta(el, anchorRef.current, el.getBoundingClientRect().top);
       if (delta) el.scrollTop += delta;
     }
@@ -228,8 +240,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
-      if (pinned) {
+      if (contentEasingRef.current ? ref.current.scrollHeight - top - ref.current.clientHeight <= 1 : pinned) {
         easingRef.current = false;
+        contentEasingRef.current = false;
         pinnedRef.current = true;
         hidePill();
       }
@@ -283,7 +296,11 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     if (!el) return;
     const cancelEasing = () => {
       if (!easingRef.current) return;
+      // A reader gesture must stop the native content glide too, not merely
+      // stop tracking it while the browser continues moving the reading text.
+      if (contentEasingRef.current) el.scrollTop = el.scrollTop;
       easingRef.current = false;
+      contentEasingRef.current = false;
       pinnedRef.current = false;
       showPill();
     };
@@ -328,6 +345,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
       initialPositionApplied.current = false;
+      easingRef.current = false;
+      contentEasingRef.current = false;
+      previousScrollHeight.current = 0;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
     }
     const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
