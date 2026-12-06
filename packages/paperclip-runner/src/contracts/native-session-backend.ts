@@ -92,6 +92,7 @@ export interface NativeSessionRecoveryResult {
   runnerExitConfirmed?: HarnessSessionRecoveryResult["runnerExitConfirmed"];
   providerFailure?: HarnessSessionRecoveryResult["providerFailure"];
   providerFailedStage?: HarnessSessionRecoveryResult["providerFailedStage"];
+  repeatedProviderCrash?: HarnessSessionRecoveryResult["repeatedProviderCrash"];
 }
 
 /** Runner-owned cause: the process was restored, but its active turn was lost. */
@@ -373,6 +374,17 @@ export class NativeProviderSideEffectPendingError extends Error {
   constructor(reason: string) {
     super(`native_session_recovery_failed: ${reason}`);
     this.name = "NativeProviderSideEffectPendingError";
+  }
+}
+
+/** The provider process crashed on a signal while resuming the saved session.
+ * The saved session is intact and is not replaced: the next run resumes it.
+ * Only a repeat of the crash on the same session allows replacement. */
+export class NativeProviderProcessCrashedError extends Error {
+  readonly code = "native_provider_process_crashed";
+  constructor(reason: string) {
+    super(`native_session_recovery_failed: ${reason}`);
+    this.name = "NativeProviderProcessCrashedError";
   }
 }
 
