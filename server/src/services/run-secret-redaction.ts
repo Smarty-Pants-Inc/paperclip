@@ -8,6 +8,9 @@ import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 import { preparedStatements } from "./prepared-statements.js";
+import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+
+export const RUN_SECRET_REDACTIONS_CHANGED_TOPIC = "run-secret-redactions-changed";
 
 /**
  * A run row's `error` without SQL statement text. Rows saved before run errors
@@ -127,6 +130,9 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
         updatedAt: new Date(),
       })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    // Deferred through nested transactions/savepoints to the outer commit.
+    // A warm socket must discard its old redactor before the next frame.
+    if (key === REGISTRY_KEY) publishDatabaseWorkSettled(tx, RUN_SECRET_REDACTIONS_CHANGED_TOPIC, `${companyId}:${runId}`);
   });
 }
 

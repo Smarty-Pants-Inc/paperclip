@@ -1,4 +1,8 @@
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+import { createLiveEventFacts } from "./live-event-facts.js";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { RUN_SECRET_REDACTIONS_CHANGED_TOPIC } from "../services/run-secret-redaction.js";
+import { INSTANCE_SETTINGS_CHANGED_TOPIC } from "../services/instance-settings-cache.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -294,6 +298,7 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
+    const facts = createLiveEventFacts(context.companyId);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
@@ -329,6 +334,7 @@ export function setupLiveEventsWebSocketServer(
         const admin = context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
         return membership.length > 0 || admin;
       });
+      facts.record(reads, "principal", principalActive);
       if (!principalActive) return null;
       const payload = event.payload;
       const issueId = typeof payload.issueId === "string" ? payload.issueId
@@ -339,6 +345,7 @@ export function setupLiveEventsWebSocketServer(
         const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
           actor: context!.actor, action: "company_scope:read",
           resource: { type: "company", companyId: event.companyId } })).allowed);
+        facts.record(reads, "transcript-scope", allowed);
         if (!allowed) return null;
       }
       const readBindings: Parameters<typeof getHeartbeatRunReadDecisions>[3][number][] = [];
@@ -349,12 +356,16 @@ export function setupLiveEventsWebSocketServer(
       if (runId) {
         const run = await sharedDeliveryRead(reads, `run:${runId}`, async () =>
           (await liveEventRunBindingStatement(db).execute({ runId, companyId: event.companyId }))[0]);
+        facts.record(reads, "run-exists", Boolean(run));
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
-        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings)).every(Boolean)))) return null;
+      const readKey = `read:${issueId ?? ""}:${runId ?? ""}`;
+      const readable = await sharedDeliveryRead(reads, readKey, async () =>
+        (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings)).every(Boolean));
+      facts.record(reads, readKey, readable);
+      if (!readable) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
           const skills = skillAccessService(db, context!.actor);
@@ -395,12 +406,20 @@ export function setupLiveEventsWebSocketServer(
       return null;
     }
     const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
-      const visible = await visibleEvent(event, reads);
-      if (!visible || visible.type !== "heartbeat.run.event") return visible;
-      const payload = visible.payload.payload;
-      if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("prpEvent" in payload)) return visible;
-      return redactRunEvent(visible, reads);
+      const carried = facts.reads(event, reads);
+      try {
+        const visible = await visibleEvent(event, carried);
+        if (!visible || visible.type !== "heartbeat.run.event") return visible;
+        const payload = visible.payload.payload;
+        if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("prpEvent" in payload)) return visible;
+        // The redactor still runs for EVERY frame; only its input facts carry.
+        return await redactRunEvent(visible, carried);
+      } finally {
+        if (!facts.current(carried)) delivery.invalidateAccess();
+      }
     },
+      observe: event => { if (facts.changesAccess(event)) delivery.invalidateAccess(); },
+      admit: event => facts.admit(event),
       decorate: async visible => {
         let toastEligible = false;
         try {
@@ -412,12 +431,36 @@ export function setupLiveEventsWebSocketServer(
       onError: err => logger.warn({ err, companyId: context.companyId }, "live event authorization failed"),
     });
     const unsubscribe = subscribeCompanyLiveEvents(context.companyId, event => delivery.enqueue(event));
-    const unsubscribeInvalidation = opts.subscribeInvalidation?.(context.companyId, delivery.requestResync);
+    const invalidateFacts = () => { facts.invalidate(); delivery.invalidateAccess(); };
+    const factSubscriptions: Array<() => void> = [];
+    try {
+      factSubscriptions.push(subscribeDatabaseWork(db, INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateFacts));
+      factSubscriptions.push(subscribeDatabaseWork(db, RUN_SECRET_REDACTIONS_CHANGED_TOPIC, (_event, hints) => {
+        if (!hints) { invalidateFacts(); return; }
+        for (const hint of hints) {
+          // The producer supplies a company/run pair after the outer commit.
+          if (!hint.startsWith(`${context.companyId}:`)) continue;
+          facts.invalidate(hint.slice(context.companyId.length + 1));
+          delivery.invalidateAccess();
+        }
+      }));
+      facts.enable();
+    } catch {
+      // Lightweight DB handles without commit signals keep burst-only reads.
+      for (const unsubscribe of factSubscriptions.splice(0)) unsubscribe();
+    }
+    const unsubscribeInvalidation = opts.subscribeInvalidation?.(context.companyId, () => {
+      invalidateFacts(); delivery.requestResync();
+    });
     socket.on("message", (data, isBinary) => {
       if (isBinary) { socket.close(1003, "text messages required"); return; }
       delivery.receive(data.toString());
     });
-    cleanupByClient.set(socket, () => { unsubscribe(); unsubscribeInvalidation?.(); delivery.dispose(); });
+    cleanupByClient.set(socket, () => {
+      unsubscribe(); unsubscribeInvalidation?.();
+      for (const unsubscribe of factSubscriptions) unsubscribe();
+      facts.invalidate(); delivery.dispose();
+    });
     aliveByClient.set(socket, true);
 
     socket.on("pong", () => {
