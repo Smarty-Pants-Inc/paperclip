@@ -6,7 +6,7 @@ export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
@@ -150,18 +150,22 @@ export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActi
 }
 
 export function publishActivity(publication: ActivityPublication) {
-  const finish = beginRunPhase("execution.realtime");
-  try {
-  publishLiveEvent({
-    companyId: publication.companyId,
-    type: "activity.logged",
-    payload: publication.payload,
+  // Both logActivity and explicit publication arrays can be flushed from a
+  // nested service. createDb buffers through savepoints and drops rollbacks.
+  afterTransactionCommit(() => {
+    const finish = beginRunPhase("execution.realtime");
+    try {
+      publishLiveEvent({
+        companyId: publication.companyId,
+        type: "activity.logged",
+        payload: publication.payload,
+      });
+      if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
+    } catch (error) {
+      finish(true);
+      throw error;
+    } finally { finish(); }
   });
-  if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
-  } catch (error) {
-    finish(true);
-    throw error;
-  } finally { finish(); }
 }
 
 export async function persistActivity(db: Db, input: LogActivityInput, receipt?: { id: string }) {

@@ -1,3 +1,4 @@
+import { publishAccessChanged } from "./access-change-notifications.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -12402,6 +12403,10 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (changesPrivacy || patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined
+          || patch.responsibleUserId !== undefined || patch.createdByUserId !== undefined) {
+          publishAccessChanged(tx, { companyId: updated.companyId });
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
@@ -12829,6 +12834,7 @@ export function issueService(db: Db) {
           await requestRestorePointDeletion(tx, { sourceIssueId: id });
           const [owner] = await tx.select({ companyId: issues.companyId }).from(issues).where(eq(issues.id, id));
           if (owner) {
+            publishAccessChanged(tx, { companyId: owner.companyId });
             await notifyIssueAttentionRetentionWork(tx, { companyId: owner.companyId, issueId: id });
             await notifyExternalConversationSettlement(tx, { companyId: owner.companyId });
             const mentionedObjects = await tx.selectDistinct({ objectId: externalObjectMentions.objectId })
@@ -12990,6 +12996,7 @@ export function issueService(db: Db) {
         await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         await notifyRoutineExecutionStatus(tx, id);
+        publishAccessChanged(tx, { companyId: issueCompany.companyId });
         return tx
           .update(issues)
           .set({
@@ -13393,6 +13400,7 @@ export function issueService(db: Db) {
         const isTerminal = existing.status === "done" || existing.status === "cancelled";
         const releaseStatus =
           existing.status === "in_progress" ? "todo" : existing.status;
+        if (!isTerminal) publishAccessChanged(tx, { companyId: existing.companyId });
         await notifyTerminalWorkspaceWork(tx, `issue:${id}`);
         await notifyNativeStatusReassessment(tx, { companyId: existing.companyId, issueId: id });
         await notifyIssueAttentionRetentionWork(tx, { companyId: existing.companyId, issueId: id });
@@ -13449,6 +13457,7 @@ export function issueService(db: Db) {
         };
         if (options.clearAssignee) {
           patch.assigneeAgentId = null;
+          publishAccessChanged(tx, { companyId: existing.companyId });
         }
 
         await notifyStatusCardIssueChange(tx, existing.companyId);
