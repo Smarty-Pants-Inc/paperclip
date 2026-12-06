@@ -1695,8 +1695,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       ? activityApi.runsForIssue(issueQueryRef)
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
-    refetchInterval:
-      hasLiveRuns || issueStatus === "in_progress" ? 1000 : false,
+    // Lifecycle events invalidate receipts; the socket supplies live progress.
+    // Keep the foreground timer only as the disconnected fallback.
+    refetchInterval: (query) => (hasLiveRuns || issueStatus === "in_progress")
+      && (!hasLiveConnection || query.state.status !== "success") ? 1000 : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   const observedRunIds = useMemo(() => [...new Set([

@@ -124,7 +124,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
 
   useEffect(() => {
-    const context = [retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch];
+    // Reconnecting changes delivery, not already hydrated terminal history.
+    // Live runs below still reconcile on health/epoch changes, as do gaps,
+    // interrupted reads and a run whose terminal status has not been read yet.
+    const context = [retryGeneration, options.enabled, options.companyId];
     const refreshExisting = context.some((value, index) => value !== refreshContextRef.current[index]);
     refreshContextRef.current = context;
     if (options.enabled === false) return;
