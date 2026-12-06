@@ -390,7 +390,12 @@ describe("private task production review", () => {
       await expect.poll(() => messages.some(message => message.includes("AUTHORIZED_CANARY"))).toBe(true);
       publishLiveEvent({ companyId: f.company.id, type: "activity.logged", payload: { action: "authorized_activity", entityType: "issue", entityId: task.id } });
       await expect.poll(() => messages.some(message => message.includes("authorized_activity"))).toBe(true);
-      await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
+      // Revoke through the real commit-hinted route, not unhinted fixture SQL.
+      const { issueRoutes } = await import("../routes/issues.js");
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = f.actor(f.owner); next(); });
+      app.use("/api", issueRoutes(db, {} as never)); // Grant revocation does not use storage.
+      await request(app).post(`/api/issues/${task.id}/access-grants/${grant.id}/revoke`).send({}).expect(200);
       publish("REVOKED_CANARY");
       publishLiveEvent({ companyId: f.company.id, type: "activity.logged", payload: { action: "revoked_activity", entityType: "issue", entityId: task.id } });
       publishLiveEvent({ companyId: f.company.id, type: "activity.logged", payload: { action: "queue_drained", entityType: "company", entityId: f.company.id } });
