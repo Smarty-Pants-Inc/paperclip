@@ -2,6 +2,7 @@ import { and, desc, eq, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db } from "@paperclipai/db";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
+import { nativeRunHasNoProviderWork } from "./native-session-resume.js";
 
 /** Select conversation HISTORY, never an older execution checkpoint. The caller
  * retains the newest progress barrier and starts a new normalized session. */
@@ -9,6 +10,7 @@ export async function prepareNativeResultlessContinuation(db: Db, input: {
   companyId: string; agentId: string; issueId: string; currentRunId: string; before: Date;
   previous: { id: string; status: string; errorCode: string | null; resultJson: Record<string, unknown> | null;
     nativeSessionId: string | null; createdAt: Date };
+  skippedRunIds: string[];
   handoff: Omit<Parameters<typeof buildNativeSessionHandoff>[0], "db" | "companyId" | "agentId" | "issueId" | "before" | "mode" | "committedSession">;
 }): Promise<((maxBytes?: number) => Promise<string>) | null> {
   const { previous } = input;
@@ -51,6 +53,7 @@ export async function prepareNativeResultlessContinuation(db: Db, input: {
   // Work after the committed conversation disqualifies this optional path.
   // The original checkpoint/reconciliation road still owns such a barrier.
   const gap = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+    phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner, recoveryState: nativeRunFinalizations.recoveryState,
     work: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
@@ -68,9 +71,16 @@ export async function prepareNativeResultlessContinuation(db: Db, input: {
     .where(and(taskScope, ne(heartbeatRuns.id, input.currentRunId), lte(heartbeatRuns.createdAt, runCreatedAt(input.currentRunId)),
       sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${runCreatedAt(committed.id)}, ${committed.id}::uuid)`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(33);
-  if (!gap.some(run => run.id === previous.id) || gap.length > 32 || gap.some(run => run.work || run.leaseOwner || run.recoveryState ||
+  const skippedRunIds = new Set(input.skippedRunIds);
+  if (!gap.some(run => run.id === previous.id) || gap.length > 32 || gap.some(run => run.work || run.leaseOwner ||
+    (run.recoveryState && !(skippedRunIds.has(run.id) && run.recoveryState === "blocked")) ||
     !["failed", "cancelled", "interrupted", "timed_out", "succeeded"].includes(run.status)))
     return null;
+  for (const id of skippedRunIds) {
+    const refusal = gap.find(run => run.id === id);
+    if (!refusal || refusal.phase !== "terminal_failure" || refusal.resultId !== null || refusal.leaseOwner ||
+      !await nativeRunHasNoProviderWork(db, input, id, { allowDispatchHandoff: true, allowProcessStartup: true })) return null;
+  }
   // Seal the complete, authorized history before changing runtime selection.
   // Re-running this optional proof after selection could fail a run that should
   // have taken the old road. The ordinary final prompt bound still checks the

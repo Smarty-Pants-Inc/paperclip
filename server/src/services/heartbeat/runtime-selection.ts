@@ -1,4 +1,4 @@
-import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { hasRetainedSandboxBindingRefusal, resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { prepareNativeResultlessContinuation } from "../native-runtime/native-resultless-continuation.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
@@ -579,11 +579,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             beforeCreatedAt: run.createdAt,
           }))
         : null;
-    // Inspect the immediate task predecessor, including preparations that never
-    // attached a session. An older pause must not hide a newer failed run.
-    const [newestNativeRun] = requestedNativeSessionId && !persistedNativeExecutionInput && !nativeReviewRequest &&
-      isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)
-      ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    // Only exact, workless binding refusals on the requested session may be
+    // transparent. The gap proof below must validate every skipped row.
+    const nativePredecessors = executionTarget?.kind === "remote" && requestedNativeSessionId &&
+      !persistedNativeExecutionInput && !nativeReviewRequest && isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)
+      ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
           resultJson: heartbeatRuns.resultJson, nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
           sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
@@ -591,11 +591,19 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             nullif(${heartbeatRuns.contextSnapshot}->>'taskKey', '')) = ${issueRef.id}`,
           ne(heartbeatRuns.id, run.id), sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) <
             ((select ${heartbeatRuns.createdAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id}::uuid), ${run.id}::uuid)`))
-        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1) : [];
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(33) : [];
+    const skippedRunIds: string[] = [];
+    const newestNativeRun = nativePredecessors.find(previous => {
+      if (previous.status === "failed" && previous.nativeSessionId === requestedNativeSessionId && hasRetainedSandboxBindingRefusal(previous)) {
+        skippedRunIds.push(previous.id);
+        return false;
+      }
+      return true;
+    });
     const resultlessHandoff = newestNativeRun?.nativeSessionId === requestedNativeSessionId && newestNativeRun
       ? await prepareNativeResultlessContinuation(db, {
       companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, currentRunId: run.id, before: run.createdAt,
-      previous: newestNativeRun, handoff: {
+      previous: newestNativeRun, skippedRunIds, handoff: {
         continuation: executionContinuation,
         throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ??
           (context.interactionKind ? null : safeWakeCommentContext?.id),

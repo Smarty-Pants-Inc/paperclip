@@ -151,7 +151,7 @@ export async function buildNativeSessionHandoff(input: {
     authorAgentId: issueComments.authorAgentId, sourceTrust: issueComments.sourceTrust,
     createdAt: issueComments.createdAt, origin: issueComments.origin, clientRequestId: issueComments.clientRequestId,
   };
-  const committedRunScope = input.committedSession ? and(eq(heartbeatRuns.nativeSessionId, input.committedSession.sessionId),
+  const committedRunScope = input.committedSession ?
     sql`exists (select 1 from ${nativeRunFinalizations} inner join ${nativeRunResults}
       on ${nativeRunResults.id} = ${nativeRunFinalizations.resultId}
         and ${nativeRunResults.companyId} = ${nativeRunFinalizations.companyId}
@@ -159,10 +159,10 @@ export async function buildNativeSessionHandoff(input: {
         and ${nativeRunResults.runId} = ${nativeRunFinalizations.runId}
       where ${nativeRunFinalizations.companyId} = "heartbeat_runs"."company_id"
         and ${nativeRunFinalizations.runId} = "heartbeat_runs"."id" and ${nativeRunFinalizations.issueId} = ${issueId}
-        and ${nativeRunFinalizations.phase} = 'committed' and ${nativeRunFinalizations.recoveryState} is null)`)
+        and ${nativeRunFinalizations.phase} = 'committed' and ${nativeRunFinalizations.recoveryState} is null)`
     : undefined;
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
-    input.committedSession ? or(isNull(issueComments.authorAgentId), sql`exists (select 1 from ${heartbeatRuns}
+    input.committedSession ? or(sql`${issueComments.authorAgentId} is distinct from ${agentId}`, sql`exists (select 1 from ${heartbeatRuns}
       where ${heartbeatRuns.id} = ${issueComments.createdByRunId} and ${heartbeatRuns.companyId} = ${companyId}
         and ${heartbeatRuns.agentId} = ${agentId} and ${heartbeatRuns.nativeIssueId} = ${issueId} and ${committedRunScope})`) : undefined,
     isNull(issueComments.conversationSessionGeneration),
