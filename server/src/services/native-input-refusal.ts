@@ -30,7 +30,10 @@ export async function nativeInputRefusalEvidence(db: Db, run: { companyId: strin
   const carriedRevision = object(run.contextSnapshot).nativeInputRevision;
   const revision = error instanceof NativeTurnPromptExceedsCommandBoundError && error.inputRevision
     ? error.inputRevision : carriedRevision ?? (typeof issueId === "string" ? await currentInputRevision(db, { companyId: run.companyId, issueId }) : null);
-  return revision ? { nativeTurnPromptRefusalInput: revision } : {};
+  // The cause names one part. Keep the whole turn's size and each located
+  // part's bytes too, so a refusal can be read without rebuilding the turn.
+  const measure = error instanceof NativeTurnPromptExceedsCommandBoundError ? error.promptMeasure : undefined;
+  return { ...(revision ? { nativeTurnPromptRefusalInput: revision } : {}), ...(measure ? { nativeTurnPromptRefusalMeasure: measure } : {}) };
 }
 /** Cheap latest-terminal classification before the full refusal/revision read.
  * Keep coalesce precedence while exposing each existing task index to the planner. */
