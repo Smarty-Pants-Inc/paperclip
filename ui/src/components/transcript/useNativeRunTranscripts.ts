@@ -106,7 +106,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const cursor = sequence(runId);
     const envelope = row.payload?.prpEvent;
     const hasTranscriptBody = envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
-    if (!hasTranscriptBody) cursor.requireHistory(row.seq);
+    // Only the publisher can distinguish a stored lifecycle row from a
+    // canonical row whose body was stripped. Unknown/older publishers retain
+    // the history requirement; every row still participates in gap detection.
+    if (!hasTranscriptBody && event.payload.transcriptBody !== false) cursor.requireHistory(row.seq);
     if (cursor.observe(row.seq) && !gapPendingRef.current.has(runId)) {
       gapPendingRef.current.add(runId);
       // A stream watermark ahead of persistence requests catch-up, not an
