@@ -1,11 +1,21 @@
-import { EventEmitter } from "node:events";
-import type { IncomingMessage } from "node:http";
+import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { eq } from "drizzle-orm";
+import { WebSocket } from "ws";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueAccessGrants, issues } from "@paperclipai/db";
+import type { LiveEvent } from "@paperclipai/shared";
 import type { Duplex } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { logger } from "../middleware/logger.js";
 import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
+import * as liveEventDelivery from "../realtime/live-event-delivery.js";
+import * as liveRunEventRedaction from "../services/live-run-event-redaction.js";
+import { publishLiveEvent } from "../services/live-events.js";
+import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 vi.mock("../middleware/logger.js", () => ({
   logger: {
@@ -105,6 +115,116 @@ describe("setupLiveEventsWebSocketServer", () => {
       server.emit("close");
     }
   });
+
+  it("withholds an already-authorized live frame when membership is revoked before send", async () => {
+    const temporary = await startRecoveryPostgres("live-ws-inflight-revocation-");
+    const db = createDb(temporary.connectionString);
+    const previousPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    const companyId = randomUUID(), owner = randomUUID(), viewer = randomUUID(), issueId = randomUUID();
+    const server = createServer();
+    let wss: ReturnType<typeof setupLiveEventsWebSocketServer> | undefined;
+    let socket: WebSocket | undefined;
+    let release!: () => void, entered!: () => void, observed!: () => void, processed!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const allowed = new Promise<void>(resolve => { entered = resolve; });
+    const auditObserved = new Promise<void>(resolve => { observed = resolve; });
+    const auditProcessed = new Promise<void>(resolve => { processed = resolve; });
+    const isRevocation = (event: LiveEvent) => event.companyId === companyId && event.type === "activity.logged"
+      && event.payload.action === "company_member.archived" && event.payload.entityId === viewer;
+    let auditDecision: LiveEvent | null | undefined;
+    let paused = false;
+    const createRedactor = liveRunEventRedaction.createLiveRunEventRedactor;
+    const redact = vi.spyOn(liveRunEventRedaction, "createLiveRunEventRedactor").mockImplementation(database => {
+      const realRedactor = createRedactor(database);
+      return async (event, reads) => {
+        // This hook is reached only AFTER the real visibleEvent returned an allow,
+        // at the same pre-redaction boundary as the in-flight revocation probe.
+        if (!paused && event.companyId === companyId && event.payload.seq === 2) {
+          paused = true;
+          entered();
+          await gate;
+        }
+        return realRedactor(event, reads);
+      };
+    });
+    const createDelivery = liveEventDelivery.createLiveEventDelivery;
+    const delivery = vi.spyOn(liveEventDelivery, "createLiveEventDelivery").mockImplementation(input => {
+      const realDelivery = createDelivery({ ...input, authorize: async (event, reads) => {
+        const visible = await input.authorize(event, reads);
+        if (isRevocation(event)) { auditDecision = visible; processed(); }
+        return visible;
+      } });
+      return { ...realDelivery, enqueue(event) {
+        realDelivery.enqueue(event);
+        // enqueue observes invalidations synchronously, even while the drain is
+        // paused. Do not replace that observation or simulate its decision.
+        if (isRevocation(event)) observed();
+      } };
+    });
+    try {
+      await db.insert(companies).values({ id: companyId, name: "In-flight revocation", issuePrefix: `IR${companyId.slice(0, 6)}` });
+      await db.insert(authUsers).values([owner, viewer].map(id => ({ id, name: "Fixture reader", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+      await db.insert(companyMemberships).values([owner, viewer].map(principalId => ({ companyId, principalType: "user", principalId, membershipRole: "operator", status: "active" })));
+      const [agent] = await db.insert(agents).values({ companyId, name: "Fixture worker", adapterType: "process" }).returning();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Private task", visibility: "private", privacyRootIssueId: issueId, responsibleUserId: owner });
+      await db.insert(issueAccessGrants).values({ issueId, subjectType: "user", subjectId: viewer, source: "explicit" });
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, scopeKind: "issue", issueId, status: "running" }).returning();
+      wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated",
+        resolveCloudActor: async () => ({ userId: viewer, companyIds: [companyId] }) });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+      const messages: LiveEvent[] = [];
+      socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+      await once(socket, "open");
+      const subscribed = once(socket, "message");
+      socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: [run.id] }));
+      expect(JSON.parse((await subscribed)[0].toString())).toMatchObject({ type: "live.subscribed", revision: 1 });
+      const publishFrame = (seq: number) => publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: {
+        runId: run.id, agentId: agent.id, seq,
+        payload: { prpEvent: { eventType: "item.delta", payload: { kind: "agentMessage", text: `frame-${seq}` } } },
+      } });
+      // Positive control: the same reader/run really can deliver a frame.
+      const warm = once(socket, "message");
+      publishFrame(1);
+      expect(JSON.parse((await warm)[0].toString())).toMatchObject({ type: "heartbeat.run.event", payload: { runId: run.id, seq: 1 } });
+      publishFrame(2);
+      await allowed;
+      expect(messages.filter(event => event.type === "heartbeat.run.event")).toHaveLength(1);
+      await db.update(companyMemberships).set({ status: "archived" }).where(eq(companyMemberships.principalId, viewer));
+      publishLiveEvent({ companyId, type: "activity.logged", payload: {
+        action: "company_member.archived", entityType: "company_membership", entityId: viewer, actorType: "system", details: {},
+      } });
+      await auditObserved;
+      release();
+      await auditProcessed;
+      expect(auditDecision).toBeNull();
+      // The audit is behind the paused frame in the real ordered drain. A ping
+      // queued now is a wire barrier: any earlier leaked frame arrives before it.
+      const wireBarrier = once(socket, "ping");
+      for (const client of wss.clients) client.ping();
+      await wireBarrier;
+      expect(socket.readyState).toBe(WebSocket.OPEN);
+      expect(messages.filter(event => event.type === "heartbeat.run.event" && event.payload.seq === 2)).toEqual([]);
+    } finally {
+      release();
+      socket?.terminate();
+      if (wss) {
+        for (const client of wss.clients) client.terminate();
+        const closed = new Promise<void>(resolve => wss!.on("close", resolve));
+        wss.close();
+        await closed;
+      }
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+      delivery.mockRestore();
+      redact.mockRestore();
+      if (previousPrivacy === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousPrivacy;
+      await db.$client.end();
+      await temporary.cleanup();
+    }
+  }, 120_000);
 
   it("does not write a rejection response after the raw upgrade socket is already closed", async () => {
     const server = new EventEmitter();
