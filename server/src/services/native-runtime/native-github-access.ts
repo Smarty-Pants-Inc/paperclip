@@ -14,6 +14,8 @@ import { gitHubRepositoryHint } from "../git-credentials.js";
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
+/** The parts of the setup, timed one by one (bridge start, its check, launcher files). */
+export type NativeGitHubAccessStep = "github_access_bridge" | "github_access_probe" | "github_access_launchers";
 export type NativeGitHubAccess = Awaited<ReturnType<typeof createNativeGitHubAccess>>;
 
 const launcherOwners = new Map<string, symbol>();
@@ -30,7 +32,15 @@ export async function createNativeGitHubAccess(input: {
   resolveCredentials: (binding: Binding & { repository?: string }) => Promise<unknown>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
+  /** Times one part of the setup. Diagnostic only: it must return what the work returns. */
+  time?: <T>(step: NativeGitHubAccessStep, work: () => Promise<T>) => Promise<T>;
+  /** Return once the bridge has started and the launchers are staged, and check
+   * the bridge behind the caller. Until that check passes, the listener serves
+   * no credential: a launcher is told to retry (503). A failed check ends as it
+   * does when awaited: the launchers are published without a broker. */
+  deferTransportCheck?: boolean;
 }, startBridge = startAdapterExecutionTargetPaperclipBridge) {
+  const time = input.time ?? (<T>(_step: NativeGitHubAccessStep, work: () => Promise<T>) => work());
   const duplexRequested = adapterExecutionTargetEnablesSandboxDuplexBridge(input.target);
   const token = randomBytes(32).toString("hex");
   const location = { runId: `native-session-${randomUUID()}`, target: input.target };
@@ -43,6 +53,9 @@ export async function createNativeGitHubAccess(input: {
   let active: Binding | null = null;
   let stopped = false;
   let ready = true;
+  // False only while a deferred transport check has not passed.
+  let verified = true;
+  let verification: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   const stopBridge = async () => {
@@ -68,6 +81,14 @@ export async function createNativeGitHubAccess(input: {
     }
     if (req.method !== "POST" || req.url !== "/runtime-tools/github/credentials") {
       reply(404, { error: "Unknown GitHub session operation" });
+      return;
+    }
+    if (!verified) {
+      // The transport check is still running, or it failed. Only launchers send
+      // the capability header, and they retry a 503 and read broker.json again.
+      // The check itself must see the answer of a session with no active run.
+      if (req.headers["x-paperclip-github-capability"] !== undefined) reply(503, { error: "GitHub session transport is not verified" });
+      else reply(403, { error: "No active GitHub run" });
       return;
     }
     const binding = active;
@@ -102,6 +123,8 @@ export async function createNativeGitHubAccess(input: {
     stopped = true;
     active = null;
     server.closeAllConnections();
+    // A deferred check may still own the bridge; let it settle before cleanup.
+    await verification?.catch(() => undefined);
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
     const results = await Promise.allSettled([
@@ -122,8 +145,8 @@ export async function createNativeGitHubAccess(input: {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("GitHub broker did not listen");
     const url = `http://127.0.0.1:${address.port}`;
-    const startVerifiedBridge = async (enableSandboxDuplexBridge: boolean) => {
-      bridge = await startBridge({
+    const startTransport = async (enableSandboxDuplexBridge: boolean) => {
+      bridge = await time("github_access_bridge", () => startBridge({
         ...location,
         runtimeRootDir: input.target?.kind === "remote"
           ? githubOperationLauncherDirectory(location)
@@ -134,19 +157,21 @@ export async function createNativeGitHubAccess(input: {
         enableSandboxDuplexBridge,
         duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(input.target),
         onLog: input.onLog,
-      });
+      }));
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
       }
-      if (!bridge) return null;
+      return bridge;
+    };
+    const checkTransport = async (started: NonNullable<typeof bridge>) => {
       // A gateway greeting does not prove that HTTP/2 can carry a request.
       // Probe from the execution target before publishing its endpoint. No run
       // is active yet, so this checks transport/authentication without acquiring
       // a GitHub credential or performing any provider operation.
       // The file bridge answers from a queue the host polls: say that a request
       // is coming, so this check does not wait out the poll interval.
-      const probeAnswered = bridge.expectRequest?.();
-      const probe = await runAdapterExecutionTargetProcess(location.runId, input.target, "node", ["-e", `
+      const probeAnswered = started.expectRequest?.();
+      const probe = await time("github_access_probe", () => runAdapterExecutionTargetProcess(location.runId, input.target, "node", ["-e", `
         (async () => {
           const response = await fetch(process.env.PAPERCLIP_API_URL + '/runtime-tools/github/credentials', {
             method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
@@ -156,47 +181,85 @@ export async function createNativeGitHubAccess(input: {
           const body = await response.json();
           if (response.status !== 403 || body.error !== 'No active GitHub run') process.exitCode = 1;
         })().catch(() => { process.exitCode = 1; });
-      `], { cwd: input.cwd, env: bridge.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} })
-        .finally(() => probeAnswered?.());
-      if (probe.exitCode !== 0 || probe.timedOut || bridge.readRunDisposition?.().failed) {
+      `], { cwd: input.cwd, env: started.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} })
+        .finally(() => probeAnswered?.()));
+      if (probe.exitCode !== 0 || probe.timedOut || started.readRunDisposition?.().failed) {
         throw new Error("GitHub session transport verification failed");
       }
-      return bridge;
     };
-    try {
+    const startVerifiedBridge = async (enableSandboxDuplexBridge: boolean) => {
+      const started = await startTransport(enableSandboxDuplexBridge);
+      if (started) await checkTransport(started);
+      return started;
+    };
+    // One attempt, then the file bridge for a failed HTTP/2 one, then no managed access.
+    const settleTransport = async (attempt: () => Promise<unknown>) => {
       try {
-        bridge = await startVerifiedBridge(duplexRequested);
-      } catch (error) {
-        if (!duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
-        // Only the inactive readiness probe can have crossed this bridge.
-        // Replacing it cannot replay an agent command or change its identity.
+        try {
+          await attempt();
+        } catch (error) {
+          if (stopped || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
+          // Only the inactive readiness probe can have crossed this bridge.
+          // Replacing it cannot replay an agent command or change its identity.
+          await stopBridge();
+          await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
+          bridge = await startVerifiedBridge(false);
+        }
+      } catch {
+        // GitHub remains optional. Stage anonymous wrappers for this session;
+        // the supervisor retries transport setup on the next run.
+        ready = false;
+        // Stop an unverified transport now, including its remote queue polling.
+        // Retain ownership if cleanup throws so the outer teardown can retry it.
         await stopBridge();
-        await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
-        bridge = await startVerifiedBridge(false);
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
       }
-    } catch {
-      // GitHub remains optional. Stage anonymous wrappers for this session;
-      // the supervisor retries transport setup on the next run.
-      ready = false;
-      // Stop an unverified transport now, including its remote queue polling.
-      // Retain ownership if cleanup throws so the outer teardown can retry it.
-      await stopBridge();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
-    }
-    const broker = {
+    };
+    const deferred: { check?: () => Promise<void> } = {};
+    await settleTransport(async () => {
+      const started = await startTransport(duplexRequested);
+      if (!started) return;
+      if (input.deferTransportCheck) deferred.check = () => checkTransport(started);
+      else await checkTransport(started);
+    });
+    const currentBroker = () => ({
       url: ready ? bridge?.env.PAPERCLIP_API_URL ?? url : "",
       token: ready ? bridge?.env.PAPERCLIP_API_KEY ?? token : "",
-    };
-    launcherOwners.set(launcherDirectory, launcherOwner);
-    const env = await prepareGitHubOperationLaunchers({
+    });
+    const stageLaunchers = (broker: { url: string; token: string }) => time("github_access_launchers", () => prepareGitHubOperationLaunchers({
       ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
       env: {
         ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
         // Never retain an old run's bridge authentication override.
         PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
       },
-    });
+    }));
+    const broker = currentBroker();
+    launcherOwners.set(launcherDirectory, launcherOwner);
+    const check = deferred.check;
+    // Refuse credentials before the launchers can name this unchecked bridge.
+    if (check) verified = false;
+    const staging = stageLaunchers(broker);
+    if (check) {
+      verification = (async () => {
+        await settleTransport(check);
+        // Never publish a settled broker under the first staging.
+        await staging.catch(() => undefined);
+        if (stopped) return;
+        const settled = currentBroker();
+        // A replacement bridge, or none: remote launchers read broker.json on
+        // every request, so publish where the settled broker is before serving.
+        if ((settled.url !== broker.url || settled.token !== broker.token) && launcherOwners.get(launcherDirectory) === launcherOwner) {
+          await stageLaunchers(settled);
+        }
+        if (ready && !stopped) verified = true;
+      })().catch(async () => {
+        ready = false;
+        await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
+      });
+    }
+    const env = await staging;
     return {
       env,
       get ready() { return ready && !stopped && bridge?.readRunDisposition?.().failed !== true; },
