@@ -13406,6 +13406,9 @@ async function executePaperclipNativeSessionAttempt(
           resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
+          time: (step, work) => timeController(step, work),
+          // The session start no longer waits for the bridge check; see createNativeGitHubAccess.
+          deferTransportCheck: overlapGitHubPreparation,
         }));
         executionContext?.assertOpen();
         releaseGitHubRun = githubAccess.activate(input.execution.binding);
