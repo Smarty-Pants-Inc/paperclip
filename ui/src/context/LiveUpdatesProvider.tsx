@@ -2,7 +2,7 @@ import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/
 import { resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
-import { isLiveReconciledQuery } from "../lib/live-reconcile";
+import { isLiveGapReconciledQuery, isLiveReconciledQuery } from "../lib/live-reconcile";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -203,6 +203,15 @@ export function useTaskRunLiveUpdates(scope: {
 
 const subscribeNoop = () => () => {};
 const disconnectedSnapshot = () => DISCONNECTED_TRANSCRIPT_STREAM;
+
+/** Only an acknowledged subscription can replace a page's safety timers. */
+export function useHasHealthyCompanyLiveConnection(companyId: string | null | undefined): boolean {
+  const subscription = useContext(LiveEventSubscriptionContext);
+  const connected = useHasCompanyLiveConnection(companyId);
+  const stream = useSyncExternalStore(subscription?.transcripts?.subscribe ?? subscribeNoop,
+    subscription?.transcripts?.snapshot ?? disconnectedSnapshot, disconnectedSnapshot);
+  return connected && subscription?.companyId === companyId && stream.healthy;
+}
 
 export function useTranscriptLiveStream(runIds: readonly string[], options: { companyId?: string | null; enabled?: boolean }, handler: CompanyLiveEventHandler) {
   const subscription = useContext(LiveEventSubscriptionContext);
@@ -2636,9 +2645,13 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       }
       socket = nextSocket;
       let recoveryActive = true;
+      const isChatOrAgentPage = () => /^(issues|chats|agents)\//.test(
+        toCompanyRelativePath(pathnameRef.current).replace(/^\//, ""));
+      const isPageGapQuery = (query: Parameters<typeof isLiveGapReconciledQuery>[0]) =>
+        isChatOrAgentPage() ? isLiveGapReconciledQuery(query) : isLiveReconciledQuery(query);
       const recoverQueries = createLiveQueryRecovery(queryClient,
         () => !closed && recoveryActive && socket === nextSocket,
-        { predicate: isLiveReconciledQuery });
+        { predicate: isPageGapQuery });
 
       nextSocket.onopen = () => {
         if (closed || socket !== nextSocket) {
@@ -2664,9 +2677,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           type: "active",
           predicate: initialHealthyOpen ? (query) => {
             const key = JSON.stringify(query.queryKey);
-            return isLiveReconciledQuery(query)
+            return isPageGapQuery(query)
               && key !== JSON.stringify(queryKeys.auth.session) && key !== JSON.stringify(queryKeys.health);
-          } : isLiveReconciledQuery,
+          } : isPageGapQuery,
         }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };
@@ -2679,10 +2692,14 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
           if (transcripts.receive(parsed, recoverQueries)) {
-            if ((parsed as { type: string }).type === "live.resync") {
+            if ((parsed as { type: string }).type === "live.resync"
+              && !isChatOrAgentPage()) {
               refreshPendingTaskBrowserReads(queryClient);
               void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
             }
+            // A mounted task/person page recovers once, after subscription ack.
+            // createLiveQueryRecovery follows an older pending read with a new
+            // one, so an immediate full-page read here only doubles the work.
             return;
           }
           handleLiveEvent(

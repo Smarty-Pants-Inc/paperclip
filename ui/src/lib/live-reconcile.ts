@@ -35,6 +35,22 @@ export function isLiveReconciledQuery(query: Pick<Query, "queryKey">) {
   return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWith(query.queryKey, prefix));
 }
 
+/**
+ * Transport recovery is not a change to the viewer's permissions or a model
+ * catalog. Their own mutation/focus/error paths still refresh them.
+ * Keep mutable visible reads, including late output metadata for finished runs:
+ * an overflow carries no lost entity IDs.
+ */
+export function isLiveGapReconciledQuery(query: Pick<Query, "queryKey">) {
+  if (!isLiveReconciledQuery(query)) return false;
+  const key = query.queryKey;
+  if (startsWith(key, queryKeys.auth.session) || startsWith(key, queryKeys.health)
+    || startsWith(key, queryKeys.access.currentBoardAccess)
+    || key[0] === "agents" && key[2] === "adapter-models"
+    || key[0] === "tools" && key[2] === "provider-icons") return false;
+  return true;
+}
+
 /** Gives the event-free reads a longer stale time, so tab focus does not refetch them each time. */
 export function applyLiveEventFreeQueryDefaults(client: QueryClient) {
   for (const queryKey of LIVE_EVENT_FREE_QUERY_KEYS) {

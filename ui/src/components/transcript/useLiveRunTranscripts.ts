@@ -144,11 +144,13 @@ export function useLiveRunTranscripts({
   const [hydratedRunIds, setHydratedRunIds] = useState<Set<string>>(new Set());
   const [errorsByRun, setErrorsByRun] = useState<ReadonlyMap<string, Error>>(new Map());
   const successfulTerminalHydrationsRef = useRef(new Map<string, string>());
+  const subscribedHydrationsRef = useRef(new Map<string, { key: string; epoch: number }>());
   const settledNativeRunsKey = [...(settledNativeRunIds ?? [])].sort().join(",");
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => {
     missingTerminalLogRunIdsRef.current.clear();
     successfulTerminalHydrationsRef.current.clear();
+    subscribedHydrationsRef.current.clear();
     setRetryGeneration((value) => value + 1);
   }, []);
   const seenChunkKeysRef = useRef(new Set<string>());
@@ -235,6 +237,7 @@ export function useLiveRunTranscripts({
     pendingLogRowsByRunRef.current.clear(); logOffsetByRunRef.current.clear(); logReadLimitByRunRef.current.clear();
     logIdentityRef.current.clear(); retiredLogIdentitiesRef.current.clear(); sequencesRef.current.clear();
     successfulTerminalHydrationsRef.current.clear();
+    subscribedHydrationsRef.current.clear();
     gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); setIncompleteRunIds(new Set()); missingTerminalLogRunIdsRef.current.clear();
     absenceDeadlineByRunRef.current.clear(); prevKnownRunIdsRef.current.clear(); transcriptCacheRef.current.clear();
   }, [companyId]);
@@ -372,7 +375,7 @@ export function useLiveRunTranscripts({
       }
     }
 
-    for (const map of [logIdentityRef.current, retiredLogIdentitiesRef.current, sequencesRef.current, successfulTerminalHydrationsRef.current]) {
+    for (const map of [logIdentityRef.current, retiredLogIdentitiesRef.current, sequencesRef.current, successfulTerminalHydrationsRef.current, subscribedHydrationsRef.current]) {
       for (const id of map.keys()) if (!retainedRunIds.has(id)) map.delete(id);
     }
     for (const id of gapPendingRef.current) if (!retainedRunIds.has(id)) gapPendingRef.current.delete(id);
@@ -475,6 +478,7 @@ export function useLiveRunTranscripts({
       retryTimers.delete(run.id);
       inFlightRunIds.add(run.id);
       successfulTerminalHydrationsRef.current.delete(run.id);
+      subscribedHydrationsRef.current.delete(run.id);
       let releaseTerminalRead: (() => void) | undefined;
       let failed = false;
       let alignStartToRecord = !logOffsetByRunRef.current.has(run.id);
@@ -542,9 +546,9 @@ export function useLiveRunTranscripts({
           return next;
         });
         failed = gapRemains && !incomplete;
-        if (isTerminalStatus(run.status) && !gapRemains && !pendingRefresh.has(run.id) &&
-          !pendingLogRowsByRunRef.current.get(`${run.id}:records`)) {
-          successfulTerminalHydrationsRef.current.set(run.id, hydrationKey(run));
+        if (!gapRemains && !pendingRefresh.has(run.id) && !pendingLogRowsByRunRef.current.get(`${run.id}:records`)) {
+          if (isTerminalStatus(run.status)) successfulTerminalHydrationsRef.current.set(run.id, hydrationKey(run));
+          if (stream.healthy) subscribedHydrationsRef.current.set(run.id, { key: hydrationKey(run), epoch: stream.epoch });
         }
         if (!failed && gapPendingRef.current.delete(run.id)) setCatchingUpRunIds(new Set(gapPendingRef.current));
         setErrorsByRun(previous => {
@@ -601,8 +605,16 @@ export function useLiveRunTranscripts({
       });
       // Availability is independent of repeat-read eligibility: keep the parsed
       // log exposed to the freshness selector even after native history settles.
-      if (!(settledNativeRunIds?.has(run.id) &&
-        successfulTerminalHydrationsRef.current.get(run.id) === hydrationKey(run) &&
+      // A sibling's metadata change is not a gap in this run. Keep its complete
+      // live hydration within the same subscription epoch; a real gap/resume,
+      // new identity, terminal transition, failure or explicit retry still reads.
+      const subscribed = subscribedHydrationsRef.current.get(run.id);
+      const completeTerminal = (settledNativeRunIds?.has(run.id) ||
+        isTerminalStatus(run.status) && subscribed !== undefined) &&
+        successfulTerminalHydrationsRef.current.get(run.id) === hydrationKey(run);
+      const unchangedLive = stream.healthy && run.status === "running" &&
+        subscribed?.key === hydrationKey(run) && subscribed.epoch === stream.epoch;
+      if (!((completeTerminal || unchangedLive) &&
         !gapPendingRef.current.has(run.id) && !sequence(run.id).needsCatchup)) {
         void readRunLog(run);
       }
