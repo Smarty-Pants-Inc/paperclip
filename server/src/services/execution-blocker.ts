@@ -1,4 +1,5 @@
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -342,6 +343,28 @@ const blockerIssueFields = {
   executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
 };
 
+// These expression trees contain only schema columns and constants. Share them
+// even when a claim gets a fresh transaction (and hence a fresh statement).
+let blockerFilters: readonly [SQL | undefined, SQL] | undefined;
+function commonBlockerFilters() {
+  return blockerFilters ??= [executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate())];
+}
+
+const restoreHoldStatement = preparedStatement(db => db.select().from(issueRecoveryActions).where(and(
+  eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+  eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")),
+  ...commonBlockerFilters(),
+  restoreHoldPredicate(),
+)).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1).prepare("execution_blocker_restore_hold"));
+
+// The other hot statement has neither a conversation boundary nor a resume
+// exclusion. Keep all conditional forms on their original typed builders.
+const defaultBlockerStatement = preparedStatement(db => db.select().from(issueRecoveryActions).where(and(
+  eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+  eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")),
+  ...commonBlockerFilters(),
+)).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1).prepare("execution_blocker_default_action"));
+
 export async function getExecutionOwnershipBlocker(db: Db, companyId: string, issueId: string): Promise<ExecutionBlocker | null> {
   const ownership = await getConversationOwnershipBlocker(db, companyId, issueId);
   return ownership ? { ...ownership, recoveryActionId: null } : null;
@@ -363,13 +386,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     )).limit(1))[0];
   // Resetting model context cannot repair or recover a workspace. This hold
   // survives conversation boundaries until the existing repair/reconciliation path clears it.
-  const [restoreHold] = await db.select().from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId),
-    eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
-    not(restoreHoldReleasedForCurrentOwnerPredicate()),
-    restoreHoldPredicate(),
-  )).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1);
+  const [restoreHold] = await restoreHoldStatement(db).execute({ companyId, issueId });
   // A persisted user /new is an ordered context command, not a retry of uncertain work.
   // The normal issue execution lock still serializes it behind any active turn.
   if (!restoreHold && conversation?.conversationAgentId && options?.conversationResetCommentId) {
@@ -387,11 +404,12 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
 
   const ownership = options?.recoveryHoldOnly ? null : await getExecutionOwnershipBlocker(db, companyId, issueId);
   if (ownership) return ownership;
-  const [action] = restoreHold ? [restoreHold] : await db.select().from(issueRecoveryActions).where(and(
+  const [action] = restoreHold ? [restoreHold] : !boundary && !options?.resumingNativeRunId
+    ? await defaultBlockerStatement(db).execute({ companyId, issueId })
+    : await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
-    not(restoreHoldReleasedForCurrentOwnerPredicate()),
+    ...commonBlockerFilters(),
     boundary ? or(gt(issueRecoveryActions.createdAt, boundary.createdAt), nativeExecutionRecoveryActionPredicate()) : undefined,
     options?.resumingNativeRunId ? not(ownNativeResumePredicate(options.resumingNativeRunId)) : undefined,
   )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1);
