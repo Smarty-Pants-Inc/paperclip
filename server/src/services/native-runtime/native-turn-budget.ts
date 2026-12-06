@@ -30,7 +30,11 @@ export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "description-once-1";
+export const NATIVE_TURN_BUILD_REVISION = "receipts-bounded-2";
+/** Under size pressure the turn keeps at most this many of the newest receipts
+ * that still need reconciliation (a write with a failed or unknown outcome, or
+ * an operation this server cannot classify). Older ones are counted, not sent. */
+export const NATIVE_UNRESOLVED_RECEIPTS_KEPT = 20;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -254,6 +258,7 @@ export function boundNativeExecutionContinuation(
     coverage: { ...original.coverage, omitted: [...((original.coverage as NativeContinuationCoverage).omitted ?? [])] } };
   const coverage = continuation.coverage as typeof continuation.coverage & {
     truncated?: boolean; omittedMessages?: number; omittedCompletedActions?: number; shortenedCompletedActions?: number;
+    omittedUnresolvedCompletedActions?: number;
   };
   const mark = () => { coverage.truncated = true; coverage.omittedMessages ??= 0;
     coverage.omittedCompletedActions ??= 0; coverage.shortenedCompletedActions ??= 0; };
@@ -276,15 +281,16 @@ export function boundNativeExecutionContinuation(
     return { ...identity(resource), ...Object.fromEntries(Object.entries(resource)
       .filter(([, child]) => findable(record(child))).map(([key, child]) => [key, identity(child)])) };
   };
+  const unconfirmed = (result: Record<string, unknown>) => Boolean(result.ok !== true || result.status !== undefined
+    && !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
+    || result.outcome === "unknown" || result.error);
   for (const write of [false, true]) for (const { receipt, index, serialized, bytes } of receipts) {
     if (write ? isReadOperation(receipt.operationId) || !isWriteOperation(receipt.operationId) : !isReadOperation(receipt.operationId)) continue;
     const result = record(receipt.result);
     if (result.resultOmittedForSize === true) continue;
     // Failed/unknown writes are evidence, not successful save receipts. Keep
     // their errors, outcome and retry guidance whole, even under size pressure.
-    if (write && (result.ok !== true || result.status !== undefined
-      && !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
-      || result.outcome === "unknown" || result.error)) continue;
+    if (write && unconfirmed(result)) continue;
     if (write && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
     const topIdentity = write ? identity(result) : {};
     const dataIdentity = write ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
@@ -321,6 +327,45 @@ export function boundNativeExecutionContinuation(
     mark(); coverage.omittedMessages! += 1;
     if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
   }
+  // The turn's own receipt history never refuses the turn. Last, after every
+  // allowed result and message cut, whole receipts are left out, as few as fit:
+  // reads first, then confirmed writes, each oldest first. A receipt that still
+  // needs reconciliation (a failed or unknown-outcome write, or an operation
+  // this server cannot classify) goes last, and the newest
+  // NATIVE_UNRESOLVED_RECEIPTS_KEPT of those always stay whole. The prompt note
+  // gives both counts and where the full list is read (the task's activity).
+  const actions = continuation.completedActions;
+  const needsReconciliation = (receipt: typeof actions[number]) => !isReadOperation(receipt.operationId)
+    && (!isWriteOperation(receipt.operationId) || unconfirmed(record(receipt.result)));
+  const unresolved = actions.flatMap((receipt, index) => needsReconciliation(receipt) ? [index] : []);
+  const olderUnresolved = unresolved.slice(0, Math.max(0, unresolved.length - NATIVE_UNRESOLVED_RECEIPTS_KEPT));
+  const order = [
+    ...actions.flatMap((receipt, index) => isReadOperation(receipt.operationId) ? [index] : []),
+    ...actions.flatMap((receipt, index) => !isReadOperation(receipt.operationId) && !needsReconciliation(receipt) ? [index] : []),
+    ...olderUnresolved,
+  ];
+  const without = (count: number) => {
+    const left = new Set(order.slice(0, count));
+    const unresolvedLeft = olderUnresolved.filter(index => left.has(index)).length;
+    return { ...continuation, completedActions: actions.filter((_receipt, index) => !left.has(index)),
+      coverage: { ...coverage, truncated: true, omittedMessages: coverage.omittedMessages ?? 0, shortenedCompletedActions: coverage.shortenedCompletedActions ?? 0,
+        omittedCompletedActions: (coverage.omittedCompletedActions ?? 0) + count,
+        ...(unresolvedLeft ? { omittedUnresolvedCompletedActions: (coverage.omittedUnresolvedCompletedActions ?? 0) + unresolvedLeft } : {}) } };
+  };
+  if (order.length > 0 && measure(without(order.length)) <= NATIVE_TURN_KNOWN_MAX_BYTES) {
+    // Leaving out more receipts never grows the turn: search the smallest count.
+    let low = 1, high = order.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (measure(without(middle)) <= NATIVE_TURN_KNOWN_MAX_BYTES) high = middle; else low = middle + 1;
+    }
+    // measure() also renders: the last render must be the one returned.
+    const bounded = without(low);
+    if (measure(bounded) <= NATIVE_TURN_KNOWN_MAX_BYTES) return bounded;
+  }
+  // Still over with every such receipt left out: the refusal reports, and
+  // leaves rendered, the turn as the result and message cuts above left it.
+  if (order.length > 0) measure(coverage.truncated ? continuation : original);
   throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
 }
 

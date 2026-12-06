@@ -13,7 +13,7 @@ import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { renderFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { shouldWakeAssigneeForIssueComment } from "../issue-comment-wakeup.js";
 import { buildQueuedCommentQueueSnapshot } from "../issue-queued-comment-queue.js";
-import { assertNativeTurnCommandBound, boundNativeExecutionContinuation, nativeContinuationReadState } from "./native-turn-budget.js";
+import { assertNativeTurnCommandBound, boundNativeExecutionContinuation, nativeContinuationReadState, nativeSessionHandoffMaxBytes, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_UNRESOLVED_RECEIPTS_KEPT } from "./native-turn-budget.js";
 import { renderNativeRunnerStagedAttachmentPrompt } from "./native-runner-file-handoff.js";
 import { clearNativeFreshFallback, registerNativeFreshFallback, nativeFreshFallbackPayload, nativeQueuedTurnUpperBound, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, guardNativeTurnCommands, commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import type { ExecutionContinuationEnvelope, AskUserQuestionsInteraction } from "@paperclipai/shared";
@@ -1404,7 +1404,99 @@ describe("native serialized-command budget", () => {
     c.completedActions = [{ runId: "old-run", receiptId: "failed", operationId: "POST /api/issues/{id}/comments",
       result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(480000) }, error: "validation" } }];
     expect(() => prepare(c)).toThrow(expect.objectContaining({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND }));
+    // One receipt that needs reconciliation and is itself over the bound is the
+    // only receipt case still refused. A long receipt history is not.
+    for (const confirmed of [38, 120]) receiptHistoryNeverRefuses(confirmed);
+    failedResumeIsMeasuredAsSent();
   });
+  function receiptHistoryNeverRefuses(confirmed: number) {
+    // Run ea79ef78 (SMA-2075): a fresh session, 238 write receipts of about 474 KB
+    // and 49 unread messages of about 56 KB. Shortening results still leaves 238
+    // receipts, and a refused or unknown-outcome write is kept whole. The turn was
+    // refused, and the cause named only the 44 KB of brief and messages.
+    const line = "## Step\nRead `src/a.ts` and check the \"guard\" holds.\n";
+    const text = (size: number) => line.repeat(Math.ceil(size / line.length)).slice(0, size);
+    const comments = "POST /api/issues/{id}/comments";
+    const c = shape(49, 0);
+    c.messages.forEach((message, i) => { if (i < 48) message.body = text(777); });
+    c.completedActions = Array.from({ length: 238 }, (_, i) => ({ runId: `run-${i % 30}`, receiptId: `receipt-${i}`, operationId: comments,
+      result: i < confirmed ? { operationId: comments, ok: true, status: 201, data: { id: `comment-${i}`, issueId: "task", body: text(1700) } }
+        : i % 2 ? { operationId: comments, ok: false, status: 422, error: "Validation error", details: { body: text(1750) } }
+        : { ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown", guidance: "Inspect state before issuing another mutation.", request: text(1680) } }));
+    const before = JSON.stringify(c), receiptBytes = Buffer.byteLength(JSON.stringify(c.completedActions));
+    expect(receiptBytes).toBeGreaterThan(450_000);
+    expect(receiptBytes).toBeLessThan(500_000);
+    expect(Buffer.byteLength(JSON.stringify(c.messages))).toBeGreaterThan(45_000);
+    const { input, retained } = prepare(c, { resumedSession: false, continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] } });
+    expect(JSON.stringify(c)).toBe(before);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
+    // No message is cut for a session that has read none; only receipts go.
+    expect(retained.messages).toEqual(c.messages);
+    const coverage = retained.coverage as typeof retained.coverage & { omittedMessages?: number; omittedCompletedActions?: number; omittedUnresolvedCompletedActions?: number };
+    const omitted = 238 - retained.completedActions!.length;
+    expect(omitted).toBeGreaterThan(0);
+    expect(coverage).toMatchObject({ truncated: true, omittedMessages: 0, omittedCompletedActions: omitted });
+    // A receipt that still needs reconciliation is never shortened, and the newest stay.
+    const unresolved = (receipt: { result: unknown }) => (receipt.result as { ok?: boolean }).ok !== true;
+    for (const receipt of retained.completedActions!.filter(unresolved)) expect(c.completedActions).toContainEqual(receipt);
+    expect(retained.completedActions!.slice(-NATIVE_UNRESOLVED_RECEIPTS_KEPT)).toEqual(c.completedActions!.slice(-NATIVE_UNRESOLVED_RECEIPTS_KEPT));
+    const unresolvedOmitted = (238 - confirmed) - retained.completedActions!.filter(unresolved).length;
+    if (confirmed === 38) {
+      // Confirmed writes go first, oldest first; then the oldest unresolved, by count.
+      expect(retained.completedActions).toEqual(c.completedActions!.slice(omitted));
+      expect(unresolvedOmitted).toBe(omitted - confirmed);
+      expect(coverage.omittedUnresolvedCompletedActions).toBe(unresolvedOmitted);
+      expect(input.task.prompt).toContain(`; ${unresolvedOmitted} of them are writes with a failed or unknown outcome or calls that could not be classified.`);
+    } else {
+      // Confirmed writes alone made room: every unresolved receipt is still there, whole.
+      expect(unresolvedOmitted).toBe(0);
+      expect(coverage).not.toHaveProperty("omittedUnresolvedCompletedActions");
+      expect(retained.completedActions!.filter(unresolved)).toEqual(c.completedActions!.slice(confirmed));
+    }
+    expect(input.task.prompt).toContain(`${omitted} receipts omitted.`);
+    expect(input.task.prompt).toContain(`The ${omitted} omitted receipts are earlier completed API calls on this task, oldest first`);
+    expect(input.task.prompt).toContain('call_api with operationId="GET /api/issues/{id}/activity" and pathParams={id:"task"}');
+    expect(runnerApiOperation("GET /api/issues/{id}/activity")).toMatchObject({ method: "GET", callPolicy: "rest" });
+    // The same history in a failed-resume bootstrap is bounded the same way.
+    const wake = { reason: c.trigger.reason, executionContinuation: c };
+    const stock = buildNativeExecutionInput({ ...args, wakePayload: wake });
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
+    const fallback = budgetNativeFreshFallback(stock, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] })!;
+    expect(fallback.messages).toEqual(c.messages);
+    expect(fallback.completedActions!.length).toBeLessThan(238);
+    expect(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(stock))).toBeGreaterThanOrEqual(NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
+  }
+  function failedResumeIsMeasuredAsSent() {
+    // Run f7e3e0c1 (SMA-2066): a kept session's full render was cut to just under
+    // the bound, then the resume failed. The fresh-session budget passed, dropped
+    // the source proof, and the history-room check then measured a contract that
+    // carried the brief again: 'envelope 426 KB, no room for history'. The Runner's
+    // own copy keeps the proof. Whatever room the cut left, the turn as sent fits.
+    const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+    const description = "Brief. " + "b".repeat(2175);
+    for (const pad of [0, 300, 600, 900, 1200, 1500, 1800]) {
+      const c = shape(300, 600000);
+      const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
+      const readState = { nativeSessionId: "session", providerSessionId: "provider-generation-1", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(message => message.id) };
+      const { input } = prepare(c, { wakePayload, issue: { ...args.issue, description }, taskPrompt: `# BUDGET-1: Continue\n\n${description}\n\n${"p".repeat(pad)}`,
+        initialCommunicationGuidance: "g".repeat(307), continuationReadState: readState,
+        turnContext: { version: 1, assignment: { owner: "task_markdown", description: { id: "task", revision: digest(description) } }, events: { owner: "wake_prompt", comments: [] } },
+        completionContract: { ...args.completionContract, contract: { revision: "1", objective: "Continue", criteria: [{ id: "objective", requirement: description }] },
+          sources: [{ id: "objective", source: { kind: "description", id: "task", revision: digest(description) } }] } });
+      expect(input.task.prompt).toContain("History was cut for this turn:");
+      expect(input.continuationPrompt ?? null).toBeNull();
+      const prepared = input.task.prompt;
+      // The saved wake is the whole history; the prompt was cut from it at prepare.
+      budgetNativeFreshFallback(input, wakePayload, readState);
+      expect(input.task.prompt).toBe(prepared);
+      const proof = (input as { completionSources?: { promptSha256: string } }).completionSources;
+      expect(proof?.promptSha256).toBe(digest(input.task.prompt));
+      const envelope = buildNativeModelEnvelope(input);
+      expect(JSON.stringify(envelope.completionContract)).not.toContain(description);
+      expect(envelope.completionContract.criteria).toEqual([{ id: "objective", source: { kind: "description", id: "task", revision: digest(description), location: "task.prompt" } }]);
+      expect(nativeSessionHandoffMaxBytes(envelope)).toBeGreaterThanOrEqual(NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
+    }
+  }
   it("preserves small write and unknown receipts and counts only shortened results", () => {
     const c = shape(30, 500000, 2);
     Object.assign(c.coverage, { omittedCompletedActions: 3 });

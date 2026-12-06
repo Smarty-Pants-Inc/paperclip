@@ -471,10 +471,14 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       }
       return protectedNativePromptCause(description, assignment, selectedContinuation, readState,
-        responses, selectedBytes(), JSON.stringify(input.resumedSession ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution)));
+        responses, selectedBytes(), JSON.stringify(selectedEnvelope()));
     };
-    const selectedBytes = () => commandEnvelopeBytes(input.resumedSession
-      ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution))
+    // A full render in a kept session is measured in its fresh-session form: a
+    // failed resume sends that form (it adds the first-turn guidance), and the
+    // failed-resume budget cannot cut a prompt that was already cut here.
+    const selectedEnvelope = () => usesDelta
+      ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution);
+    const selectedBytes = () => commandEnvelopeBytes(selectedEnvelope())
       + (usesDelta ? 0 : NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
     const measure = (value: ExecutionContinuationEnvelope) => {
       // A retained session uses only its verified continuation prompt. Its full
@@ -605,6 +609,9 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   }
   const payload = caseWakeWithInstructionReference(wakePayload, caseContext);
   const originalPrompt = execution.task.prompt;
+  // Only a proof that was bound to the prompt as prepared is carried forward.
+  const proof = "completionSources" in execution ? execution.completionSources : undefined;
+  const proofWasCurrent = proof?.promptSha256 === createHash("sha256").update(originalPrompt).digest("hex");
   // The bootstrap leaves a description objective to its assignment section when
   // that section carries the text. Attest from the same prompt so this render
   // finds it; a bootstrap that carried both copies is found by the second try.
@@ -630,9 +637,14 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   const bounded = boundNativeExecutionContinuation(continuation, value => {
     if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
     execution.task.prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
+    // Measure the turn as it is sent. The Runner's own copy keeps the source
+    // proof, so the sent contract names its sources instead of repeating their
+    // text. Keep the proof here too, bound to the prompt just rendered, as
+    // prepare does. Dropping it after the fit grew the measured turn past the
+    // bound with nothing left to cut.
+    if (proof && proofWasCurrent) proof.promptSha256 = createHash("sha256").update(execution.task.prompt).digest("hex");
     return commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES;
   }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation);
-  if ("completionSources" in execution) delete execution.completionSources;
   if ("continuationPrompt" in execution) execution.continuationPrompt = null;
   return bounded;
 }
