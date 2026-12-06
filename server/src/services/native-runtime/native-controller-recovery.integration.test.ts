@@ -1409,6 +1409,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
     }
     await expect(readSandbox({ sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: randomUUID() } }))
       .rejects.toThrow("retained_sandbox_binding");
+    // gate75 run 02d2e3e0 (12-05): a provider start failure the guard handled ends as a terminal failure with
+    // no result, held for its owner, and its record names the sandbox the guard stopped and kept. On that
+    // exact sandbox it binds the read like a committed result; any other failed run still does not.
+    const providerCrash = { providerLeaseId, kind: "signal", signal: "SIGSEGV", failedStage: "thread_open", sandboxStop: "stop_and_retain" };
+    const startFailure = { phase: "terminal_failure", resultId: null, failureCode: "native_provider_process_crashed", recoveryState: "blocked",
+      leaseOwner: null as string | null, failureDetail: { providerCrash, replacementDenied: "explicit_user_continuation" } as Record<string, unknown> };
+    const setOwner = (values: Partial<typeof startFailure>) => db.update(nativeRunFinalizations).set({ ...startFailure, ...values })
+      .where(eq(nativeRunFinalizations.runId, fixture.scope.runId));
+    await setOwner({});
+    await expect(readSandbox()).resolves.toEqual({ remoteCwd: sourceCwd });
+    for (const other of [{ failureCode: "native_session_interrupted" }, { failureDetail: {} }, { phase: "retryable_failure" },
+      { failureDetail: { providerCrash: { ...providerCrash, providerLeaseId: randomUUID() } } },
+      { failureDetail: { providerCrash: { ...providerCrash, sandboxStop: "not_requested" } } },
+      { recoveryState: "requested" }, { leaseOwner: "other-controller" }]) {
+      await setOwner(other);
+      await expect(readSandbox()).rejects.toThrow("retained_sandbox_binding");
+    }
   });
 
   // The same move, driven through the changed read with sandbox confinement:
@@ -1492,6 +1509,26 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
     { name: "journal names the command differently", accepted: false, journal: "turn.stop" },
     { name: "journal without the suspend command", accepted: false, journalCommands: [] },
     { name: "journal with a later command", accepted: false, laterCommand: true },
+    // gate75 runs 18d4c01e and f3fd2615 (12-05): the run before failed at its provider's start (Pi crashed,
+    // or froze past the start bound), so no session opened and the receipt this server saved at that run's
+    // start, for the run before it, stayed. The next run read that receipt as "indeterminate", never asked
+    // the sandbox (which said `suspended` for the failed run) and refused: prior_owner_terminal_state_indeterminate.
+    { name: "older run's receipt left by a failed start", accepted: true, receipt: "older", predecessor: "start_failure" },
+    // The sandbox is asked, and only its own settled `suspended` for the folder's run is ever saved.
+    { name: "older run's receipt and unsent events", accepted: false, receipt: "older", predecessor: "start_failure", asked: true,
+      runner: { outbox: [{ sourceSeq: 9 }] }, refused: "native_controller_recovery_missing_evidence:runner_not_settled" },
+    { name: "older run's receipt and a state that is not suspended", accepted: false, receipt: "older", predecessor: "start_failure",
+      asked: true, runner: { lifecycle: "ready" } },
+    { name: "older run's receipt and a state that names the older run", accepted: false, receipt: "older", predecessor: "start_failure",
+      asked: true, runnerNamesReceiptRun: true, refused: "Plugin Runner checkpoint identity mismatch" },
+    // A failed run the guard did not handle, or one it stopped on another sandbox, does not bind the read.
+    // The left receipt then keeps its earlier answer (the fence holds the conversation) and the read's own
+    // refusal, which would call the session lost, is not this run's error.
+    { name: "older run's receipt after a failure the guard did not handle", accepted: false, receipt: "older", predecessor: "other_failure", asked: false },
+    { name: "older run's receipt after a start failure on another sandbox", accepted: false, receipt: "older", predecessor: "start_failure_elsewhere", asked: false },
+    // Only a run shown older is read as absent: a later run's receipt and this run's own stay in force, unasked.
+    { name: "later run's receipt", accepted: false, receipt: "later", asked: false },
+    { name: "receipt of the starting run", accepted: false, receipt: "current", asked: false },
   ] as const)("reads a resumed sandbox's suspended Runner with an $name", async variant => {
     const fixture = await seed(), environmentId = randomUUID(), workspaceId = randomUUID(), runId = randomUUID();
     const providerLeaseId = randomUUID(), base = join(root, `sandbox-${runId}`, "paperclip-workspace");
@@ -1507,12 +1544,30 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
     const runnerDirectory = join(cwd, ".paperclip-runtime", "paperclip-runner", "sessions",
       createHash("sha256").update(fixture.scope.normalizedSessionId).digest("hex"), "runner");
     const suspend = { commandId: randomUUID(), controllerSeq: 7 };
+    const receiptRunId = !("receipt" in variant) ? null : variant.receipt === "current" ? runId : randomUUID();
+    if (receiptRunId && receiptRunId !== runId) {
+      await db.insert(heartbeatRuns).values({ id: receiptRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
+        nativeIssueId: fixture.scope.issueId, createdAt: new Date(Date.now() + ("receipt" in variant && variant.receipt === "later" ? 3_600_000 : -3_600_000)) });
+    }
+    if ("predecessor" in variant) {
+      const guarded = variant.predecessor !== "other_failure";
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: guarded ? "native_provider_process_crashed" : "native_session_interrupted" })
+        .where(eq(heartbeatRuns.id, fixture.scope.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", resultId: null, recoveryState: "blocked",
+        failureCode: guarded ? "native_provider_process_crashed" : "native_session_interrupted",
+        failureDetail: guarded ? { providerCrash: { providerLeaseId: variant.predecessor === "start_failure" ? providerLeaseId : randomUUID(),
+          kind: "timeout", signal: null, failedStage: "thread_open", sandboxStop: "stop_and_retain" } } : {} })
+        .where(eq(nativeRunFinalizations.runId, fixture.scope.runId));
+    }
     await mkdir(runnerDirectory, { recursive: true });
     await writeFile(join(runnerDirectory, "runner-state.json"), JSON.stringify({ schema: "paperclip.runner.durable.state.v1",
       ...identity, lifecycle: "suspended", outbox: [], lastControllerCommandSeq: 7,
       pendingTerminalDelivery: { ...suspend, commandType: "runner.suspend", lifecycle: "suspended", ...("pending" in variant ? variant.pending : {}) },
-      pendingProviderCleanup: null, warmTransition: null, ...("runner" in variant ? variant.runner : {}) }));
+      pendingProviderCleanup: null, warmTransition: null, ...("runner" in variant ? variant.runner : {}),
+      ...("runnerNamesReceiptRun" in variant ? { runId: receiptRunId } : {}) }));
+    let asked = 0;
     const execute = (request: { command: string; args?: string[] }) => {
+      asked += 1;
       const script = (request.args ?? []).join(" ");
       const paths = script.match(/'(\/[^']*)'/g)?.map(path => path.slice(1, -1)) ?? [];
       if (paths.some(path => !path.startsWith(`${base}/`))) {
@@ -1547,11 +1602,21 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native controller durable d
     const target = { kind: "remote", transport: "sandbox", environmentId, leaseId: randomUUID(), providerKey: "daytona",
       remoteCwd: cwd, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId }, runner: { execute } } as const;
     const restore = () => restoreRemoteSuspendedRunnerCheckpoint({ db, execution, runnerExecutionTarget: target as never }, controller);
+    // The receipt an earlier start left in the controller's folder, beside the journal that names the failed run.
+    const leftReceipt = receiptRunId ? JSON.stringify({ schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended",
+      ...identity, runId: receiptRunId, turnId: `turn-${receiptRunId}` }) : null;
+    if (leftReceipt) await writeFile(join(controller, "plugin-runner-state.json"), leftReceipt);
 
     if (variant.accepted) {
       await restore();
       expect(JSON.parse(await readFile(join(controller, "plugin-runner-state.json"), "utf8")))
         .toEqual({ schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended", ...identity });
+    } else if (leftReceipt && "receipt" in variant) {
+      if ("refused" in variant) await expect(restore()).rejects.toThrow(variant.refused);
+      else await restore();
+      // Never accepted: the left receipt stays, so the fence still reads "indeterminate" and refuses.
+      expect(await readFile(join(controller, "plugin-runner-state.json"), "utf8")).toBe(leftReceipt);
+      expect(asked > 0).toBe("asked" in variant && variant.asked);
     } else {
       await expect(restore()).rejects.toThrow("native_controller_recovery_missing_evidence:runner_not_settled");
       await expect(readFile(join(controller, "plugin-runner-state.json"))).rejects.toMatchObject({ code: "ENOENT" });
