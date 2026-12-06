@@ -10,7 +10,7 @@ const stream = (event: LiveEvent) => transcript(event) || event.type === "heartb
 const runId = (event: LiveEvent) => typeof event.payload.runId === "string" ? event.payload.runId : null;
 
 /** One page's facts, never shared with another principal or socket. */
-export function createLiveEventFacts(companyId: string) {
+export function createLiveEventFacts(companyId: string, createReads: () => LiveDeliveryReads) {
   let enabled = false;
   const runs = new Map<string, Facts>();
   const owners = new WeakMap<LiveDeliveryReads, Facts>();
@@ -22,7 +22,7 @@ export function createLiveEventFacts(companyId: string) {
     if (facts && Date.now() - facts.at >= LIVE_EVENT_FACTS_MAX_AGE_MS) { runs.delete(id); facts = undefined; }
     if (!facts && create) {
       if (runs.size >= LIVE_DELIVERY_MAX_ITEMS) runs.delete(runs.keys().next().value!);
-      facts = { runId: id, at: Date.now(), reads: new Map(), decisions: new Map() };
+      facts = { runId: id, at: Date.now(), reads: createReads(), decisions: new Map() };
       runs.set(id, facts); owners.set(facts.reads, facts);
     }
     return facts;
@@ -38,18 +38,8 @@ export function createLiveEventFacts(companyId: string) {
       return !facts || (runs.get(facts.runId) === facts && Date.now() - facts.at < LIVE_EVENT_FACTS_MAX_AGE_MS);
     },
     invalidate(id?: string) { if (id) runs.delete(id); else runs.clear(); },
-    changesAccess(event: LiveEvent) {
-      // All audit mutations are conservative invalidators: this includes task
-      // ancestors/projects, implicit grants, plugin writes and member/role edits.
-      // Run status/binding changes invalidate that run even without an audit row.
-      if (event.type === "activity.logged") { runs.clear(); return true; }
-      if (event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued") {
-        const id = runId(event);
-        if (id) runs.delete(id); else runs.clear();
-        return true;
-      }
-      return false;
-    },
+    // Audit rows and run status/queued frames do not themselves revoke access.
+    // Commit-bound writer hints invalidate facts; unhinted writes expire at 1 s.
     admit(event: LiveEvent) {
       if (event.companyId !== companyId) return false;
       const decisions = find(event)?.decisions;

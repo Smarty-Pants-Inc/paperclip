@@ -167,21 +167,22 @@ read set (including negative decisions and redaction inputs):
 
 | Observed change | Invalidated facts |
 | --- | --- |
-| `activity.logged`, including member/role/permission edits, assignments, task privacy/grants/deletion, and project access | All runs on that company's socket |
-| `heartbeat.run.status` or `heartbeat.run.queued` | The named run, or all runs if no run is named |
+| Commit-bound `access-changed` hints from membership/role/permission, assignment, task privacy/grant/deletion, project access, and agent/company deletion writers | All runs on the affected company/user's socket; unknown scope invalidates all |
+| `activity.logged`, `heartbeat.run.status`, or `heartbeat.run.queued` alone | None; these are not access-revocation signals |
 | A run-secret registry registration, after the outer transaction commits | That company's named run |
 | An instance-settings change, after commit; a controller invalidation | All runs on the socket |
 
-Live changes invalidate at observation and again at their ordered delivery
-boundary. A revision fence reauthorizes an in-flight frame before send if any
-invalidation occurs, under the original five-second deadline. Every PRP frame
+Access hints invalidate at commit, independently of audit publication or its
+position in the delivery queue. A revision fence reauthorizes an in-flight frame
+before send after invalidation, under the original five-second deadline. Shared
+reads carry their starting access revision: a post-hint authorization cannot reuse
+a pending pre-hint read, even if it still holds that read set. Every PRP frame
 still runs through redaction. Fresh known denials (including a missing run) are
 filtered before queueing; unknown or expired facts use the canonical read path.
 
-Instance-admin role writes, admin company-access replacement, and service/SQL
-writes made without audit publication have no company live event; the one-second
-maximum age bounds their access facts. Unsupported or lost remote hints use the
-same bound. Direct censor-setting SQL also retains the settings
+Service/SQL writes made without a commit-bound hint, including direct role or
+run-binding edits, retain the one-second maximum age bound; an audit row alone
+does not shorten it. Unsupported or lost remote hints use the same bound. Direct censor-setting SQL also retains the settings
 service's existing two-second cache bound, so it can take up to three seconds to
 refresh the socket's input without a change notification. Supported setting and
 secret writers invalidate at commit instead. DB handles without commit-bound

@@ -6,14 +6,19 @@ export const LIVE_DELIVERY_MAX_BYTES = 1024 * 1024;
 const CONGESTION_DEADLINE_MS = 5_000;
 const SHARED_READS_MAX_AGE_MS = 250;
 const SHARED_READS_MAX_EVENTS = 100;
-export type LiveDeliveryReads = Map<string, Promise<unknown>>;
+export type LiveDeliveryReads = Map<string, { revision: number; pending: Promise<unknown> }>;
+const readRevisions = new WeakMap<LiveDeliveryReads, () => number>();
 export function sharedDeliveryRead<T>(reads: LiveDeliveryReads | undefined, key: string, read: () => Promise<T>): Promise<T> {
   if (!reads) return read();
+  // Capture BEFORE starting the read. A pending pre-hint allow must never
+  // satisfy a post-hint authorization, even if its old read set is still held.
+  const revision = readRevisions.get(reads)?.() ?? 0;
   const existing = reads.get(key);
-  if (existing) return existing as Promise<T>;
+  if (existing?.revision === revision) return existing.pending as Promise<T>;
   const pending = read();
-  reads.set(key, pending);
-  pending.catch(() => { if (reads.get(key) === pending) reads.delete(key); });
+  const entry = { revision, pending };
+  reads.set(key, entry);
+  pending.catch(() => { if (reads.get(key) === entry) reads.delete(key); });
   return pending;
 }
 // Per-run streams: sent only to clients that asked for the run. Tool progress
@@ -32,7 +37,6 @@ export function createLiveEventDelivery(input: {
   socket: Socket;
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
-  observe?(event: LiveEvent): void;
   admit?(event: LiveEvent): boolean;
   onError(error: unknown): void;
 }) {
@@ -42,24 +46,29 @@ export function createLiveEventDelivery(input: {
   let interests = new Set<string>();
   let queued: Array<{ event: LiveEvent; bytes: number; epoch: number; seq: number }> = [];
   let enqueuedSeq = 0;
-  let reads: LiveDeliveryReads = new Map();
+  let accessRevision = 0;
+  function createReads(): LiveDeliveryReads {
+    const reads: LiveDeliveryReads = new Map();
+    readRevisions.set(reads, () => accessRevision);
+    return reads;
+  }
+  let reads = createReads();
   let readsCoverSeq = 0;
   let readsOpenedAt = 0;
   let readsServed = 0;
   function readsFor(seq: number) {
     const now = Date.now();
     if (seq > readsCoverSeq || readsServed >= SHARED_READS_MAX_EVENTS || now - readsOpenedAt >= SHARED_READS_MAX_AGE_MS) {
-      reads = new Map(); readsCoverSeq = enqueuedSeq; readsOpenedAt = now; readsServed = 0;
+      reads = createReads(); readsCoverSeq = enqueuedSeq; readsOpenedAt = now; readsServed = 0;
     }
     readsServed += 1;
     return reads;
   }
-  function closeReads() { reads = new Map(); readsCoverSeq = 0; }
+  function closeReads() { reads = createReads(); readsCoverSeq = 0; }
   let retainedBytes = 0;
   let retainedItems = 0;
   let epoch = 0;
   let draining = false;
-  let accessRevision = 0;
   let disposed = false;
   let needsResync = false;
   let resyncReason = "delivery_overflow";
@@ -129,12 +138,9 @@ export function createLiveEventDelivery(input: {
         const item = queued.shift()!;
         try {
           if (item.epoch !== epoch || !wants(item.event)) continue;
-          // Invalidate at both observation and the ordered mutation boundary:
-          // earlier queued items may have populated fresh facts in between.
-          input.observe?.(item.event);
           pendingReadTimer = setTimeout(closeBacklog, CONGESTION_DEADLINE_MS);
           pendingReadTimer.unref?.();
-          // A mutation observed while any awaited read/decorator is in flight
+          // An access hint received while any awaited read/decorator is in flight
           // fences its result. Reauthorize the SAME item, preserving the line
           // and its original 5 s deadline; never send an obsolete allow.
           while (item.epoch === epoch && wants(item.event) && isOpen()) {
@@ -205,7 +211,6 @@ export function createLiveEventDelivery(input: {
     },
     enqueue(source: LiveEvent) {
       if (!isOpen()) return;
-      input.observe?.(source);
       if (source.type === "heartbeat.run.status") activityAt.delete(runId(source) ?? "");
       if (needsResync) return;
       const event = project(source);
@@ -215,6 +220,7 @@ export function createLiveEventDelivery(input: {
       queued.push({ event, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
       void drain();
     },
+    createReads,
     invalidateAccess() { accessRevision += 1; closeReads(); },
     requestResync: () => overflow("controller_change"),
     dispose,
