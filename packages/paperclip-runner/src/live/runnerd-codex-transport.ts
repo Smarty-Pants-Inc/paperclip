@@ -1931,7 +1931,9 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
 
 /** One measured startup sub-step, named for the run-log span it becomes. */
 export interface RunnerdStartupStep {
-  name: "runner.control_plane.open" | "runner.runtime.stage" | "runner.process.launch" | "provider.session.load";
+  name: "runner.control_plane.open" | "runner.runtime.stage" | "runner.process.launch" | "provider.session.load"
+    | "runner.session.bootstrap_ticket_commit" | "runner.session.run_prepare_ack"
+    | "runner.session.open_ack" | "runner.session.provider_identity";
   mode: "bootstrap" | "resume";
   startedAtMs: number;
   endedAtMs: number;
@@ -4376,6 +4378,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     /** Move on only from the named open step (later reconnects are not startup milestones). */
     advance(from: RunnerdStartupStep["name"], to: RunnerdStartupStep["name"]): void;
     end(): void;
+    /** Detail spans overlap the aggregate startup step without advancing it. */
+    beginDetail(name: RunnerdStartupStep["name"]): void;
+    endDetail(): void;
   } | null = null;
   #pendingTraceRehydrations: PendingTraceRehydration[] = [];
   #pendingDriverTraceInterpretations: PendingDriverTraceInterpretation[] = [];
@@ -6604,6 +6609,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       open = null;
       try { onStep(step); } catch { /* Diagnostics never change startup. */ }
     };
+    let detail: { name: RunnerdStartupStep["name"]; startedAtMs: number } | null = null;
+    const closeDetail = (outcome: RunnerdStartupStep["outcome"]) => {
+      if (!detail) return;
+      const step = { ...detail, mode, endedAtMs: Date.now(), outcome };
+      detail = null;
+      try { onStep(step); } catch { /* Diagnostics never change startup. */ }
+    };
     this.#startupSteps = {
       begin: name => { close("ok"); open = { name, startedAtMs: Date.now() }; },
       advance: (from, to) => {
@@ -6612,12 +6624,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         open = { name: to, startedAtMs: Date.now() };
       },
       end: () => close("ok"),
+      beginDetail: name => { detail = { name, startedAtMs: Date.now() }; },
+      endDetail: () => closeDetail("ok"),
     };
     try {
       const value = await work();
       close("ok");
       return value;
     } catch (error) {
+      closeDetail("failed");
       close("failed");
       throw error;
     } finally {
@@ -6753,7 +6768,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#assertStartupOpen();
     const admissionDeadline = this.#coldAdmissionDeadline();
     const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+    this.#startupSteps?.beginDetail("runner.session.bootstrap_ticket_commit");
     await core.flushCheckpoint();
+    this.#startupSteps?.endDetail();
     this.#assertStartupOpen();
     this.#startupSteps?.begin("runner.process.launch");
     const handle = spawnRunner({
@@ -6804,10 +6821,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#evidence.runnerProcessGroupId = handle.processGroupId ?? null;
     this.#publish();
     this.#startPump();
+    this.#startupSteps?.beginDetail("runner.session.run_prepare_ack");
     await this.#waitCommand("run.prepare", undefined, undefined, true);
+    this.#startupSteps?.endDetail();
     this.#startupSteps?.advance("runner.process.launch", "provider.session.load");
+    this.#startupSteps?.beginDetail("runner.session.open_ack");
     await this.#waitCommand("session.open", undefined, admissionDeadline, true);
+    this.#startupSteps?.endDetail();
+    this.#startupSteps?.beginDetail("runner.session.provider_identity");
     await this.#waitForProviderIdentity(undefined, admissionDeadline);
+    this.#startupSteps?.endDetail();
     this.#startupSteps?.end();
     this.#startupComplete = true;
     this.#diagnostic("runnerd authenticated to the durable PRP control plane");

@@ -797,7 +797,9 @@ export async function recordNativeProviderPerformanceSpans(trace: NativeRunTrace
 
 /** One runner startup sub-step measured by the runner transport. */
 export interface NativeRunnerStartupStep {
-  name: "runner.control_plane.open" | "runner.runtime.stage" | "runner.process.launch" | "provider.session.load";
+  name: "runner.control_plane.open" | "runner.runtime.stage" | "runner.process.launch" | "provider.session.load"
+    | "runner.session.bootstrap_ticket_commit" | "runner.session.run_prepare_ack"
+    | "runner.session.open_ack" | "runner.session.provider_identity";
   mode: "bootstrap" | "resume";
   startedAtMs: number;
   endedAtMs: number;
@@ -817,7 +819,8 @@ export function recordNativeRunnerStartupStep(
 ): void {
   const name = target === "local" ? step.name
     : step.name === "runner.runtime.stage" ? "runner.launch.prepare"
-      : step.name === "runner.control_plane.open" ? step.name : null;
+      : step.name === "provider.session.load" ? "runner.session.provider_load"
+        : step.name === "runner.control_plane.open" || step.name.startsWith("runner.session.") ? step.name : null;
   if (!name) return;
   trace?.defer(() => trace.record({
     name,

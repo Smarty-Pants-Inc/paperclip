@@ -17646,7 +17646,26 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
       }
       if (pendingSignal) return cancelledBeforeDispatch();
-      const bootstrapTicket = spec.refreshBootstrapTicket ? await spec.refreshBootstrapTicket() : null;
+      let bootstrapTicket: string | null = null;
+      if (spec.refreshBootstrapTicket) {
+        const startedAtMs = Date.now();
+        let outcome: "ok" | "failed" = "failed";
+        try {
+          bootstrapTicket = await spec.refreshBootstrapTicket();
+          outcome = "ok";
+        } finally {
+          const endedAtMs = Date.now();
+          const trace = input.trace;
+          trace?.defer(() => trace.record({
+            name: "runner.session.bootstrap_ticket_refresh",
+            parentName: "runner.session.startup",
+            startedAtMs,
+            endedAtMs,
+            outcome,
+            attributes: { target: "remote" },
+          }));
+        }
+      }
       if (pendingSignal) return cancelledBeforeDispatch();
       const launchEnvironment = bootstrapTicket
         ? { ...spec.environment, PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: bootstrapTicket }
