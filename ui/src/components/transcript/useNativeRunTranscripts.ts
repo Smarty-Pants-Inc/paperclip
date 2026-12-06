@@ -87,6 +87,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const refreshByRunRef = useRef(new Map<string, (force?: boolean) => void>());
   const previousCompanyRef = useRef(options.companyId);
   const refreshContextRef = useRef<readonly unknown[]>([]);
+  const acknowledgedRunIdsRef = useRef(new Set<string>());
   useEffect(() => {
     if (previousCompanyRef.current === options.companyId) return;
     previousCompanyRef.current = options.companyId;
@@ -94,6 +95,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
     sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear();
+    acknowledgedRunIdsRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
     const runId = typeof event.payload.runId === "string" ? event.payload.runId : null;
@@ -125,7 +127,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
     setEventsByRun(previous => new Map(previous).set(runId, mergeRunEvents(previous.get(runId) ?? [], [row])));
   });
-
+  // Replacing another consumer's interests must not cancel our pending read.
+  const subscribedRunsKey = nativeRuns.filter(run => isLive(run.status) && stream.subscribedRunIds.has(run.id))
+    .map(run => run.id).sort().join(",");
 
   useEffect(() => {
     // Finished runs can gain late persisted rows. Catch them once after a
@@ -275,7 +279,16 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         timers.set(run.id, timer);
       }
     };
+    const liveRunIds = new Set(nativeRuns.filter(run => isLive(run.status)).map(run => run.id));
+    for (const id of acknowledgedRunIdsRef.current) {
+      if (!liveRunIds.has(id)) acknowledgedRunIdsRef.current.delete(id);
+    }
     for (const run of nativeRuns) {
+      // The initial read can precede delivery of this run's interest. Close
+      // that window once at its acknowledgement, not on unrelated effect passes.
+      const newlyAcknowledged = isLive(run.status) && stream.subscribedRunIds.has(run.id)
+        && !acknowledgedRunIdsRef.current.has(run.id);
+      if (newlyAcknowledged) acknowledgedRunIdsRef.current.add(run.id);
       refreshByRunRef.current.set(run.id, (force = false) => {
         if (force) pendingRefresh.add(run.id);
         void refreshRun(run);
@@ -283,7 +296,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       // healthy includes acknowledgement of every requested live run. Once
       // hydrated, its frames own progress; array/health effect passes alone
       // are not gaps. Keep initial/status/recovery reads and failed fallback.
-      if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || (isLive(run.status) && !stream.healthy)
+      if (newlyAcknowledged || refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || (isLive(run.status) && !stream.healthy)
         || hydratedStatusByRun.get(run.id) !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun(run);
     }
     return () => {
@@ -296,7 +309,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       }
       for (const timer of timers.values()) window.clearTimeout(timer);
     };
-  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, stream.recoveryEpoch, queryClient, savedHistory]);
+  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, stream.recoveryEpoch, subscribedRunsKey, queryClient, savedHistory]);
 
   const { transcriptByRun, activityLabelByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();

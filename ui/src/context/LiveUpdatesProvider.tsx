@@ -60,7 +60,7 @@ import {
   clearIssueExecutionRun,
   removeLiveRunById,
 } from "../lib/optimistic-issue-runs";
-import { useConnectivityStore } from "../lib/connectivity";
+import { probeServerHealth, useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
 import { hasLocalCommentSend } from "../lib/local-comment-send";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
@@ -77,7 +77,7 @@ const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
 const SOCKET_IDLE_PROBE_MS = 30_000;
-const SOCKET_PROBE_TIMEOUT_MS = 10_000;
+const SOCKET_DEAD_WINDOW_MS = 90_000;
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const TERMINAL_RUN_STATUSES = new Set([
@@ -241,6 +241,7 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     // A frozen page may retain its socket but miss delivery. Re-read on wake.
     epoch: state.epoch + resumeEpoch,
     recoveryEpoch: state.recoveryEpoch + resumeEpoch,
+    subscribedRunIds: state.subscribedRunIds,
   } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch, recoveryEpoch: resumeEpoch };
 }
 
@@ -2632,6 +2633,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       if (closed || pollTimer !== null) return;
       // Visible queries still need fresh state when realtime is unavailable.
       pollTimer = window.setInterval(() => {
+        if (socket !== null && !getPageVisibility().visible) return;
         void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
       }, DISCONNECTED_POLL_INTERVAL_MS);
     };
@@ -2672,6 +2674,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         { predicate: isPageGapQuery });
 
       let lastFrameAt = Date.now();
+      let receivedFrames = 0;
       let probePending = false;
       const armLiveness = () => {
         stopLiveness();
@@ -2683,27 +2686,34 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           * (1 + Math.random() * 0.5);
         livenessTimer = window.setTimeout(() => {
           if (closed || socket !== nextSocket || !getPageVisibility().visible) return;
-          // Browser WebSocket does not expose the server's protocol ping.
-          // The existing hello/capabilities exchange is idempotent and probes
-          // application delivery without changing interests or history epochs.
+          // Hello may wait behind the server's serial event/read queue. A late
+          // answer alone is not a dead socket: keep it and use the HTTP backstop.
+          startPolling();
           probePending = true;
+          const deadWindowMs = Math.ceil(SOCKET_DEAD_WINDOW_MS * 2 ** Math.min(livenessFailures, 3)
+            * (1 + Math.random() * 0.5));
           livenessTimer = window.setTimeout(() => {
             if (closed || socket !== nextSocket || !getPageVisibility().visible) return;
-            // Any frame counts, even one we cannot parse or do not subscribe to.
-            if (Date.now() - lastFrameAt < SOCKET_PROBE_TIMEOUT_MS) {
-              armLiveness();
-              return;
-            }
-            livenessFailures += 1;
-            closeSocketQuietly(nextSocket, "idle_timeout");
-            handleDisconnect();
-          }, SOCKET_PROBE_TIMEOUT_MS);
+            const framesBeforeProbe = receivedFrames;
+            // Distinguish a dead socket from an unavailable server. This bounded
+            // existing probe does not navigate on authentication failures.
+            void probeServerHealth().then(result => {
+              if (closed || socket !== nextSocket || !getPageVisibility().visible
+                || receivedFrames !== framesBeforeProbe) return;
+              if (!result.reachable || Date.now() - lastFrameAt < deadWindowMs) {
+                armLiveness();
+                return;
+              }
+              livenessFailures += 1;
+              closeSocketQuietly(nextSocket, "idle_timeout");
+              handleDisconnect();
+            });
+          }, Math.max(0, deadWindowMs - (Date.now() - lastFrameAt)));
           try {
             nextSocket.send(JSON.stringify({ type: "live.hello", version: 1, capabilities: ["run-interests"] }));
           } catch {
-            livenessFailures += 1;
-            closeSocketQuietly(nextSocket, "probe_failed");
-            handleDisconnect();
+            // The browser's error/close callback, or the confirmed long-idle
+            // check above, owns reconnects; a failed hello is not enough.
           }
         }, idleMs);
       };
@@ -2744,7 +2754,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       nextSocket.onmessage = (message) => {
         if (closed || socket !== nextSocket) return;
         lastFrameAt = Date.now();
+        receivedFrames += 1;
         if (probePending) livenessFailures = 0;
+        stopPolling();
         armLiveness();
         const raw = typeof message.data === "string" ? message.data : "";
         if (!raw) return;
