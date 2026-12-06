@@ -972,6 +972,7 @@ export function accessService(db: Db) {
             .where(eq(companyMemberships.id, existing.id))
             .returning()
             .then((rows) => rows[0] ?? null);
+          publishAccessChanged(tx, { companyId });
           return updated ?? existing;
         }
         return existing;
@@ -1012,6 +1013,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.principalId, principalId),
           ),
         );
+      publishAccessChanged(tx, { companyId });
       if (grants.length === 0) return;
       await tx.insert(principalPermissionGrants).values(
         grants.map((grant) => ({
@@ -1089,56 +1091,34 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
     scope: Record<string, unknown> | null = null,
   ) {
-    if (!enabled) {
-      await db
-        .delete(principalPermissionGrants)
-        .where(
-          and(
-            eq(principalPermissionGrants.companyId, companyId),
-            eq(principalPermissionGrants.principalType, principalType),
-            eq(principalPermissionGrants.principalId, principalId),
-            eq(principalPermissionGrants.permissionKey, permissionKey),
-          ),
-        );
-      return;
-    }
-
-    await ensureMembership(companyId, principalType, principalId, "member", "active");
-
-    const existing = await db
-      .select()
-      .from(principalPermissionGrants)
-      .where(
-        and(
+    return db.transaction(async tx => {
+      publishAccessChanged(tx, { companyId });
+      if (!enabled) {
+        await tx.delete(principalPermissionGrants).where(and(
           eq(principalPermissionGrants.companyId, companyId),
           eq(principalPermissionGrants.principalType, principalType),
           eq(principalPermissionGrants.principalId, principalId),
           eq(principalPermissionGrants.permissionKey, permissionKey),
-        ),
-      )
-      .then((rows) => rows[0] ?? null);
+        ));
+        return;
+      }
 
-    if (existing) {
-      await db
-        .update(principalPermissionGrants)
-        .set({
-          scope,
-          grantedByUserId,
-          updatedAt: new Date(),
-        })
-        .where(eq(principalPermissionGrants.id, existing.id));
-      return;
-    }
-
-    await db.insert(principalPermissionGrants).values({
-      companyId,
-      principalType,
-      principalId,
-      permissionKey,
-      scope,
-      grantedByUserId,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      await accessService(tx as unknown as Db).ensureMembership(companyId, principalType, principalId, "member", "active");
+      const existing = await tx.select().from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, companyId),
+        eq(principalPermissionGrants.principalType, principalType),
+        eq(principalPermissionGrants.principalId, principalId),
+        eq(principalPermissionGrants.permissionKey, permissionKey),
+      )).then(rows => rows[0] ?? null);
+      if (existing) {
+        await tx.update(principalPermissionGrants).set({ scope, grantedByUserId, updatedAt: new Date() })
+          .where(eq(principalPermissionGrants.id, existing.id));
+        return;
+      }
+      await tx.insert(principalPermissionGrants).values({
+        companyId, principalType, principalId, permissionKey, scope, grantedByUserId,
+        createdAt: new Date(), updatedAt: new Date(),
+      });
     });
   }
 

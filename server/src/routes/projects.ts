@@ -1,3 +1,4 @@
+import { publishAccessChanged } from "../services/access-change-notifications.js";
 import { privateRequestActor } from "./private-request-actor.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
@@ -665,7 +666,10 @@ export function projectRoutes(db: Db) {
       res.status(422).json({ error: "The project privacy owner cannot be removed" });
       return;
     }
-    await db.delete(projectAccessMembers).where(eq(projectAccessMembers.id, member.id));
+    await db.transaction(async tx => {
+      await tx.delete(projectAccessMembers).where(eq(projectAccessMembers.id, member.id));
+      publishAccessChanged(tx, { companyId: project.companyId });
+    });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: project.companyId,
