@@ -136,15 +136,22 @@ export function mergeWindows(windows: readonly OutageWindow[]): OutageWindow[] {
 
 export function traceStartMs(run: BaselineRun): number | null {
   let earliest: number | null = null;
+  let exact: number | null = null;
   for (const event of run.events) {
     if (event.eventType !== "run.performance.span" || !event.payload) continue;
+    const offset = Number(event.payload.startOffsetMs);
+    const wallStart = event.payload.wallStartedAtMs;
+    if (typeof wallStart === "number" && Number.isFinite(wallStart) && Number.isFinite(offset)) {
+      const candidate = wallStart - offset;
+      if (exact === null || candidate < exact) exact = candidate;
+    }
     const written = Date.parse(event.createdAt);
-    const end = Number(event.payload.startOffsetMs) + Number(event.payload.durationMs);
+    const end = offset + Number(event.payload.durationMs);
     if (!Number.isFinite(written) || !Number.isFinite(end)) continue;
     const candidate = written - end;
     if (earliest === null || candidate < earliest) earliest = candidate;
   }
-  return earliest;
+  return exact ?? earliest;
 }
 
 export function outageFreeClock(windows: readonly OutageWindow[]): (at: number) => number {

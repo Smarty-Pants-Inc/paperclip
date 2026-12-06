@@ -270,11 +270,15 @@ function safeAttributes(
  */
 /** The runner span for the provider loading its saved session on resume. */
 const PROVIDER_SESSION_LOAD_SPAN = "provider.session.load";
+const RUN_LOG_ROW_BATCH_MS = 1_000;
+const RUN_LOG_ROW_BATCH_SIZE = 100;
 
 export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
+  /** Ordered run-log batches. OK spans may wait up to one second; failures flush before end returns. */
+  onEvents?: (events: AdapterRuntimeEvent[]) => Promise<void>;
   traceContext?: StartupTraceContextHandle;
   /** Called once when the trace finishes. */
   onFinish?: () => void;
@@ -417,6 +421,27 @@ export function createNativeRunTrace(input: {
     }
   };
 
+  let finishing = false;
+  let rows: AdapterRuntimeEvent[] = [];
+  let rowTimer: ReturnType<typeof setTimeout> | undefined;
+  let rowTail: Promise<void> = Promise.resolve();
+  const flushRows = (): Promise<void> => {
+    clearTimeout(rowTimer);
+    rowTimer = undefined;
+    const batch = rows;
+    rows = [];
+    if (batch.length > 0) {
+      rowTail = rowTail.then(async () => {
+        try {
+          await input.onEvents?.(batch);
+        } catch {
+          // A diagnostic sink failure must not fail the task.
+        }
+      });
+    }
+    return rowTail;
+  };
+
   const emitCompletedSpanEvent = async (
     span: NativeRunHistoricalSpan,
   ): Promise<void> => {
@@ -426,7 +451,7 @@ export function createNativeRunTrace(input: {
     const outcome = span.outcome ?? "ok";
     const attributes = safeAttributes(span.attributes);
     try {
-      await input.onEvent?.({
+      const event: AdapterRuntimeEvent = {
         eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
         stream: "system",
         level: outcome === "failed" ? "warn" : "info",
@@ -446,7 +471,18 @@ export function createNativeRunTrace(input: {
           // diagnostics), so readers must not infer the start from its write time.
           wallStartedAtMs: startedAtMs,
         },
-      });
+      };
+      if (!input.onEvents) {
+        await input.onEvent?.(event);
+      } else {
+        rows.push(event);
+        if (outcome === "failed" || rows.length >= RUN_LOG_ROW_BATCH_SIZE || finishing) {
+          await flushRows();
+        } else if (!rowTimer) {
+          rowTimer = setTimeout(() => { void flushRows(); }, RUN_LOG_ROW_BATCH_MS);
+          rowTimer.unref();
+        }
+      }
     } catch {
       // A diagnostic sink failure must not fail the task.
     }
@@ -567,8 +603,12 @@ export function createNativeRunTrace(input: {
         outcome,
         attributes: state.attributes,
       };
-      if (options.deferRunLog) deferRunLogRow(completed);
-      else await emitCompletedSpanEvent(completed);
+      if (options.deferRunLog) {
+        const written = deferRunLogRow(completed);
+        // Keep the deferred FIFO, but a failed batched span is still a
+        // durability boundary: its end must await this row and its predecessors.
+        if (input.onEvents && outcome === "failed") await written;
+      } else await emitCompletedSpanEvent(completed);
     }
     checkSpanBudget(state.name, state.startedAtMs, endedAtMs);
   };
@@ -666,15 +706,17 @@ export function createNativeRunTrace(input: {
   // Deferred run-log rows are written one at a time, in the order their spans
   // ended, so the sink sees the same sequence as the awaited path.
   let runLogRows: Promise<void> = Promise.resolve();
-  const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
+  const deferRunLogRow = (span: NativeRunHistoricalSpan): Promise<void> | undefined => {
     if (ended) return;
     const written = runLogRows.then(() => emitCompletedSpanEvent(span));
     runLogRows = written;
     defer(() => written);
+    return written;
   };
 
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
+    finishing = true;
     try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
     // Settled diagnostics can defer more (a budget breach after a deferred
     // measurement), so drain until none remain. Judge restart recovery after
@@ -703,6 +745,7 @@ export function createNativeRunTrace(input: {
       outcome,
       attributes: { runtime: "paperclip_runner" },
     });
+    await flushRows();
   };
 
   /** Labels the run cold (fresh provider session) or warm (reused). */
@@ -754,7 +797,11 @@ export function createNativeRunTrace(input: {
     checkRestartRecovery,
     /** Judge a pending restart-recovery check now (the controller is detaching
      * this run for another restart and will not finish the trace). */
-    flushRestartRecovery: () => judgeRestartRecovery(),
+    flushRestartRecovery: () => {
+      judgeRestartRecovery();
+      // Restart detach is synchronous: start the write, but it is best-effort.
+      void flushRows();
+    },
     start,
     annotate,
     activate,

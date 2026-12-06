@@ -195,6 +195,7 @@ export interface HeartbeatRuntimeExecutionInput {
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
+    onAdapterEvents?: NativeSessionInput["onEvents"];
     onAdapterMeta: AdapterExecutionContext["onMeta"];
     identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
     appendIdentityRedactedLog: AdapterExecutionContext["onLog"];
@@ -269,7 +270,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     const providerDispatch = AsyncLocalStorage.bind(dispatch);
     return measureRunPhase("execution.dispatch_admission", () => dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch));
   };
-  const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterMeta } = input.output;
+  const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEvents, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
   const localAgentJwtScope =
     issueRef?.workMode === "skill_test"
@@ -721,6 +722,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
+              onEvents: onAdapterEvents,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,

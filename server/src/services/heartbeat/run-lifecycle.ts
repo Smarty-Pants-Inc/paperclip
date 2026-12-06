@@ -112,6 +112,7 @@ import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
+  appendHeartbeatRunEventBatch,
   type AppendHeartbeatRunEventInput,
 } from "../heartbeat-run-events.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -2251,18 +2252,17 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
   }
 
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    event: {
-      eventType: string;
-      stream?: "system" | "stdout" | "stderr";
-      level?: "info" | "warn" | "error";
-      color?: string;
-      message?: string;
-      payload?: Record<string, unknown>;
-      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-    },
-  ) {
+  type RunEvent = {
+    eventType: string;
+    stream?: "system" | "stdout" | "stderr";
+    level?: "info" | "warn" | "error";
+    color?: string;
+    message?: string;
+    payload?: Record<string, unknown>;
+    retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
+  };
+
+  async function prepareRunEvent(run: typeof heartbeatRuns.$inferSelect, event: RunEvent) {
     const eventAt = new Date();
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const sanitizedMessage = event.message
@@ -2289,7 +2289,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       payload: sanitizedPayload ?? null,
       at: eventAt,
     });
-    const persistedEvent = await appendHeartbeatRunEvent(db, {
+    const prepared: AppendHeartbeatRunEventInput = {
       companyId: run.companyId,
       runId: run.id,
       agentId: run.agentId,
@@ -2300,8 +2300,18 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       message: sanitizedMessage,
       payload: sanitizedPayload,
       retryExhaustion: event.retryExhaustion,
-    });
+    };
+    return { event: prepared, eventAt, issueId, progress };
+  }
+
+  function publishRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    prepared: Awaited<ReturnType<typeof prepareRunEvent>>,
+    persistedEvent: Awaited<ReturnType<typeof appendHeartbeatRunEvent>>,
+  ) {
     if (persistedEvent.disposition === "duplicate") return;
+    const { event, eventAt, issueId, progress } = prepared;
+    const { message: sanitizedMessage, payload: sanitizedPayload } = event;
     const seq = persistedEvent.row.seq;
 
     publishLiveEvent({
@@ -2341,6 +2351,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       });
       if (status) publishHeartbeatRunRuntimeProgress(status);
     }
+  }
+
+  async function appendRunEvent(run: typeof heartbeatRuns.$inferSelect, event: RunEvent) {
+    const prepared = await prepareRunEvent(run, event);
+    const persisted = await appendHeartbeatRunEvent(db, prepared.event);
+    publishRunEvent(run, prepared, persisted);
+  }
+
+  /** Ordered ordinary events of one run; special/waking writers stay on the single path. */
+  async function appendRunEvents(run: typeof heartbeatRuns.$inferSelect, events: RunEvent[]) {
+    const prepared = await Promise.all(events.map(event => prepareRunEvent(run, event)));
+    const persisted = await appendHeartbeatRunEventBatch(db, prepared.map(item => item.event));
+    for (const [index, row] of persisted.entries()) publishRunEvent(run, prepared[index]!, row);
   }
 
   async function persistRunProcessMetadata(
@@ -3227,6 +3250,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   return {
     appendRunEvent,
+    appendRunEvents,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

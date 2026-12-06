@@ -147,17 +147,24 @@ export interface RecoverySample { runId: string; adapter: string; kind: string; 
   interruptedByFault?: true }
 
 /** Control plane ready → the recovered run's next provider event, keyed by runner disposition. */
-/** The run's trace start: every span records its offset from it. A span event is
- * written when the span ends, possibly through deferred work, so each one gives
- * an upper bound (write time minus offset and duration); the earliest is used. */
+/** The run's exact trace start from a span's own wall-clock start and offset.
+ * Older rows lack that start; their write time minus offset and duration gives
+ * an upper bound, of which the earliest is used only without an exact anchor. */
 export function spanTraceStartMs(run: BaselineRun): number | null {
   let earliest: number | null = null;
+  let exact: number | null = null;
   for (const event of run.events) {
     if (event.eventType !== "run.performance.span" || !event.payload) continue;
-    const candidate = Date.parse(event.createdAt) - (Number(event.payload.startOffsetMs) + Number(event.payload.durationMs));
+    const offset = Number(event.payload.startOffsetMs);
+    const wallStart = event.payload.wallStartedAtMs;
+    if (typeof wallStart === "number" && Number.isFinite(wallStart) && Number.isFinite(offset)) {
+      const candidate = wallStart - offset;
+      if (exact === null || candidate < exact) exact = candidate;
+    }
+    const candidate = Date.parse(event.createdAt) - (offset + Number(event.payload.durationMs));
     if (Number.isFinite(candidate) && (earliest === null || candidate < earliest)) earliest = candidate;
   }
-  return earliest;
+  return exact ?? earliest;
 }
 
 /** Stamps each provider session load with its wall-clock start (`wallStartMs`).

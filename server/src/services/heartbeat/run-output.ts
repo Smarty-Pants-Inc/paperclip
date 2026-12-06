@@ -33,6 +33,7 @@ export interface HeartbeatRunOutputInput {
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
+  appendRunEvents?: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvents"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
@@ -67,6 +68,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     identityRedactor,
     secretKeys,
     appendRunEvent,
+    appendRunEvents,
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
@@ -324,21 +326,34 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
 
-    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+    const prepareAdapterEvent = (event: AdapterRuntimeEvent) => {
       event = identityRedactor.redact(event);
       const eventType = event.eventType.trim();
       // This namespace attests host-owned handoff cleanup. Legacy adapters do
       // not carry nativeSource identities, so they must never author it.
       if (!eventType || eventType.startsWith("legacy.case_handoff_")) return;
-      await appendRunEvent(currentRun, {
+      return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,
         level: event.level,
         color: event.color,
         message: event.message,
         payload: event.payload,
-      });
+      };
     };
+    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+      const prepared = prepareAdapterEvent(event);
+      if (prepared) await appendRunEvent(currentRun, prepared);
+    };
+    const onAdapterEvents = appendRunEvents
+      ? async (events: AdapterRuntimeEvent[]) => {
+          const prepared = events.flatMap(event => {
+            const row = prepareAdapterEvent(event);
+            return row ? [row] : [];
+          });
+          if (prepared.length) await appendRunEvents(currentRun, prepared);
+        }
+      : undefined;
 
     return {
       currentUserRedactionOptions,
@@ -347,6 +362,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onPersistedNativeLog,
       onAdapterMeta,
       onAdapterEvent,
+      onAdapterEvents,
     };
   }
 
