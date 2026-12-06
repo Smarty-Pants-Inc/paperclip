@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
 import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -182,12 +182,18 @@ export function ComposerRunSettingsPicker({
     }
   }, [companyId, agentId, model, modelSupported, piLevel, settings, base.model, base.effort, base.fast, effortChoicesKey, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
-  const assigneeOptions = [{ id: "", label: "No assignee", searchText: "Unassigned" }, ...options.filter((item) => item.id !== "")];
-  const filteredAgents = assigneeOptions.filter((item) => {
-    const optionAgent = agents.get(item.id.startsWith("agent:") ? item.id.slice(6) : "");
-    return `${item.label} ${item.searchText ?? ""} ${optionAgent?.role ?? ""} ${harnessLabel(optionAgent)}`
-      .toLowerCase().includes(assigneeSearch.trim().toLowerCase());
-  });
+  const assigneeOptions = useMemo(() => [
+    { id: "", label: "No assignee", searchText: "Unassigned" },
+    ...options.filter((item) => item.id !== ""),
+  ], [options]);
+  const filteredAgents = useMemo(() => {
+    if (!open || view !== "agents") return [];
+    return assigneeOptions.filter((item) => {
+      const optionAgent = agents.get(item.id.startsWith("agent:") ? item.id.slice(6) : "");
+      return `${item.label} ${item.searchText ?? ""} ${optionAgent?.role ?? ""} ${harnessLabel(optionAgent)}`
+        .toLowerCase().includes(assigneeSearch.trim().toLowerCase());
+    });
+  }, [open, view, assigneeOptions, agents, assigneeSearch]);
   const query = modelSearch.trim();
   const filteredModels = models.filter((item) =>
     `${item.label} ${item.id}`.toLowerCase().includes(query.toLowerCase()));
