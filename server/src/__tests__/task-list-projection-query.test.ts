@@ -13,8 +13,13 @@ describe("main task-list canonical activity index", () => {
 
   it("stops each latest-activity probe for full and index projections at one qualifying row", async () => {
     const f = await seedTaskListProjectionFixture(db, { count: 1200, chatCount: 6, history: 0, payloadBytes: 3072, descriptionBytes: 4096, activityPerIssue: 8, activityDecoys: 1000 });
-    const cases: ListFilters[] = [{ limit: 100, sortField: "updated", sortDir: "desc" }, { limit: 100, listProjection: "index" }];
-    for (const filters of cases) {
+    // The updated order probes every task. The default order is priority first, so it
+    // probes only the priority buckets that fill the page: the 400 high tasks of 1200.
+    const cases: { filters: ListFilters; probedTasks: [number, number] }[] = [
+      { filters: { limit: 100, sortField: "updated", sortDir: "desc" }, probedTasks: [1000, Infinity] },
+      { filters: { limit: 100, listProjection: "index" }, probedTasks: [100, 400] },
+    ];
+    for (const { filters, probedTasks } of cases) {
       const query = await captureTaskListQuery(db, issueService, f.companyId, filters);
       const [explain] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${query.sql}`, query.params as never[]);
       const inspected: { rows: number; loops: number }[] = [];
@@ -25,7 +30,8 @@ describe("main task-list canonical activity index", () => {
       visit(explain["QUERY PLAN"][0].Plan);
       expect(inspected.length).toBeGreaterThan(0);
       expect(Math.max(...inspected.map(row => row.rows))).toBeLessThanOrEqual(1);
-      expect(Math.max(...inspected.map(row => row.loops))).toBeGreaterThanOrEqual(1000);
+      expect(Math.max(...inspected.map(row => row.loops))).toBeGreaterThanOrEqual(probedTasks[0]);
+      expect(Math.max(...inspected.map(row => row.loops))).toBeLessThanOrEqual(probedTasks[1]);
       expect(await issueService(db).list(f.companyId, filters)).toHaveLength(100);
     }
   });
@@ -58,6 +64,11 @@ describe("main task-list canonical activity index", () => {
     expect((await svc.list(f.companyId, { sortField: "updated", sortDir: "desc" })).map(row => row.id)).toEqual(descending);
     expect((await svc.list(f.companyId, { sortField: "updated", sortDir: "asc" })).map(row => row.id)).toEqual([...descending].reverse());
     expect((await svc.list(f.companyId)).map(row => row.id)).toEqual([6, 0, 3, 7, 2, 1, 5, 4].map(id));
+    // A page in the default order is the same slice of the whole list, also across priority buckets (3 high, 5 medium).
+    const whole = (await svc.list(f.companyId)).map(row => row.id);
+    for (const [limit, offset] of [[1, 0], [2, 1], [3, 2], [8, 0], [2, 7], [5, 9]] as const) {
+      expect((await svc.list(f.companyId, { limit, offset })).map(row => row.id)).toEqual(whole.slice(offset, offset + limit));
+    }
     expect((await svc.list(f.companyId, { sortField: "updated", sortDir: "desc", limit: 2, offset: 2 })).map(row => row.id)).toEqual(descending.slice(2, 4));
     expect((await svc.list(f.companyId, { sortField: "updated", sortDir: "desc", limit: 2, readCondition: sql<boolean>`${issues.id} <> ${id(7)}` })).map(row => row.id)).toEqual([id(6), id(2)]);
     expect((await svc.list(f.companyId, { sortField: "updated", sortDir: "desc", issueIds: [id(0), id(2)] })).map(row => row.id)).toEqual([id(2), id(0)]);

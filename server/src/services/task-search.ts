@@ -46,6 +46,27 @@ export function taskSearchTermMatch(field: SQL, search: TaskSearch, index: numbe
     ? sql`(${literal} AND ${field} ~* ${`(^|[^[:alnum:]])${term}`})`
     : literal;
 }
+// Printable ASCII that is not a letter: digits, punctuation and space. These
+// characters have no case: lower() neither changes them nor produces them from
+// another character, in any locale.
+const CASELESS_ASCII_RUN = /[\x20-\x40\x5b-\x60\x7b-\x7e]+/g;
+const digitCount = (text: string) => text.replace(/[^0-9]/g, "").length;
+/** The same answer as taskSearchTermMatch, for a large text column.
+ * ILIKE lower-cases the whole stored text for every row the trigram index
+ * hands back. A case-sensitive LIKE does not, so:
+ * - a term with no letters ("4170", "#1234") is matched by LIKE alone, which
+ *   is the same test;
+ * - a term holding a run with three or more digits ("sma-4170" holds "-4170")
+ *   first requires that run by LIKE. The ILIKE implies it, so it removes no
+ *   row; it only spares the ILIKE for texts that cannot match.
+ */
+export function taskSearchLargeTextTermMatch(field: SQL, search: TaskSearch, index: number): SQL<boolean> {
+  const term = search.tokens[index]!;
+  const run = (term.match(CASELESS_ASCII_RUN) ?? []).reduce((best, candidate) => digitCount(candidate) > digitCount(best) ? candidate : best, "");
+  if (run === term) return sql`${field} LIKE ${search.patterns[index]!}`;
+  const match = taskSearchTermMatch(field, search, index);
+  return digitCount(run) < 3 ? match : sql`(${field} LIKE ${`%${escapeTaskSearchPattern(run)}%`} AND ${match})`;
+}
 export function taskSearchFieldMatch(field: SQL, search: TaskSearch): SQL<boolean> {
   return search.tokens.length === 0 ? sql`false`
     : sql`(${sql.join(search.tokens.map((_, index) => taskSearchTermMatch(field, search, index)), sql` OR `)})`;
@@ -94,7 +115,7 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
     : sql.join(search.patterns.map((_, index) => sql`
       SELECT d.issue_id, ${index}::int AS ord FROM issue_documents d
       JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-      WHERE d.company_id = ${companyId} AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
+      WHERE d.company_id = ${companyId} AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchLargeTextTermMatch(sql`body.latest_body`, search, index)})
       GROUP BY d.issue_id
     `), sql` UNION ALL `);
   const titleTerms = search.patterns.map((_, index) => taskSearchTermMatch(sql`issues.title`, search, index));

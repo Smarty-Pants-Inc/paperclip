@@ -8813,6 +8813,28 @@ export function issueService(db: Db) {
           sortDir: filters?.sortDir,
         }),
       ];
+      // The default order is priority first, then latest activity, and the
+      // latest-activity key costs two index probes per task. A page of
+      // `limit + offset` rows can only come from the best priority buckets that
+      // together hold that many matching tasks: every task in a worse bucket
+      // sorts after all of them. Find that bucket once with the same filters
+      // and keep the key for those tasks only. Same rows, same order.
+      const defaultPriorityOrder = !hasSearch && !filters?.oneChildPerParent
+        && filters?.sortField !== "id" && filters?.sortField !== "created" && filters?.sortField !== "updated";
+      if (defaultPriorityOrder && limit !== undefined) {
+        conditions.push(sql<boolean>`${priorityOrder} <= COALESCE((
+          SELECT MIN(priority_buckets.bucket) FROM (
+            SELECT counted.bucket, SUM(counted.tasks) OVER (ORDER BY counted.bucket) AS tasks_so_far
+            FROM (
+              SELECT ${priorityOrder} AS bucket, COUNT(*) AS tasks
+              FROM ${issues}
+              WHERE ${and(...conditions)}
+              GROUP BY 1
+            ) counted
+          ) priority_buckets
+          WHERE priority_buckets.tasks_so_far >= ${limit + offset}
+        ), 4)`);
+      }
       const paginate = <Q extends { limit(limit: number): Q; offset(offset: number): Q }>(query: Q) =>
         offset > 0
           ? limit === undefined ? query.offset(offset) : query.limit(limit).offset(offset)
