@@ -78,6 +78,7 @@ const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
 const SOCKET_IDLE_PROBE_MS = 30_000;
 const SOCKET_DEAD_WINDOW_MS = 90_000;
+const SOCKET_STABLE_OPEN_MS = 60_000;
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const TERMINAL_RUN_STATUSES = new Set([
@@ -2601,6 +2602,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     if (!canConnectSocket || !liveCompanyId) return;
     let closed = false;
     let reconnectAttempt = 0;
+    // Peer closes/errors must back off across successful handshakes, too.
+    let serverDisconnectAttempt = 0;
     // A transport open does not prove that an application probe was answered.
     // Preserve this backoff across our own reconnects; only a timely frame in
     // response to a probe resets it.
@@ -2638,14 +2641,22 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       }, DISCONNECTED_POLL_INTERVAL_MS);
     };
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (unexpectedDisconnect = false) => {
       if (closed || reconnectTimer !== null) return;
       reconnectAttempt += 1;
       hasNeededSocketRecovery.current = true;
-      const delayMs = Math.min(
-        15000,
-        1000 * 2 ** Math.min(Math.max(reconnectAttempt, livenessFailures) - 1, 4),
-      ) * (livenessFailures > 0 ? 0.5 + Math.random() : 1);
+      let delayMs: number;
+      if (unexpectedDisconnect) {
+        serverDisconnectAttempt += 1;
+        const baseMs = Math.min(15000, 2000 * 2 ** Math.min(serverDisconnectAttempt - 1, 3));
+        // Keep jitter even at the cap, without clustering clipped delays at 15s.
+        delayMs = baseMs * 0.5 + Math.random() * (Math.min(15000, baseMs * 1.5) - baseMs * 0.5);
+      } else {
+        delayMs = Math.min(
+          15000,
+          1000 * 2 ** Math.min(Math.max(reconnectAttempt, livenessFailures) - 1, 4),
+        ) * (livenessFailures > 0 ? 0.5 + Math.random() : 1);
+      }
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
         connect();
@@ -2674,6 +2685,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         { predicate: isPageGapQuery });
 
       let lastFrameAt = Date.now();
+      let healthySince: number | null = null;
       let receivedFrames = 0;
       let probePending = false;
       const armLiveness = () => {
@@ -2724,6 +2736,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           closeSocketQuietly(nextSocket, "stale_connection");
           return;
         }
+        healthySince = Date.now();
         setConnectedScopeKey(socketScopeKey);
         stopPolling();
         connectivity.reportSocketStatus("open");
@@ -2753,7 +2766,13 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
       nextSocket.onmessage = (message) => {
         if (closed || socket !== nextSocket) return;
-        lastFrameAt = Date.now();
+        const now = Date.now();
+        if (healthySince !== null) {
+          // An open handshake or a frame after a long silence is not stability.
+          if (now - lastFrameAt > SOCKET_IDLE_PROBE_MS * 1.5) healthySince = now;
+          if (now - healthySince >= SOCKET_STABLE_OPEN_MS) serverDisconnectAttempt = 0;
+        }
+        lastFrameAt = now;
         receivedFrames += 1;
         if (probePending) livenessFailures = 0;
         stopPolling();
@@ -2801,7 +2820,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      const handleDisconnect = () => {
+      const handleDisconnect = (event?: Event) => {
         if (socket !== nextSocket) return;
         recoveryActive = false;
         stopLiveness();
@@ -2814,15 +2833,15 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // confirms with a health probe before it changes state.
         connectivity.reportSocketStatus("closed");
         startPolling();
-        scheduleReconnect();
+        scheduleReconnect(event !== undefined);
       };
       nextSocket.onclose = handleDisconnect;
-      nextSocket.onerror = () => {
+      nextSocket.onerror = (event) => {
         if (closed || socket !== nextSocket) return;
         // An error need not be followed by a peer close. Release the socket
         // and take the same fallback and reconnect path immediately.
         closeSocketQuietly(nextSocket, "socket_error");
-        handleDisconnect();
+        handleDisconnect(event);
       };
     };
 
