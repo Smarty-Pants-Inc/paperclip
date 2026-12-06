@@ -15,6 +15,7 @@ import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -266,7 +267,14 @@ export function shouldOfferPerTurnKeepUp(input: {
 export function providerResourceDispositionForTerminalRun(
   desired: ProviderResourceDisposition | undefined,
   status: string | null | undefined,
+  errorCode?: string | null,
 ): ProviderResourceDisposition | undefined {
+  // The provider process crashed on a signal while it resumed the saved
+  // session. The cause can be the sandbox's machine, so the sandbox is always
+  // stopped and kept (never kept warm, never destroyed): the next run's
+  // acquisition resumes it wherever its provider restores it. Read from the
+  // run's durable error code, so it also holds after a server restart.
+  if (errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && status !== "succeeded") return "stop_and_retain";
   if (desired !== "keep_running") return desired;
   return status === "succeeded" ? desired : "stop_and_retain";
 }
@@ -445,6 +453,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let providerResourceDisposition = providerResourceDispositionForTerminalRun(
       input.providerResourceDisposition,
       status,
+      leaseOwnerRun?.errorCode,
     );
     // The preparation owner proved the dispatch gate never opened. Do not
     // close the prior warm owner: runtime returns only reusable leases untouched.

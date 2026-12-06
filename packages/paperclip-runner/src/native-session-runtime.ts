@@ -28,6 +28,7 @@ import {
   NativeRunnerClosedBeforeAttachmentError,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  providerStartupCrashSignal,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
 import {
@@ -2831,10 +2832,21 @@ export async function executeNativeSession(
       }
       // The provider process crashed on a signal while it opened the saved
       // session. That is not proof the session is bad: keep it and fail this
-      // run, so the next run resumes it. Only the host can know the previous
-      // run on this session crashed the same way; then replacement is allowed.
+      // run, so the next run resumes it. Only the host can count the earlier
+      // crashes on this session and sandbox; on a repeat it allows replacement.
       if (recovery.failureClass === PROVIDER_PROCESS_CRASHED && recovery.repeatedProviderCrash !== true) {
-        throw withProviderFailure(new NativeProviderProcessCrashedError(recovery.reason ?? "unknown"));
+        // The crash can be the sandbox's machine (12-05: plain node and python
+        // crashed on the same box). Resuming in the same running sandbox would
+        // crash again, so the host stops it and keeps its data. A failed stop
+        // request never changes the outcome: the saved session is still kept.
+        const signal = providerStartupCrashSignal(recovery.providerFailure);
+        const failedStage = recovery.providerFailedStage ?? null;
+        const sandbox = await options.backend.stopSandboxAfterProviderCrash?.({ snapshot: providerRecoveryCheckpoint, signal, failedStage })
+          .catch(() => null) ?? null;
+        throw withProviderFailure(new NativeProviderProcessCrashedError(recovery.reason ?? "unknown", {
+          providerLeaseId: sandbox?.providerLeaseId ?? null, signal, failedStage,
+          sandboxStop: sandbox?.sandboxStop ?? "not_requested",
+        }));
       }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
