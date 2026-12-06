@@ -8264,9 +8264,20 @@ async function restoreWarmRunnerdController(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
 }): Promise<void> {
-  if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
+  if ((input.restartRecovery && input.restartRecovery.kind !== "bootstrap_incomplete") ||
+      input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
+  if (input.restartRecovery) {
+    // A follow-up cut by a restart before its own controller started still has
+    // only the marker its predecessor left. Restart recovery restarts that same
+    // run, so it needs the conversation's saved state exactly as its first
+    // start did (the per-turn road above restores it too). Readable state and
+    // a marker of this run keep their existing restart checks.
+    if (readRunnerdDurableIdentity(root)) return;
+    const marker = readRunnerdDurableIdentity(root, true);
+    if (!marker || marker.runId === input.execution.binding.runId) return;
+  }
   await restoreDurableHarnessForExecution(input.db, input.execution, root);
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);

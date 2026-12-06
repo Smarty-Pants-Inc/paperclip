@@ -23368,8 +23368,14 @@ describe("runnerd provider runtime wiring", () => {
 
   it.each(["suspended", "backup", "codex", "file-projection", "legacy-file-no-checkpoint", "file-checkpoint-binding-error",
     "missing-checkpoint", "checkpoint-binding-error", "foreign-task", "foreign-marker-session",
-    "missing-marker", "malformed-marker", "unknown-marker-schema", "active-owner", "foreign-prior-scope", "unsuspended-runner"] as const)(
+    "missing-marker", "malformed-marker", "unknown-marker-schema", "active-owner", "foreign-prior-scope", "unsuspended-runner",
+    "restart-cut", "restart-cut-warm"] as const)(
     "restores only an authorized externally persisted per-turn controller before ordinary resume: %s", async scenario => {
+    // restart-cut: a server restart cut the follow-up before its own controller
+    // started, so the folder still holds its predecessor's marker. Restart
+    // recovery restarts that same run; per-turn and warm must both restore the
+    // conversation's saved state, not fail on the marker and quarantine it.
+    const restartCut = scenario === "restart-cut" || scenario === "restart-cut-warm";
     const prior = parseNativeExecutionInput({
       ...scopedNativeExecution("per-turn-external-resume"),
       schema: "paperclip.native-execution-input.v5",
@@ -23378,7 +23384,7 @@ describe("runnerd provider runtime wiring", () => {
         : { kind: "opencode", model: "openrouter/deepseek/deepseek-v4-flash-0731", permissionMode: "allow" },
       session: { ...execution.session, normalizedSessionId: "session-per-turn-external-resume",
         driverKind: scenario === "codex" ? "codex_app_server" : "opencode_server",
-        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        lifecyclePolicy: scenario === "restart-cut-warm" ? { mode: "warm", idleTimeoutMs: 60_000 } : { mode: "per_turn", idleTimeoutMs: null } },
     });
     const current = { ...prior, binding: { ...prior.binding, runId: `${prior.binding.runId}-next`,
       issueId: scenario === "foreign-task" ? "another-task" : prior.binding.issueId } };
@@ -23438,8 +23444,11 @@ describe("runnerd provider runtime wiring", () => {
         ? { ...prior, binding: { ...prior.binding, agentId: "another-agent" } } : prior;
       const resume = createRunnerdBackend({ db: priorNativeRunDb(persistedPrior, scenario === "active-owner" ? "running" : "succeeded"), execution: current,
         runnerInstanceId: "runner-next", runnerExecutionTarget: { kind: "remote", transport: "sandbox",
-          remoteCwd: "/workspace", runner: { execute: vi.fn() } } as never });
-      if (["suspended", "backup", "codex", "file-projection", "legacy-file-no-checkpoint"].includes(scenario)) {
+          remoteCwd: "/workspace", runner: { execute: vi.fn() } } as never,
+        ...(restartCut ? { restartRecovery: { kind: "bootstrap_incomplete" as const, runId: current.binding.runId,
+          leaseOwner: "controller", controllerGeneration: 2, providerAttempt: 1, restartKind: "graceful" as const,
+          recoveryRequestId: null } } : {}) });
+      if (restartCut || ["suspended", "backup", "codex", "file-projection", "legacy-file-no-checkpoint"].includes(scenario)) {
         await expect(resume).rejects.toBe(admitted);
         const restored = JSON.parse(await readFile(join(root, "control-plane/control-plane-state.json"), "utf8"));
         expect(restored).toMatchObject({ schema: "paperclip.runner.durable.control-plane-state.v2", identity });
