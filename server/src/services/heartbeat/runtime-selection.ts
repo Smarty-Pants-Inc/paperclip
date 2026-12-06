@@ -1,7 +1,5 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
-import { NativeResultlessContinuationError, prepareNativeResultlessContinuation } from "../native-runtime/native-resultless-continuation.js";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -31,7 +29,7 @@ import type { CaseExecutionContext } from "../case-context.js";
 import type { buildExecutionContinuation } from "../execution-continuation.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentHarnessType, CHAT_PROVIDERS } from "@paperclipai/shared";
 import {
@@ -564,7 +562,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     // normalized session. Find the newest exact-session authority instead.
     // Rows that already acquired provider authority are progress barriers,
     // even when they do not contain a usable checkpoint.
-    let previousNativeRun =
+    const previousNativeRun =
       requestedNativeSessionId &&
       isUnusedNativeSessionBootstrap(
         run,
@@ -579,33 +577,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             beforeCreatedAt: run.createdAt,
           }))
         : null;
-    // The selector can skip unstarted inherited followers, while the retained
-    // box still names one of them. Check the newest exact-session run separately;
-    // it is a history barrier, never permission to rewind execution state.
-    const [newestNativeRun] = requestedNativeSessionId && isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)
-      ? await db.select({ id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt })
-        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
-          eq(heartbeatRuns.nativeIssueId, issueRef.id), eq(heartbeatRuns.nativeSessionId, requestedNativeSessionId),
-          ne(heartbeatRuns.id, run.id), lte(heartbeatRuns.createdAt, run.createdAt)))
-        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1) : [];
-    const resultlessHandoff = newestNativeRun ? await prepareNativeResultlessContinuation(db, {
-      companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, currentRunId: run.id, before: run.createdAt,
-      previous: newestNativeRun, handoff: {
-        continuation: executionContinuation,
-        throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ??
-          (context.interactionKind ? null : safeWakeCommentContext?.id),
-        excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
-          ...[safeWakeCommentContext?.id, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
-            .filter((id): id is string => typeof id === "string")])],
-      },
-    }) : null;
-    if (resultlessHandoff) {
-      // Immutable admitted input cannot be rewritten, and review prompts must
-      // not bypass the required history loader. Preserve both as named holds.
-      if (persistedNativeExecutionInput || nativeReviewRequest)
-        throw new NativeResultlessContinuationError("fresh_admission_required");
-      previousNativeRun = null;
-    }
     // The previous provider must be witnessed by the reading run itself, not
     // context.nativeContinuationReadState (rebuilt for the selected provider).
     const [previousNativeGeneration] = previousNativeRun ? await db.select({ providerSessionId: sql<string | null>`coalesce(
@@ -836,7 +807,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         runtimeSkillEntries,
         instructionWorkingCopy: instructionCopy ? { rootPath: instructionCopy.executionRoot, entryPath: instructionCopy.entryFile, ...(isAgentDirectoryCopy(instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       }));
-      getNativeFreshSessionHandoff = resultlessHandoff ?? (nativeReviewRequest ? undefined : getFreshSessionHandoff);
+      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
