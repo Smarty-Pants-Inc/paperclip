@@ -557,6 +557,160 @@ describe("live-event run read boundaries", () => {
     }
   });
 
+  it.each([
+    "agentPermissionGrant", "setPrincipalGrants", "setPrincipalPermission", "ensureMembership",
+    "taskAssignment", "taskPrivacy", "taskGrant", "projectPrivacy", "projectMember",
+    "taskCheckout", "taskRelease", "taskForceRelease", "taskDelete", "agentDelete", "companyDelete",
+  ] as const)("fences the next frame for access writer %s before separate audit", async operation => {
+    const { accessService } = await import("../services/access.js");
+    const { issueService } = await import("../services/issues.js");
+    const { projectService } = await import("../services/projects.js");
+    const { deleteAgentDependencies } = await import("../services/agent-deletion.js");
+    const { deleteCompany } = await import("../services/company-deletion.js");
+    const { projects, projectAccessMembers, principalPermissionGrants } = await import("@paperclipai/db");
+    const { default: express } = await import("express");
+    const { default: request } = await import("supertest");
+    const { idleWorkSnapshot, subscribeIdleWorkSettled } = await import("../services/task-admission.js");
+    const companyId = randomUUID(), viewer = randomUUID(), owner = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Writer commit fence", issuePrefix: `WF${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values([viewer, owner].map(id => ({ id, name: "Local reader", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+    const [member] = await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, membershipRole: "operator", status: "active" }).returning();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Writer worker", adapterType: "process",
+      ...(operation === "companyDelete" ? { status: "terminated", lifecycleState: "terminated" as const } : {}) }).returning();
+    const [principalGrant] = await db.insert(principalPermissionGrants).values({ companyId,
+      principalType: operation === "agentPermissionGrant" ? "agent" : "user",
+      principalId: operation === "agentPermissionGrant" ? agent.id : viewer, permissionKey: "tasks:assign" }).returning();
+    const agentSocket = ["taskRelease", "taskForceRelease"].includes(operation);
+    const taskScoped = !["agentPermissionGrant", "setPrincipalGrants", "setPrincipalPermission", "ensureMembership", "agentDelete", "companyDelete"].includes(operation);
+    const isProject = operation.startsWith("project");
+    const [project] = await db.insert(projects).values({ companyId, name: "Writer project", visibility: operation === "projectMember" ? "private" : "open", privacyOwnerUserId: owner }).returning();
+    const [projectMember] = await db.insert(projectAccessMembers).values({ companyId, projectId: project.id, subjectType: "user", subjectId: operation === "projectMember" ? viewer : owner }).returning();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Writer task", status: "todo",
+      visibility: ["taskAssignment", "taskGrant", "taskCheckout", "taskRelease", "taskForceRelease"].includes(operation) ? "private" : "open",
+      responsibleUserId: owner, assigneeAgentId: agentSocket ? agent.id : null,
+      assigneeUserId: ["taskAssignment", "taskCheckout"].includes(operation) ? viewer : null, projectId: isProject ? project.id : null });
+    let token: string | undefined;
+    if (agentSocket || operation === "taskCheckout") await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agent.id, status: "active", membershipRole: "member" });
+    if (agentSocket) {
+      token = randomBytes(32).toString("hex");
+      await db.insert(agentApiKeys).values({ companyId, agentId: agent.id, name: "Writer key", responsibleUserId: owner, keyHash: createHash("sha256").update(token).digest("hex") });
+    }
+    const [grant] = await db.insert(issueAccessGrants).values({ issueId, subjectType: "user", subjectId: viewer, source: "explicit", revokedAt: operation === "taskGrant" ? null : new Date() }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, scopeKind: taskScoped ? "issue" : "company", issueId: taskScoped ? issueId : null, status: operation === "companyDelete" ? "succeeded" : "running" }).returning();
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated", resolveSessionFromHeaders: async () => ({ user: { id: viewer } }) as never });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`, token ? { headers: { authorization: `Bearer ${token}` } } : {});
+    const messages: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    const settled = async () => {
+      if (idleWorkSnapshot().active) await new Promise<void>(resolve => { const stop = subscribeIdleWorkSettled(() => { stop(); resolve(); }); });
+      const pong = once(socket, "pong"); socket.ping(); await pong;
+    };
+    const send = (seq: number) => publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId: run.id, seq, chunk: `frame-${seq}` } });
+    const appFor = (router: ReturnType<typeof express.Router>) => {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", userId: owner, source: "local_implicit", companyIds: [companyId], isInstanceAdmin: true }; next(); });
+      app.use("/api", router); return app;
+    };
+    let releaseAudit = () => {}, pendingRequest: Promise<unknown> | undefined;
+    const activity = await import("../services/activity-log.js");
+    let auditSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const holdAudit = async (start: () => PromiseLike<unknown>) => {
+      let reach!: () => void;
+      const reached = new Promise<void>(resolve => { reach = resolve; });
+      const hold = new Promise<void>(resolve => { releaseAudit = resolve; });
+      const original = activity.logActivity;
+      auditSpy = vi.spyOn(activity, "logActivity").mockImplementation(async (...args) => { reach(); await hold; return original(...args); });
+      pendingRequest = Promise.resolve(start());
+      await reached;
+    };
+    const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await once(socket, "open"); send(1); await settled();
+      expect(messages.filter(message => message.type === "heartbeat.run.log")).toHaveLength(1);
+      switch (operation) {
+        case "agentPermissionGrant": {
+          const { agentPermissionGrantRoutes } = await import("../routes/agent-permission-grants.js");
+          // Principal grants do not control transcript visibility. This paired
+          // outer-transaction revocation tests this writer's hint, not policy.
+          await db.transaction(async tx => {
+            await tx.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.id, member.id));
+            const response = await request(appFor(agentPermissionGrantRoutes(tx as unknown as Db))).patch(`/api/agents/${agent.id}/permission-grants`).send({ permissionKey: "tasks:assign", enabled: false });
+            expect(response.status).toBe(200);
+            // A prematurely published audit can rewarm the old, uncommitted
+            // allow. Only the subsequent outer commit may fence that allow.
+            send(2); await settled();
+          }); break;
+        }
+        case "setPrincipalGrants": case "setPrincipalPermission":
+          await db.transaction(async tx => {
+            await tx.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.id, member.id));
+            const access = accessService(tx as unknown as Db);
+            if (operation === "setPrincipalGrants") await access.setPrincipalGrants(companyId, "user", viewer, [], null);
+            else await access.setPrincipalPermission(companyId, "user", viewer, "tasks:assign", false, null);
+          }); break;
+        case "ensureMembership": await accessService(db).ensureMembership(companyId, "user", viewer, "operator", "suspended"); break;
+        case "taskAssignment": await issueService(db).update(issueId, { assigneeUserId: null, actorUserId: owner }); break;
+        case "taskPrivacy": await issueService(db).update(issueId, { visibility: "private", actorUserId: owner }); break;
+        case "taskGrant": {
+          const { issueRoutes } = await import("../routes/issues.js");
+          await holdAudit(() => request(appFor(issueRoutes(db))).post(`/api/issues/${issueId}/access-grants/${grant.id}/revoke`).send({}).then(response => { expect(response.status).toBe(200); })); break;
+        }
+        case "projectPrivacy": await projectService(db).update(project.id, { visibility: "private" }); break;
+        case "taskCheckout": await issueService(db).checkout(issueId, agent.id, ["todo"], null); break;
+        case "taskRelease": await issueService(db).release(issueId); break;
+        case "taskForceRelease": await issueService(db).adminForceRelease(issueId, { clearAssignee: true }); break;
+        case "taskDelete": await issueService(db).remove(issueId); break;
+        case "agentDelete": await db.transaction(async tx => deleteAgentDependencies(tx as unknown as Db, companyId, agent.id)); break;
+        case "companyDelete": await deleteCompany(db, companyId); break;
+        case "projectMember": {
+          const { projectRoutes } = await import("../routes/projects.js");
+          await holdAudit(() => request(appFor(projectRoutes(db))).delete(`/api/projects/${project.id}/access-members/${projectMember.id}`).then(response => { expect(response.status).toBe(200); })); break;
+        }
+      }
+      if (["agentPermissionGrant", "setPrincipalGrants", "setPrincipalPermission"].includes(operation)) {
+        expect(await db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.id, principalGrant.id))).toEqual([]);
+      }
+      send(3); await settled();
+      expect(messages.filter(message => message.type === "heartbeat.run.log").map(message => message.payload.seq)).toEqual(operation === "agentPermissionGrant" ? [1, 2] : [1]);
+    } finally {
+      releaseAudit(); await pendingRequest; auditSpy?.mockRestore();
+      clock.mockRestore(); socket.terminate();
+      for (const client of wss.clients) client.terminate();
+      await new Promise<void>(resolve => wss.close(() => resolve()));
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it.each([false, true])("publishes transaction activity only after outer commit and discards rollback (explicit=%s)", async explicit => {
+    const { logActivity, publishActivity } = await import("../services/activity-log.js");
+    type ActivityPublication = import("../services/activity-log.js").ActivityPublication;
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Commit activity", issuePrefix: `CA${companyId.slice(0, 6)}` });
+    const seen: unknown[] = [], stop = subscribeCompanyLiveEvents(companyId, event => seen.push(event));
+    const input = { companyId, actorType: "system" as const, actorId: "writer", action: "access.changed", entityType: "company", entityId: companyId };
+    const write = async (tx: Db) => {
+      const publications: ActivityPublication[] = [];
+      await logActivity(tx, input, explicit ? publications : undefined);
+      for (const publication of publications) publishActivity(publication);
+    };
+    try {
+      await expect(db.transaction(async tx => {
+        await write(tx as unknown as Db);
+        expect(seen).toEqual([]);
+        throw new Error("rollback activity");
+      })).rejects.toThrow("rollback activity");
+      expect(seen).toEqual([]);
+      await db.transaction(async tx => {
+        await tx.transaction(async nested => { await write(nested as unknown as Db); });
+        expect(seen).toEqual([]);
+      });
+      expect(seen).toHaveLength(1);
+    } finally { stop(); }
+  });
+
   // These are the service entry points used by the six access routes. Stopping
   // at their return deliberately tests before the route's separate audit write.
   it.each([

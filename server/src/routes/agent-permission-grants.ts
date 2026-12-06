@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
+import { publishAccessChanged } from "../services/access-change-notifications.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
@@ -57,6 +58,7 @@ export function agentPermissionGrantRoutes(db: Db) {
           eq(principalPermissionGrants.permissionKey, permissionKey),
         ));
       }
+      publishAccessChanged(tx, { companyId: agent.companyId });
       await logActivity(txDb, {
         companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
         action: "agent.permission_grant_updated", entityType: "agent", entityId: agent.id,
