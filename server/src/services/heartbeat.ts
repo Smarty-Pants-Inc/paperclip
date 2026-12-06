@@ -3,7 +3,6 @@ import { resolveSessionContinuity } from "./native-runtime/continued-session.js"
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
-import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -4334,19 +4333,6 @@ export function heartbeatService(
               payload: { state: "unavailable", code: uncapturedInstructions.errorCode } });
           }
           await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy);
-          // Only this preparation owner knows the dispatch gate was never
-          // entered. Persist that proof before releasing a reused allocation;
-          // Stop must return the predecessor's box, not archive its session.
-          if (latestRun?.status === "cancelled" && latestRun.errorCode === "cancelled" &&
-              (latestRun.resultJson?.cancelledByActorType === "user" ||
-                parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user") &&
-              !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {
-            const [settled] = await db.update(heartbeatRuns).set({ resultJson:
-              sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ preDispatchCancellationSettledAt: new Date().toISOString() })}::jsonb`,
-            }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "cancelled"),
-              sql`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}' is null`)).returning();
-            latestRun = settled ?? latestRun;
-          }
           await withAdapterExecutionPhase(executionPhaseContext, "lease_release", () => releaseEnvironmentLeasesForRun({
             runId: run.id,
             companyId: run.companyId,
@@ -4481,9 +4467,6 @@ export function heartbeatService(
           await acknowledgeRemoteStop(run.id, run.companyId).catch(error => {
             logger.warn({ err: error, runId: run.id }, "failed to acknowledge Stop after native process settlement");
           });
-        }
-        if (caseHandoffCleanupSettled && latestRun?.resultJson?.preDispatchCancellationSettledAt) {
-          await settlePreDispatchStopRecovery(db, run.companyId, run.id);
         }
         await db.update(heartbeatRuns).set({
           executionStage: sql`case when ${heartbeatRuns.status} = 'cancelled' then 'settled' else ${heartbeatRuns.executionStage} end`,
