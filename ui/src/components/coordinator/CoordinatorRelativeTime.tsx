@@ -1,4 +1,8 @@
-import { useSyncExternalStore } from "react";
+import { memo, useMemo, useSyncExternalStore } from "react";
+
+const exactTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "long" });
+const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fullDateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 
 const listeners = new Set<() => void>();
 let now = Date.now();
@@ -25,13 +29,18 @@ export function coordinatorRelativeLabel(value: string | Date, clock: number) {
   if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m ago`;
   if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h ago`;
   if (elapsed < 604_800_000) return `${Math.floor(elapsed / 86_400_000)}d ago`;
-  return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(new Date(value).getFullYear() !== new Date(clock).getFullYear() ? { year: "numeric" as const } : {}) });
+  const date = new Date(timestamp);
+  return (date.getFullYear() !== new Date(clock).getFullYear() ? fullDateFormat : shortDateFormat).format(date);
 }
-export function CoordinatorRelativeTime({ value, className }: { value: string | Date; className?: string }) {
+export const CoordinatorRelativeTime = memo(function CoordinatorRelativeTime({ value, className }: { value: string | Date; className?: string }) {
   const clock = useCoordinatorRelativeClock();
+  const timestamp = new Date(value).getTime();
+  const details = useMemo(() => {
+    if (!Number.isFinite(timestamp)) return null;
+    const date = new Date(timestamp);
+    return { exact: exactTimeFormat.format(date), iso: date.toISOString() };
+  }, [timestamp]);
   const label = coordinatorRelativeLabel(value, clock);
-  if (!label) return null;
-  const date = new Date(value);
-  const exact = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" });
-  return <time dateTime={date.toISOString()} title={exact} aria-label={exact} tabIndex={0} className={className}>{label}</time>;
-}
+  if (!label || !details) return null;
+  return <time dateTime={details.iso} title={details.exact} aria-label={details.exact} tabIndex={0} className={className}>{label}</time>;
+});
