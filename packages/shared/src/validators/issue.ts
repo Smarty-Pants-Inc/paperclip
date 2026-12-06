@@ -545,6 +545,12 @@ export const issueExecutionMonitorStateSchema = z.object({
     .default(null),
   clearedAt: z.string().datetime().nullable(),
   clearReason: z.enum(ISSUE_EXECUTION_MONITOR_CLEAR_REASONS).nullable(),
+  manualClear: z.object({
+    nextCheckAt: z.string().datetime(),
+    agentId: z.string().uuid().nullable(),
+    userId: z.string().min(1).nullable(),
+    runId: z.string().uuid().nullable(),
+  }).strict().optional(),
 });
 
 export const issueReviewRequestSchema = z

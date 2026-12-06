@@ -830,6 +830,13 @@ export interface IssueExecutionMonitorState {
   recoveryPolicy?: IssueExecutionMonitorRecoveryPolicy | null;
   clearedAt: string | null;
   clearReason: IssueExecutionMonitorClearReason | null;
+  /** Server-stamped withdrawal of an exact schedule, under a checked task snapshot. */
+  manualClear?: {
+    nextCheckAt: string;
+    agentId: string | null;
+    userId: string | null;
+    runId: string | null;
+  };
 }
 
 export interface IssueReviewRequest {

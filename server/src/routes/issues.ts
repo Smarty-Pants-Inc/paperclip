@@ -15281,12 +15281,15 @@ export function issueRoutes(
         actor: {
           agentId: actor.agentId ?? null,
           userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.runId ?? null,
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
+        // The service rechecks this policy snapshot under the task lock.
+        monitorClearSnapshotChecked: expectedExecutionPolicy !== undefined,
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {

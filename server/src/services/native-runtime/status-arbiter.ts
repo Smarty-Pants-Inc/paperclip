@@ -242,6 +242,8 @@ export function arbitrateNativeStatus(input: {
   monitorWaitDispatched?: boolean;
   monitorWaitPreserved?: boolean;
   monitorWaitSuperseded?: boolean;
+  /** This run's saved wait was deliberately withdrawn by itself or a person. */
+  monitorWaitCleared?: { releaseCheckout: boolean } | null;
   boardResponseWaitAuthorized?: boolean;
   boardResponseWaitOrigin?: boolean;
   isConversation?: boolean;
@@ -809,6 +811,13 @@ export function arbitrateNativeStatus(input: {
         effects: [{ kind: "release_checkout" }],
       };
     }
+    if (input.monitorWaitCleared && !input.hasActivePauseHold) return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "preserve", toStatus: input.priorIssueStatus,
+      reasonCode: "scheduled_monitor_cleared", unblockDescriptor: null,
+      // Withdrawal settles the result, not the task. Never wake or re-arm it.
+      effects: input.monitorWaitCleared.releaseCheckout ? [{ kind: "release_checkout" }] : [],
+    };
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "preserve", toStatus: input.priorIssueStatus,

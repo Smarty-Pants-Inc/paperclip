@@ -3,6 +3,9 @@ import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql 
 import { alias } from "drizzle-orm/pg-core";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -26,6 +29,68 @@ export async function readNativePreservedMonitorWait(
 }
 
 type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
+
+export type NativeClearedMonitorWait = {
+  agentId: string; resultId: string; nextCheckAt: string; clearedAt: string;
+  clearedBy: { agentId: string | null; userId: string | null; runId: string | null };
+  releaseCheckout: boolean;
+};
+
+/** A deliberate withdrawal settles only this run's accepted wait, never a bare missing timer. */
+export async function readNativeClearedMonitorWait(db: Db, binding: MonitorBinding,
+  issue: typeof issues.$inferSelect, lockProof = false): Promise<NativeClearedMonitorWait | null> {
+  const monitor = parseIssueExecutionState(issue.executionState)?.monitor;
+  const clear = monitor?.manualClear;
+  if (issue.companyId !== binding.companyId || issue.id !== binding.issueId || issue.workMode !== "standard" ||
+      issue.assigneeAgentId !== binding.agentId || issue.assigneeUserId ||
+      !["in_progress", "in_review"].includes(issue.status) || issue.monitorNextCheckAt !== null ||
+      issue.monitorWakeRequestedAt !== null || record(issue.executionPolicy).monitor != null ||
+      (issue.executionRunId !== null && issue.executionRunId !== binding.runId) ||
+      (issue.checkoutRunId !== null && issue.checkoutRunId !== binding.runId) ||
+      !monitor || monitor.status !== "cleared" || monitor.clearReason !== "manual" || monitor.nextCheckAt !== null ||
+      !monitor.clearedAt || !clear || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
+      (monitor.recoveryPolicy ?? "wake_owner") !== "wake_owner") return null;
+  const clearedAt = Date.parse(monitor.clearedAt);
+  if (!Number.isFinite(clearedAt) || clearedAt > Date.now() ||
+      (monitor.timeoutAt && Date.parse(monitor.timeoutAt) <= clearedAt) ||
+      (monitor.maxAttempts != null && monitor.attemptCount >= monitor.maxAttempts)) return null;
+  const ownClear = clear.agentId === binding.agentId && clear.runId === binding.runId && clear.userId === null;
+  const personClear = clear.agentId === null && clear.runId === null && Boolean(clear.userId);
+  if (!ownClear && !personClear) return null;
+  // The live finalizer can still have a running run row. The accepted terminal
+  // envelope, not an already-projected succeeded row, proves provider success.
+  const query = db.select({ resultId: nativeRunResults.id, envelope: nativeRunResults.resultJson,
+    resultJson: heartbeatRuns.resultJson, createdAt: heartbeatRuns.createdAt, startedAt: heartbeatRuns.startedAt,
+  }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+  )).innerJoin(nativeRunResults, and(
+    eq(nativeRunResults.id, nativeRunFinalizations.resultId), eq(nativeRunResults.companyId, binding.companyId),
+    eq(nativeRunResults.issueId, binding.issueId), eq(nativeRunResults.runId, heartbeatRuns.id),
+    eq(nativeRunResults.schemaStatus, "accepted"),
+  )).where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+    eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["running", "succeeded"]),
+  )).limit(1);
+  const [source] = await (lockProof ? query.for("share", { of: [heartbeatRuns, nativeRunResults], noWait: true }) : query);
+  if (!source || clearedAt < (source.startedAt ?? source.createdAt).getTime() ||
+      nativeRunHasStopRequest(source.resultJson) ||
+      ["cancellation", "nativeCancellation", "executionCancellation", "startupCancellation", "personStop", "pauseTurnStop"]
+        .some(key => source.resultJson?.[key] != null)) return null;
+  const envelope = record(source.envelope), result = record(envelope.result);
+  if (record(envelope.terminal).runTerminalState !== "succeeded" || result.reportedWorkDisposition !== "yielded" ||
+      record(result.continuation).kind !== "monitor") return null;
+  const hasSchedule = Object.values(record(source.resultJson?.semanticToolReceipts)).some(value => {
+    const receipt = record(value), saved = record(receipt.result), schedule = record(saved.monitor);
+    return receipt.operationId === "set_task_monitor" && saved.taskId === binding.issueId &&
+      schedule.status === "scheduled" && schedule.nextCheckAt === clear.nextCheckAt &&
+      schedule.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+  });
+  if (!hasSchedule || await readNativeMonitorDelivery(db, binding)) return null;
+  return { agentId: binding.agentId, resultId: source.resultId, nextCheckAt: clear.nextCheckAt,
+    clearedAt: monitor.clearedAt, clearedBy: { agentId: clear.agentId, userId: clear.userId, runId: clear.runId },
+    releaseCheckout: issue.executionRunId === binding.runId || issue.checkoutRunId === binding.runId };
+}
 
 async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding) {
   const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (

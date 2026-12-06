@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { completionContracts, nativeRunResults, workAssessments } from "@paperclipai/db";
 import { classifyNativeEvidence, type NativeEvidenceAssessment } from "./evidence-classifier.js";
 import { nativeSha256 } from "./canonical.js";
-import type { NativeMonitorDelivery, NativePreservedMonitorWait, NativeSupersededMonitorWait } from "./native-monitor-delivery.js";
+import type { NativeClearedMonitorWait, NativeMonitorDelivery, NativePreservedMonitorWait, NativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 
 export async function recordNativeWorkAssessment(input: {
   db: Db;
@@ -28,6 +28,7 @@ export async function recordNativeWorkAssessment(input: {
   monitorWaitAt?: string | null;
   preservedMonitorWait?: NativePreservedMonitorWait | null;
   supersededMonitorWait?: NativeSupersededMonitorWait | null;
+  clearedMonitorWait?: NativeClearedMonitorWait | null;
   supersedesAssessmentId?: string | null;
 }) {
   const assessmentJson = {
@@ -36,6 +37,7 @@ export async function recordNativeWorkAssessment(input: {
     ...(input.monitorWaitAt ? { monitorWaitAt: input.monitorWaitAt } : {}),
     ...(input.preservedMonitorWait ? { preservedMonitorWait: input.preservedMonitorWait } : {}),
     ...(input.supersededMonitorWait ? { supersededMonitorWait: input.supersededMonitorWait } : {}),
+    ...(input.clearedMonitorWait ? { clearedMonitorWait: input.clearedMonitorWait } : {}),
   } as unknown as Record<string, unknown>;
   const inputDigest = nativeSha256({
     contractId: input.contractId,

@@ -28,7 +28,7 @@ import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
-import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { readNativeClearedMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeClearedMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
@@ -81,6 +81,7 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
@@ -1766,6 +1767,7 @@ export async function commitNativeStatusDecision(input: {
   requireMonitorDelivery?: NativeMonitorDelivery;
   requirePreservedMonitorWait?: NativePreservedMonitorWait;
   requireSupersededMonitorWait?: NativeSupersededMonitorWait;
+  requireClearedMonitorWait?: NativeClearedMonitorWait;
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
   requireReassessmentSource?: {
     phase: string; resultId: string; assessmentId: string; decisionId: string | null; agentId: string;
@@ -2051,6 +2053,40 @@ export async function commitNativeStatusDecision(input: {
     if (reasonCode === "monitor_wait_authority_lost" && issue.executionRunId !== input.runId &&
         issue.checkoutRunId !== input.runId && await readNativeMonitorDelivery(tx as unknown as Db, input)) {
       throw new NativeStatusRaceError();
+    }
+    // A clear can land after arbitration without changing statusVersion.
+    // Re-arbitrate instead of durably recording an already-withdrawn wait as lost.
+    if (reasonCode === "monitor_wait_authority_lost" && originRun &&
+        await readNativeClearedMonitorWait(tx as unknown as Db, { ...input, agentId: originRun.agentId }, issue) &&
+        !await issueTreeControlService(tx as unknown as Db).getActivePauseHoldGate(input.companyId, input.issueId)) {
+      throw new NativeStatusRaceError();
+    }
+    if (reasonCode === "scheduled_monitor_cleared") {
+      const expected = input.requireClearedMonitorWait;
+      try {
+        const actual = expected ? await readNativeClearedMonitorWait(tx as unknown as Db, {
+          companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
+        }, issue, true) : null;
+        if (!expected || !actual || actual.resultId !== coordinator.resultId || nativeSha256(actual) !== nativeSha256(expected) ||
+            input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+            input.decision.unblockDescriptor !== null || input.decision.effects.length !== (actual.releaseCheckout ? 1 : 0) ||
+            (actual.releaseCheckout && input.decision.effects[0]?.kind !== "release_checkout")) throw new NativeStatusRaceError();
+        const [barrier] = await tx.select({ status: workspaceOperations.status }).from(workspaceOperations)
+          .where(and(eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, input.runId),
+            eq(workspaceOperations.phase, "workspace_finalize")))
+          .orderBy(desc(workspaceOperations.createdAt)).limit(1).for("share", { noWait: true });
+        if (barrier && barrier.status !== "succeeded") throw new NativeStatusRaceError();
+        await lockNativeGovernanceSources({ db: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId });
+        if (await pendingNativeGovernance({ db: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+          runId: input.runId, executionState: record(issue.executionState) }) ||
+            await issueTreeControlService(tx as unknown as Db).getActivePauseHoldGate(input.companyId, input.issueId) ||
+            (await issueService(tx as unknown as Db).getDependencyReadiness(input.issueId, tx, { lockSources: true })).unresolvedBlockerCount > 0) {
+          throw new NativeStatusRaceError();
+        }
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
+        throw error;
+      }
     }
     if (reasonCode === "scheduled_monitor_superseded") {
       const expected = input.requireSupersededMonitorWait;

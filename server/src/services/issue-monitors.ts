@@ -152,8 +152,9 @@ export function prepareIssueMonitorUpdate(
   }), actor.type === "board" ? "user" : "agent");
   const transition = applyIssueMonitorPolicyTransition({
     issue, policy, previousPolicy, requestedAssigneePatch: {},
-    actor: { agentId: actor.agentId ?? null, userId: actor.userId ?? null },
+    actor: { agentId: actor.agentId ?? null, userId: actor.userId ?? null, runId: actor.runId ?? null },
     monitorExplicitlyUpdated: true,
+    monitorClearSnapshotChecked: true,
   });
   // Normalization supplies monitor defaults, but must not rewrite unrelated
   // review/authorization settings (including forward-compatible policy fields).

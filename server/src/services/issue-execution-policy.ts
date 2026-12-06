@@ -35,6 +35,7 @@ type IssueLike = AssigneeLike & {
 type ActorLike = {
   agentId?: string | null;
   userId?: string | null;
+  runId?: string | null;
 };
 
 type RequestedAssigneePatch = {
@@ -53,6 +54,8 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  /** Caller holds the task lock or commits with an execution-policy snapshot guard. */
+  monitorClearSnapshotChecked?: boolean;
 };
 
 type TransitionResult = {
@@ -1138,6 +1141,17 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
           : monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId) ?? "manual",
       clearedAt: new Date(),
     });
+    // Keep the withdrawn schedule and actor with the clear, not in a later
+    // audit write that can race finalization. Unknown writers get no proof.
+    if (input.monitorExplicitlyUpdated && input.monitorClearSnapshotChecked &&
+        targetMonitorState.clearReason === "manual" && currentMonitorState?.status === "scheduled" &&
+        input.issue.monitorNextCheckAt?.getTime() === Date.parse(previousPolicy.monitor.nextCheckAt) &&
+        !input.issue.monitorWakeRequestedAt && (input.actor.agentId || input.actor.userId)) {
+      targetMonitorState.manualClear = {
+        nextCheckAt: input.issue.monitorNextCheckAt!.toISOString(),
+        agentId: input.actor.agentId ?? null, userId: input.actor.userId ?? null, runId: input.actor.runId ?? null,
+      };
+    }
   }
 
   if (stagePatch.executionState !== undefined || !monitorStatesEqual(currentMonitorState, targetMonitorState)) {

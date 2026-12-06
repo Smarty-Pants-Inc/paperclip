@@ -492,7 +492,23 @@ second notification.
 Live response selection and committed response repair retain the accepted
 monitor explanation under the existing reply and publication authorization rules.
 
-Missing receipts, changed ownership, cancellation intents, cleared or quota
+A deliberate clear can instead settle this run's accepted monitor wait with
+`scheduled_monitor_cleared`: preserve the current task status and version, with
+only release of this run's own checkout/execution slots if it still holds them.
+The authorized native tool records the withdrawn deadline and actor in the same
+transaction as the clear; a person's policy-snapshot-guarded PATCH records the
+same proof with its checked update. The deadline must match this run's saved
+schedule receipt, and the actor must be this run or a person. No timer is restored,
+no wake or watchdog is created, and a released run has no task effects.
+
+The finalizer uses the successful accepted terminal envelope even while the run
+row is still running. Under the coordinator and task locks, the committer rechecks
+the withdrawal, accepted source, ownership, Stop, workspace, governance, pause and
+dependency gates. A clear racing an authority-lost decision forces re-arbitration;
+a re-arm or other changed proof also retries rather than committing stale proof.
+
+Missing receipts, changed ownership, cancellation intents, ambiguous clears
+(including old rows without withdrawal proof or unchecked policy updates), quota
 monitors, and unfinished workspace finalization retain their recovery paths.
 Due and exhausted monitors still belong to the scheduler. This does not change
 their deadlines or attempts, clear unrelated recovery holds, or relax the
