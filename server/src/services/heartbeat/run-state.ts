@@ -19,6 +19,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { preparedStatement } from "../prepared-statements.js";
 import {
   type BillingType,
   type CostStatus,
@@ -1093,6 +1094,12 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 /** Run retrieval and session persistence bound to one service database. */
+const agentByIdStatement = preparedStatement(db => db
+  .select()
+  .from(agents)
+  .where(eq(agents.id, sql.placeholder("agentId")))
+  .prepare("heartbeat_agent_by_id"));
+
 export function createHeartbeatRunState(db: Db) {
   let unsafeTextProjectionPromise: Promise<boolean> | null = null;
 
@@ -1125,10 +1132,8 @@ export function createHeartbeatRunState(db: Db) {
   }
 
   async function getAgent(agentId: string) {
-    return db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, agentId))
+    return agentByIdStatement(db)
+      .execute({ agentId })
       .then((rows) => rows[0] ?? null);
   }
 

@@ -23,6 +23,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
@@ -1003,6 +1004,37 @@ export type StrandedRecoveryOutcome = {
   continuationRefused?: boolean;
 };
 
+const latestIssueRunStatement = preparedStatement(db => db
+  .select({
+    id: heartbeatRuns.id,
+    agentId: heartbeatRuns.agentId,
+    status: heartbeatRuns.status,
+    error: heartbeatRuns.error,
+    errorCode: heartbeatRuns.errorCode,
+    contextSnapshot: recoveryRunContextColumn,
+    rowVersion: recoveryRunVersionColumn,
+    livenessState: heartbeatRuns.livenessState,
+    resultJson: recoveryRunResultColumn,
+    startedAt: heartbeatRuns.startedAt,
+    createdAt: heartbeatRuns.createdAt,
+    finishedAt: heartbeatRuns.finishedAt,
+    retryOfRunId: heartbeatRuns.retryOfRunId,
+    scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    runtimeMode: heartbeatRuns.runtimeMode,
+    controllerBootId: heartbeatRuns.controllerBootId,
+  })
+  .from(heartbeatRuns)
+  .where(
+    and(
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+    ),
+  )
+  .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+  .limit(1)
+  .prepare("recovery_latest_issue_run"));
+
 export function recoveryService(
   db: Db,
   deps: {
@@ -1093,35 +1125,8 @@ export function recoveryService(
     companyId: string,
     issueId: string,
   ): Promise<LatestIssueRun> {
-    return db
-      .select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        status: heartbeatRuns.status,
-        error: heartbeatRuns.error,
-        errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: recoveryRunContextColumn,
-        rowVersion: recoveryRunVersionColumn,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
-        startedAt: heartbeatRuns.startedAt,
-        createdAt: heartbeatRuns.createdAt,
-        finishedAt: heartbeatRuns.finishedAt,
-        retryOfRunId: heartbeatRuns.retryOfRunId,
-        scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-        runnerProfileJson: heartbeatRuns.runnerProfileJson,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        controllerBootId: heartbeatRuns.controllerBootId,
-      })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-      .limit(1)
+    return latestIssueRunStatement(db)
+      .execute({ companyId, issueId })
       .then((rows) => rows[0] ?? null);
   }
 

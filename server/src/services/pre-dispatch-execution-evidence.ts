@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { constantSql } from "./prepared-statements.js";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
@@ -72,11 +73,11 @@ export function settledRetryPredecessorPredicate() {
 /** A reconciliation hold that still blocks execution: open, or resolved with
  * automatic replay blocked. Shared by the task blocker and the retry-chain proof. */
 export function effectiveReconciliationHoldPredicate() {
-  return and(
+  return constantSql(effectiveReconciliationHoldPredicate, () => and(
     inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
     or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
-  )!;
+  )!);
 }
 
 /** SQL proof for `isUnclaimedControlPlaneCancellationCandidate`. Callers add
@@ -90,15 +91,15 @@ export function unclaimedControlPlaneCancellationPredicate() {
 }
 
 export function executionStartedEventPredicate() {
-  return or(isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType,
+  return constantSql(executionStartedEventPredicate, () => or(isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType,
     ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, "harness.ready", "session.started",
-      "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"]));
+      "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"])));
 }
 
 /** Both dispatch cancellation policies require this same retained-evidence
  * proof. Each caller still owns its terminal status and admission receipt. */
 export function noRetainedExecutionPredicate() {
-  return and(
+  return constantSql(noRetainedExecutionPredicate, () => and(
     isNull(heartbeatRuns.startedAt), isNull(heartbeatRuns.runtimeModeResolvedAt),
     isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt),
     isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.nativeSessionId), isNull(heartbeatRuns.sessionIdAfter),
@@ -114,5 +115,5 @@ export function noRetainedExecutionPredicate() {
     sql`not exists (select 1 from ${heartbeatRunEvents}
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
-  );
+  ));
 }

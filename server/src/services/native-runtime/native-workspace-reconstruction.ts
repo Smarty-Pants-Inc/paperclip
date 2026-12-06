@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { constantSql } from "../prepared-statements.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -21,7 +22,7 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 const changed = () => conflict("The lost workspace recovery changed. Refresh the task before continuing.", { code: "workspace_reconstruction_stale" });
 
 export function unreconciledNativeExportPredicate() {
-  return and(
+  return constantSql(unreconciledNativeExportPredicate, () => and(
     inArray(issueRecoveryActions.cause, causes),
     or(and(
       or(inArray(issueRecoveryActions.status, ["active", "escalated"]), and(
@@ -38,7 +39,7 @@ export function unreconciledNativeExportPredicate() {
       and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
       and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
         or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'))`,
-  );
+  ));
 }
 
 export async function validateNativeWorkspaceReconstruction(db: Db, input: {

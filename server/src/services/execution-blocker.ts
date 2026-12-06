@@ -1,9 +1,10 @@
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
+import { constantSql, preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
-import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, not, or, sql, type Placeholder, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { z } from "zod";
 import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
@@ -135,7 +136,7 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
 
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
 export function executionBlockerPredicate() {
-  return and(
+  return constantSql(executionBlockerPredicate, () => and(
     not(conversationRecoveryActionPredicate()!),
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
     // Holds saved before shutdown certified pre-dispatch interruptions carry
@@ -161,7 +162,7 @@ export function executionBlockerPredicate() {
         and coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
     ))`,
     or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()),
-  );
+  ));
 }
 
 export function nativeExecutionRecoveryActionPredicate() {
@@ -204,7 +205,7 @@ export function providerTurnWorkEventCondition(eventType: SQL, sourceEventId: SQ
  * the SQL alias of the stopped run.
  */
 export function stoppedBeforeProviderTurnCondition() {
-  return sql`(stopped.status = 'cancelled' and stopped.runtime_mode = 'native'
+  return constantSql(stoppedBeforeProviderTurnCondition, () => sql`(stopped.status = 'cancelled' and stopped.runtime_mode = 'native'
     and stopped.result_json->'nativeCancellation'->>'schema' = 'paperclip.native-cancellation.v1'
     and stopped.result_json->'nativeCancellation'->>'runId' = stopped.id::text
     and stopped.result_json->'nativeCancellation'->>'scope' = 'run'
@@ -214,11 +215,11 @@ export function stoppedBeforeProviderTurnCondition() {
       where work.company_id = stopped.company_id and work.run_id = stopped.id
         and ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)})
     and not exists (select 1 from ${nativeRunResults} result
-      where result.company_id = stopped.company_id and result.run_id = stopped.id))`;
+      where result.company_id = stopped.company_id and result.run_id = stopped.id))`);
 }
 
 export function interruptedPreparationBeforeProviderWorkCondition() {
-  return sql`(stopped.status = 'interrupted' and stopped.runtime_mode = 'legacy'
+  return constantSql(interruptedPreparationBeforeProviderWorkCondition, () => sql`(stopped.status = 'interrupted' and stopped.runtime_mode = 'legacy'
     and stopped.runtime_mode_resolved_at is null and stopped.execution_stage = 'preparing'
     and stopped.runner_profile_json#>>'{adapterDispatch,adapterType}' = 'paperclip_runner'
     and stopped.runner_profile_json->'nativeExecutionInput' is null
@@ -258,7 +259,7 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
             and lease.metadata#>>'{remoteExecutionTermination,leaseId}' = lease.id::text
             and lease.metadata#>>'{remoteExecutionTermination,provider}' = lease.provider
             and lease.metadata#>>'{remoteExecutionTermination,providerLeaseId}' = lease.provider_lease_id
-            and lease.metadata#>>'{remoteExecutionTermination,state}' in ('stopped', 'destroyed'))), false)))`;
+            and lease.metadata#>>'{remoteExecutionTermination,state}' in ('stopped', 'destroyed'))), false)))`);
 }
 
 /**
@@ -274,6 +275,10 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
  * own recorded hand-off is released the same way.
  */
 export function restoreHoldReleasedForCurrentOwnerPredicate() {
+  return constantSql(restoreHoldReleasedForCurrentOwnerPredicate, buildRestoreHoldReleasedForCurrentOwnerPredicate);
+}
+
+function buildRestoreHoldReleasedForCurrentOwnerPredicate() {
   const sourceRunId = sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`;
   const operationIds = sql`case when jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,preservationOperationIds}') = 'array'
     then ${issueRecoveryActions.evidence}#>'{systemRecovery,preservationOperationIds}' else '[]'::jsonb end`;
@@ -320,7 +325,7 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
  * reconciliation cause here, and its same-run resume is what settles it.
  * Strictly true or false, because callers negate it.
  */
-function ownNativeResumePredicate(runId: string) {
+function ownNativeResumePredicate(runId: string | Placeholder) {
   return sql`coalesce((${issueRecoveryActions.status} = 'active'
     and ${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'
     and ${issueRecoveryActions.wakePolicy}->>'runId' = ${runId}
@@ -328,11 +333,11 @@ function ownNativeResumePredicate(runId: string) {
 }
 
 export function restoreHoldPredicate() {
-  return or(
+  return constantSql(restoreHoldPredicate, () => or(
     unreconciledNativeExportPredicate(),
     sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
     sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
-  );
+  ));
 }
 
 const blockerIssueFields = {
@@ -341,6 +346,29 @@ const blockerIssueFields = {
   status: issues.status, assigneeAgentId: issues.assigneeAgentId, statusVersion: issues.statusVersion,
   executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
 };
+
+// The two recovery-hold reads of `getExecutionBlocker`, built one time per
+// client. A transaction is its own client, so a read inside one is built once
+// for that transaction, as before; the conditions above are already flat.
+const restoreHoldStatement = preparedStatement(db => db.select().from(issueRecoveryActions).where(and(
+  eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+  eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")),
+  executionBlockerPredicate(),
+  not(restoreHoldReleasedForCurrentOwnerPredicate()),
+  restoreHoldPredicate(),
+)).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1).prepare("execution_blocker_restore_hold"));
+
+type BlockerActionShape = `${"after_boundary" | "any_time"}:${"resuming" | "not_resuming"}`;
+const blockerActionStatements = preparedStatements((db, shape: BlockerActionShape) => db.select().from(issueRecoveryActions).where(and(
+  eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+  eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")),
+  executionBlockerPredicate(),
+  not(restoreHoldReleasedForCurrentOwnerPredicate()),
+  shape.startsWith("after_boundary:")
+    ? or(gt(issueRecoveryActions.createdAt, sql.placeholder("boundaryCreatedAt")), nativeExecutionRecoveryActionPredicate()) : undefined,
+  shape.endsWith(":resuming") ? not(ownNativeResumePredicate(sql.placeholder("resumingNativeRunId"))) : undefined,
+)).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1)
+  .prepare(`execution_blocker_action_${shape.replace(":", "_")}`));
 
 export async function getExecutionOwnershipBlocker(db: Db, companyId: string, issueId: string): Promise<ExecutionBlocker | null> {
   const ownership = await getConversationOwnershipBlocker(db, companyId, issueId);
@@ -363,13 +391,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     )).limit(1))[0];
   // Resetting model context cannot repair or recover a workspace. This hold
   // survives conversation boundaries until the existing repair/reconciliation path clears it.
-  const [restoreHold] = await db.select().from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId),
-    eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
-    not(restoreHoldReleasedForCurrentOwnerPredicate()),
-    restoreHoldPredicate(),
-  )).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1);
+  const [restoreHold] = await restoreHoldStatement(db).execute({ companyId, issueId });
   // A persisted user /new is an ordered context command, not a retry of uncertain work.
   // The normal issue execution lock still serializes it behind any active turn.
   if (!restoreHold && conversation?.conversationAgentId && options?.conversationResetCommentId) {
@@ -387,14 +409,9 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
 
   const ownership = options?.recoveryHoldOnly ? null : await getExecutionOwnershipBlocker(db, companyId, issueId);
   if (ownership) return ownership;
-  const [action] = restoreHold ? [restoreHold] : await db.select().from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId),
-    eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
-    not(restoreHoldReleasedForCurrentOwnerPredicate()),
-    boundary ? or(gt(issueRecoveryActions.createdAt, boundary.createdAt), nativeExecutionRecoveryActionPredicate()) : undefined,
-    options?.resumingNativeRunId ? not(ownNativeResumePredicate(options.resumingNativeRunId)) : undefined,
-  )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1);
+  const [action] = restoreHold ? [restoreHold] : await blockerActionStatements(db,
+    `${boundary ? "after_boundary" : "any_time"}:${options?.resumingNativeRunId ? "resuming" : "not_resuming"}`,
+  ).execute({ companyId, issueId, boundaryCreatedAt: boundary?.createdAt, resumingNativeRunId: options?.resumingNativeRunId });
   if (!action) return null;
   const parsedRunId = z.string().guid().safeParse(action.evidence.runId ?? action.evidence.sourceRunId);
   const runId = parsedRunId.success ? parsedRunId.data : null;
