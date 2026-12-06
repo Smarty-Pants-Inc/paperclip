@@ -39,10 +39,10 @@ interface TaskMessageScrollerProps {
 /**
  * Scroll container that owns the redesign's auto-follow vs. hold-position rule.
  *
- * Explicit rule: while the viewport is pinned to the bottom (within a small
- * threshold) new content auto-follows with INSTANT scroll; the moment the user
- * scrolls up we hold their position and surface a scroll-to-latest pill
- * instead of yanking them down.
+ * Streaming and growth above drawn text follow instantly. A large insertion
+ * below a visible sent message first preserves that message, then follows in
+ * discrete steps, without a native content glide. Reader input cancels follow
+ * and holds the first visible text until the reader returns to latest.
  *
  * Re-follow is easing-aware: clicking the pill glides down smoothly, and while
  * that glide is in flight (`easingRef`) the scroll handler must not unpin —
@@ -62,6 +62,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
   const easingRef = useRef(false);
+  const contentStepsRef = useRef<{ timer: number; interval: number } | null>(null);
+  const sentRef = useRef<{ human: HTMLElement; element: HTMLElement; top: number } | null>(null);
+  const readingIntentRef = useRef(false);
   const clientHeightRef = useRef<number | null>(null);
   const clientWidthRef = useRef<number | null>(null);
   const scrollbarIdleTimerRef = useRef<number | null>(null);
@@ -168,14 +171,73 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     const el = ref.current;
     if (!el || el.clientHeight === 0) return;
     if (pinnedRef.current) {
-      // Following the bottom needs only an offset, not a scan of every old row.
       anchorRef.current = null;
+      // Measure at most the latest sent body and its already-drawn answer,
+      // never every historical row on each word. Above-answer reasoning must
+      // still be compensated instantly, even while the sent row is visible.
+      const humans = el.querySelectorAll<HTMLElement>('[data-conversation-text="human"]');
+      const sent = humans.item(humans.length - 1);
+      const viewport = el.getBoundingClientRect();
+      const box = sent?.getBoundingClientRect();
+      sentRef.current = null;
+      if (sent && box && box.bottom > viewport.top && box.top < viewport.bottom) {
+        const answers = el.querySelectorAll<HTMLElement>('[data-conversation-text="final"]');
+        const answer = answers.item(answers.length - 1);
+        const answerBox = answer?.getBoundingClientRect();
+        const drawnAnswer = answer && answerBox && (sent.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING)
+          && answerBox.bottom > viewport.top && answerBox.top < viewport.bottom;
+        sentRef.current = { human: sent, element: drawnAnswer ? answer : sent,
+          top: (drawnAnswer ? answerBox.top : box.top) - viewport.top };
+      }
     } else if (capture) {
       const rect = el.getBoundingClientRect();
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
     }
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
   }, [navigation.key, navigation.hash, navigation.ready]);
+
+  const stopContentSteps = useCallback(() => {
+    if (contentStepsRef.current) window.clearTimeout(contentStepsRef.current.timer);
+    contentStepsRef.current = null;
+  }, []);
+
+  const startContentSteps = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const duration = parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-deliberate"));
+    const interval = duration / Math.ceil(gap / PIN_THRESHOLD_PX);
+    const step = () => {
+      const follow = contentStepsRef.current;
+      const el = ref.current;
+      if (!follow || !el) return;
+      const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+      if (document.visibilityState === "hidden" || gap <= PIN_THRESHOLD_PX) {
+        stopContentSteps();
+        scrollToBottom();
+      } else {
+        el.scrollTop += PIN_THRESHOLD_PX;
+        follow.timer = window.setTimeout(step, follow.interval);
+      }
+      previousScrollTop.current = el.scrollTop;
+      rememberAnchor(false);
+    };
+    contentStepsRef.current = { interval, timer: window.setTimeout(step, interval) };
+  }, [rememberAnchor, scrollToBottom, stopContentSteps]);
+
+  const releaseFollow = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    stopContentSteps();
+    // Stop the explicitly requested latest glide too, before native keyboard
+    // or scrollbar input. A body tap alone is not scrolling intent.
+    if (easingRef.current) el.scrollTop = el.scrollTop;
+    easingRef.current = false;
+    pinnedRef.current = false;
+    readingIntentRef.current = true;
+    rememberAnchor();
+    showPill();
+  }, [rememberAnchor, showPill, stopContentSteps]);
 
   const reconcileContent = useCallback(() => {
     if (!navigation.ready) return;
@@ -189,8 +251,29 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       pinnedRef.current = true;
       hidePill();
     }
-    if (pinnedRef.current) scrollToBottom();
-    else {
+    if (pinnedRef.current) {
+      const growth = el.scrollHeight - previousScrollHeight.current;
+      const sent = sentRef.current;
+      const humans = el.querySelectorAll<HTMLElement>('[data-conversation-text="human"]');
+      const sentShift = sent && el.contains(sent.element) && humans.item(humans.length - 1) === sent.human
+        ? sent.element.getBoundingClientRect().top - el.getBoundingClientRect().top - sent.top : growth;
+      if (document.visibilityState === "hidden") {
+        stopContentSteps();
+        scrollToBottom();
+      } else if (contentStepsRef.current) {
+        // Words and above-text reflow are compensated immediately. They do
+        // not restart the finite insertion steps or add any streaming lag.
+        el.scrollTop += growth;
+        if (isPinned()) {
+          stopContentSteps();
+          scrollToBottom();
+        }
+      } else if (previousScrollHeight.current > 0 && growth - sentShift > PIN_THRESHOLD_PX) {
+        el.scrollTop += sentShift;
+        if (motionDisabled()) releaseFollow();
+        else startContentSteps();
+      } else scrollToBottom();
+    } else {
       const delta = threadScrollAnchorDelta(el, anchorRef.current, el.getBoundingClientRect().top);
       if (delta) el.scrollTop += delta;
     }
@@ -199,7 +282,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     rememberAnchor(false);
     previousScrollTop.current = el.scrollTop;
     previousScrollHeight.current = el.scrollHeight;
-  }, [rememberAnchor, scrollToBottom, hidePill, navigation.ready]);
+  }, [rememberAnchor, scrollToBottom, hidePill, isPinned, releaseFollow, startContentSteps, stopContentSteps, navigation.ready]);
 
   const handleScroll = useCallback(() => {
     if (!navigation.ready || !ref.current?.clientHeight) return;
@@ -224,7 +307,16 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       if (pinnedRef.current) hidePill();
       return;
     }
-    const pinned = requestingHistory.current ? false : isPinned();
+    if (contentStepsRef.current) {
+      // Our instant writes record their position before the scroll event. A
+      // different position belongs to the reader (including overlay thumbs).
+      if (moved) releaseFollow();
+      else rememberAnchor(false);
+      return;
+    }
+    const pinned = !requestingHistory.current && isPinned() &&
+      (!readingIntentRef.current || ref.current.scrollHeight - top - ref.current.clientHeight <= 1);
+    if (pinned) readingIntentRef.current = false;
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
@@ -250,14 +342,19 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     showScrollbarWhileScrolling,
     requestEarlierHistory,
     reconcileContent,
+    releaseFollow,
     navigation.ready,
   ]);
 
   const handleJumpToLatest = useCallback(() => {
     pendingHashTarget.current = null;
     upwardIntent.current = false;
+    readingIntentRef.current = false;
+    stopContentSteps();
     const el = ref.current;
     if (!el) return;
+    // The pill disappears on arrival; keep keyboard reading in the viewport.
+    el.focus({ preventScroll: true });
     if (isPinned()) {
       // Already at (or within threshold of) the bottom: no glide needed.
       pinnedRef.current = true;
@@ -274,26 +371,25 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       pinnedRef.current = true;
       hidePill();
     }
-  }, [isPinned, hidePill]);
+  }, [isPinned, hidePill, stopContentSteps]);
 
-  // A user gesture during the smooth glide cancels the re-follow: stop
-  // treating scroll events as easing and consider the user unpinned.
   useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const cancelEasing = () => {
-      if (!easingRef.current) return;
+    const settleHidden = () => {
+      if (document.visibilityState !== "hidden" || (!contentStepsRef.current && !easingRef.current)) return;
+      stopContentSteps();
       easingRef.current = false;
-      pinnedRef.current = false;
-      showPill();
+      pinnedRef.current = true;
+      scrollToBottom();
+      previousScrollTop.current = ref.current?.scrollTop ?? 0;
+      rememberAnchor(false);
+      hidePill();
     };
-    el.addEventListener("wheel", cancelEasing, { passive: true });
-    el.addEventListener("touchstart", cancelEasing, { passive: true });
+    document.addEventListener("visibilitychange", settleHidden);
     return () => {
-      el.removeEventListener("wheel", cancelEasing);
-      el.removeEventListener("touchstart", cancelEasing);
+      document.removeEventListener("visibilitychange", settleHidden);
+      stopContentSteps();
     };
-  }, [showPill]);
+  }, [hidePill, rememberAnchor, scrollToBottom, stopContentSteps]);
 
   useEffect(() => () => {
     if (scrollbarIdleTimerRef.current !== null) {
@@ -328,6 +424,11 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
       initialPositionApplied.current = false;
+      stopContentSteps();
+      easingRef.current = false;
+      readingIntentRef.current = false;
+      sentRef.current = null;
+      previousScrollHeight.current = 0;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
     }
     const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
@@ -351,17 +452,29 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       <div
         ref={ref}
         onScroll={handleScroll}
-        onPointerDown={() => { pendingHashTarget.current = null; }}
-        tabIndex={scrollingHistory ? 0 : undefined}
+        onPointerDown={event => {
+          pendingHashTarget.current = null;
+          const el = ref.current;
+          const rect = el?.getBoundingClientRect();
+          if (el && rect && event.pointerType === "mouse" &&
+            (event.clientX >= rect.left + el.clientWidth ||
+              (event.target === el && event.clientX >= rect.right - 16))) releaseFollow();
+        }}
+        tabIndex={scrollingHistory ? 0 : -1}
         role={scrollingHistory ? "region" : undefined}
         aria-label={scrollingHistory ? "Conversation messages" : undefined}
         onKeyDown={event => {
-          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) pendingHashTarget.current = null;
+          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key) &&
+            !(event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]'))) {
+            pendingHashTarget.current = null;
+            releaseFollow();
+          }
           if (["ArrowUp", "PageUp", "Home"].includes(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
         onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
         onTouchMove={event => {
           const start = touchStartY.current;
+          if (start !== null && event.touches.length === 1 && Math.abs(event.touches[0]!.clientY - start) > 16) releaseFollow();
           if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16
             && ref.current && ref.current.scrollTop <= 192) {
             touchStartY.current = null;
@@ -372,6 +485,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         onWheel={event => {
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
+          if (easingRef.current || contentStepsRef.current || event.deltaY < 0) releaseFollow();
           if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
         // Keep the viewport tied to the flex-sized wrapper vertically —
