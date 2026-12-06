@@ -157,15 +157,15 @@ describe("setupLiveEventsWebSocketServer", () => {
       } });
       return { ...realDelivery, enqueue(event) {
         realDelivery.enqueue(event);
-        // enqueue observes invalidations synchronously, even while the drain is
-        // paused. Do not replace that observation or simulate its decision.
+        // Observe the real audit's queue position, not an access signal.
+        // The actual membership writer's commit hint must fence the paused frame.
         if (isRevocation(event)) observed();
       } };
     });
     try {
       await db.insert(companies).values({ id: companyId, name: "In-flight revocation", issuePrefix: `IR${companyId.slice(0, 6)}` });
       await db.insert(authUsers).values([owner, viewer].map(id => ({ id, name: "Fixture reader", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
-      await db.insert(companyMemberships).values([owner, viewer].map(principalId => ({ companyId, principalType: "user", principalId, membershipRole: "operator", status: "active" })));
+      const memberships = await db.insert(companyMemberships).values([owner, viewer].map(principalId => ({ companyId, principalType: "user", principalId, membershipRole: "operator", status: "active" }))).returning();
       const [agent] = await db.insert(agents).values({ companyId, name: "Fixture worker", adapterType: "process" }).returning();
       await db.insert(issues).values({ id: issueId, companyId, title: "Private task", visibility: "private", privacyRootIssueId: issueId, responsibleUserId: owner });
       await db.insert(issueAccessGrants).values({ issueId, subjectType: "user", subjectId: viewer, source: "explicit" });
@@ -192,7 +192,10 @@ describe("setupLiveEventsWebSocketServer", () => {
       publishFrame(2);
       await allowed;
       expect(messages.filter(event => event.type === "heartbeat.run.event")).toHaveLength(1);
-      await db.update(companyMemberships).set({ status: "archived" }).where(eq(companyMemberships.principalId, viewer));
+      // Direct SQL has only the 1 s age bound. Exercise the real commit-bound
+      // writer, before publishing its separate audit, for immediate revocation.
+      const { accessService } = await import("../services/access.js");
+      await accessService(db).archiveMember(companyId, memberships.find(member => member.principalId === viewer)!.id);
       publishLiveEvent({ companyId, type: "activity.logged", payload: {
         action: "company_member.archived", entityType: "company_membership", entityId: viewer, actorType: "system", details: {},
       } });

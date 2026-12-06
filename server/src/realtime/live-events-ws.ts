@@ -299,7 +299,7 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
-    const facts = createLiveEventFacts(context.companyId);
+    const facts = createLiveEventFacts(context.companyId, () => delivery.createReads());
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
@@ -419,7 +419,6 @@ export function setupLiveEventsWebSocketServer(
         if (!facts.current(carried)) delivery.invalidateAccess();
       }
     },
-      observe: event => { if (facts.changesAccess(event)) delivery.invalidateAccess(); },
       admit: event => facts.admit(event),
       decorate: async visible => {
         let toastEligible = false;

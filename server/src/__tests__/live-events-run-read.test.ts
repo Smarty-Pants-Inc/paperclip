@@ -274,6 +274,10 @@ describe("live-event run read boundaries", () => {
       await expect.poll(() => messages.some(message => message.payload?.agentId === barrier)).toBe(true);
       return messages.slice(start);
     };
+    // These permission edits deliberately bypass hinted writers. Status frames
+    // must not act as revocations; unhinted SQL is refreshed at the 1 s bound.
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
     try {
       await once(socket, "open");
       if (negotiated) {
@@ -285,11 +289,14 @@ describe("live-event run read boundaries", () => {
       expect(denied.filter(message => ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type))).toEqual([]);
       await db.update(agents).set({ permissions: {} }).where(eq(agents.id, agent.id));
       expect(await transcriptAllowed()).toBe(true);
+      now += 1_000;
       expect((await batch()).filter(message => ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type))).toHaveLength(2);
       await db.update(agents).set({ permissions: restrictedPermissions }).where(eq(agents.id, agent.id));
       expect(await transcriptAllowed()).toBe(false);
+      now += 1_000;
       expect((await batch()).filter(message => ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type))).toEqual([]);
     } finally {
+      clock.mockRestore();
       socket.terminate();
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
       await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
@@ -656,7 +663,7 @@ describe("live-event run read boundaries", () => {
         case "taskPrivacy": await issueService(db).update(issueId, { visibility: "private", actorUserId: owner }); break;
         case "taskGrant": {
           const { issueRoutes } = await import("../routes/issues.js");
-          await holdAudit(() => request(appFor(issueRoutes(db))).post(`/api/issues/${issueId}/access-grants/${grant.id}/revoke`).send({}).then(response => { expect(response.status).toBe(200); })); break;
+          await holdAudit(() => request(appFor(issueRoutes(db, {} as never))).post(`/api/issues/${issueId}/access-grants/${grant.id}/revoke`).send({}).then(response => { expect(response.status).toBe(200); })); break;
         }
         case "projectPrivacy": await projectService(db).update(project.id, { visibility: "private" }); break;
         case "taskCheckout": await issueService(db).checkout(issueId, agent.id, ["todo"], null); break;
@@ -679,7 +686,7 @@ describe("live-event run read boundaries", () => {
       releaseAudit(); await pendingRequest; auditSpy?.mockRestore();
       clock.mockRestore(); socket.terminate();
       for (const client of wss.clients) client.terminate();
-      await new Promise<void>(resolve => wss.close(() => resolve()));
+      await new Promise<void>(resolve => { wss.on("close", resolve); wss.close(); });
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
