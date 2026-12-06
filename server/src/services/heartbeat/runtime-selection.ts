@@ -1,4 +1,5 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
@@ -1088,6 +1089,28 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
       freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
+      // TEST build only (smarty-dev#4605): display IDs never become resume inputs.
+      try {
+        const priorNativeSessionId = requestedNativeSessionId ?? (isNativeSessionId(run.sessionIdBefore) ? run.sessionIdBefore : null);
+        if (!nativeResumeCheckpoint && lockedProfile.sessionCheckpoint == null && priorNativeSessionId) {
+          warnNativeCheckpointNotAccepted("profile_checkpoint", run.id, priorNativeSessionId, "present", "missing");
+          if (!taskResumeSessionId) {
+            // No extra caller argument: an absent row and an unusable pointer are indistinguishable here.
+            warnNativeCheckpointNotAccepted("task_session_row", run.id, priorNativeSessionId, "present", "unknown");
+            warnNativeCheckpointNotAccepted("task_session_resume_id", run.id, priorNativeSessionId, "present", "missing");
+          }
+          if (!previousNativeRun) {
+            warnNativeCheckpointNotAccepted("resume_source_lookup", run.id, priorNativeSessionId, "present", "missing");
+            if (!requestedNativeSessionId) {
+              warnNativeCheckpointNotAccepted("requested_native_session_id", run.id, priorNativeSessionId, "present", "missing");
+            } else if (!isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)) {
+              warnNativeCheckpointNotAccepted("resume_lookup_unused_bootstrap", run.id, priorNativeSessionId, true, false);
+            }
+            // The existing builder has no prior-ID argument; report this missing-source case here.
+            warnNativeCheckpointNotAccepted("fresh_execution", run.id, priorNativeSessionId, "accepted", "missing");
+          }
+        }
+      } catch { /* measuring only */ }
       const [selectionWrite] = await measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
         .update(heartbeatRuns)
         .set({

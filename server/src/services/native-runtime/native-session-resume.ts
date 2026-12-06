@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { resolveSessionContinuity } from "./continued-session.js";
+import { logger } from "../../middleware/logger.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -13,6 +14,29 @@ import type {
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
+
+/** TEST build only (smarty-dev#4605): no user text, paths or secrets, even on malformed inputs. */
+export function warnNativeCheckpointNotAccepted(
+  check: string, runId: string | undefined, priorNativeSessionId: string | null | undefined,
+  expected: unknown, found: unknown,
+): void {
+  try {
+    if (!priorNativeSessionId) return;
+    const value = (raw: unknown): string => {
+      if (raw === undefined) return "missing";
+      if (raw === null) return "null";
+      if (typeof raw === "boolean") return String(raw);
+      if (typeof raw === "string" && (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(raw) ||
+        ["present", "missing", "unknown", "parseable", "invalid", "unavailable", "terminal", "native", "accepted", "rejected", "string", "undefined", "object"].includes(raw))) return raw;
+      if (typeof raw === "string" && /^sha256:[a-f0-9]{64}$/i.test(raw)) return `${raw.slice(0, 23)}:len:${raw.length}`;
+      const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+      return `sha256:${createHash("sha256").update(text ?? "undefined").digest("hex").slice(0, 16)}:len:${text?.length ?? 0}`;
+    };
+    const fields = { check, runId: value(runId), priorNativeSessionId: value(priorNativeSessionId), expected: value(expected), found: value(found) };
+    // TEST build only (smarty-dev#4605).
+    logger.warn(fields, `native_checkpoint_not_accepted [check=${fields.check} runId=${fields.runId} priorNativeSessionId=${fields.priorNativeSessionId} expected=${fields.expected} found=${fields.found}]`);
+  } catch { /* measuring only */ }
+}
 
 /** Fence live ACPX owners when shared runtime semantics change, even if the
  * underlying native executable/profile did not change. Undefined preserves
@@ -199,20 +223,44 @@ export function selectNativeSessionResumeRun<
     if (
       run.runtimeMode !== "native" ||
       !LEGACY_RETRY_SOURCE_TERMINAL_STATUSES.has(run.status)
-    )
+    ) {
+      // TEST build only (smarty-dev#4605).
+      try {
+        warnNativeCheckpointNotAccepted(run.runtimeMode !== "native" ? "resume_barrier_runtime_mode" : "resume_barrier_status",
+          input.currentRunId, input.normalizedSessionId, run.runtimeMode !== "native" ? "native" : "terminal",
+          run.runtimeMode !== "native" ? run.runtimeMode : run.status);
+      } catch { /* measuring only */ }
       return null;
+    }
     // Even an incompatible checkpoint is a progress barrier. The caller must
     // reject it or start a fresh session, not fall back to an older checkpoint.
-    if (record(run.runnerProfileJson).sessionCheckpoint != null)
+    if (record(run.runnerProfileJson).sessionCheckpoint != null) {
+      // TEST build only (smarty-dev#4605).
+      try {
+        if (run.createdAt > input.beforeCreatedAt) {
+          warnNativeCheckpointNotAccepted("resume_barrier_creation_cutoff", input.currentRunId, input.normalizedSessionId,
+            input.beforeCreatedAt.getTime(), run.createdAt.getTime());
+        }
+      } catch { /* measuring only */ }
       return run.createdAt > input.beforeCreatedAt ? null : run;
+    }
     if (
       !isUnusedNativeSessionBootstrap(
         run,
         input.providerEvidenceRunIds.has(run.id),
       )
-    )
+    ) {
+      // TEST build only (smarty-dev#4605).
+      try {
+        warnNativeCheckpointNotAccepted("newest_progress_barrier_checkpoint", input.currentRunId, input.normalizedSessionId, "present", "missing");
+      } catch { /* measuring only */ }
       return null;
+    }
   }
+  // TEST build only (smarty-dev#4605).
+  try {
+    warnNativeCheckpointNotAccepted("resume_candidates_exhausted", input.currentRunId, input.normalizedSessionId, "present", "missing");
+  } catch { /* measuring only */ }
   return null;
 }
 
@@ -259,7 +307,13 @@ const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
-  if (!isNativeSessionId(input.normalizedSessionId)) return null;
+  if (!isNativeSessionId(input.normalizedSessionId)) {
+    // TEST build only (smarty-dev#4605).
+    try {
+      warnNativeCheckpointNotAccepted("resume_session_id_valid", input.currentRunId, input.normalizedSessionId, true, false);
+    } catch { /* measuring only */ }
+    return null;
+  }
   const barrier = await selectNativeSessionResumeBarrier(db, input, []);
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
@@ -446,6 +500,13 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       sql`${heartbeatRuns.nativeIssueId}::text = ${input.issueId}`,
       sql`${heartbeatRuns.nativeSessionId}::text = ${input.normalizedSessionId}`,
     ));
+  // TEST build only (smarty-dev#4605): the unchanged query cannot distinguish a
+  // refused newest-progress barrier from an empty search; found stays unknown.
+  try {
+    if (!run) {
+      warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown");
+    }
+  } catch { /* measuring only */ }
   return run ?? null;
 }
 
@@ -645,6 +706,11 @@ export function buildNativeExecutionWithCheckpoint(input: {
       checkpoint,
       normalizedSessionId: input.normalizedSessionId,
     };
+  // TEST build only (smarty-dev#4605): only already-available IDs, no new caller input.
+  try {
+    warnNativeCheckpointNotAccepted("fresh_execution", execution.binding.runId,
+      input.previousRun?.nativeSessionId, "accepted", input.previousRun ? "rejected" : "missing");
+  } catch { /* measuring only */ }
   // Rebuild both task context and wake instructions. Merely rotating the ID
   // leaves a fresh provider with a compact delta and missing task context.
   const normalizedSessionId = randomUUID();
@@ -699,22 +765,50 @@ export function rebindNativeSessionCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
 }): PersistedNativeSession | null {
-  if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
+  // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
+  const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
+    try {
+      warnNativeCheckpointNotAccepted(check, input.currentExecution.binding.runId,
+        input.previousRun.nativeSessionId ?? input.currentExecution.session.normalizedSessionId, expected, found);
+    } catch { /* measuring only */ }
+  };
+  if (input.refreshTools && input.toolRefreshOnResume !== true) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("tool_refresh_on_resume", true, input.toolRefreshOnResume); } catch { /* measuring only */ }
+    return null;
+  }
   // The source is still the progress barrier. Its provider session cannot be
   // restored, so the next run starts a fresh session in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("provider_state_incompatible", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   // The saved session still holds the unsettled call and refuses attachment.
   // Generic Retry is blocked until an operator reconciles that action; the
   // reconciled continuation then starts a fresh session in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("provider_side_effect_pending", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
-  if (isNativeProviderStateUnsaved(previousProfile)) return null;
+  if (isNativeProviderStateUnsaved(previousProfile)) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("provider_state_unsaved", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   if (
     previousProfile.nativeToolContractFingerprint !==
     nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
   ) {
+    // TEST build only (smarty-dev#4605).
+    try {
+      warnRefusal("tool_contract_fingerprint",
+        nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind), previousProfile.nativeToolContractFingerprint);
+    } catch { /* measuring only */ }
     return null;
   }
   const rawCheckpoint = record(previousProfile.sessionCheckpoint);
@@ -734,8 +828,22 @@ export function rebindNativeSessionCheckpoint(input: {
     checkpointIdentity.issueId !== current.binding.issueId ||
     checkpointIdentity.agentId !== current.binding.agentId ||
     checkpointIdentity.sessionId !== normalizedSessionId
-  )
+  ) {
+    // TEST build only (smarty-dev#4605): explain only after the unchanged guard rejected.
+    try {
+      if (!isNativeSessionId(normalizedSessionId)) warnRefusal("normalized_session_id_valid", true, false);
+      else if (input.previousRun.companyId !== current.binding.companyId) warnRefusal("source_company_id", current.binding.companyId, input.previousRun.companyId);
+      else if (input.previousRun.agentId !== current.binding.agentId) warnRefusal("source_agent_id", current.binding.agentId, input.previousRun.agentId);
+      else if (input.previousRun.nativeSessionId !== normalizedSessionId) warnRefusal("source_native_session_id", normalizedSessionId, input.previousRun.nativeSessionId);
+      else if (typeof rawCheckpoint.sessionId !== "string") warnRefusal("checkpoint_session_id_type", "string", typeof rawCheckpoint.sessionId);
+      else if (checkpointIdentity.runId !== input.previousRun.id) warnRefusal("checkpoint_run_id", input.previousRun.id, checkpointIdentity.runId);
+      else if (checkpointIdentity.companyId !== current.binding.companyId) warnRefusal("checkpoint_company_id", current.binding.companyId, checkpointIdentity.companyId);
+      else if (checkpointIdentity.issueId !== current.binding.issueId) warnRefusal("checkpoint_issue_id", current.binding.issueId, checkpointIdentity.issueId);
+      else if (checkpointIdentity.agentId !== current.binding.agentId) warnRefusal("checkpoint_agent_id", current.binding.agentId, checkpointIdentity.agentId);
+      else if (checkpointIdentity.sessionId !== normalizedSessionId) warnRefusal("checkpoint_identity_session_id", normalizedSessionId, checkpointIdentity.sessionId);
+    } catch { /* measuring only */ }
     return null;
+  }
 
   let previousExecution: NativeExecutionInput;
   try {
@@ -743,6 +851,8 @@ export function rebindNativeSessionCheckpoint(input: {
       previousProfile.nativeExecutionInput,
     );
   } catch {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
   const localContinuousPi = current.provider.kind === "pi_rpc" &&
@@ -770,8 +880,37 @@ export function rebindNativeSessionCheckpoint(input: {
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     ("runtimeContext" in previousExecution && "runtimeContext" in current &&
       !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi))
-  )
+  ) {
+    // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
+    try {
+      if (previousExecution.binding.runId !== input.previousRun.id) warnRefusal("execution_run_id", input.previousRun.id, previousExecution.binding.runId);
+      else if (previousExecution.binding.companyId !== current.binding.companyId) warnRefusal("execution_company_id", current.binding.companyId, previousExecution.binding.companyId);
+      else if (previousExecution.binding.issueId !== current.binding.issueId) warnRefusal("execution_issue_id", current.binding.issueId, previousExecution.binding.issueId);
+      else if (previousExecution.binding.agentId !== current.binding.agentId) warnRefusal("execution_agent_id", current.binding.agentId, previousExecution.binding.agentId);
+      else if (previousExecution.session.normalizedSessionId !== normalizedSessionId) warnRefusal("execution_session_id", normalizedSessionId, previousExecution.session.normalizedSessionId);
+      else if (previousExecution.session.driverKind !== current.session.driverKind) warnRefusal("driver_kind", current.session.driverKind, previousExecution.session.driverKind);
+      else if (workspaceChanged && !workspaceContinuation) {
+        if (!sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current })) {
+          warnRefusal("workspace_scope", nativeCheckpointWorkspaceScope(current, current.binding.runId), nativeCheckpointWorkspaceScope(previousExecution, input.previousRun.id));
+        }
+        if (localContinuousPi && previousExecution.workspace.cwd !== current.workspace.cwd) warnRefusal("workspace_cwd", current.workspace.cwd, previousExecution.workspace.cwd);
+      }
+      else if (previousExecution.task.workMode !== current.task.workMode) warnRefusal("work_mode", current.task.workMode, previousExecution.task.workMode);
+      else if (("executionMode" in previousExecution ? previousExecution.executionMode : "default") !== ("executionMode" in current ? current.executionMode : "default")) {
+        warnRefusal("execution_mode", "executionMode" in current ? current.executionMode : "default", "executionMode" in previousExecution ? previousExecution.executionMode : "default");
+      }
+      else if (!nativeSessionProvidersMatch(previousExecution.provider, current.provider)) warnRefusal("provider_configuration", current.provider, previousExecution.provider);
+      else if (previousExecution.schema !== current.schema) warnRefusal("execution_schema", current.schema, previousExecution.schema);
+      else if (("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated")) {
+        warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
+      }
+      else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
+          !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi)) {
+        warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
+      }
+    } catch { /* measuring only */ }
     return null;
+  }
 
   const priorSemanticResult = record(rawCheckpoint.semanticResult);
   const priorContinuation = record(priorSemanticResult.continuation);
