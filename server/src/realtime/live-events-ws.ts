@@ -1,3 +1,4 @@
+import { LIVE_DELIVERY_DEBUG, timeLiveReadFunction } from "./live-delivery-debug.js";
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
 import { createLiveEventFacts } from "./live-event-facts.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -17,11 +18,17 @@ import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent }
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
 import { createActivityToastIdentity } from "./activity-toast-identity.js";
-import { recentSubtaskParents } from "./recent-subtask-parents.js";
-import { taskToastEligible } from "./task-toast-eligibility.js";
+import { recentSubtaskParents as uninstrumentedRecentSubtaskParents } from "./recent-subtask-parents.js";
+import { taskToastEligible as uninstrumentedTaskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { createLiveRunEventRedactor } from "../services/live-run-event-redaction.js";
+
+const taskToastEligible = timeLiveReadFunction("taskToastEligible", uninstrumentedTaskToastEligible);
+const canActorReadCase = timeLiveReadFunction("canActorReadCase", uninstrumentedCanActorReadCase);
+const recentSubtaskParents = timeLiveReadFunction("recentSubtaskParents", uninstrumentedRecentSubtaskParents);
+const getHeartbeatRunReadDecisions = timeLiveReadFunction("getHeartbeatRunReadDecisions", uninstrumentedGetHeartbeatRunReadDecisions);
+const readInstanceAdmin = timeLiveReadFunction("readInstanceAdmin", uninstrumentedReadInstanceAdmin);
 
 interface WsSocket {
   readyState: number;
@@ -32,7 +39,7 @@ interface WsSocket {
   terminate(): void;
   close(code?: number, reason?: string): void;
   on(event: "pong", listener: () => void): void;
-  on(event: "close", listener: () => void): void;
+  on(event: "close", listener: (code?: number) => void): void;
   on(event: "error", listener: (err: Error) => void): void;
 }
 
@@ -56,10 +63,10 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, readInstanceAdmin, type AuthorizationActor } from "../services/authorization.js";
-import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import { authorizationService, readInstanceAdmin as uninstrumentedReadInstanceAdmin, type AuthorizationActor } from "../services/authorization.js";
+import { getHeartbeatRunReadDecisions as uninstrumentedGetHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { preparedStatement } from "../services/prepared-statements.js";
-import { canActorReadCase } from "../services/case-access.js";
+import { canActorReadCase as uninstrumentedCanActorReadCase } from "../services/case-access.js";
 
 interface UpgradeContext {
   actor: AuthorizationActor;
@@ -275,8 +282,8 @@ export function setupLiveEventsWebSocketServer(
   },
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-  const redactRunEvent = createLiveRunEventRedactor(db);
-  const readActivityIdentity = createActivityToastIdentity(db);
+  const redactRunEvent = timeLiveReadFunction("redactRunEvent", createLiveRunEventRedactor(db));
+  const readActivityIdentity = timeLiveReadFunction("readActivityIdentity", createActivityToastIdentity(db));
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -299,6 +306,7 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
+    if (LIVE_DELIVERY_DEBUG) access.decide = timeLiveReadFunction("access.decide", access.decide.bind(access));
     const facts = createLiveEventFacts(context.companyId, () => delivery.createReads());
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
@@ -406,7 +414,7 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+    const delivery = createLiveEventDelivery({ socket, debugCompanyId: context.companyId, authorize: async (event, reads) => {
       const carried = facts.reads(event, reads);
       try {
         const visible = await visibleEvent(event, carried);
@@ -481,7 +489,8 @@ export function setupLiveEventsWebSocketServer(
       aliveByClient.set(socket, true);
     });
 
-    socket.on("close", () => {
+    socket.on("close", (code) => {
+      if ("debugClose" in delivery && typeof delivery.debugClose === "function") delivery.debugClose(code);
       const cleanup = cleanupByClient.get(socket);
       if (cleanup) cleanup();
       cleanupByClient.delete(socket);
