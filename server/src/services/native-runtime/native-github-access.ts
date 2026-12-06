@@ -256,6 +256,11 @@ export async function createNativeGitHubAccess(input: {
         if (ready && !stopped) verified = true;
       })().catch(async () => {
         ready = false;
+        // A failed restage left the launchers on the first broker: publish the
+        // empty one so a waiting launcher goes on without managed credentials.
+        if (!stopped && launcherOwners.get(launcherDirectory) === launcherOwner) {
+          await stageLaunchers(currentBroker()).catch(() => undefined);
+        }
         await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
       });
     }
