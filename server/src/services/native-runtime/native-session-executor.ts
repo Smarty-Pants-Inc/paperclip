@@ -162,7 +162,7 @@ import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { hasAcknowledgedNativeIssueCancelStopIntent, hasAcknowledgedNativeLifecycleStopIntent, hasAcknowledgedNativeReassignmentStopIntent, hasAcknowledgedNativeStopIntent, hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
-import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
+import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
@@ -16727,7 +16727,9 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       ...(seal ? { seal } : {}) });
   const discoverPreinstalledProviderPack = async () => {
     if (!remoteTarget || !remoteCommandRunner) return [];
-    const result = await remoteCommandRunner.execute({
+    // F161 run dcfdbfad: an unconfirmed Boat result of this read escaped raw
+    // and failed the run as an unclassified, non-retried interruption.
+    const result = await runRemoteProviderRead(() => remoteCommandRunner.execute({
       command: "sh",
       args: [
         "-c",
@@ -16736,7 +16738,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 10_000,
-    });
+    }), "preinstalled provider pack discovery");
     if (result.exitCode !== 0 || result.timedOut) return [];
     return result.stdout.split(/\r?\n/).map(parseRemoteExecutableCandidate)
       .filter((candidate): candidate is string => candidate !== null);
@@ -16998,19 +17000,7 @@ export function isTransientRemoteCheckpointReadFailure(error: unknown): boolean 
     && TRANSIENT_REMOTE_READ_MESSAGE.test(error.message);
 }
 
-const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\.(?: Boat box archived\.)?$/;
-
-/** The Boat add-on's evidence when it could not confirm a command's result
- * (paperclip-integration packages/boat/src/command-outcome.ts
- * commandPossiblyRanError), or null for any other failure. The plug-in RPC
- * carries only the message of an environmentExecute error (worker-rpc-host.ts
- * sends no error data for it), so the add-on's closed message is read here.
- * not_recorded: Boat's own command history after the timeout does not hold
- * the command. An unconfirmed result is never proof that saved state is lost. */
-export function boatCommandUnconfirmedEvidence(error: unknown): "ran" | "not_recorded" | "unknown" | null {
-  const match = error instanceof Error ? BOAT_COMMAND_UNCONFIRMED.exec(error.message) : null;
-  return match ? match[1] as "ran" | "not_recorded" | "unknown" : null;
-}
+export { boatCommandUnconfirmedEvidence };
 
 /** A recovery's reason is a driver's String(error): true when that error was
  * the add-on's unconfirmed Boat command answer as the plug-in RPC carries it. */
