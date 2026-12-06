@@ -293,6 +293,7 @@ function TaskChatBubbleContent({
           identity={item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : undefined}>
         <div
           data-conversation-text={isHuman ? (isOwnMessage ? "human" : "progress") : item.channel === "progress" ? "progress" : "final"}
+          data-thread-anchor={isHuman || item.channel === "progress" ? undefined : `answer:${item.renderKey ?? item.id}`}
           // Stable hook so the TaskChatLab bubble-treatment explorations
           // (PAP-501) can scope background/border overrides to the agent
           // bubble body without touching the live thread.

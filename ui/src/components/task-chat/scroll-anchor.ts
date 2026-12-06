@@ -5,10 +5,16 @@ export interface ThreadScrollAnchor {
 }
 
 export function readThreadScrollAnchor(root: Element, viewportTop: number, viewportBottom: number): ThreadScrollAnchor | null {
-  for (const row of root.querySelectorAll<HTMLElement>("[data-thread-anchor]")) {
-    const rect = row.getBoundingClientRect();
-    if (rect.height > 0 && rect.bottom > viewportTop && rect.top < viewportBottom) {
-      return { id: row.dataset.threadAnchor!, top: rect.top - viewportTop };
+  // A turn's top can stay fixed while its earlier reasoning grows. Prefer the
+  // visible answer itself; compensating its row keeps the words being read in
+  // place without freezing reasoning or changing authored order. Bottom-follow
+  // remains the scroller's explicit policy, not a reading-anchor decision.
+  for (const selector of ['[data-thread-anchor][data-conversation-text="final"]', "[data-thread-anchor]"]) {
+    for (const row of root.querySelectorAll<HTMLElement>(selector)) {
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > viewportTop && rect.top < viewportBottom) {
+        return { id: row.dataset.threadAnchor!, top: rect.top - viewportTop };
+      }
     }
   }
   return null;
