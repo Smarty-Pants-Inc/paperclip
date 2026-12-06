@@ -1,0 +1,19 @@
+# Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
+queue_rules:
+  - name: fix-line
+    batch_size: 1
+    merge_method: merge
+    autoqueue: true
+    queue_conditions:
+      - base = fix-line
+      - -draft
+      - -label = hold
+      - check-success = boat-image
+      - check-success = size
+      - check-success = boat-real-run
+      - check-success = review
+    merge_conditions:
+      - check-success = boat-image
+      - check-success = size
+      - check-success = boat-real-run
+      - check-success = review
