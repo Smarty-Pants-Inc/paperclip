@@ -29,6 +29,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { preparedStatement } from "../prepared-statements.js";
 import {
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
@@ -2885,6 +2886,59 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 /** Issue context and responsible-user resolution bound to one service database. */
+const issueExecutionContextStatement = preparedStatement(db => db
+  .select({
+    chatCommunicationGuidance: chatConversations.communicationGuidance,
+    chatAssignedAgentId: chatEndpoints.assignedAgentId,
+    chatProvider: chatEndpoints.provider,
+    // Select only the public command, never the rest of setup state.
+    chatSlackCommand: sql<string | null>`case when ${chatEndpoints.provider} = 'slack' and ${chatEndpoints.status} in ('active', 'verifying') then ${chatEndpoints.setup}->>'command' end`,
+    externalConversationState: externalConversationStateSql(),
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+    conversationState: issues.conversationState,
+    conversationSessionGeneration: issues.conversationSessionGeneration,
+    conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
+    id: issues.id,
+    identifier: issues.identifier,
+    title: issues.title,
+    titleNeedsGeneration: issues.titleNeedsGeneration,
+    description: issues.description,
+    status: issues.status,
+    workMode: issues.workMode,
+    reviewPolicy: issues.reviewPolicy,
+    priority: issues.priority,
+    projectId: issues.projectId,
+    projectWorkspaceId: issues.projectWorkspaceId,
+    executionWorkspaceId: issues.executionWorkspaceId,
+    executionWorkspacePreference: issues.executionWorkspacePreference,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
+    executionPolicy: issues.executionPolicy,
+    executionState: issues.executionState,
+    executionWorkspaceSettings: issues.executionWorkspaceSettings,
+    parentId: issues.parentId,
+    createdByUserId: issues.createdByUserId,
+    responsibleUserId: issues.responsibleUserId,
+    originKind: issues.originKind,
+    originId: issues.originId,
+    originRunId: issues.originRunId,
+    originIdentityContextId: issues.originIdentityContextId,
+    continuationIdentityContextId: issues.continuationIdentityContextId,
+    updatedAt: issues.updatedAt,
+  })
+  .from(issues)
+  .leftJoin(chatConversations, and(
+    eq(chatConversations.companyId, issues.companyId),
+    eq(chatConversations.issueId, issues.id),
+  ))
+  .leftJoin(chatEndpoints, and(
+    eq(chatEndpoints.companyId, chatConversations.companyId),
+    eq(chatEndpoints.id, chatConversations.endpointId),
+  ))
+  .where(and(eq(issues.id, sql.placeholder("issueId")), eq(issues.companyId, sql.placeholder("companyId"))))
+  .prepare("heartbeat_issue_execution_context"));
+
 export function createHeartbeatRunPreparation(db: Db) {
   function toAgentOrgRow(
     agent: Pick<
@@ -2930,57 +2984,8 @@ export function createHeartbeatRunPreparation(db: Db) {
   }
 
   async function getIssueExecutionContext(companyId: string, issueId: string) {
-    return db
-      .select({
-        chatCommunicationGuidance: chatConversations.communicationGuidance,
-        chatAssignedAgentId: chatEndpoints.assignedAgentId,
-        chatProvider: chatEndpoints.provider,
-        // Select only the public command, never the rest of setup state.
-        chatSlackCommand: sql<string | null>`case when ${chatEndpoints.provider} = 'slack' and ${chatEndpoints.status} in ('active', 'verifying') then ${chatEndpoints.setup}->>'command' end`,
-        externalConversationState: externalConversationStateSql(),
-        conversationAgentId: issues.conversationAgentId,
-        conversationUserId: issues.conversationUserId,
-        conversationState: issues.conversationState,
-        conversationSessionGeneration: issues.conversationSessionGeneration,
-        conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
-        id: issues.id,
-        identifier: issues.identifier,
-        title: issues.title,
-        titleNeedsGeneration: issues.titleNeedsGeneration,
-        description: issues.description,
-        status: issues.status,
-        workMode: issues.workMode,
-        reviewPolicy: issues.reviewPolicy,
-        priority: issues.priority,
-        projectId: issues.projectId,
-        projectWorkspaceId: issues.projectWorkspaceId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        executionWorkspacePreference: issues.executionWorkspacePreference,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
-        executionPolicy: issues.executionPolicy,
-        executionState: issues.executionState,
-        executionWorkspaceSettings: issues.executionWorkspaceSettings,
-        parentId: issues.parentId,
-        createdByUserId: issues.createdByUserId,
-        responsibleUserId: issues.responsibleUserId,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        originRunId: issues.originRunId,
-        originIdentityContextId: issues.originIdentityContextId,
-        continuationIdentityContextId: issues.continuationIdentityContextId,
-        updatedAt: issues.updatedAt,
-      })
-      .from(issues)
-      .leftJoin(chatConversations, and(
-        eq(chatConversations.companyId, issues.companyId),
-        eq(chatConversations.issueId, issues.id),
-      ))
-      .leftJoin(chatEndpoints, and(
-        eq(chatEndpoints.companyId, chatConversations.companyId),
-        eq(chatEndpoints.id, chatConversations.endpointId),
-      ))
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+    return issueExecutionContextStatement(db)
+      .execute({ companyId, issueId })
       .then((rows) => rows[0] ?? null);
   }
 

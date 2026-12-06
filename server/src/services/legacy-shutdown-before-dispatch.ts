@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { constantSql } from "./prepared-statements.js";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -26,7 +27,7 @@ export const SERVER_SHUTDOWN_INTERRUPTED_CODE = "server_shutdown_interrupted";
  * remote-workspace or file-recovery obligation stay with their own recovery.
  */
 export function legacyShutdownBeforeDispatchCondition() {
-  return and(
+  return constantSql(legacyShutdownBeforeDispatchCondition, () => and(
     eq(heartbeatRuns.runtimeMode, "legacy"),
     eq(heartbeatRuns.status, "interrupted"),
     eq(heartbeatRuns.errorCode, SERVER_SHUTDOWN_INTERRUPTED_CODE),
@@ -47,7 +48,7 @@ export function legacyShutdownBeforeDispatchCondition() {
     sql`not exists (select 1 from ${heartbeatRunEvents}
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
-  )!;
+  )!);
 }
 
 /**

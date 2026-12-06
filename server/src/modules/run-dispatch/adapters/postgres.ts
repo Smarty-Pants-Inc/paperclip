@@ -19,6 +19,7 @@ import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
 import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { preparedStatement } from "../../../services/prepared-statements.js";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -234,6 +235,13 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
   };
 }
 
+const runOwnershipHintStatement = preparedStatement(db => db
+  .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
+  .from(heartbeatRuns)
+  .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
+  .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+  .prepare("run_dispatch_ownership_hint"));
+
 export function createPostgresRunDispatchAdapter(
   db: Db,
 ): ScheduledRetryReader & RunDispatchWriter {
@@ -254,11 +262,8 @@ export function createPostgresRunDispatchAdapter(
     // run here as well. Locking the run first can deadlock with a claimant
     // that owns the issue lock and is waiting for the run.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const hint = await db
-        .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
-        .from(heartbeatRuns)
-        .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
-        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+      const hint = await runOwnershipHintStatement(db)
+        .execute({ runId: input.runId, companyId: input.companyId })
         .then((rows) => rows[0] ?? null);
       if (!hint) return onMissing();
       // Already-admitted ordinary work owes the budget/run gate, not another
