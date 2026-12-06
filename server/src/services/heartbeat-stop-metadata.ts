@@ -12,6 +12,9 @@ export type HeartbeatRunStopReason =
   | "unmanaged_background_task_stopped"
   | "adapter_failed";
 
+// A successful turn commit is a pause in the run record, not a cancellation.
+export const PAUSED_TURN_RUN_METADATA = { stopReason: "paused", summary: "Paused." } as const;
+
 export interface HeartbeatRunTimeoutPolicy {
   effectiveTimeoutSec: number | null;
   effectiveTimeoutMs?: number | null;
@@ -137,9 +140,13 @@ export function mergeHeartbeatRunStopMetadata(
       };
     }
   }
+  const pauseTurnStop = resultJson?.pauseTurnStop;
+  const pausedTurn = metadata.stopReason === "completed" && pauseTurnStop !== null &&
+    typeof pauseTurnStop === "object" && "requestedAt" in pauseTurnStop && typeof pauseTurnStop.requestedAt === "string";
   return {
     ...(resultJson ?? {}),
     stopReason: existingMaxTurnStopReason ?? metadata.stopReason,
+    ...(pausedTurn ? PAUSED_TURN_RUN_METADATA : {}),
     effectiveTimeoutSec: timeoutPolicy.effectiveTimeoutSec,
     timeoutConfigured: timeoutPolicy.timeoutConfigured,
     timeoutSource: timeoutPolicy.timeoutSource,

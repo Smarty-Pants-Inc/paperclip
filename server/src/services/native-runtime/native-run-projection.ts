@@ -21,6 +21,7 @@ import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { PAUSED_TURN_RUN_METADATA } from "../heartbeat-stop-metadata.js";
 
 
 export function projectNativeTerminalRunStatus(
@@ -124,6 +125,13 @@ export function recoveredExecutionFailureMetadata() {
     )) else '{}'::jsonb end`;
 }
 
+// Merge from the current row so a cleared pause mark or a winning cancellation stays authoritative.
+export function nativePauseTurnStopMetadataSql() {
+  return sql`case when ${heartbeatRuns.status} <> 'cancelled'
+    and jsonb_typeof(${heartbeatRuns.resultJson} #> '{pauseTurnStop,requestedAt}') = 'string'
+    then ${JSON.stringify(PAUSED_TURN_RUN_METADATA)}::jsonb else '{}'::jsonb end`;
+}
+
 export async function projectCommittedRun(input: {
   db: Db;
   onlyWhenEffectsSettled?: boolean;
@@ -193,7 +201,8 @@ export async function projectCommittedRun(input: {
 
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
                 || ${recoveredExecutionFailureMetadata()}
-                || jsonb_build_object('finalizationPhase', 'committed', 'failureCode', null, 'originalFailureCode', null, 'nextAttemptAt', null)`,
+                || jsonb_build_object('finalizationPhase', 'committed', 'failureCode', null, 'originalFailureCode', null, 'nextAttemptAt', null)
+                || ${nativePauseTurnStopMetadataSql()}`,
             }
           : {
               // A failed accepted result keeps any recorded cause, then names a
