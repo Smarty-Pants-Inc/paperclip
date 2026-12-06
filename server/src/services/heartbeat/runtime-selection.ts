@@ -583,7 +583,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     // box still names one of them. Check the newest exact-session run separately;
     // it is a history barrier, never permission to rewind execution state.
     const [newestNativeRun] = requestedNativeSessionId && isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)
-      ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt })
+      ? await db.select({ id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
           eq(heartbeatRuns.nativeIssueId, issueRef.id), eq(heartbeatRuns.nativeSessionId, requestedNativeSessionId),
           ne(heartbeatRuns.id, run.id), lte(heartbeatRuns.createdAt, run.createdAt)))

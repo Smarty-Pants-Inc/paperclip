@@ -16,13 +16,10 @@ export class NativeResultlessContinuationError extends NativeProviderSideEffectP
  * retains the newest progress barrier and starts a new normalized session. */
 export async function prepareNativeResultlessContinuation(db: Db, input: {
   companyId: string; agentId: string; issueId: string; currentRunId: string; before: Date;
-  previous: { id: string; status: string; nativeSessionId: string | null; createdAt: Date };
+  previous: { id: string; nativeSessionId: string | null; createdAt: Date };
   handoff: Omit<Parameters<typeof buildNativeSessionHandoff>[0], "db" | "companyId" | "agentId" | "issueId" | "before" | "mode" | "committedSession">;
 }): Promise<((maxBytes?: number) => Promise<string>) | null> {
   const { previous } = input;
-  // A succeeded predecessor may still be committing; preserve its existing
-  // checkpoint-inheritance path rather than treating it as failed preparation.
-  if (previous.status === "succeeded") return null;
   const [owner] = await db.select({ phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
     recoveryState: nativeRunFinalizations.recoveryState, leaseOwner: nativeRunFinalizations.leaseOwner,
     resultBound: sql<boolean>`exists (select 1 from ${nativeRunResults} where ${nativeRunResults.id} = ${nativeRunFinalizations.resultId}
@@ -33,8 +30,8 @@ export async function prepareNativeResultlessContinuation(db: Db, input: {
   // No retained-owner record is a different legacy/admission case; leave its
   // original binding/reconciliation guard in charge, rather than invent a receipt.
   if (!owner) return null;
-  // An unsuccessful run still needs a committed-result check; status alone
-  // cannot authorize fresh history. Do not race a live finalization owner.
+  // Run status is not a commit receipt: failed, paused and succeeded-before-
+  // commit all take the same road. Do not race a live finalization owner.
   if (owner?.phase === "committed" && owner.resultId !== null && owner.resultBound && owner.recoveryState === null) return null;
   if (owner?.leaseOwner || !previous.nativeSessionId)
     throw new NativeResultlessContinuationError("source_not_settled");
