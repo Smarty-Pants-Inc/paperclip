@@ -19,13 +19,14 @@ export interface SavedAnswerPlacement {
 }
 
 type RunPlacementBoundary = Pick<RunHeardPoint, "runId" | "questionId" | "atMs" | "afterEventSeq">;
-type Position = { node: HTMLDivElement; questionId: string; atMs: number; owner?: string };
+type Position = { node: HTMLDivElement; questionId: string; atMs: number; owner?: string; sourceItemId?: string };
 type Source = { answerId: string; atMs: number };
 type PlacementIndex = {
   authoredByAnswer: ReadonlyMap<string, number>;
   positionByAnswer: ReadonlyMap<string, string>;
   answersByPosition: ReadonlyMap<string, readonly SavedAnswerPlacement[]>;
   firstIdentityIds: ReadonlySet<string>;
+  orderedSourceAnswers: ReadonlySet<string>;
   boundariesByRun: ReadonlyMap<string, readonly RunPlacementBoundary[]>;
   answersByRun: ReadonlyMap<string, readonly SavedAnswerPlacement[]>;
   endByQuestion: ReadonlyMap<string, HTMLDivElement>;
@@ -118,7 +119,7 @@ function usePlacementRegistry<T>(equal: (a: T | undefined, b: T | undefined) => 
   }, [revision]);
   return [snapshot, register] as const;
 }
-const samePosition = (a?: Position, b?: Position) => a?.node === b?.node && a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.owner === b?.owner;
+const samePosition = (a?: Position, b?: Position) => a?.node === b?.node && a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.owner === b?.owner && a?.sourceItemId === b?.sourceItemId;
 const sameSource = (a?: Source, b?: Source) => a?.answerId === b?.answerId && a?.atMs === b?.atMs;
 const sameTarget = (a?: HTMLDivElement, b?: HTMLDivElement) => a === b;
 const sameRunItem = (a?: SavedAnswerPlacement, b?: SavedAnswerPlacement) => a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.runId === b?.runId && a?.identity === b?.identity;
@@ -178,6 +179,7 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
     const positionByAnswer = new Map<string, string>();
     const answersByPosition = new Map<string, SavedAnswerPlacement[]>();
     const firstIdentityIds = new Set<string>();
+    const orderedSourceAnswers = new Set<string>();
     const answersByRun = new Map<string, SavedAnswerPlacement[]>();
     const compare = (a: SavedAnswerPlacement, b: SavedAnswerPlacement) =>
       authoredByAnswer.get(a.answerId)! - authoredByAnswer.get(b.answerId)! || a.answerId.localeCompare(b.answerId);
@@ -189,7 +191,14 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
           if (!answer.runId || !seenRuns.has(answer.runId)) firstIdentityIds.add(answer.answerId);
           if (answer.runId) seenRuns.add(answer.runId);
         }
-        const position = positionsByQuestion.get(questionId)?.find(([, position]) => position.atMs > authoredByAnswer.get(answer.answerId)!);
+        const questionPositions = positionsByQuestion.get(questionId);
+        const positionIndex = questionPositions?.findIndex(([, position]) => position.atMs > authoredByAnswer.get(answer.answerId)!) ?? -1;
+        const position = questionPositions?.[positionIndex];
+        // Native replies already inserted by authored time need no portal when
+        // their source boundary immediately precedes the chosen successor.
+        // An intervening row (or a source after the target) still needs placement.
+        const sourceItemId = questionPositions?.[positionIndex - 1]?.[1].sourceItemId;
+        if (sourceItemId && answerFor(owners, sourceItemId)?.answerId === answer.answerId) orderedSourceAnswers.add(answer.answerId);
         if (position) {
           positionByAnswer.set(answer.answerId, position[0]);
           const group = answersByPosition.get(position[0]) ?? [];
@@ -222,7 +231,7 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
       for (const answer of answersByRun.get(runId) ?? []) logical.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId), answer.chronological);
       logicalRunKeys.set(runId, logical);
     }
-    return { authoredByAnswer, positionByAnswer, answersByPosition, firstIdentityIds, boundariesByRun, answersByRun, endByQuestion, runKeys, logicalRunKeys };
+    return { authoredByAnswer, positionByAnswer, answersByPosition, firstIdentityIds, orderedSourceAnswers, boundariesByRun, answersByRun, endByQuestion, runKeys, logicalRunKeys };
   }, [owners, positions, sources, boundaries]);
   const lookupSignature = useMemo(() => JSON.stringify(answers), [answers]);
   const lookupKey = useMemo(() => ({}), [lookupSignature]);
@@ -248,7 +257,7 @@ export function useTaskChatAnswerQuestions() {
   return usePlacementContext(context => [...context.byQuestion.keys()].sort())?.byQuestion;
 }
 
-function answerFor(context: PlacementContext | null, itemId: string) {
+function answerFor(context: Pick<PlacementContext, "byId" | "byTranscriptPrefix"> | null, itemId: string) {
   const separator = itemId.lastIndexOf(":") + 1;
   return context?.byId.get(itemId) ??
     (/^\d+$/.test(itemId.slice(separator)) ? context?.byTranscriptPrefix.get(itemId.slice(0, separator)) : undefined);
@@ -269,11 +278,13 @@ function needsAnswerPlacement(context: PlacementContext, answer: SavedAnswerPlac
   // The source already owns its group's end, including retained attachments.
   // Only an intervening authored item needs a same-question prose portal.
   return answer.questionId !== questionId || (answer.chronological &&
+    !context.orderedSourceAnswers.has(answer.answerId) &&
     context.positions.get(positionFor(context, answer) ?? "")?.atMs !== Infinity);
 }
 
-/** A boundary before retained content, or (without atMs) the end of a question. */
-export function TaskChatAnswerSlot({ questionId: explicitQuestion, atMs = Infinity }: { questionId?: string; atMs?: number }) {
+/** A boundary before retained content, or (without atMs) the end of a question.
+ * sourceItemId identifies the native reply already rendered after this boundary. */
+export function TaskChatAnswerSlot({ questionId: explicitQuestion, atMs = Infinity, sourceItemId }: { questionId?: string; atMs?: number; sourceItemId?: string }) {
   const inheritedQuestion = useContext(Question);
   const questionId = explicitQuestion ?? inheritedQuestion;
   const owner = useContext(PlacementOwner);
@@ -290,8 +301,8 @@ export function TaskChatAnswerSlot({ questionId: explicitQuestion, atMs = Infini
     return ref;
   };
   const ref = useCallback((node: HTMLDivElement | null) => {
-    context?.register(id, node && questionId ? { node, questionId, atMs, owner } : null);
-  }, [context?.register, id, questionId, atMs, owner]);
+    context?.register(id, node && questionId ? { node, questionId, atMs, owner, sourceItemId } : null);
+  }, [context?.register, id, questionId, atMs, owner, sourceItemId]);
   if (!context || !questionId || (!context.byQuestion.size && !context.boundaries.length)) return null;
   return <div ref={ref} className="empty:hidden">{context && questionId ? context.answersByPosition.get(id)?.map(answer =>
     <div key={answer.answerId} ref={targetRef(answer.answerId)} data-saved-answer-slot={answer.answerId} className="empty:hidden" />) : null}</div>;

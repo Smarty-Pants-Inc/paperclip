@@ -410,7 +410,7 @@ export function TaskChatRunnerTurn({
       key: reply.id, answerId: reply.id, authoredAtMs,
       placement: answerFor(reply.id) ? undefined : placeWorkAt(authoredAtMs),
       content: <div className="w-full" data-testid="task-chat-saved-response">
-        <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
+        <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} sourceItemId={reply.id} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={
             <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
@@ -442,7 +442,7 @@ export function TaskChatRunnerTurn({
     const laterIndex = finalAuthoredAt === undefined ? -1 : parts.findIndex(part =>
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <div className="w-full" data-testid="task-chat-final-response">
-    <TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} />
+    <TaskChatAnswerSlot atMs={finalAuthoredAt ?? -Infinity} sourceItemId={finalId} />
     <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
     <TaskChatBubble
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent, timestamp: response.timestamp ?? formatTaskChatTimestamp(response.atMs) }}
