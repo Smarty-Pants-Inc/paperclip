@@ -1621,8 +1621,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript))) &&
           (!nativeTranscriptErrorsByRun.has(run.id) || !containsTranscriptWords(logTranscript, nativeTranscript))) ||
         // A shared later watermark can hide a growing answer. Prefer native as
-        // soon as it extends the log's words without losing already-shown output.
-        (!nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript) &&
+        // soon as it extends the log's words, but not when the log watermark leads.
+        (freshness >= 0 && !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript) &&
           !containsPickerContent(logTranscript, nativeTranscript)))) {
         next.set(run.id, nativeTranscript);
       }
