@@ -92,6 +92,8 @@ export interface NativeSessionRecoveryResult {
   runnerExitConfirmed?: HarnessSessionRecoveryResult["runnerExitConfirmed"];
   providerFailure?: HarnessSessionRecoveryResult["providerFailure"];
   providerFailedStage?: HarnessSessionRecoveryResult["providerFailedStage"];
+  providerStartFailureKind?: HarnessSessionRecoveryResult["providerStartFailureKind"];
+  providerStartFailureSignal?: HarnessSessionRecoveryResult["providerStartFailureSignal"];
   repeatedProviderCrash?: HarnessSessionRecoveryResult["repeatedProviderCrash"];
 }
 
@@ -353,23 +355,27 @@ export interface NativeSessionBackend {
     snapshot: PersistedNativeSession,
     options: NativeSessionRecoveryOptions,
   ): Promise<NativeSessionRecoveryResult>;
-  /** The provider process crashed on a signal while it resumed the saved
-   * session, and the session is kept. The crash can be the sandbox's machine,
+  /** The provider failed to start on the saved session (killed by a signal,
+   * no answer in time, or ended before it answered: `kind`), and the session
+   * is kept. The cause can be the sandbox's machine,
    * so the host must end this run with its sandbox stopped and its data kept
    * (never retired or destroyed): the next run's acquisition resumes it, on
    * whatever machine the provider then picks. Returns the sandbox the crash
    * happened in, for the run's failure record. */
   stopSandboxAfterProviderCrash?(input: {
     snapshot: PersistedNativeSession;
+    kind: NativeProviderCrashRecord["kind"];
     signal: string | null;
     failedStage: "initialize" | "thread_open" | null;
   }): Promise<Pick<NativeProviderCrashRecord, "providerLeaseId" | "sandboxStop">>;
 }
 
-/** One provider process crash at startup, as the run's failure record keeps it. */
+/** One provider start failure on a resume, as the run's failure record keeps it. */
 export interface NativeProviderCrashRecord {
   /** The provider's id of the sandbox (box) the crash happened in; null when the run has none. */
   providerLeaseId: string | null;
+  /** signal: killed by a signal; timeout: no answer inside the startup bound; exit: ended before it answered. */
+  kind: NonNullable<HarnessSessionRecoveryResult["providerStartFailureKind"]>;
   signal: string | null;
   failedStage: "initialize" | "thread_open" | null;
   /** stop_and_retain: the host ends the run with that sandbox stopped and its data kept. */
@@ -398,9 +404,10 @@ export class NativeProviderSideEffectPendingError extends Error {
   }
 }
 
-/** The provider process crashed on a signal while resuming the saved session.
- * The saved session is intact and is not replaced: the next run resumes it.
- * Only repeats of the crash in the same sandbox allow replacement. */
+/** The provider failed to start while resuming the saved session: killed by a
+ * signal, no answer inside the startup bound, or ended before it answered
+ * (providerCrash.kind). The saved session is intact and is not replaced: the
+ * next run resumes it. Only repeats in the same sandbox allow replacement. */
 export class NativeProviderProcessCrashedError extends Error {
   readonly code = "native_provider_process_crashed";
   constructor(reason: string, readonly providerCrash: NativeProviderCrashRecord | null = null) {

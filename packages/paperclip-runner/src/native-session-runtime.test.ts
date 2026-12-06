@@ -28,7 +28,7 @@ import {
   NativeSessionProtocolIntegrityError,
   nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId,
 } from "./contracts/native-session-backend.js";
-import { PROVIDER_ATTACH_REFUSED, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE } from "./contracts/harness-driver.js";
+import { PROVIDER_ATTACH_REFUSED, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, providerStartFailure } from "./contracts/harness-driver.js";
 import type {
   PrpEvent,
   PrpStructuredRunResult,
@@ -7208,7 +7208,7 @@ describe("executeNativeSession recovery", () => {
         category: "unknown" as const, retryability: "unknown" as const, providerCode: "process_signal:SIGSEGV",
         message: "pi_startup_refused: Pi exited unexpectedly (SIGSEGV); model set 'paperclip/claude-haiku-5-5', routed as 'anthropic/claude-haiku-5-5'" } };
     const replacementAttempted = new Error("replacement attempted");
-    const run = async (repeatedProviderCrash: boolean) => {
+    const run = async (repeatedProviderCrash: boolean, failed: NativeSessionRecoveryResult = crash) => {
       const openSession = vi.fn();
       const openReplacementSession = vi.fn(async () => { throw replacementAttempted; });
       const stopSandboxAfterProviderCrash = vi.fn<NonNullable<NativeSessionBackend["stopSandboxAfterProviderCrash"]>>(
@@ -7217,7 +7217,7 @@ describe("executeNativeSession recovery", () => {
         descriptor: async () => ({ kind: "mock", name: "crashed", version: "1",
           capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
         openSession, openReplacementSession, stopSandboxAfterProviderCrash,
-        recoverSession: async () => ({ ...crash, ...(repeatedProviderCrash ? { repeatedProviderCrash: true as const } : {}) }),
+        recoverSession: async () => ({ ...failed, ...(repeatedProviderCrash ? { repeatedProviderCrash: true as const } : {}) }),
       };
       const port: ControlPlanePort = {
         openRun: vi.fn(async () => undefined), appendEvent: vi.fn(), completeRun: vi.fn(),
@@ -7243,14 +7243,58 @@ describe("executeNativeSession recovery", () => {
     // and the failure records the sandbox the crash happened in.
     expect(first.stopSandboxAfterProviderCrash).toHaveBeenCalledOnce();
     expect(first.stopSandboxAfterProviderCrash.mock.calls[0]![0]).toMatchObject({
-      snapshot: { sessionId: "driver-crashed", providerSessionId: "provider-crashed" }, signal: "SIGSEGV", failedStage: "thread_open" });
+      snapshot: { sessionId: "driver-crashed", providerSessionId: "provider-crashed" }, kind: "signal", signal: "SIGSEGV", failedStage: "thread_open" });
     expect((first.failure as { providerCrash?: unknown }).providerCrash).toEqual({
-      providerLeaseId: "bx_crashed", signal: "SIGSEGV", failedStage: "thread_open", sandboxStop: "stop_and_retain" });
+      providerLeaseId: "bx_crashed", kind: "signal", signal: "SIGSEGV", failedStage: "thread_open", sandboxStop: "stop_and_retain" });
     // The host counted the repeats on this session and sandbox: today's replacement, and no stop.
     const repeat = await run(true);
     expect(repeat.failure).toBe(replacementAttempted);
     expect(repeat.openReplacementSession).toHaveBeenCalledOnce();
     expect(repeat.stopSandboxAfterProviderCrash).not.toHaveBeenCalled();
+
+    // hq run 3cb129fc (12-05): Pi gave no answer to thread/resume inside the Runner's 25 s startup
+    // bound on a healthy box, and the conversation was replaced at once. The same resume answered in
+    // 0.5 s on the next try. The Runner's own result for run.attach, as the driver receives it:
+    const attachTimedOut = Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+      value: { status: "failed", commandType: "run.attach", result: { code: "command_execution_failed",
+        message: 'failed to start pi_rpc provider: Codex thread/resume response timed out; stderr: unknown format "uuid" ignored in schema at path "#/properties/id"' } },
+      enumerable: false,
+    });
+    // What the driver would have done before with this failure: no class, so the runtime replaced.
+    const unclassified = await run(false, { recovered: false, reason: String(attachTimedOut) });
+    expect(unclassified.openReplacementSession).toHaveBeenCalledOnce();
+    // The driver's reading of it (codex-app-server-driver-impl.ts recoverSession): a start timeout at thread_open.
+    const timeout = providerStartFailure(null, new Error("recovery failed", { cause: attachTimedOut }));
+    expect(timeout).toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
+    const timedOut = await run(false, { recovered: false, reason: String(attachTimedOut), failureClass: PROVIDER_PROCESS_CRASHED,
+      providerStartFailureKind: timeout!.kind, providerFailedStage: timeout!.failedStage! });
+    // The saved session is kept, the sandbox is stopped, and the record names the kind.
+    expect(timedOut.openReplacementSession).not.toHaveBeenCalled();
+    expect(timedOut.openSession).not.toHaveBeenCalled();
+    expect(timedOut.failure).toMatchObject({ name: "NativeProviderProcessCrashedError", code: "native_provider_process_crashed" });
+    expect(timedOut.stopSandboxAfterProviderCrash.mock.calls).toEqual([[expect.objectContaining({ kind: "timeout", signal: null, failedStage: "thread_open" })]]);
+    expect((timedOut.failure as { providerCrash?: unknown }).providerCrash).toEqual({
+      providerLeaseId: "bx_crashed", kind: "timeout", signal: null, failedStage: "thread_open", sandboxStop: "stop_and_retain" });
+    // The host's count still ends in a replacement, whatever the kind.
+    expect((await run(true, { recovered: false, reason: String(attachTimedOut), failureClass: PROVIDER_PROCESS_CRASHED,
+      providerStartFailureKind: "timeout" })).openReplacementSession).toHaveBeenCalledOnce();
+    // The other kinds, each from the Runner's own phrase or the typed failure, never from the provider's text.
+    const runnerResult = (message: string) => Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+      value: { status: "failed", result: { code: "command_execution_failed", message } }, enumerable: false });
+    expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Codex initialize process exited before responding (exitCode=Some(1), signal=None)")))
+      .toEqual({ kind: "exit", signal: null, failedStage: "initialize" });
+    expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Codex thread/resume process exited before responding (exitCode=None, signal=Some(11))")))
+      .toEqual({ kind: "signal", signal: "SIGSEGV", failedStage: "thread_open" });
+    expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Provider thread/resume exceeded its bounded response deadline")))
+      .toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
+    expect(providerStartFailure(crash.providerFailure)).toEqual({ kind: "signal", signal: "SIGSEGV", failedStage: null });
+    expect(providerStartFailure({ ...crash.providerFailure, providerCode: undefined, category: "timeout" })).toMatchObject({ kind: "timeout" });
+    expect(providerStartFailure({ ...crash.providerFailure, providerCode: "process_exit:1" })).toMatchObject({ kind: "exit" });
+    // Not a start failure: a typed refusal, another provider, the phrase as plain text or inside the provider's text.
+    expect(providerStartFailure({ ...crash.providerFailure, providerCode: undefined, category: "authentication" }, attachTimedOut)).toBeNull();
+    expect(providerStartFailure(null, runnerResult("failed to start codex provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, new Error("failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, runnerResult("saved launch profile changed; failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
   });
 
   it("still replaces a session after an unclassified resume failure when the checkpoint allows it", async () => {
