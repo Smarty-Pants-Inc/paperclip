@@ -1,6 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { NativeProviderSideEffectPendingError } from "../../vendor/paperclip-runner/index.js";
+import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
@@ -27,17 +26,10 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
 /** Deterministic background, never a substitute for the current authorized wake. */
 export function renderNativeSessionHandoff(input: {
   issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number; omittedMessages?: number; mode?: HandoffMode; maxBytes?: number;
-  requireCompleteConversation?: boolean;
 }): string {
   const maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES;
   const whole = input.mode === "whole" && maxBytes >= NATIVE_HANDOFF_MAX_BYTES;
-  const requireCoverage = (omittedMessages: number, entries: HandoffEntry[]) => {
-    if (input.requireCompleteConversation && (!whole || omittedMessages > 0 ||
-      entries.some(entry => isConversationEntry(entry) && entry.truncated)))
-      throw new NativeProviderSideEffectPendingError("resultless_continuation:committed_conversation_incomplete");
-  };
   const cutForRoom = () => {
-    requireCoverage(1, []);
     const messages = (input.omittedMessages ?? 0) + input.entries.filter(isConversationEntry).length;
     const support = input.omittedEntriesAtLeast + input.entries.filter(entry => !isConversationEntry(entry)).length;
     const note = `Fresh session handoff cut for room. At least ${messages} messages and ${support} supporting entries omitted. Retrieve scoped task history as needed.`;
@@ -99,11 +91,8 @@ export function renderNativeSessionHandoff(input: {
       size += nextOverhead - overhead;
       overhead = nextOverhead;
     }
-    const retained = entries.filter(entry => !evicted.has(entry));
-    requireCoverage(omittedMessages, retained);
-    return size <= maxBytes ? render(retained) : cutForRoom();
+    return size <= maxBytes ? render(entries.filter(entry => !evicted.has(entry))) : cutForRoom();
   }
-  requireCoverage(omittedMessages, entries);
   return render();
 }
 
@@ -112,17 +101,11 @@ export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null; excludeCommentIds?: string[]; mode?: HandoffMode;
   continuation?: ExecutionContinuationEnvelope | null; maxBytes?: number;
-  /** Fresh history after a resultless barrier; never authority to resume it. */
-  committedSession?: { sessionId: string; lastRunId: string };
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId } = input;
   const maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES;
   const whole = input.mode === "whole" && maxBytes >= NATIVE_HANDOFF_MAX_BYTES;
-  if (input.committedSession && !whole)
-    throw new NativeProviderSideEffectPendingError("resultless_continuation:whole_conversation_required");
-  // A recovery seed must stand alone: later prompt rebudgeting can shrink the
-  // ordinary continuation envelope, so its earlier coverage is not authority.
-  const coverage = input.committedSession ? null : input.continuation;
+  const coverage = input.continuation;
   const coveredCommentIds = new Set(whole && coverage?.companyId === companyId && coverage.issueId === issueId &&
     coverage.coverage.kind === "full_task_history" ? coverage.messages.map(message => message.id) : []);
   const excludedCommentIds = input.excludeCommentIds?.filter(id => !coveredCommentIds.has(id));
@@ -151,20 +134,7 @@ export async function buildNativeSessionHandoff(input: {
     authorAgentId: issueComments.authorAgentId, sourceTrust: issueComments.sourceTrust,
     createdAt: issueComments.createdAt, origin: issueComments.origin, clientRequestId: issueComments.clientRequestId,
   };
-  const committedRunScope = input.committedSession ? and(eq(heartbeatRuns.nativeSessionId, input.committedSession.sessionId),
-    sql`exists (select 1 from ${nativeRunFinalizations} inner join ${nativeRunResults}
-      on ${nativeRunResults.id} = ${nativeRunFinalizations.resultId}
-        and ${nativeRunResults.companyId} = ${nativeRunFinalizations.companyId}
-        and ${nativeRunResults.issueId} = ${nativeRunFinalizations.issueId}
-        and ${nativeRunResults.runId} = ${nativeRunFinalizations.runId}
-      where ${nativeRunFinalizations.companyId} = "heartbeat_runs"."company_id"
-        and ${nativeRunFinalizations.runId} = "heartbeat_runs"."id" and ${nativeRunFinalizations.issueId} = ${issueId}
-        and ${nativeRunFinalizations.phase} = 'committed' and ${nativeRunFinalizations.recoveryState} is null)`)
-    : undefined;
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
-    input.committedSession ? or(isNull(issueComments.authorAgentId), sql`exists (select 1 from ${heartbeatRuns}
-      where ${heartbeatRuns.id} = ${issueComments.createdByRunId} and ${heartbeatRuns.companyId} = ${companyId}
-        and ${heartbeatRuns.agentId} = ${agentId} and ${heartbeatRuns.nativeIssueId} = ${issueId} and ${committedRunScope})`) : undefined,
     isNull(issueComments.conversationSessionGeneration),
     lte(issueComments.createdAt, input.before),
     excludedCommentIds?.length ? notInArray(issueComments.id, excludedCommentIds) : undefined,
@@ -205,7 +175,7 @@ export async function buildNativeSessionHandoff(input: {
       truncated: whole ? sql<boolean>`false` : sql<boolean>`length(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}') > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
-        runIssueScope, committedRunScope, eq(heartbeatRunEvents.eventType, "item.completed"),
+        runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`, sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
         lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
@@ -229,16 +199,12 @@ export async function buildNativeSessionHandoff(input: {
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
       body: excerpt(runSummaryBody),
       truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
-    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope, committedRunScope,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
       lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
       cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
-  // A packet's mere presence is not a coverage proof. Require the last committed
-  // answer within this authorization/reset/cutoff boundary before deduplication.
-  if (input.committedSession && !replies.some(reply => reply.runId === input.committedSession!.lastRunId))
-    throw new NativeProviderSideEffectPendingError("resultless_continuation:last_committed_answer_unavailable");
   let omittedMessages = 0;
   let retainedRecent = recent;
   let retainedReplies = replies;
@@ -371,6 +337,5 @@ export async function buildNativeSessionHandoff(input: {
     ...[...new Set([...priority, ...entries])].filter(entry => !isConversationEntry(entry)),
   ] : [...new Set([...priority, ...entries])];
   const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, prioritized);
-  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: redacted, omittedEntriesAtLeast, omittedMessages, mode: whole ? "whole" : "bounded", maxBytes: input.maxBytes,
-    requireCompleteConversation: input.committedSession !== undefined });
+  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: redacted, omittedEntriesAtLeast, omittedMessages, mode: whole ? "whole" : "bounded", maxBytes: input.maxBytes });
 }
