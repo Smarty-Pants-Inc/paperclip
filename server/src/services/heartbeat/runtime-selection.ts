@@ -1,4 +1,5 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
@@ -125,6 +126,8 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    /** TEST build only (smarty-dev#4605): distinguishes an empty row lookup from an unusable pointer. */
+    taskSessionFound?: boolean;
     configFreshness?: Record<string, unknown>;
     /** An automatic fresh attempt already spent this incident's one replacement. */
     warmRecoveryRetainSessionId?: string | null;
@@ -558,6 +561,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     const resumableTaskSessionId = reseedPortableSession || isDotRun ? null : taskResumeSessionId ?? legacyRetrySessionId ?? null;
     const requestedNativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId;
+    // TEST build only (smarty-dev#4605): the display ID is evidence only, never a resume input.
+    const priorNativeSessionId = requestedNativeSessionId ?? (isNativeSessionId(run.sessionIdBefore) ? run.sessionIdBefore : null);
     // A task-session lastRunId can lag a failed turn or point at an older
     // normalized session. Find the newest exact-session authority instead.
     // Rows that already acquired provider authority are progress barriers,
@@ -967,6 +972,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       toolRefreshOnResume = backendDescriptor.capabilities.toolRefreshOnResume === true;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         previousRun: previousNativeRun,
+        // TEST build only (smarty-dev#4605).
+        priorNativeSessionId,
         normalizedSessionId: nativeSessionId,
         sessionContinuity: parseObject(agent.adapterConfig).sessionContinuity,
         executionTargetKind: executionTarget?.kind ?? "local",
@@ -1088,6 +1095,32 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
       freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
+      // TEST build only (smarty-dev#4605).
+      try {
+        if (!nativeResumeCheckpoint && lockedProfile.sessionCheckpoint == null && priorNativeSessionId) {
+          // TEST build only (smarty-dev#4605).
+          warnNativeCheckpointNotAccepted("profile_checkpoint", run.id, priorNativeSessionId, "present", "missing");
+          if (input.session.taskSessionFound === false) {
+            // TEST build only (smarty-dev#4605).
+            warnNativeCheckpointNotAccepted("task_session_row", run.id, priorNativeSessionId, "present", "missing");
+          }
+          if (!taskResumeSessionId) {
+            // TEST build only (smarty-dev#4605).
+            warnNativeCheckpointNotAccepted("task_session_resume_id", run.id, priorNativeSessionId, "present", "missing");
+          }
+          if (!previousNativeRun) {
+            // TEST build only (smarty-dev#4605).
+            warnNativeCheckpointNotAccepted("resume_source_lookup", run.id, priorNativeSessionId, "present", "missing");
+            if (!requestedNativeSessionId) {
+              // TEST build only (smarty-dev#4605).
+              warnNativeCheckpointNotAccepted("requested_native_session_id", run.id, priorNativeSessionId, "present", "missing");
+            } else if (!isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)) {
+              // TEST build only (smarty-dev#4605).
+              warnNativeCheckpointNotAccepted("resume_lookup_unused_bootstrap", run.id, priorNativeSessionId, true, false);
+            }
+          }
+        }
+      } catch { /* measuring only */ }
       const [selectionWrite] = await measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
         .update(heartbeatRuns)
         .set({

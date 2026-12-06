@@ -3676,6 +3676,8 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            // TEST build only (smarty-dev#4605).
+            taskSessionFound: taskSession !== null,
             configFreshness: configFreshnessResultMetadata,
             warmRecoveryRetainSessionId: preparedSession.resetTaskSession ? null : preparedSession.warmRecoveryRetainSessionId,
             isFailedChatRunRetry,
