@@ -1,3 +1,4 @@
+import { publishAccessChanged } from "./access-change-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
@@ -1052,6 +1053,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existingProject.companyId}`}, 0))`);
         }
         const [updated] = await tx.update(projects).set(updates).where(eq(projects.id, id)).returning();
+        if (updated && (updates.visibility !== undefined || updates.privacyOwnerUserId !== undefined
+          || updates.personalOwnerUserId !== undefined)) publishAccessChanged(tx, { companyId: updated.companyId });
         if (updated?.visibility === "private" && updates.visibility === "private") {
           const protectedRows = await tx.execute(sql`with recursive protected_tasks as (
             select i.id from issues i where i.project_id = ${id} and i.company_id = ${updated.companyId}

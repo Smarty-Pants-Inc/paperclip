@@ -369,6 +369,7 @@ import { stalledReviewDecisionService } from "../services/stalled-review-decisio
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
+import { publishAccessChanged } from "../services/access-change-notifications.js";
 import { privateRequestActor } from "./private-request-actor.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -14358,15 +14359,17 @@ export function issueRoutes(
       if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
       const managedIssue = await resolveManagedIssueForPrivacy(req, res, issue);
       if (!managedIssue) return;
-      const [grant] = await db
-        .update(issueAccessGrants)
-        .set({ revokedAt: new Date() })
-        .where(and(
-          eq(issueAccessGrants.id, req.params.grantId as string),
-          eq(issueAccessGrants.issueId, managedIssue.id),
-          isNull(issueAccessGrants.revokedAt),
-        ))
-        .returning();
+      const grant = await db.transaction(async tx => {
+        const [revoked] = await tx.update(issueAccessGrants)
+          .set({ revokedAt: new Date() })
+          .where(and(
+            eq(issueAccessGrants.id, req.params.grantId as string),
+            eq(issueAccessGrants.issueId, managedIssue.id),
+            isNull(issueAccessGrants.revokedAt),
+          )).returning();
+        if (revoked) publishAccessChanged(tx, { companyId: issue.companyId });
+        return revoked;
+      });
       if (!grant) {
         res.status(404).json({ error: "Issue access grant not found" });
         return;
