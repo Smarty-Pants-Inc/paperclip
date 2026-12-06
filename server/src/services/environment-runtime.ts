@@ -41,7 +41,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, prepareSandboxStopAndRetain, prepareUnconfirmedSourceSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -4212,6 +4212,41 @@ export function environmentRuntimeService(
     return renewal;
   }
 
+  /** A terminal task must not destroy the only copy of its conversation. A
+   * runner lease whose lease-bound harness backup does not verify (the run-end
+   * destroy's check, same inputs) still holds the native session: a failed
+   * turn-end checkpoint on a reusable lease and a warm runner both leave it on
+   * the sandbox alone. Such a sandbox is stopped and kept through the stop-only
+   * contract (the cleanup sweep dispatches the stop; the next run on the task
+   * resumes it) and is never destroyed here. Returns true when it was kept. */
+  async function keepSandboxHoldingUnsavedNativeSession(
+    leaseRow: typeof environmentLeases.$inferSelect, failureReason: string,
+  ): Promise<boolean> {
+    const metadata = leaseRow.metadata;
+    // No native session on the lease, or a sandbox the claim below never
+    // destroys anyway: today's road.
+    if (!isRecord(metadata?.reusableSandboxLease) || metadata.reusableSandboxLease.adapterType !== "paperclip_runner"
+      || !metadata.sandboxLeaseAcquisition || metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined) return false;
+    const stamp = metadata.nativeHarnessBackup;
+    let reason = !leaseRow.providerLeaseId ? "provider_lease_missing"
+      : !isRecord(stamp) ? "harness_backup_stamp_missing" : "harness_backup_not_verified";
+    try {
+      if (leaseRow.providerLeaseId && await verifyRecoverableNativeHarnessBackup({ db, companyId: leaseRow.companyId,
+        stamp, providerLeaseId: leaseRow.providerLeaseId })) return false;
+    } catch {
+      // A check that cannot answer is not proof of a saved session.
+      reason = "harness_backup_check_failed";
+    }
+    const stop = hasConfirmedSandboxStopAndRetain(leaseRow) ? "already_stopped"
+      : hasStopOnlyCleanup(leaseRow) ? "already_owed"
+      : await prepareUnconfirmedSourceSandboxStop(db, leaseRow) ? "prepared" : "not_prepared";
+    logger.warn({ leaseId: leaseRow.id, providerLeaseId: leaseRow.providerLeaseId, issueId: leaseRow.issueId,
+      runId: leaseRow.heartbeatRunId, nativeSessionId: isRecord(stamp) && typeof stamp.normalizedSessionId === "string"
+        ? stamp.normalizedSessionId : null, reason, destroyReason: failureReason, stop },
+      "sandbox kept, not destroyed: its native session has no verified backup");
+    return true;
+  }
+
   async function destroyClaimedSandboxLease(input: {
     environment: Environment;
     leaseRow: typeof environmentLeases.$inferSelect;
@@ -4220,9 +4255,13 @@ export function environmentRuntimeService(
     failureReason: string;
     anyLeasePolicy?: boolean;
     releasesKeptSandbox?: boolean;
+    /** Task-terminal destroy: keep a sandbox that holds the only copy of its native session. */
+    keepUnsavedNativeSession?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
+    if (input.keepUnsavedNativeSession
+      && await keepSandboxHoldingUnsavedNativeSession(input.leaseRow, input.failureReason)) return null;
     const now = new Date();
     const attemptId = randomUUID();
     // The claimer is bound to this attempt. If this server dies mid-teardown,
@@ -4862,6 +4901,9 @@ export function environmentRuntimeService(
           leaseRow,
           scopeCondition: and(...scopeConditions),
           failureReason: input.failureReason ?? "reusable_lease_destroyed",
+          // The task-terminal road is the only caller that names a task; the
+          // workspace-close road is unchanged.
+          keepUnsavedNativeSession: Boolean(input.issueId),
         });
         if (!lease) continue;
         destroyed.push({

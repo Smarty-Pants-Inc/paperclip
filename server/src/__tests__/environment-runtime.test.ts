@@ -5784,17 +5784,65 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
   });
 
   it.each([
-    { status: "active", scope: "workspace" },
-    { status: "failed", scope: "workspace" },
-    { status: "failed", scope: "issue" },
-  ] as const)("destroys $status reusable plugin-backed sandbox leases scoped to an $scope", async ({ status, scope }) => {
-    const { pluginId, companyId, runId, executionWorkspaceId, reusableLease } =
-      await seedReusablePluginSandboxLease();
+    { verb: "destroys", status: "active", scope: "workspace" },
+    { verb: "destroys", status: "failed", scope: "workspace" },
+    { verb: "destroys", status: "failed", scope: "issue" },
+    // A done task must not destroy the only copy of its conversation: a runner
+    // lease with no verified harness backup is stopped and kept instead.
+    { verb: "stops and keeps unsaved-native-session", status: "retained", scope: "issue" },
+    { verb: "stops and keeps unsaved-native-session", status: "failed", scope: "issue" },
+    // The same lease with a verified harness backup is destroyed as before.
+    { verb: "destroys saved-native-session", status: "retained", scope: "issue" },
+  ] as const)("$verb $status reusable plugin-backed sandbox leases scoped to an $scope", async ({ verb, status, scope }) => {
+    const unsavedNativeSession = verb === "stops and keeps unsaved-native-session";
+    const savedNativeSession = verb === "destroys saved-native-session";
+    const { pluginId, companyId, agentId, runId, executionWorkspaceId, reusableLease } =
+      await seedReusablePluginSandboxLease(unsavedNativeSession || savedNativeSession ? "paperclip_runner" : null);
     await db
       .update(heartbeatRuns)
       .set({ status: status === "failed" ? "failed" : "succeeded" })
       .where(eq(heartbeatRuns.id, runId));
+    if (unsavedNativeSession) {
+      // The run's turn-end checkpoint failed (or the runner was warm): the lease
+      // carries no harness backup stamp, so the sandbox is the only copy.
+      await environmentService(db).updateLeaseMetadata(reusableLease.id, {
+        ...(reusableLease.metadata ?? {}), sandboxLeaseAcquisition: { outcome: "created" } });
+    }
+    let backupBase: string | null = null;
+    if (savedNativeSession) {
+      // The turn-end checkpoint stored the session and stamped the lease.
+      backupBase = await mkdtemp(path.join(os.tmpdir(), "paperclip-runtime-terminal-destroy-"));
+      vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", backupBase);
+      const sessionScopeId = "terminal-destroy-session-scope-v2";
+      const current = path.join(backupBase, createHash("sha256").update(sessionScopeId).digest("hex"), "failover-backups", "current");
+      await mkdir(path.join(current, "runner"), { recursive: true });
+      await mkdir(path.join(current, "codex-home", "sessions"), { recursive: true });
+      await writeFile(path.join(current, "runner", "runner-state.json"), "runner-state");
+      await writeFile(path.join(current, "codex-home", "sessions", "thread.jsonl"), "thread-state");
+      const manifest = buildNativeHarnessBackupManifest({
+        backupRoot: current,
+        execution: {
+          provider: { kind: "codex", model: null, approvalPolicy: "never" },
+          binding: { companyId, runId, issueId: "issue", agentId, executionWorkspaceId },
+          workspace: { cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+          session: { normalizedSessionId: "terminal-destroy-session", driverKind: "codex_app_server", protocolVersion: 1,
+            lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        } as never,
+        runnerInstanceId: "terminal-destroy-runner",
+        providerSessionIdentity: { providerSessionId: "thread-1", providerBackendSessionId: "session-1", providerSessionIdentity: null },
+        sourceProviderLeaseId: reusableLease.providerLeaseId!,
+      });
+      const manifestPath = path.join(current, "manifest.json");
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      await environmentService(db).updateLeaseMetadata(reusableLease.id, {
+        ...(reusableLease.metadata ?? {}), sandboxLeaseAcquisition: { outcome: "created" },
+        nativeHarnessBackup: createNativeHarnessBackupStamp({ manifestPath, sessionScopeId,
+          authorizedProviderLeaseId: reusableLease.providerLeaseId!, normalizedSessionId: "terminal-destroy-session",
+          runnerInstanceId: "terminal-destroy-runner", completedAt: manifest.completedAt }),
+      });
+    }
     if (status === "failed") await environmentService(db).releaseLease(reusableLease.id, "failed");
+    if (status === "retained") await environmentService(db).releaseLease(reusableLease.id, "retained", { cleanupStatus: "success" });
     const issueId = randomUUID();
     if (scope === "issue") {
       await db.insert(issues).values({ id: issueId, companyId, title: "Failed reusable lease cleanup", status: "done", priority: "medium" });
@@ -5814,6 +5862,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     } as unknown as PluginWorkerManager;
     const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
 
+    const warn = vi.spyOn(logger, "warn");
     // A known issue/workspace id does not authorize another company's teardown.
     expect(await runtimeWithPlugin.destroyReusableSandboxLeases({ companyId: randomUUID(), ...selection })).toEqual([]);
     expect(workerManager.call).not.toHaveBeenCalled();
@@ -5822,7 +5871,28 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       ...selection,
       failureReason: "execution_workspace_closed",
     });
+    const warnings: unknown[][] = warn.mock.calls.slice();
+    warn.mockRestore();
+    if (backupBase) await rm(backupBase, { recursive: true, force: true });
 
+    if (unsavedNativeSession) {
+      expect(destroyed).toEqual([]);
+      expect(workerManager.call).not.toHaveBeenCalled();
+      const kept = await environmentService(db).getLeaseById(reusableLease.id);
+      // Stop owed through the stop-only contract; the sandbox itself is kept.
+      expect(kept).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending",
+        providerLeaseId: "reusable-plugin-lease" });
+      expect(kept?.metadata?.sandboxStopAndRetain).toMatchObject({ leaseId: reusableLease.id,
+        providerLeaseId: "reusable-plugin-lease", runId });
+      // One warn line names the lease, the session and why.
+      const kepts = warnings.filter(call =>
+        call[1] === "sandbox kept, not destroyed: its native session has no verified backup");
+      expect(kepts).toHaveLength(1);
+      expect(kepts[0]![0]).toMatchObject({ leaseId: reusableLease.id, providerLeaseId: "reusable-plugin-lease", issueId, runId,
+        nativeSessionId: null, reason: "harness_backup_stamp_missing", destroyReason: "execution_workspace_closed", stop: "prepared" });
+      return;
+    }
+    expect(warnings.filter(call => call[1] === "sandbox kept, not destroyed: its native session has no verified backup")).toEqual([]);
     expect(destroyed).toHaveLength(1);
     expect(destroyed[0]?.lease.id).toBe(reusableLease.id);
     expect(destroyed[0]?.lease.status).toBe("expired");
