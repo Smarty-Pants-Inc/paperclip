@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { agentCommentBody } from "./agent-comment-body.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -369,7 +370,7 @@ export async function buildExecutionContinuation(input: {
         (row.authorUserId ? "user" : row.authorAgentId ? "agent" : "system"),
       authorId: row.authorUserId ?? row.authorAgentId,
       createdByRunId: row.createdByRunId,
-      body: row.deletedAt ? "" : safe.body,
+      body: row.deletedAt ? "" : agentCommentBody(safe),
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,

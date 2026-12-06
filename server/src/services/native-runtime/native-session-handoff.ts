@@ -5,13 +5,16 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { nativeFinalReplyKey } from "../heartbeat-run-summary.js";
+import { agentCommentBody, agentDocumentBody } from "../agent-comment-body.js";
 
 import { commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
 export { NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NATIVE_HANDOFF_COMMAND_MAX_BYTES, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES, nativeSessionHandoffMaxBytes } from "./native-turn-budget.js";
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
 
-export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
+export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean;
+  bodyFormat?: string | null; authorType?: string | null; authorUserId?: string | null; authorAgentId?: string | null;
+  format?: string; updatedByUserId?: string | null; updatedByAgentId?: string | null; [key: string]: unknown };
 type HandoffMode = "bounded" | "whole";
 const isConversationEntry = (entry: HandoffEntry) => ["original_request", "message", "agent_reply"].includes(entry.kind);
 
@@ -26,6 +29,7 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
 /** Deterministic background, never a substitute for the current authorized wake. */
 export function renderNativeSessionHandoff(input: {
   issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number; omittedMessages?: number; mode?: HandoffMode; maxBytes?: number;
+  redact?: <T>(value: T) => T;
 }): string {
   const maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES;
   const whole = input.mode === "whole" && maxBytes >= NATIVE_HANDOFF_MAX_BYTES;
@@ -58,7 +62,17 @@ export function renderNativeSessionHandoff(input: {
     const clipped = oversizedOrigin || (!complete && entry.body.length > ENTRY_MAX_CHARS);
     // Preserve both the start and latest direction in exceptionally long messages.
     const body = clipped ? `${entry.body.slice(0, 2_900)}\n[content omitted]\n${entry.body.slice(-900)}` : entry.body;
-    const bounded = { ...entry, body, truncated: entry.truncated === true || clipped };
+    const truncatedBody = entry.truncated === true || clipped;
+    // Project only the final retained text. A fragment has lost its Markdown
+    // context (e.g. a closing code fence), so truncated bodies stay literal.
+    const projected = entry.kind === "document"
+      ? agentDocumentBody({ ...entry, format: entry.format ?? "", body, truncated: truncatedBody })
+      : agentCommentBody({ ...entry, body, truncated: truncatedBody });
+    const { bodyFormat: _encoding, authorType: _type, authorUserId: _user, format: _format,
+      updatedByUserId: _editor, updatedByAgentId: _editorAgent, ...visible } = entry;
+    // Exact-value secret redaction must follow decoding, before JSON escaping.
+    const bounded = input.redact ? input.redact({ ...visible, body: projected, truncated: truncatedBody })
+      : { ...visible, body: projected, truncated: truncatedBody };
     entries.push(bounded);
     truncated ||= bounded.truncated;
     // Leave space for the final omission count, including multi-byte Unicode.
@@ -131,6 +145,8 @@ export async function buildNativeSessionHandoff(input: {
     id: issueComments.id, body: whole ? sql<string>`''` : excerpt(sql`${issueComments.body}`),
     bodySize: sql<number>`octet_length(to_json(${issueComments.body})::text)`,
     truncated: whole ? sql<boolean>`false` : sql<boolean>`length(${issueComments.body}) > ${ENTRY_MAX_CHARS}`,
+    bodyFormat: issueComments.bodyFormat,
+    authorType: issueComments.authorType, authorUserId: issueComments.authorUserId,
     authorAgentId: issueComments.authorAgentId, sourceTrust: issueComments.sourceTrust,
     createdAt: issueComments.createdAt, origin: issueComments.origin, clientRequestId: issueComments.clientRequestId,
   };
@@ -184,6 +200,8 @@ export async function buildNativeSessionHandoff(input: {
       )).orderBy(whole ? asc(heartbeatRunEvents.createdAt) : desc(heartbeatRunEvents.createdAt),
         whole ? asc(heartbeatRunEvents.id) : desc(heartbeatRunEvents.id)).$dynamic(), 5),
     db.select({ id: documents.id, key: issueDocuments.key, revisionId: documents.latestRevisionId,
+      bodyFormat: documents.bodyFormat,
+      format: documents.format, updatedByUserId: documents.updatedByUserId, updatedByAgentId: documents.updatedByAgentId,
       // Workflow instructions have one on-demand document source. Never copy
       // their body into fresh-history packets as another prompt instruction.
       body: sql<string>`case when ${issueDocuments.key} = 'workflow'
@@ -300,9 +318,9 @@ export async function buildNativeSessionHandoff(input: {
   const addComment = (row: typeof recent[number], kind: string) => {
     if (addedCommentIds.has(row.id)) return;
     addedCommentIds.add(row.id);
-    const { clientRequestId: _replyKey, bodySize: _bodySize, ...comment } = row;
+    const { clientRequestId: _replyKey, bodySize: _bodySize, authorType, authorUserId, ...comment } = row;
     const safe = sanitizeQuarantinedCommentForHigherTrust(comment);
-    entries.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
+    entries.push({ ...safe, authorType, authorUserId, body: fastResponseHistoryBody(safe), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId ? "agent" : "user" });
   };
   if (retainedOrigin[0]) addComment(retainedOrigin[0], "original_request");
@@ -313,9 +331,12 @@ export async function buildNativeSessionHandoff(input: {
     const sourceTrust = historicalTrust(row.runId, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
   }
-  savedDocuments.slice(0, 3).forEach(row => entries.push({ ...redactQuarantinedBodyForHigherTrust(row), kind: "document",
-    ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
-  }));
+  savedDocuments.slice(0, 3).forEach(row => {
+    const { format, updatedByUserId, updatedByAgentId, ...document } = redactQuarantinedBodyForHigherTrust(row);
+    entries.push({ ...document, format, updatedByUserId, updatedByAgentId, kind: "document",
+      ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
+    });
+  });
   for (const row of runSummaries.slice(0, 2)) {
     if (!row.body) continue;
     const { executionPolicy, ...entry } = row;
@@ -336,6 +357,6 @@ export async function buildNativeSessionHandoff(input: {
     ...entries.filter(isConversationEntry).sort((a, b) => time(a) - time(b) || Number(a.sequence ?? 0) - Number(b.sequence ?? 0) || a.id.localeCompare(b.id)),
     ...[...new Set([...priority, ...entries])].filter(entry => !isConversationEntry(entry)),
   ] : [...new Set([...priority, ...entries])];
-  const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, prioritized);
-  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: redacted, omittedEntriesAtLeast, omittedMessages, mode: whole ? "whole" : "bounded", maxBytes: input.maxBytes });
+  const redact = await createRunSecretRedactionRegistry(db).redactorForIssue(companyId, issueId);
+  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: prioritized, redact, omittedEntriesAtLeast, omittedMessages, mode: whole ? "whole" : "bounded", maxBytes: input.maxBytes });
 }

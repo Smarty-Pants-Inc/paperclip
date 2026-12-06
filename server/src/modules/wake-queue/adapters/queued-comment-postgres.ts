@@ -73,7 +73,8 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       await notifyStatusCardIssueChange(tx, companyId);
       const updated = await tx
         .update(issueComments)
-        .set({ body, updatedAt })
+        // Queued edits use a raw textarea/API, not MarkdownEditor serialization.
+        .set({ body, bodyFormat: null, updatedAt })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);

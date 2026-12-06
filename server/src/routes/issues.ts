@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { agentCommentBody } from "../services/agent-comment-body.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -3698,6 +3699,13 @@ export function issueRoutes(
 ) {
   const router = Router();
   const svc = issueService(db);
+  const boardEditorBodyFormat = (req: Request, format: unknown): "board_markdown" | null =>
+    req.actor.type === "board" && ["session", "local_implicit", "cloud_tenant"].includes(req.actor.source ?? "")
+      && format === "board_markdown" ? "board_markdown" : null;
+  // HTTP/MCP/Runner API reads retain Markdown for the board, but give an
+  // authenticated agent the same human-only reader projection as native input.
+  const commentForReader = <T extends Parameters<typeof agentCommentBody>[0]>(req: Request, comment: T): T =>
+    req.actor.type === "agent" || req.actor.source === "mcp_oauth" ? { ...comment, body: agentCommentBody(comment) } : comment;
   const attentionVisibility = issueAttentionVisibilityService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
@@ -8556,7 +8564,7 @@ export function issueRoutes(
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, liveRuns, activeRun] = await Promise.all([
       readIssueCore(issue),
-      readRecentComments(issue).then(async (recentComments) => ({
+      readRecentComments(req, issue).then(async (recentComments) => ({
         recentComments,
         // `/activity?view=comment-inputs` for the saved recent comments, as the chat requests them.
         commentInputFacts: await activitySvc.inputFactsForIssue(
@@ -9630,7 +9638,7 @@ export function issueRoutes(
           }
         : null,
       commentCursor,
-      wakeComment: safeWakeComment,
+      wakeComment: safeWakeComment ? commentForReader(req, safeWakeComment) : null,
       attachments: attachments.map((a) => ({
         id: a.id,
         filename: a.originalFilename,
@@ -11232,6 +11240,7 @@ export function issueRoutes(
       return;
     }
     await recordAgentChildTaskRead(db, req, issue);
+    // Editing APIs always return stored bytes, including to agents and MCP.
     if (!shouldIncludeDocumentAnnotations(req)) {
       res.json(doc);
       return;
@@ -11584,6 +11593,7 @@ export function issueRoutes(
         title: req.body.title ?? null,
         format: req.body.format,
         body: req.body.body,
+        bodyFormat: boardEditorBodyFormat(req, req.body.bodyFormat),
         changeSummary: req.body.changeSummary ?? null,
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
@@ -14802,6 +14812,7 @@ export function issueRoutes(
         : null;
       const {
         comment: commentBody,
+        commentBodyFormat: _commentBodyFormat,
         commentClientRequestId,
         attachmentIds: commentAttachmentIds,
         reviewInteractionId: requestedReviewInteractionId,
@@ -15919,6 +15930,7 @@ export function issueRoutes(
                 },
                 {
                   attachmentIds: commentAttachmentIds,
+                  bodyFormat: boardEditorBodyFormat(req, req.body.commentBodyFormat),
                   clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
@@ -16538,6 +16550,7 @@ export function issueRoutes(
           },
           {
             authorizationReason: issueMutationAuthorizationReason,
+            bodyFormat: boardEditorBodyFormat(req, req.body.commentBodyFormat),
             clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
@@ -17457,7 +17470,7 @@ export function issueRoutes(
   });
 
   /** `GET /issues/:id/recent-comments`, shared with the chat bootstrap. */
-  async function readRecentComments(issue: {
+  async function readRecentComments(req: Request, issue: {
     id: string;
     companyId: string;
     description?: string | null;
@@ -17465,7 +17478,7 @@ export function issueRoutes(
   }) {
     if (issue.conversationAgentId) {
       const recent = await svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 21 });
-      const comments = recent.slice(0, 20);
+      const comments = recent.slice(0, 20).map(comment => commentForReader(req, comment));
       return runRedactions.redactForIssue(issue.companyId, issue.id, {
         comments,
         latestCommentId: comments[0]?.id ?? null,
@@ -17483,7 +17496,7 @@ export function issueRoutes(
     const comments = [...new Map([...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment])).values()];
     const included = new Set(comments.map((comment) => comment.id));
     return runRedactions.redactForIssue(issue.companyId, issue.id, {
-      comments,
+      comments: comments.map(comment => commentForReader(req, comment)),
       latestCommentId: recent[0]?.id ?? null,
       hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
     });
@@ -17492,7 +17505,7 @@ export function issueRoutes(
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(await readRecentComments(issue));
+    res.json(await readRecentComments(req, issue));
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -17532,7 +17545,7 @@ export function issueRoutes(
       limit,
     });
     res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, comments),
+      await runRedactions.redactForIssue(issue.companyId, issue.id, comments.map(comment => commentForReader(req, comment))),
     );
   });
 
@@ -17618,7 +17631,9 @@ export function issueRoutes(
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
     res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
+      await runRedactions.redactForIssue(issue.companyId, issue.id, {
+        ...queue, entries: queue.entries.map(entry => entry.source ? entry : { ...entry, comment: commentForReader(req, entry.comment) }),
+      }),
     );
   });
 
@@ -19140,7 +19155,7 @@ export function issueRoutes(
       return;
     }
     res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, comment),
+      await runRedactions.redactForIssue(issue.companyId, issue.id, commentForReader(req, comment)),
     );
   });
 
@@ -19539,6 +19554,7 @@ export function issueRoutes(
           ));
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            bodyFormat: boardEditorBodyFormat(req, req.body.bodyFormat),
           }, tx);
           if (!existing) await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
@@ -19596,6 +19612,7 @@ export function issueRoutes(
         if (accepted) {
           const receipt = await svc.addComment(issue.id, req.body.body, { userId: req.actor.userId }, {
             clientRequestId: req.body.clientRequestId, attachmentIds: req.body.attachmentIds,
+            bodyFormat: boardEditorBodyFormat(req, req.body.bodyFormat),
             authorType: "user",
           });
           const userId = req.actor.userId;
@@ -19969,6 +19986,7 @@ export function issueRoutes(
             (actor.actorType === "agent" ? "agent" : "user"),
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
+          bodyFormat: boardEditorBodyFormat(req, req.body.bodyFormat),
           attachmentIds: req.body.attachmentIds,
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
           mirrorToSlack: actor.actorType === "user",
@@ -20082,6 +20100,7 @@ export function issueRoutes(
             (actor.actorType === "agent" ? "agent" : "user"),
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
+          bodyFormat: boardEditorBodyFormat(req, req.body.bodyFormat),
           attachmentIds: req.body.attachmentIds,
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
           mirrorToSlack: actor.actorType === "user",

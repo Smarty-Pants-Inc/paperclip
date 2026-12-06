@@ -75,6 +75,7 @@ type DocumentSubjectConfig = {
     title: string | null;
     format: "markdown";
     body: string;
+    bodyFormat?: "board_markdown";
     baseRevisionId: string | null;
   }) => Promise<IssueDocument>;
   deleteDocument?: (key: string) => Promise<unknown>;
@@ -473,6 +474,7 @@ function AccountIssueDocumentsSection({
         title: isPlanKey(nextDraft.key) ? null : nextDraft.title.trim() || null,
         format: "markdown",
         body: nextDraft.body,
+        bodyFormat: "board_markdown",
         baseRevisionId: nextDraft.baseRevisionId,
       }),
   });

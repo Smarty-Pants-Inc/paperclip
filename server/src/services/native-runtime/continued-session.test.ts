@@ -67,7 +67,7 @@ it.each([1, 9])("delivers %i whole 5,000-character comments on a continued sessi
   const query = { from: () => query, innerJoin: () => query, leftJoin: () => query, where: () => query, orderBy: () => query, limit: () => query, then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([]).then(resolve) };
   const task = { id: "issue", identifier: "CHAT-1", title: "Brief", description: null, workMode: "standard", conversationAgentId: "agent" };
   const rows = Array.from({ length: count }, (_, index) => ({ id: `c${index}`, companyId: "company", issueId: task.id, body: ` ${index}\n${"x".repeat(4995)}\n `, origin: "comment" as const,
-    authorType: "user" as const, authorAgentId: null, authorUserId: "board", presentation: null, metadata: null, sourceTrust: null,
+    authorType: "user" as const, authorAgentId: null, authorUserId: "board", bodyFormat: null, presentation: null, metadata: null, sourceTrust: null,
     deletedAt: null, deletedByType: null, deletedByAgentId: null, deletedByUserId: null, deletedByRunId: null, createdAt: new Date(0) }));
   for (const conversationMode of [false, true]) {
     const wakePayload = await buildPaperclipWakePayload({ db: { select: () => query } as unknown as Db, companyId: "company", retainFullCommentBodies: true, wakeCommentRows: rows,

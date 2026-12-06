@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { agentCommentBody } from "../agent-comment-body.js";
 
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -404,14 +405,39 @@ function parseReceipt(value: unknown): CurrentWakeCommentsReceipt | null {
   return receipt as CurrentWakeCommentsReceipt;
 }
 
+type CommentProjectionSource = Parameters<typeof agentCommentBody>[0];
+type CommentProjections = Map<string, { source: CommentProjectionSource; body: string }>;
+
+/** Parse before taking receipt locks; never parse a changed row under those locks. */
+async function prepareCommentProjections(db: Db, binding: CurrentWakeCommentsBinding): Promise<CommentProjections> {
+  const rows = await db.select({ id: issueComments.id, body: issueComments.body, bodyFormat: issueComments.bodyFormat,
+    authorType: issueComments.authorType, authorAgentId: issueComments.authorAgentId, authorUserId: issueComments.authorUserId,
+    sourceTrust: issueComments.sourceTrust, deletedAt: issueComments.deletedAt,
+  }).from(issueComments).where(and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+    inArray(issueComments.id, [...binding.commentIds])));
+  return new Map(rows.filter(row => !row.deletedAt).map(row => {
+    const source = sanitizeQuarantinedCommentForHigherTrust({ ...row, presentation: null, metadata: null });
+    return [row.id, { source, body: agentCommentBody(source) }];
+  }));
+}
+
+function projectedSnapshotBody(source: CommentProjectionSource & { id: string }, projections: CommentProjections): string {
+  const cached = projections.get(source.id);
+  return cached && cached.source.body === source.body && cached.source.bodyFormat === source.bodyFormat
+    && cached.source.authorType === source.authorType && cached.source.authorAgentId === source.authorAgentId
+    && cached.source.authorUserId === source.authorUserId ? cached.body : source.body;
+}
+
 async function currentWakeCommentsSnapshot(
   db: Db,
   binding: CurrentWakeCommentsBinding,
+  projections: CommentProjections,
 ): Promise<CurrentWakeCommentsSnapshot> {
   const rows = await db
     .select({
       id: issueComments.id,
       body: issueComments.body,
+      bodyFormat: issueComments.bodyFormat,
       authorType: issueComments.authorType,
       authorAgentId: issueComments.authorAgentId,
       authorUserId: issueComments.authorUserId,
@@ -512,7 +538,7 @@ async function currentWakeCommentsSnapshot(
     return {
       id: commentId,
       state: deletedAt ? "deleted" : "available",
-      body: deletedAt ? "" : safe.body,
+      body: deletedAt ? "" : projectedSnapshotBody(safe, projections),
       authorType:
         row.authorType ??
         (row.authorAgentId ? "agent" : row.authorUserId ? "user" : "system"),
@@ -624,6 +650,7 @@ export async function readCurrentWakeComments(
     throw new Error("paperclip_current_wake_comments_input_invalid");
   }
   const inputCursor = request.cursor ?? null;
+  const projections = await prepareCommentProjections(db, binding);
 
   return db.transaction(async (tx) => {
     const locked = await tx
@@ -679,6 +706,7 @@ export async function readCurrentWakeComments(
     const snapshot = await currentWakeCommentsSnapshot(
       tx as unknown as Db,
       binding,
+      projections,
     );
     const resultJson = record(locked.run.resultJson);
     const prior = parseReceipt(resultJson[CURRENT_WAKE_COMMENTS_RECEIPT_KEY]);
@@ -754,6 +782,8 @@ export async function assertCurrentWakeCommentsRead(
   },
   expectedBinding?: CurrentWakeCommentsBinding | null,
 ): Promise<void> {
+  const projectionBinding = expectedBinding !== undefined ? expectedBinding : await resolveCurrentWakeCommentsBinding(db, input);
+  const projections = projectionBinding ? await prepareCommentProjections(db, projectionBinding) : new Map();
   await db.transaction(async (tx) => {
     const locked = await tx
       .select({
@@ -834,6 +864,7 @@ export async function assertCurrentWakeCommentsRead(
     const snapshot = await currentWakeCommentsSnapshot(
       tx as unknown as Db,
       binding,
+      projections,
     );
     if (receipt.snapshotDigest !== snapshot.snapshotDigest) {
       throw new Error(NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ);

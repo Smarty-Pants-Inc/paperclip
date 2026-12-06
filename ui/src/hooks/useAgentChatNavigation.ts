@@ -102,7 +102,7 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
     const fullBody = [body.trim(), refLines].filter(Boolean).join("\n\n");
     // A finished or blocked conversation picks up again with a new message, as in the chat itself.
     const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
-    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId);
+    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId, "board_markdown");
     uploads.current.delete(uploadKey);
     void client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) });
     void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });

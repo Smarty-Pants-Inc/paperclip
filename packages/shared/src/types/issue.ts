@@ -178,6 +178,8 @@ export interface IssueAssigneeAdapterOverrides {
 export type DocumentFormat = "markdown";
 
 export interface IssueDocumentSummary {
+  /** Explicit board MarkdownEditor serialization; absent history is raw. */
+  bodyFormat?: "board_markdown" | null;
   id: string;
   companyId: string;
   issueId: string;
@@ -209,6 +211,7 @@ export interface IssueDocumentBatch {
 }
 
 export interface DocumentRevision {
+  bodyFormat?: "board_markdown" | null;
   id: string;
   companyId: string;
   documentId: string;
@@ -1134,6 +1137,7 @@ export type IssueCommentDerivedAuthorSource =
   | "run_log_comment_post";
 
 export interface IssueComment {
+  bodyFormat?: "board_markdown" | null;
   clientRequestId?: string | null;
   conversationSessionGeneration?: number | null;
   id: string;

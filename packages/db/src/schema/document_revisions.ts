@@ -14,6 +14,7 @@ export const documentRevisions = pgTable(
     title: text("title"),
     format: text("format").notNull().default("markdown"),
     body: text("body").notNull(),
+    bodyFormat: text("body_format").$type<"board_markdown" | null>(),
     changeSummary: text("change_summary"),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdByUserId: text("created_by_user_id"),

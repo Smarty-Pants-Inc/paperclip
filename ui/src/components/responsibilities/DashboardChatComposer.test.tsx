@@ -125,6 +125,7 @@ describe("DashboardChatComposer", () => {
       undefined,
       [],
       expect.any(String),
+      "board_markdown",
     );
     expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith("/chats/researcher");
     expect(mocks.issues.update).not.toHaveBeenCalled();

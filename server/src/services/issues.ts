@@ -13762,6 +13762,7 @@ export function issueService(db: Db) {
         authorType?: IssueCommentAuthorType | null;
         presentation?: IssueCommentPresentation | null;
         metadata?: IssueCommentMetadata | null;
+        bodyFormat?: "board_markdown" | null;
         attachmentIds?: string[];
         authorizationReason?: string | null;
         /** Server-only final assistant response, never a tool/progress comment. */
@@ -14100,6 +14101,7 @@ export function issueService(db: Db) {
           authorType,
           createdByRunId,
           body: redactedBody,
+          bodyFormat: actor.userId && !actor.agentId && !actor.runId ? options?.bodyFormat ?? null : null,
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,

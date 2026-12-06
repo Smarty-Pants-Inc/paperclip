@@ -7,6 +7,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { redactQuarantinedBodyForHigherTrust } from "./source-trust.js";
+import { agentDocumentRevisionBody } from "./agent-comment-body.js";
 
 /** Read the task's durable plan before constructing any provider's assignment. */
 export async function getTaskPlanContext(input: {
@@ -23,6 +24,9 @@ export async function getTaskPlanContext(input: {
       revisionId: documentRevisions.id,
       revisionNumber: documentRevisions.revisionNumber,
       body: documentRevisions.body,
+      bodyFormat: documentRevisions.bodyFormat,
+      format: documentRevisions.format, createdByUserId: documentRevisions.createdByUserId,
+      createdByAgentId: documentRevisions.createdByAgentId, createdByRunId: documentRevisions.createdByRunId,
       sourceTrust: documents.sourceTrust,
     })
     .from(issueDocuments)
@@ -49,7 +53,8 @@ export async function getTaskPlanContext(input: {
       ),
     )
     .then((rows) => rows[0] ?? null);
-  return plan && !input.exposeLowTrustRaw
-    ? redactQuarantinedBodyForHigherTrust(plan)
-    : plan;
+  if (!plan) return null;
+  const { format, createdByUserId, createdByAgentId, createdByRunId, ...context } = plan;
+  const safe = !input.exposeLowTrustRaw ? redactQuarantinedBodyForHigherTrust(context) : context;
+  return { ...safe, body: agentDocumentRevisionBody({ ...safe, format, createdByUserId, createdByAgentId, createdByRunId }) };
 }

@@ -246,6 +246,10 @@ export function createRunSecretRedactionRegistry(db: Db) {
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),
+    redactorForIssue: async (companyId: string, issueId: string) => {
+      const values = await valuesForIssue(companyId, issueId);
+      return <T>(value: T): T => redactRegisteredSecretValues(value, values);
+    },
     redactForIssue: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await valuesForIssue(companyId, issueId)),
   };

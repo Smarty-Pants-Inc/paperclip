@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { agentCommentBody } from "../agent-comment-body.js";
 import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
 import { eq } from "drizzle-orm";
 import { companies } from "@paperclipai/db";
@@ -91,7 +92,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
   const wakeCommentContext = selectedWakeComment ? {
     id: selectedWakeComment.id,
-    body: selectedWakeComment.deletedAt ? "" : selectedWakeComment.body,
+    body: selectedWakeComment.deletedAt ? "" : agentCommentBody(selectedWakeComment),
     authorType: selectedWakeComment.authorType,
     authorAgentId: selectedWakeComment.authorAgentId,
     authorUserId: selectedWakeComment.authorUserId,

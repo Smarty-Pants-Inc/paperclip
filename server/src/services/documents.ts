@@ -54,6 +54,7 @@ export function mapIssueDocumentRow(
     key: string;
     title: string | null;
     format: string;
+    bodyFormat?: "board_markdown" | null;
     latestBody: string;
     latestRevisionId: string | null;
     latestRevisionNumber: number;
@@ -77,6 +78,7 @@ export function mapIssueDocumentRow(
     key: row.key,
     title: row.title,
     format: row.format,
+    bodyFormat: row.bodyFormat ?? null,
     ...(includeBody ? { body: row.latestBody } : {}),
     latestRevisionId: row.latestRevisionId ?? null,
     latestRevisionNumber: row.latestRevisionNumber,
@@ -100,6 +102,7 @@ export const issueDocumentSelect = {
   key: issueDocuments.key,
   title: documents.title,
   format: documents.format,
+  bodyFormat: documents.bodyFormat,
   latestBody: documents.latestBody,
   latestRevisionId: documents.latestRevisionId,
   latestRevisionNumber: documents.latestRevisionNumber,
@@ -211,7 +214,7 @@ export function documentService(db: Db) {
         id: documentRevisions.id, companyId: documentRevisions.companyId,
         documentId: documentRevisions.documentId, issueId: issueDocuments.issueId, key: issueDocuments.key,
         revisionNumber: documentRevisions.revisionNumber, title: documentRevisions.title,
-        format: documentRevisions.format, body: documentRevisions.body, changeSummary: documentRevisions.changeSummary,
+        format: documentRevisions.format, bodyFormat: documentRevisions.bodyFormat, body: documentRevisions.body, changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
@@ -234,6 +237,7 @@ export function documentService(db: Db) {
           revisionNumber: documentRevisions.revisionNumber,
           title: documentRevisions.title,
           format: documentRevisions.format,
+          bodyFormat: documentRevisions.bodyFormat,
           body: documentRevisions.body,
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
@@ -254,6 +258,7 @@ export function documentService(db: Db) {
       title?: string | null;
       format: string;
       body: string;
+      bodyFormat?: "board_markdown" | null;
       changeSummary?: string | null;
       baseRevisionId?: string | null;
       createdByAgentId?: string | null;
@@ -271,6 +276,8 @@ export function documentService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!issue) throw notFound("Issue not found");
 
+      const bodyFormat = input.createdByUserId && !input.createdByAgentId && !input.createdByRunId
+        ? input.bodyFormat ?? null : null;
       const maxAttempts = input.lockedDocumentStrategy === "create_new_document" ? 3 : 1;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
@@ -285,6 +292,7 @@ export function documentService(db: Db) {
               key: issueDocuments.key,
               title: documents.title,
               format: documents.format,
+              bodyFormat: documents.bodyFormat,
               latestBody: documents.latestBody,
               latestRevisionId: documents.latestRevisionId,
               latestRevisionNumber: documents.latestRevisionNumber,
@@ -330,6 +338,7 @@ export function documentService(db: Db) {
                     companyId: issue.companyId,
                     title: input.title ?? null,
                     format: input.format,
+                    bodyFormat,
                     latestBody: input.body,
                     latestRevisionId: null,
                     latestRevisionNumber: 1,
@@ -354,6 +363,7 @@ export function documentService(db: Db) {
                     revisionNumber: 1,
                     title: input.title ?? null,
                     format: input.format,
+                    bodyFormat,
                     body: input.body,
                     changeSummary: input.changeSummary ?? null,
                     createdByAgentId: input.createdByAgentId ?? null,
@@ -390,6 +400,7 @@ export function documentService(db: Db) {
                     key: fallbackKey,
                     title: document.title,
                     format: document.format,
+                    bodyFormat: document.bodyFormat,
                     body: document.latestBody,
                     latestRevisionId: revision.id,
                     latestRevisionNumber: 1,
@@ -435,6 +446,7 @@ export function documentService(db: Db) {
                 revisionNumber: nextRevisionNumber,
                 title: input.title ?? null,
                 format: input.format,
+                bodyFormat,
                 body: input.body,
                 changeSummary: input.changeSummary ?? null,
                 createdByAgentId: input.createdByAgentId ?? null,
@@ -449,6 +461,7 @@ export function documentService(db: Db) {
               .set({
                 title: input.title ?? null,
                 format: input.format,
+                bodyFormat,
                 latestBody: input.body,
                 latestRevisionId: revision.id,
                 latestRevisionNumber: nextRevisionNumber,
@@ -470,6 +483,7 @@ export function documentService(db: Db) {
                 ...existing,
                 title: input.title ?? null,
                 format: input.format,
+                bodyFormat,
                 body: input.body,
                 latestRevisionId: revision.id,
                 latestRevisionNumber: nextRevisionNumber,
@@ -495,6 +509,7 @@ export function documentService(db: Db) {
               companyId: issue.companyId,
               title: input.title ?? null,
               format: input.format,
+              bodyFormat,
               latestBody: input.body,
               latestRevisionId: null,
               latestRevisionNumber: 1,
@@ -519,6 +534,7 @@ export function documentService(db: Db) {
               revisionNumber: 1,
               title: input.title ?? null,
               format: input.format,
+              bodyFormat,
               body: input.body,
               changeSummary: input.changeSummary ?? null,
               createdByAgentId: input.createdByAgentId ?? null,
@@ -560,6 +576,7 @@ export function documentService(db: Db) {
               key,
               title: document.title,
               format: document.format,
+              bodyFormat: document.bodyFormat,
               body: document.latestBody,
               latestRevisionId: revision.id,
               latestRevisionNumber: 1,
@@ -695,6 +712,7 @@ export function documentService(db: Db) {
             revisionNumber: documentRevisions.revisionNumber,
             title: documentRevisions.title,
             format: documentRevisions.format,
+            bodyFormat: documentRevisions.bodyFormat,
             body: documentRevisions.body,
           })
           .from(documentRevisions)
@@ -723,6 +741,7 @@ export function documentService(db: Db) {
             revisionNumber: nextRevisionNumber,
             title: revision.title ?? null,
             format: revision.format,
+            bodyFormat: revision.bodyFormat,
             body: revision.body,
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
             createdByAgentId: input.createdByAgentId ?? null,
@@ -737,6 +756,7 @@ export function documentService(db: Db) {
           .set({
             title: revision.title ?? null,
             format: revision.format,
+            bodyFormat: revision.bodyFormat,
             latestBody: revision.body,
             latestRevisionId: restoredRevision.id,
             latestRevisionNumber: nextRevisionNumber,
@@ -758,6 +778,7 @@ export function documentService(db: Db) {
             ...existing,
             title: revision.title ?? null,
             format: revision.format,
+            bodyFormat: revision.bodyFormat,
             body: revision.body,
             latestRevisionId: restoredRevision.id,
             latestRevisionNumber: nextRevisionNumber,

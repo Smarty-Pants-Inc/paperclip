@@ -1,4 +1,5 @@
 import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { agentCommentBody } from "../agent-comment-body.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import {
@@ -163,8 +164,10 @@ export class PaperclipRunnerSemanticAuthority {
               .select({
                 id: issueComments.id,
                 body: issueComments.body,
+                bodyFormat: issueComments.bodyFormat,
                 origin: issueComments.origin,
                 sourceTrust: issueComments.sourceTrust,
+                authorType: issueComments.authorType,
                 authorAgentId: issueComments.authorAgentId,
                 authorUserId: issueComments.authorUserId,
                 createdAt: issueComments.createdAt,
@@ -188,11 +191,11 @@ export class PaperclipRunnerSemanticAuthority {
             await recordTaskHistoryRead(this.#db, { companyId: this.#binding.companyId, agentId: this.#binding.agentId,
               runId: this.#binding.runId, comments: rows }).catch(error =>
               logger.warn({ err: error, runId: this.#binding.runId }, "could not record the task history a run read"));
-            const comments = rows.reverse().map(({ updatedAt: _updatedAt, ...row }) => {
+            const comments = rows.reverse().map(({ updatedAt: _updatedAt, authorType, ...row }) => {
               const comment = isLowTrustQuarantined(readerSourceTrust)
                 ? row
                 : sanitizeQuarantinedCommentForHigherTrust(row);
-              return { ...comment, body: fastResponseHistoryBody(comment) };
+              return { ...comment, body: fastResponseHistoryBody({ ...comment, body: agentCommentBody({ ...comment, authorType }) }) };
             });
             const arrived = await commentsArrivedDuringRun(this.#db, { companyId: this.#binding.companyId,
               runId: this.#binding.runId, agentId: this.#binding.agentId, comments: rows }).catch(() => [] as string[]);

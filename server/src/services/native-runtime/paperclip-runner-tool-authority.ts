@@ -34,6 +34,7 @@ import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
+import { agentCommentBody, agentDocumentRevisionBody } from "../agent-comment-body.js";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream } from "node:fs";
@@ -1075,8 +1076,10 @@ export class PaperclipRunnerToolAuthority {
         const comments = await this.db.select({
           id: issueComments.id,
           body: issueComments.body,
+          bodyFormat: issueComments.bodyFormat,
           origin: issueComments.origin,
           sourceTrust: issueComments.sourceTrust,
+          authorType: issueComments.authorType,
           authorAgentId: issueComments.authorAgentId,
           authorUserId: issueComments.authorUserId,
           createdAt: issueComments.createdAt,
@@ -1094,9 +1097,9 @@ export class PaperclipRunnerToolAuthority {
           logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read"));
         const arrived = await commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
           runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]);
-        return { comments: comments.reverse().map(({ updatedAt: _updatedAt, ...comment }) => {
+        return { comments: comments.reverse().map(({ updatedAt: _updatedAt, authorType, ...comment }) => {
           const visible = isLowTrustQuarantined(readerSourceTrust) ? comment : sanitizeQuarantinedCommentForHigherTrust(comment);
-          return { ...visible, body: fastResponseHistoryBody(visible) };
+          return { ...visible, body: fastResponseHistoryBody({ ...visible, body: agentCommentBody({ ...visible, authorType }) }) };
         }), ...taskHistoryHandlingGuidance(arrived, context.run) };
       }
       case "search_tasks": {
@@ -3007,6 +3010,9 @@ export class PaperclipRunnerToolAuthority {
       revisionId: documentRevisions.id,
       revisionNumber: documentRevisions.revisionNumber,
       markdown: documentRevisions.body,
+      bodyFormat: documentRevisions.bodyFormat,
+      format: documentRevisions.format, createdByUserId: documentRevisions.createdByUserId,
+      createdByAgentId: documentRevisions.createdByAgentId, createdByRunId: documentRevisions.createdByRunId,
     })
       .from(documentRevisions)
       .innerJoin(issueDocuments, and(
@@ -3021,13 +3027,15 @@ export class PaperclipRunnerToolAuthority {
       ))
       .limit(1);
     if (!revision) return null;
-    const acceptedRevision = { ...revision, ...(approval?.approvedOptions ? { approvedOptions: approval.approvedOptions } : {}) };
+    const acceptedRevision = { documentId: revision.documentId, revisionId: revision.revisionId, revisionNumber: revision.revisionNumber,
+      markdown: agentDocumentRevisionBody({ ...revision, body: revision.markdown }),
+      ...(approval?.approvedOptions ? { approvedOptions: approval.approvedOptions } : {}) };
     if (!this.binding.museRuntime) return acceptedRevision;
     const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, "plan");
     const [visible] = await this.#projectMuseDocumentContent(issue, [{
       id: revision.revisionId, documentId: revision.documentId, body: revision.markdown,
     }], document ? [document] : []);
-    return { ...acceptedRevision, markdown: visible!.body };
+    return { ...acceptedRevision, markdown: agentDocumentRevisionBody({ ...revision, body: visible!.body }) };
   }
 
   async #latestAcceptedPlanApproval(revisionId: string | null): Promise<{

@@ -2,6 +2,7 @@ import { and, desc, eq, lte } from "drizzle-orm";
 import { documentRevisions, heartbeatRuns, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 
 import { canActorReadIssuePrivacy, type AuthorizationActor } from "../authorization.js";
+import { agentDocumentRevisionBody } from "../agent-comment-body.js";
 
 /** Approval evidence belongs to the source conversation and exact revision.
  * It informs scope; it does not approve the new task's document or waive gates. */
@@ -24,12 +25,16 @@ export async function handoffPlanContext(db: Db, task: typeof issues.$inferSelec
     const target = (interaction.payload as { target?: { type?: string; key?: string; revisionId?: string; issueId?: string } }).target;
     if (target?.type !== "issue_document" || target.key !== "plan" || !target.revisionId ||
         (target.issueId && target.issueId !== source.id)) continue;
-    const [revision] = await db.select({ markdown: documentRevisions.body, revisionId: documentRevisions.id })
+    const [revision] = await db.select({ body: documentRevisions.body, revisionId: documentRevisions.id,
+      bodyFormat: documentRevisions.bodyFormat,
+      format: documentRevisions.format, createdByUserId: documentRevisions.createdByUserId,
+      createdByAgentId: documentRevisions.createdByAgentId, createdByRunId: documentRevisions.createdByRunId })
       .from(documentRevisions).innerJoin(issueDocuments, and(
         eq(issueDocuments.documentId, documentRevisions.documentId), eq(issueDocuments.companyId, task.companyId),
         eq(issueDocuments.issueId, source.id), eq(issueDocuments.key, "plan"),
       )).where(and(eq(documentRevisions.id, target.revisionId), eq(documentRevisions.companyId, task.companyId)));
-    if (revision) return { sourceIssueId: source.id, interactionId: interaction.id, ...revision,
+    if (revision) return { sourceIssueId: source.id, interactionId: interaction.id, revisionId: revision.revisionId,
+      markdown: agentDocumentRevisionBody(revision),
       guidance: "This source plan was accepted before this task was created. Execute the assigned scope within that plan; planning and handoff steps already completed in the source are not new work. This is not approval of changes to scope or of a new task document. Preserve other applicable gates." };
   }
   return null;

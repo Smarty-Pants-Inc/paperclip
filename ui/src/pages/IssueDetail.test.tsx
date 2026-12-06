@@ -2170,7 +2170,7 @@ describe("IssueDetail", () => {
     };
     if (kind !== "attachment") {
       await act(async () => { await props.onAdd("Clarify this goal"); });
-      expect(mockIssuesApi.addComment).toHaveBeenCalledWith(canonical.id, "Clarify this goal", undefined, undefined, undefined, expect.any(String));
+      expect(mockIssuesApi.addComment).toHaveBeenCalledWith(canonical.id, "Clarify this goal", undefined, undefined, undefined, expect.any(String), "board_markdown");
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments(canonical.id) });
     } else {
       const file = new File(["image"], "first.png", { type: "image/png" });
@@ -2225,7 +2225,7 @@ describe("IssueDetail", () => {
     expect(mockIssuesApi.getCore).toHaveBeenCalledWith(canonical.id, { cache: "no-store", fresh: true });
     expect(ensureIssue).toHaveBeenCalledOnce();
     expect(mockIssuesApi.update).toHaveBeenCalledWith(canonical.id, { assigneeAdapterOverrides: { useProjectWorkspace: true, adapterConfig: { chrome: true, command: "preserved-command", model: "gpt-6-astra", modelReasoningEffort: "high" } } });
-    expect(mockIssuesApi.addComment).toHaveBeenCalledWith(canonical.id, "Outline the launch", undefined, undefined, undefined, "model-message");
+    expect(mockIssuesApi.addComment).toHaveBeenCalledWith(canonical.id, "Outline the launch", undefined, undefined, undefined, "model-message", "board_markdown");
     expect(calls).toEqual(["settings", "comment"]);
   });
 
@@ -2951,6 +2951,7 @@ describe("IssueDetail", () => {
       if (reassign) {
         expect(mockIssuesApi.update).toHaveBeenCalledWith(issue.identifier, {
           comment: "Inspect the new file",
+          commentBodyFormat: "board_markdown",
           commentClientRequestId: undefined,
           assigneeAgentId: "agent-2",
           assigneeUserId: null,
@@ -2966,6 +2967,7 @@ describe("IssueDetail", () => {
           undefined,
           [id],
           expect.any(String),
+          "board_markdown",
         );
         expect(mockIssuesApi.update).not.toHaveBeenCalled();
       }
@@ -7441,7 +7443,7 @@ describe("IssueDetail", () => {
         await composerProps().onAdd("Keep working");
       });
       expect(mockIssuesApi.addComment).toHaveBeenCalledWith(
-        "PAP-1", "Keep working", undefined, undefined, undefined, expect.any(String),
+        "PAP-1", "Keep working", undefined, undefined, undefined, expect.any(String), "board_markdown",
       );
       expect(queryClient.getQueryState(treeControlKey)?.status).toBe("pending");
 

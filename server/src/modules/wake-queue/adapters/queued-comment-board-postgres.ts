@@ -1,6 +1,7 @@
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { agentCommentBody } from "../../../services/agent-comment-body.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
@@ -483,6 +484,14 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
       await reconcileContinuousSessionInput(db, {
         companyId: input.issue.companyId, issueId: input.issue.id, runId: input.targetRunId,
       });
+      // Parse outside the queue/issue locks. The locked snapshot below must
+      // still match these exact bytes and provenance; an intervening edit
+      // gets the stored body, never a stale projection or another parse.
+      const [projectionSource] = await db.select().from(issueComments).where(and(
+        eq(issueComments.id, input.commentId), eq(issueComments.issueId, input.issue.id),
+        eq(issueComments.companyId, input.issue.companyId),
+      )).limit(1);
+      const projectedBody = projectionSource ? agentCommentBody(projectionSource) : null;
       return db.transaction(async (tx) => {
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;
@@ -494,6 +503,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
         const [candidate] = runScope ? await tx.select().from(heartbeatRuns).where(runScope) : [];
         const run = candidate && runTargetsIssue(candidate, issue.id) ? candidate : null;
         const previousAcknowledgements = parseObject(parseObject(run?.resultJson).queuedSteeringAcknowledgements);
+        let deliveryEntry: IssueQueuedCommentQueue["entries"][number] | undefined;
         return apply({
           previousAcknowledgement: parseObject(previousAcknowledgements[commentId]),
           readReplayQueue: () => readBoardQueuedComments({
@@ -517,13 +527,22 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
             if (issue.conversationAgentId && queue.entries.some(({ comment }) => isConversationReset(comment.body))) {
               throw new QueuedCommentMutationError("queued_response_requires_fresh_session", "/new needs a new session and cannot be steered into this turn");
             }
+            deliveryEntry = queue.entries.find(entry => entry.comment.id === commentId);
             return queue;
           },
           assertDeliveryAllowed: () => assertQueuedCommentInteractionDelivery(tx, {
             companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
           }),
           deliver: (message, identity) => deliverSteeredMessage(db, {
-            executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
+            executor: tx, companyId, runId: targetRunId, messageId: commentId, identity,
+            // The board snapshot/revision keeps stored Markdown. Typed card
+            // receipts are not comment Markdown and must not be decoded.
+            message: deliveryEntry && !deliveryEntry.source && projectionSource && projectedBody !== null
+              && message === projectionSource.body && deliveryEntry.comment.bodyFormat === projectionSource.bodyFormat
+              && deliveryEntry.comment.authorAgentId === projectionSource.authorAgentId
+              && deliveryEntry.comment.authorUserId === projectionSource.authorUserId
+              && deliveryEntry.comment.authorType === projectionSource.authorType
+              ? projectedBody : message,
           }),
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
             if (!runScope || !wake) return null;

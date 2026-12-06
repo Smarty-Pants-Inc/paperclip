@@ -1,4 +1,5 @@
 import { isUniqueViolation } from "../../db-errors.js";
+import { agentCommentBody } from "../agent-comment-body.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
@@ -2244,6 +2245,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
       companyId: issueComments.companyId,
       issueId: issueComments.issueId,
       body: issueComments.body,
+      bodyFormat: issueComments.bodyFormat,
       origin: issueComments.origin,
       authorType: issueComments.authorType,
       authorAgentId: issueComments.authorAgentId,
@@ -2390,7 +2392,8 @@ export async function buildPaperclipWakePayload(input: {
       deletedAt || input.exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
-    const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
+    const readerBody = deletedAt ? "" : agentCommentBody(safeRow);
+    const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${readerBody}` : readerBody;
     const allowedBodyChars = Math.max(0, Math.min(
       maxCommentChars,
       remainingBodyChars,

@@ -4,6 +4,7 @@ import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAt
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
+import { agentCommentBody } from "../agent-comment-body.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -153,7 +154,8 @@ export async function hasQueuedChatRequest(
   return Boolean(wake);
 }
 
-type QueuedMessage = { id: string; body: string; createdAt: Date; kind?: "interaction" };
+type QueuedMessage = { id: string; body: string; createdAt: Date; kind?: "interaction";
+  bodyFormat?: string | null; authorType?: string | null; authorUserId?: string | null; authorAgentId?: string | null };
 
 /** Same authority and fresh-session fences as ordinary queued person input. */
 async function readFirstTurnInteraction(tx: Db, binding: { companyId: string; issueId: string; agentId: string },
@@ -254,8 +256,9 @@ async function readQueuedMessages(
 ): Promise<QueuedMessage[]> {
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
-    id: issueComments.id, body: issueComments.body, createdAt: issueComments.createdAt,
+    id: issueComments.id, body: issueComments.body, bodyFormat: issueComments.bodyFormat, createdAt: issueComments.createdAt,
     sourceTrust: issueComments.sourceTrust,
+    authorType: issueComments.authorType, authorAgentId: issueComments.authorAgentId, authorUserId: issueComments.authorUserId,
   }).from(issueComments).where(and(inArray(issueComments.id, input.commentIds), firstTurnEligibleComment(input)));
   const delivered = input.excludeDelivered
     ? await deliveredQueuedCommentIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
@@ -266,7 +269,7 @@ async function readQueuedMessages(
     const row = byId.get(id);
     if (!row || delivered.has(id)) return [];
     const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
-    return [{ id, body: safe.body, createdAt: row.createdAt }];
+    return [{ ...safe, id, body: safe.body, createdAt: row.createdAt }];
   });
 }
 
@@ -282,12 +285,16 @@ export async function claimFirstTurnQueuedInput(
   options: { finalGuardInstalled?: boolean } = {},
 ): Promise<string | null> {
   await reconcileContinuousSessionInput(db, binding);
-  return db.transaction(async (tx) => {
+  let redactProjection: <T>(value: T) => T = value => value;
+  const claimed = await db.transaction(async (tx): Promise<QueuedMessage[] | null> => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
-    const redact = async (messages: QueuedMessage[]) => messages.length === 0 ? [] :
-      createRunSecretRedactionRegistry(tx as unknown as Db).redactForIssue(binding.companyId, binding.issueId,
-        [...new Map(messages.map(message => [message.id, message])).values()].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()));
+    const redact = async (messages: QueuedMessage[]) => {
+      if (messages.length === 0) return [];
+      redactProjection = await createRunSecretRedactionRegistry(tx as unknown as Db).redactorForIssue(binding.companyId, binding.issueId);
+      return redactProjection([...new Map(messages.map(message => [message.id, message])).values()]
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()));
+    };
     // Lock in the queue routes' order (task, queue, run) so a concurrent
     // Interrupt and this seal serialize instead of deadlocking.
     const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, executionRunId: issues.executionRunId,
@@ -324,7 +331,7 @@ export async function claimFirstTurnQueuedInput(
       // actual command before persistence/dispatch, NOT because the receipt
       // proves today's command was already bounded. This is no byte-bound
       // guarantee for an arbitrary unguarded/injected backend.
-      return renderWholeFirstTurnQueuedInput(await redact(messages));
+      return redact(messages);
     }
     // Conversation input pending at this seal is part of the submitted user
     // message too. Only later arrivals belong to the live-turn steer path.
@@ -388,8 +395,14 @@ export async function claimFirstTurnQueuedInput(
         ...(handback ? { preDispatchInputHandback: true } : {}) })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
-    return text;
+    return selected;
   });
+  // Only raw, conservative bytes are measured/sealed under the row locks.
+  // Decoding can only remove escapes, and fallback never throws; parse after commit.
+  // Reuse this transaction's redactor so decoding cannot reconstruct a secret,
+  // without fetching anything or retaining credentials beyond this request.
+  return claimed ? renderWholeFirstTurnQueuedInput(redactProjection(claimed.map(message => message.kind === "interaction"
+    ? message : { ...message, body: agentCommentBody(message) }))) : null;
 }
 
 /**

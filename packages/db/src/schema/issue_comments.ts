@@ -36,6 +36,7 @@ export const issueComments = pgTable(
     origin: text("origin").$type<"comment" | "fast_response">().notNull().default("comment"),
     fastResponseRequestId: uuid("fast_response_request_id"),
     body: text("body").notNull(),
+    bodyFormat: text("body_format").$type<"board_markdown" | null>(),
     presentation: jsonb("presentation").$type<IssueCommentPresentation | null>(),
     metadata: jsonb("metadata").$type<IssueCommentMetadata | null>(),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),

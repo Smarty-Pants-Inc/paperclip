@@ -10,6 +10,7 @@ export const documents = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     title: text("title"),
     format: text("format").notNull().default("markdown"),
+    bodyFormat: text("body_format").$type<"board_markdown" | null>(),
     latestBody: text("latest_body").notNull(),
     latestRevisionId: uuid("latest_revision_id"),
     latestRevisionNumber: integer("latest_revision_number").notNull().default(1),
