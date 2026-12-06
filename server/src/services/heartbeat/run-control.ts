@@ -1,4 +1,3 @@
-import { interruptManualPauseTurn } from "../pause-turn-before-cancel.js";
 import { requeueContinuousUnanswered } from "../native-runtime/native-continuous-unanswered.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -1931,7 +1930,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
 
     for (const run of runs) {
-      if (await interruptManualPauseTurn(db, run.id, reason)) continue;
       await cancelRunInternal(run.id, reason, { errorCode });
     }
 
