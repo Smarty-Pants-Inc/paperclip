@@ -1,9 +1,9 @@
 # Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
+# A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 queue_rules:
   - name: fix-line
     batch_size: 1
     merge_method: merge
-    autoqueue: true
     queue_conditions:
       - base = fix-line
       - -draft
@@ -17,3 +17,5 @@ queue_rules:
       - check-success = size
       - check-success = boat-real-run
       - check-success = review
+merge_protections_settings:
+  auto_merge_conditions: true
