@@ -1619,7 +1619,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             // A held run can be fully paged without being terminal.
             (!isTerminalRunStatus(run.status) || terminalHydratedRunIds.has(run.id)) &&
             !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript))) &&
-          (!nativeTranscriptErrorsByRun.has(run.id) || !containsTranscriptWords(logTranscript, nativeTranscript))))) {
+          (!nativeTranscriptErrorsByRun.has(run.id) || !containsTranscriptWords(logTranscript, nativeTranscript))) ||
+        // A shared later watermark can hide a growing answer. Prefer native as
+        // soon as it extends the log's words without losing already-shown output.
+        (!nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript) &&
+          !containsPickerContent(logTranscript, nativeTranscript)))) {
         next.set(run.id, nativeTranscript);
       }
     }
