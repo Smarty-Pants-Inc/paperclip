@@ -40,18 +40,14 @@ export async function prepareNativeResultlessContinuation(db: Db, input: {
     throw new NativeResultlessContinuationError("source_not_settled");
   const scope = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, previous.nativeSessionId));
-  // PostgreSQL timestamps retain sub-millisecond precision. Compare run
-  // boundaries inside the database rather than converting them through Date.
-  const runCreatedAt = (id: string) => sql`(select ${heartbeatRuns.createdAt} from ${heartbeatRuns}
-    where ${heartbeatRuns.id} = ${id}::uuid)`;
-  const [committed] = await db.select({ id: heartbeatRuns.id })
+  const [committed] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
       eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed"),
       isNotNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.recoveryState), isNull(nativeRunFinalizations.leaseOwner)))
     .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
       eq(nativeRunResults.companyId, input.companyId), eq(nativeRunResults.issueId, input.issueId), eq(nativeRunResults.runId, heartbeatRuns.id)))
-    .where(and(scope, lte(heartbeatRuns.createdAt, runCreatedAt(previous.id)), ne(heartbeatRuns.id, input.currentRunId)))
+    .where(and(scope, lte(heartbeatRuns.createdAt, previous.createdAt), ne(heartbeatRuns.id, input.currentRunId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!committed) throw new NativeResultlessContinuationError("committed_conversation_missing");
   // Fail closed for work after the committed conversation. A terminal row alone
@@ -72,8 +68,8 @@ export async function prepareNativeResultlessContinuation(db: Db, input: {
       or coalesce(${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,pendingRuntimeRequests}', '[]'::jsonb) <> '[]'::jsonb`,
   }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
     eq(nativeRunFinalizations.issueId, input.issueId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
-    .where(and(scope, ne(heartbeatRuns.id, input.currentRunId), lte(heartbeatRuns.createdAt, runCreatedAt(input.currentRunId)),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${runCreatedAt(committed.id)}, ${committed.id}::uuid)`))
+    .where(and(scope, ne(heartbeatRuns.id, input.currentRunId), lte(heartbeatRuns.createdAt, input.before),
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${committed.createdAt.toISOString()}::timestamptz, ${committed.id}::uuid)`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(33);
   if (!gap.some(run => run.id === previous.id) || gap.length > 32 || gap.some(run => run.work || run.leaseOwner ||
     !["failed", "cancelled", "interrupted", "timed_out", "succeeded"].includes(run.status)))
