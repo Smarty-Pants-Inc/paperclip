@@ -16526,6 +16526,27 @@ export function isTransientRemoteCheckpointReadFailure(error: unknown): boolean 
     && TRANSIENT_REMOTE_READ_MESSAGE.test(error.message);
 }
 
+const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\.(?: Boat box archived\.)?$/;
+
+/** The Boat add-on's evidence when it could not confirm a command's result
+ * (paperclip-integration packages/boat/src/command-outcome.ts
+ * commandPossiblyRanError), or null for any other failure. The plug-in RPC
+ * carries only the message of an environmentExecute error (worker-rpc-host.ts
+ * sends no error data for it), so the add-on's closed message is read here.
+ * not_recorded: Boat's own command history after the timeout does not hold
+ * the command. An unconfirmed result is never proof that saved state is lost. */
+export function boatCommandUnconfirmedEvidence(error: unknown): "ran" | "not_recorded" | "unknown" | null {
+  const match = error instanceof Error ? BOAT_COMMAND_UNCONFIRMED.exec(error.message) : null;
+  return match ? match[1] as "ran" | "not_recorded" | "unknown" : null;
+}
+
+/** A recovery's reason is a driver's String(error): true when that error was
+ * the add-on's unconfirmed Boat command answer as the plug-in RPC carries it. */
+export function isBoatCommandUnconfirmedReason(reason: string | undefined): boolean {
+  const message = /^(?:JsonRpcCallError|Error): (.*)$/s.exec(reason ?? "")?.[1];
+  return message !== undefined && BOAT_COMMAND_UNCONFIRMED.test(message);
+}
+
 /** The refusal `inspectRemoteHarnessState` throws when the provider state
  * cannot be read, remembering the read failure behind it. */
 export function remoteProviderStateUnreadable(readFailure: unknown): Error {
@@ -19155,7 +19176,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
-    const inspected = await remoteCommandRunner.execute({
+    const inspect = () => remoteCommandRunner.execute({
       command: "sh",
       args: [
         "-c",
@@ -19166,6 +19187,32 @@ async function createRunnerdBackendWithinSessionClaim(
       bypassSession: true,
       timeoutMs: 10_000,
     });
+    let inspected: Awaited<ReturnType<typeof inspect>>;
+    try {
+      inspected = await inspect();
+    } catch (error) {
+      // F140 run c240995d: a Boat command whose result the add-on could not
+      // confirm says nothing about the saved conversation. While preparing a
+      // resume it fails this run and keeps the conversation (the provider
+      // state read's transient road below), under any recovery policy.
+      const evidence = source === "host_preparation" ? boatCommandUnconfirmedEvidence(error) : null;
+      if (!evidence) throw error;
+      // Only Boat's own history showing the command never ran permits one
+      // re-run of this read-only inspection; ran or unknown is never re-run.
+      logger.warn({ err: error, runId: input.execution.binding.runId, rereading: evidence === "not_recorded" },
+        "remote harness state inspection unconfirmed");
+      if (evidence !== "not_recorded") {
+        transientResumeProviderStateReadFailure = error as Error;
+        throw error;
+      }
+      try {
+        inspected = await inspect();
+      } catch (reRunError) {
+        logger.warn({ err: reRunError, runId: input.execution.binding.runId }, "remote harness state inspection unconfirmed");
+        transientResumeProviderStateReadFailure = reRunError instanceof Error ? reRunError : error as Error;
+        throw reRunError;
+      }
+    }
     if (inspected.exitCode !== 0 || inspected.timedOut) {
       const unpreparedBootstrapRunId = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
       if (unpreparedBootstrapRunId) {
@@ -21031,6 +21078,12 @@ async function createRunnerdBackendWithinSessionClaim(
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
+        }
+        // Any other Boat command of this recovery (the Runner's stage, its
+        // launch) whose result the add-on could not confirm is no proof either:
+        // the run fails and keeps the saved conversation. Nothing is re-run.
+        if (!result.recovered && !result.failureClass && isBoatCommandUnconfirmedReason(result.reason)) {
+          throw new Error(`native_session_recovery_failed: ${result.reason}`);
         }
         const session = result.session ? wrapManagedSession(result.session) : undefined;
         if (result.recovered && session) await recordAdmittedProviderPack(session, snapshot.identity, Boolean(adoptedProcess));
