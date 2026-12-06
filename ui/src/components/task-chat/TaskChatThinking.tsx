@@ -8,6 +8,7 @@ import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { latestReasoningHeadline } from "./reasoning-summary";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+import { useReasoningFrame } from "./reasoning-display";
 
 /** Provider-authored reasoning summaries and deltas; never reconstructed hidden reasoning. */
 export function TaskChatThinking({
@@ -30,6 +31,7 @@ export function TaskChatThinking({
   const [open, setOpen] = useState(defaultOpen ?? false);
   const shimmer = useTaskChatShimmer(item.id);
   const dockRunId = useTaskChatSessionRun();
+  const reasoningFrame = useReasoningFrame(item.id);
   const body = item.lines.join("\n").trim();
   const preview = latestReasoningHeadline(body) ?? flattenSelfTalk(body);
   const baseLabel = item.channel === "detail" ? "Reasoning detail" : "Reasoning";
@@ -40,7 +42,7 @@ export function TaskChatThinking({
   // Reasoning is content; the live Thinking label belongs only to the dock.
   if (dockRunId && active && !body) return null;
   if ((inline || (dockRunId && active)) && body) {
-    return <div className="task-chat-reasoning-inline min-w-0 px-1 text-sm italic text-muted-foreground"
+    return <div {...reasoningFrame} className={cn("task-chat-reasoning-inline min-w-0 px-1 text-sm italic text-muted-foreground", reasoningFrame.className)}
       data-testid="task-chat-thinking-inline" data-conversation-text="reasoning">
       <MarkdownBody className="task-chat-reasoning-markdown" softBreaks linkIssueReferences>{body}</MarkdownBody>
     </div>;

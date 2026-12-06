@@ -321,20 +321,44 @@ export function TaskChatRunnerTurn({
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
+  const reasoningBursts = new Map<string, number>();
+  const reasoningRenderIds = new Map<string, string>();
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
     item.kind !== "message" || !savedIds.has(answerFor(item.id)?.answerId ?? item.id),
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
-  ));
+  )).map(item => {
+    if (item.kind !== "thinking" || !item.id.includes(":think:")) return item;
+    // Log indices and native event sequences differ for the same provider item.
+    // Preserve its mounted reasoning frame across that source switch, while
+    // keeping separate bursts of a resumed provider item distinct.
+    const authoredId = item.id.slice(0, item.id.lastIndexOf(":"));
+    const burst = reasoningBursts.get(authoredId) ?? 0;
+    reasoningBursts.set(authoredId, burst + 1);
+    const id = `${authoredId}:paint:${burst}`;
+    reasoningRenderIds.set(item.id, id);
+    return { ...item, id };
+  });
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
   const latestItem = timelineItems.at(-1);
   const streamingProse = latestItem?.kind === "message" && latestItem.author === "agent" &&
     latestItem.streaming && latestItem.text.trim() && !waitingForContinuation ? latestItem : undefined;
   const response = final ?? streamingProse;
+  // First paint, not replay's authored clock, owns live reasoning placement.
+  // Keep this latch through completion; a fresh mount still uses authored order.
+  const reasoningLayout = useRef<{ runId: typeof runId; answerSeen: boolean; before: Set<string> }>({ runId, answerSeen: false, before: new Set() });
+  if (reasoningLayout.current.runId !== runId) reasoningLayout.current = { runId, answerSeen: false, before: new Set() };
+  const layout = reasoningLayout.current;
+  if (!layout.answerSeen) {
+    for (const item of timelineItems) if (item.kind === "thinking" && item.lines.some(line => line.trim())) layout.before.add(item.id);
+    if (response && !terminal) layout.answerSeen = true;
+  }
+  const lateReasoning = timelineItems.filter(item => item.kind === "thinking" && layout.answerSeen && !layout.before.has(item.id));
+  const lateReasoningIds = new Set(lateReasoning.map(item => item.id));
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, response?.text),
+    omitProgressRepeatedByResponse(timelineItems.filter(item => !lateReasoningIds.has(item.id)), response?.text),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
@@ -451,6 +475,12 @@ export function TaskChatRunnerTurn({
     />
   </div> });
   }
+  // Restored earlier reasoning is still complete and inspectable, but cannot
+  // insert a new row above prose the person has already started reading.
+  for (const row of buildTurnTimelineRows(lateReasoning, !terminal && status !== "stopping", Boolean(final))) {
+    parts.push({ key: `late-reasoning:${row.id}`, timeline: true,
+      placement: placeWorkAt(finalAuthoredAt), content: renderRow(row) });
+  }
   if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
@@ -471,7 +501,8 @@ export function TaskChatRunnerTurn({
   };
 
   return (
-    <RunnerReasoningDisplay><TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
+    <RunnerReasoningDisplay frozenReasoningIds={layout.answerSeen ? layout.before : undefined}><TaskChatShimmerScope items={items.map(item => item.kind === "thinking" && reasoningRenderIds.has(item.id)
+      ? { ...item, id: reasoningRenderIds.get(item.id)! } : item)}><ToolCallProgressRunProvider runId={runId}><div
       className="flex min-w-0 flex-col"
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}

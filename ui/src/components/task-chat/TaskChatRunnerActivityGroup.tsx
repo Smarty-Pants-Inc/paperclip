@@ -32,7 +32,7 @@ import {
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { TaskChatThinking } from "./TaskChatThinking";
-import { useInlineReasoning } from "./reasoning-display";
+import { useInlineReasoning, useReasoningFrame } from "./reasoning-display";
 import { latestReasoningHeadline } from "./reasoning-summary";
 import { toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
@@ -416,8 +416,9 @@ function ActivityDetails({ item }: { item: Activity }) {
 }
 
 function ActivityDetailsBody({ item }: { item: Activity }) {
+  const reasoningFrame = useReasoningFrame(item.id);
   if (item.kind === "thinking")
-    return <TaskChatReasoningSummary text={item.lines.join("\n")} streaming={Boolean(item.streaming)} />;
+    return <div {...reasoningFrame}><TaskChatReasoningSummary text={item.lines.join("\n")} streaming={Boolean(item.streaming)} /></div>;
   if (item.kind === "usage") return <TaskChatUsageReadout item={item} />;
   if (item.kind === "protocol")
     return <TaskChatProtocolActivityDetails item={item} neutral />;

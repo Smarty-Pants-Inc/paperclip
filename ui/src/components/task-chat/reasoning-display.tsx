@@ -1,4 +1,4 @@
-import { createContext, useContext, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientContext } from "@tanstack/react-query";
 import { findUIAdapter } from "@/adapters/registry";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -8,7 +8,25 @@ const changeEvent = "paperclip:reasoning-display";
 const volatilePreferences = new Map<string, ReasoningDisplay>();
 let detachedClient: QueryClient | undefined;
 const InlineReasoningContext = createContext(false);
+const FrozenReasoningContext = createContext<ReadonlySet<string> | undefined>(undefined);
 export const useInlineReasoning = () => useContext(InlineReasoningContext);
+
+/** Keep preceding reasoning readable without growing above a painted answer. */
+export function useReasoningFrame(id: string) {
+  const locked = useContext(FrozenReasoningContext)?.has(id) ?? false;
+  const ref = useRef<HTMLDivElement>(null);
+  const paintedHeight = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    if (!locked) node.style.height = "";
+    if (!locked || paintedHeight.current === undefined) paintedHeight.current = node.getBoundingClientRect().height;
+    if (locked) node.style.height = `${paintedHeight.current}px`;
+  });
+  return { ref, className: locked ? "overflow-auto" : undefined,
+    tabIndex: locked ? 0 : undefined, role: locked ? "region" : undefined,
+    "aria-label": locked ? "Reasoning" : undefined };
+}
 
 function subscribe(notify: () => void) {
   const onStorage = (event: StorageEvent) => {
@@ -54,7 +72,7 @@ export function useReasoningDisplay(adapterType?: string) {
   };
 }
 
-export function RunnerReasoningDisplay({ children }: { children: ReactNode }) {
+export function RunnerReasoningDisplay({ children, frozenReasoningIds }: { children: ReactNode; frozenReasoningIds?: ReadonlySet<string> }) {
   const { display } = useReasoningDisplay("paperclip_runner");
-  return <InlineReasoningContext.Provider value={display === "inline"}>{children}</InlineReasoningContext.Provider>;
+  return <FrozenReasoningContext.Provider value={frozenReasoningIds}><InlineReasoningContext.Provider value={display === "inline"}>{children}</InlineReasoningContext.Provider></FrozenReasoningContext.Provider>;
 }
