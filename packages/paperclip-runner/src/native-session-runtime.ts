@@ -391,6 +391,8 @@ export interface ExecuteNativeSessionOptions {
   turnTimeoutMs?: number;
   /** Abort admission while waiting for prior cleanup in the same domain. */
   signal?: AbortSignal;
+  /** Abort this run before completion admission, using the session's owned cleanup. */
+  runSignal?: AbortSignal;
   startup?: { deadlineAtMs: number; signal: AbortSignal };
   /** Internal test seam; production bounds checkpoint persistence to 30 seconds. */
   checkpointTimeoutMs?: number;
@@ -2562,6 +2564,9 @@ export async function executeNativeSession(
   options: ExecuteNativeSessionOptions,
 ): Promise<NativeSessionExecutionResult> {
   const input = parseNativeExecutionInput(options.input);
+  const startupSignal = options.startup && options.runSignal
+    ? AbortSignal.any([options.startup.signal, options.runSignal])
+    : options.startup?.signal ?? options.runSignal;
   const descriptor = await options.backend.descriptor();
   const cleanupDomain: NativeSessionCleanupDomain = {
     key: JSON.stringify([
@@ -2583,7 +2588,7 @@ export async function executeNativeSession(
   };
   await retryQuarantinedSessionCleanups(
     cleanupDomain,
-    options.signal,
+    options.runSignal && options.signal ? AbortSignal.any([options.runSignal, options.signal]) : options.runSignal ?? options.signal,
     options.retainedRunnerReattachment && options.remoteCleanupScope
       ? input.binding.runId
       : undefined,
@@ -2699,7 +2704,9 @@ export async function executeNativeSession(
     // usable. Keep its terminal fingerprint so replay cannot execute it twice.
     persistedSession = { ...persistedSession, terminal: null };
   }
+  options.runSignal?.throwIfAborted();
   await options.onSessionAdmission?.();
+  options.runSignal?.throwIfAborted();
   if (options.existingSession) {
     if (options.existingSession.attachRun === undefined) {
       throw new Error("native_session_multi_run_unavailable");
@@ -2727,10 +2734,10 @@ export async function executeNativeSession(
       if (options.startup) await runAbortableOperationWithin({
         timeoutMs: Math.max(0, options.startup.deadlineAtMs - Date.now()),
         timeoutMessage: "native_execution_startup_expired",
-        signal: options.startup.signal,
+        signal: startupSignal,
         operation: attach,
       });
-      else await attach();
+      else await attach(startupSignal);
     } catch (error) {
       // This typed refusal proves no attachment command ran. Leave eviction and
       // its single checkpoint retry to the host; quarantining would try to
@@ -2920,7 +2927,7 @@ export async function executeNativeSession(
     session = await runAbortableOperationWithin({
       timeoutMs: bootstrapTimeoutMs,
       timeoutMessage: `native session bootstrap timed out after ${bootstrapTimeoutMs}ms`,
-      signal: options.startup?.signal,
+      signal: startupSignal,
       operation: (signal) =>
         options.backend.openSession({
           ...bootstrapInput,
@@ -3046,6 +3053,7 @@ export async function executeNativeSession(
     // callback fails, the finally block below still quarantines and closes the
     // provider session.
     await options.onSession?.(session);
+    options.runSignal?.throwIfAborted();
     const checkpointTimeoutMs =
       options.checkpointTimeoutMs ?? DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS;
     const persistCheckpoint = (
@@ -3382,6 +3390,7 @@ export async function executeNativeSession(
         : null;
       const resumedProviderTurnWait = awaitedTerminal !== null && awaitsProviderTurn(awaitedTerminal) ? awaitedTerminal : undefined;
       const consumptionAbort = new AbortController();
+      const turnSignal = options.runSignal ? AbortSignal.any([consumptionAbort.signal, options.runSignal]) : consumptionAbort.signal;
       const consuming =
         (governedTerminal || governedWait?.settlement) && governedWait
           ? Promise.resolve({ event: governedWait.sourceEvent, governedResult: governedWait.result,
@@ -3400,7 +3409,7 @@ export async function executeNativeSession(
               closeSession,
               quarantineSession,
               options.resolveGovernedWait,
-              consumptionAbort.signal,
+              turnSignal,
               options.sessionGoalControl || options.resumeSessionGoalHeartbeat
                 ? {
                     input,
@@ -3462,6 +3471,7 @@ export async function executeNativeSession(
           && await replayHasProviderOutput(options.controlPlane, input.binding.runId, options.runnerInstanceId)) {
           throw providerOutputWithoutResult();
         }
+        options.runSignal?.throwIfAborted();
         if (options.sessionCompaction) {
           // Compaction summarizes existing provider context. A new session or
           // one that is still running a turn has nothing safe to compact.
@@ -3552,6 +3562,7 @@ export async function executeNativeSession(
           // the fenced checkpoint right before the submit. A new session's
           // normal path adds nothing before turn.start.
           if (recovered) await checkpoint();
+          options.runSignal?.throwIfAborted();
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },
             // Prepared sessions stay reusable. Bind the durable one-shot marker
@@ -3570,6 +3581,7 @@ export async function executeNativeSession(
           // Only a turn carrying this run's task work can be continued after a
           // mid-run runnerd restore. A disposition-only recovery turn cannot.
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) ownTurnId = startedTaskTurn.turnId;
+          options.runSignal?.throwIfAborted();
           await checkpoint();
         }
         settleStartupDecision();
@@ -3583,9 +3595,11 @@ export async function executeNativeSession(
         let startupFailure = error;
         await consuming.catch((consumptionError) => {
           // A failed iterator may have already initiated close while start or
-          // checkpoint was pending. Retain the authenticated integrity fault,
-          // not the resulting transport/cleanup error from that race.
-          if (consumptionError instanceof NativeSessionProtocolIntegrityError) {
+          // checkpoint was pending. Retain the authenticated integrity fault
+          // or the initiating run abort, not its secondary cleanup error.
+          if (consumptionError instanceof NativeSessionProtocolIntegrityError ||
+              (options.runSignal?.aborted && consumptionError === options.runSignal.reason &&
+                !(startupFailure instanceof NativeSessionProtocolIntegrityError))) {
             startupFailure = consumptionError;
           }
         });
@@ -3594,6 +3608,7 @@ export async function executeNativeSession(
       const terminalEvent = await consuming;
       consumed = terminalEvent;
     }
+    options.runSignal?.throwIfAborted();
     const finalizationTimeoutMs = options.timeoutMs ?? 900_000;
     const preparedFinalization = await finalizeWithin({
       timeoutMs: finalizationTimeoutMs,
@@ -3802,6 +3817,7 @@ export async function executeNativeSession(
           controlReplay.highestContiguousSourceSeq,
         );
         for (const event of preparedFinalization.expectedControlEvents) {
+          if (!completionAdmissionStarted) options.runSignal?.throwIfAborted();
           if (replayBySequence.has(event.sourceSeq)) continue;
           const receipt = await options.controlPlane.appendEvent(event, {
             signal,
@@ -3831,6 +3847,7 @@ export async function executeNativeSession(
             // not evidence that the already validated result is invalid.
           }
           signal.throwIfAborted();
+          options.runSignal?.throwIfAborted();
           // Invocation is the local admission boundary, not an atomic fence
           // with the remote commit. A lost acknowledgement can mean committed
           // success, so later faults must not veto its idempotent confirmation.

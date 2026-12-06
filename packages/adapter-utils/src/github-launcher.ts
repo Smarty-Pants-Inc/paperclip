@@ -1,7 +1,8 @@
 import { isAbsolute } from "node:path";
+import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "./bridge-transport-contract.js";
 
 /** Standalone source for local, SSH, and sandbox runtimes. No secrets in files. */
-export function githubLauncherSource(options: { brokerFile?: boolean; interpreterPath?: string } = {}): string {
+export function githubLauncherSource(options: { brokerFile?: boolean; interpreterPath?: string; requireDuplexBroker?: boolean } = {}): string {
   if (options.interpreterPath !== undefined && (typeof options.interpreterPath !== "string"
     || !isAbsolute(options.interpreterPath) || /[\s\0]/u.test(options.interpreterPath))) {
     throw new Error("GitHub launcher interpreter must be an absolute path without whitespace");
@@ -79,6 +80,11 @@ ${options.brokerFile ? String.raw`
   const readBroker = () => 'present';
 `}
   const diagnostic = (code) => process.stderr.write('Paperclip: GitHub ' + code + '; continuing without managed credentials.\n');
+  const requireDuplexBroker = ${options.requireDuplexBroker === true};
+  const refuse = (code) => {
+    process.stderr.write('Paperclip: GitHub ' + code + '; refusing to run without managed credentials.\n');
+    process.exitCode = 1;
+  };
   let connected = false;
   let credentialInput;
   const configRoot = env.GH_CONFIG_DIR || os.tmpdir();
@@ -218,6 +224,9 @@ ${options.brokerFile ? String.raw`
       return remoteRepository();
     };
     const askBroker = !isLocalGit(args);
+    if (requireDuplexBroker && askBroker && (!base || !env.PAPERCLIP_GITHUB_BROKER_TOKEN)) {
+      return refuse('${DUPLEX_CHANNEL_LOST_ERROR_CODE}');
+    }
     const repository = askBroker ? repositoryHint() : undefined;
     try {
     let response;
@@ -241,6 +250,16 @@ ${options.brokerFile ? String.raw`
               ...(repository ? { 'x-paperclip-github-repository': repository } : {}) },
             body: JSON.stringify(repository ? { repository } : {}),
           });
+          // A strict duplex broker does not recover an interrupted acquisition
+          // in this invocation. Never retry it or start the command anonymously.
+          if (requireDuplexBroker && response.headers.get('x-paperclip-bridge-outcome') === 'indeterminate') {
+            return refuse('${DUPLEX_CHANNEL_LOST_ERROR_CODE} (broker outcome indeterminate)');
+          }
+          if (requireDuplexBroker && response.status >= 500) {
+            const error = (await response.json().catch(() => null))?.error;
+            return refuse(response.status === 502 || error === 'bridge_unavailable' || error === '${DUPLEX_CHANNEL_LOST_ERROR_CODE}'
+              ? '${DUPLEX_CHANNEL_LOST_ERROR_CODE}' : 'broker_response_unavailable');
+          }
           // A sandbox gateway that outlived its controller answers 503 until
           // the replacement broker is published, so it waits like a refusal.
           if (response.status === 503 && Date.now() < recoveryDeadline) {
@@ -251,11 +270,13 @@ ${options.brokerFile ? String.raw`
             conflicts += 1;
             await response.arrayBuffer();
             await new Promise(resolve => setTimeout(resolve, 1000));
+            if (requireDuplexBroker && readBroker() === 'absent') return refuse('${DUPLEX_CHANNEL_LOST_ERROR_CODE}');
             continue;
           }
           result = response.ok ? await response.json() : null;
           break;
         } catch (error) {
+          if (requireDuplexBroker) return refuse('${DUPLEX_CHANNEL_LOST_ERROR_CODE}');
           transportFailures += 1;
           if (transportFailures >= 3 && Date.now() >= recoveryDeadline) throw error;
           if (transportFailures === 3) {
@@ -268,8 +289,11 @@ ${options.brokerFile ? String.raw`
         }
       }
       if (!response.ok) {
-        diagnostic(response.status === 401 || response.status === 403 ? 'capability_rejected' : 'broker_response_unavailable');
+        const code = response.status === 401 || response.status === 403 ? 'capability_rejected' : 'broker_response_unavailable';
+        if (requireDuplexBroker) return refuse(code);
+        diagnostic(code);
       } else {
+      if (requireDuplexBroker && result?.status !== 'available') return refuse('managed_credentials_unavailable');
       if (result.status === 'unavailable') {
         const reason = typeof result.reason === 'string'
           ? result.reason.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 500)
@@ -285,7 +309,13 @@ ${options.brokerFile ? String.raw`
       }
       }
     } else if (askBroker) { diagnostic('capability_missing'); }
-    } catch { diagnostic('broker_transport_unavailable'); }
+    } catch {
+      if (requireDuplexBroker) return refuse('${DUPLEX_CHANNEL_LOST_ERROR_CODE}');
+      diagnostic('broker_transport_unavailable');
+    }
+    if (requireDuplexBroker && askBroker && !(env.GH_TOKEN || env.GITHUB_TOKEN || env.PAPERCLIP_GIT_TOKEN)) {
+      return refuse('managed_credentials_unavailable');
+    }
   }
   const connectorTool = connected ? connectorRepositoryTool(process.argv.slice(2)) : null;
   if (connectorTool) {

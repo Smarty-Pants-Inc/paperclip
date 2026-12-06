@@ -40,7 +40,7 @@ function localDuplexChannel(command: readonly string[], cwd: string): CommandMan
 async function broker(resolveCredentials = vi.fn(async (binding: ReturnType<typeof run>) => ({
   status: "available", env: { GH_TOKEN: `fixture-${binding.runId}` },
 })), remote = false, bridgeUnavailable = false, onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
-duplex?: { enabled?: boolean; capability: boolean; unavailable?: boolean; startupFailure?: "lost" | "unreachable"; fallbackUnavailable?: boolean; fileProbeFails?: boolean; recorder?: DuplexObservabilityRecorder },
+duplex?: { enabled?: boolean; capability: boolean; unavailable?: boolean; startupFailure?: "lost" | "unreachable"; fileProbeFails?: boolean; recorder?: DuplexObservabilityRecorder },
 placement: { root?: string; launcherKey?: string; deferTransportCheck?: boolean; holdProbe?: Promise<void> } = {}) {
   const root = placement.root ?? await mkdtemp(path.join(tmpdir(), "native-github-reuse-"));
   if (!placement.root) cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -75,7 +75,6 @@ placement: { root?: string; launcherKey?: string; deferTransportCheck?: boolean;
     env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, PAPERCLIP_API_KEY: "old-run-api-key" }, resolveCredentials, onLog,
     launcherKey: placement.launcherKey, deferTransportCheck: placement.deferTransportCheck },
     bridgeUnavailable ? async () => { throw new Error("fixture bridge unavailable"); } : async input => {
-      if (duplex?.fallbackUnavailable && input.enableSandboxDuplexBridge === false) throw new Error("fixture fallback unavailable");
       const bridge = await startAdapterExecutionTargetPaperclipBridge(input);
       bridgeModes.push(bridge?.env.PAPERCLIP_API_BRIDGE_MODE);
       if (bridge) {
@@ -182,38 +181,45 @@ it("marks a lost HTTP/2 bridge unavailable before the next warm admission", asyn
   channel.stop();
   await vi.waitFor(() => expect(b.ready).toBe(false), { timeout: 2000 });
 });
-it.each(["lost", "unreachable"] as const)("recovers a %s GitHub bridge after its greeting before starting managed commands", async startupFailure => {
-  const b = await broker(undefined, true, false, undefined, { enabled: true, capability: true, startupFailure });
-  expect(b.bridgeModes).toEqual(["http2_v1", "queue_v1"]);
-  expect(b.ready).toBe(true);
-  expect(b.resolveCredentials).not.toHaveBeenCalled();
-  const release = b.activate(run("recovered"));
-  const result = await promisify(execFile)(path.join(b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, "gh"), [], {
-    env: { ...process.env, ...b.env, GH_TOKEN: "ambient-must-not-leak" },
-    timeout: 15_000,
-  });
-  expect(result.stdout).toBe("fixture-recovered");
-  expect(result.stderr).toBe("");
-  expect(b.resolveCredentials.mock.calls.map(([binding]) => binding.runId)).toEqual(["recovered"]);
+it("refuses a second managed command after a duplex cut without spawning gh", async () => {
+  const b = await broker(undefined, true, false, undefined, { enabled: true, capability: true });
+  const release = b.activate(run("cut"));
+  const dir = b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR;
+  const options = { env: { ...process.env, ...b.env }, timeout: 70_000 };
+  const args = ["api", "repos/example/repo"];
+  expect((await promisify(execFile)(path.join(dir, "gh"), args, options)).stdout).toBe("fixture-cut");
+  (await b.openDuplexChannel.mock.results[0]!.value).stop();
+  await vi.waitFor(() => expect(b.ready).toBe(false));
+  const startedAt = Date.now();
+  const outcome = await promisify(execFile)(path.join(dir, "gh"), args, options).catch(error => error);
+  expect(outcome).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("duplex_channel_lost") });
+  expect(Date.now() - startedAt).toBeLessThan(5_000);
+  await vi.waitFor(async () => expect(JSON.parse(await readFile(path.join(dir, "broker.json"), "utf8")))
+    .toEqual({ url: "", token: "" }));
+  expect(b.resolveCredentials).toHaveBeenCalledOnce();
+  expect((await promisify(execFile)(path.join(dir, "git"), ["--version"], options)).stdout).toContain("git version");
+  // An accidentally spawned Git must leave proof, not contact GitHub.
+  await writeFile(path.join(b.root, "real-bin", "git"), `#!${process.execPath}\nprocess.stdout.write('spawned git');`, { mode: 0o700 });
   release();
+  await b.stop();
+  await expect(promisify(execFile)(path.join(dir, "git"), ["ls-remote", "https://github.com/example/repo.git"], options))
+    .rejects.toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("duplex_channel_lost") });
+}, 85_000);
+it.each([
+  { capability: false },
+  { capability: true, unavailable: true },
+  { capability: true, startupFailure: "lost" as const },
+  { capability: true, startupFailure: "unreachable" as const, deferTransportCheck: true },
+])("refuses managed GitHub startup by name without FILE when duplex is required: %j", async ({ deferTransportCheck, ...options }) => {
+  const log = vi.fn(async (_stream: "stdout" | "stderr", _chunk: string) => undefined);
+  const result = await broker(undefined, true, false, log, { enabled: true, ...options }, { deferTransportCheck }).catch(error => error);
+  expect(result).toBeInstanceOf(Error);
+  expect(result.message).toContain("duplex_channel_unavailable");
+  expect(log.mock.calls.map(([, chunk]) => chunk).join("")).not.toMatch(/file bridge|queue_v1/i);
 }, 30_000);
-it("keeps host credentials isolated when neither GitHub startup transport works", async () => {
+it("stops failed file-bridge startup before returning anonymous launchers with duplex off", async () => {
   const b = await broker(undefined, true, false, undefined, {
-    enabled: true, capability: true, startupFailure: "lost", fallbackUnavailable: true,
-  });
-  expect(b.ready).toBe(false);
-  expect(b.openDuplexChannel).toHaveBeenCalledOnce();
-  expect(b.env.PAPERCLIP_GITHUB_BROKER_TOKEN).toBe("");
-  b.activate(run("unavailable"));
-  const result = await promisify(execFile)(path.join(b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, "gh"), [], {
-    env: { ...process.env, ...b.env, GH_TOKEN: "ambient-must-not-leak" },
-  });
-  expect(result.stdout).toBe("anonymous");
-  expect(b.resolveCredentials).not.toHaveBeenCalled();
-});
-it.each([false, true])("stops failed file-bridge startup before returning anonymous launchers (HTTP/2 fallback: %s)", async fallback => {
-  const b = await broker(undefined, true, false, undefined, {
-    enabled: fallback, capability: true, ...(fallback ? { startupFailure: "lost" as const } : {}), fileProbeFails: true,
+    enabled: false, capability: true, fileProbeFails: true,
   });
   const failedBridge = b.bridges.at(-1)!;
   expect(b.ready).toBe(false);
@@ -240,8 +246,7 @@ it("closes a healthy HTTP/2 bridge without reporting a lost active run", async (
 const fileFallbackSettings: { enabled?: boolean; capability: boolean; unavailable: boolean; opens: number; deferTransportCheck?: boolean }[] = [
   { enabled: false, capability: true, unavailable: false, opens: 0 },
   { enabled: undefined, capability: true, unavailable: false, opens: 0 },
-  { enabled: true, capability: false, unavailable: false, opens: 0 },
-  { enabled: true, capability: true, unavailable: true, opens: 1 },
+  { enabled: false, capability: false, unavailable: true, opens: 0 },
   { enabled: false, capability: true, unavailable: false, opens: 0, deferTransportCheck: true },
 ];
 it.each(fileFallbackSettings)("retains authorized file fallback with duplex settings %j", async options => {

@@ -4218,6 +4218,23 @@ describe("sandbox adapter execution targets", () => {
     }
   }, 20000);
 
+  it.each(["ready_nonce_mismatch", "preface_missing"] as const)("closes the partial required duplex channel without FILE on %s", async reason => {
+    const { remoteCwd } = await createSandboxWorkspace("paperclip-required-duplex-");
+    const { runner, control } = makeHttp2SelectionRunner(({ emitReady }) =>
+      emitReady(reason === "ready_nonce_mismatch" ? "wrong-nonce" : undefined));
+    const { recorder, counters } = createRecordingDuplexRecorder();
+    const target = duplexSandboxTarget(remoteCwd, runner);
+    const outcome = await startTestDuplexBridge("run-required", target, "http://127.0.0.1:1", {
+      requireSandboxDuplexBridge: true, duplexReadinessTimeoutMs: 300, duplexObservabilityRecorder: recorder,
+    }).then(async bridge => {
+      await bridge?.stop();
+      return bridge?.env.PAPERCLIP_API_BRIDGE_MODE;
+    }, error => error);
+    expect(outcome).toMatchObject({ message: `duplex_channel_unavailable: ${reason}` });
+    expect(control.closeCount).toBe(1);
+    expect(counters.some(({ dimensions }) => dimensions.transport === "file")).toBe(false);
+  });
+
   it("increments the fallback counter with an approved reason when the capability is absent", async () => {
     const { rootDir, remoteCwd } = await createSandboxWorkspace("paperclip-duplex-fb-");
     const api = await startRecordingApiServer();

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
@@ -63,6 +63,7 @@ import {
 import {
   DEFAULT_DUPLEX_BROKER_BUDGETS,
   DUPLEX_CHANNEL_LOST_ERROR_CODE,
+  DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE,
   isSafeBridgeMethod,
   type DuplexBrokerRunDisposition,
 } from "./bridge-transport-contract.js";
@@ -96,6 +97,7 @@ import type { LocalProcessSandboxOptions } from "./local-process-sandbox.js";
 import type { RunnerIngressEndpoint } from "./runner-connectivity.js";
 
 export type { RuntimeProgressSink } from "./runtime-progress.js";
+export { DUPLEX_CHANNEL_LOST_ERROR_CODE, DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE, duplexChannelFailureCode } from "./bridge-transport-contract.js";
 
 export function postedIssueCommentLogMarker(
   method: string,
@@ -1866,10 +1868,29 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
   };
 }
 
+type GitHubLauncherBroker = { url: string; token: string };
+const githubBrokerFileBody = ({ url, token }: GitHubLauncherBroker) => `${JSON.stringify({ url, token })}\n`;
+
+/** Clear only the descriptor published by this bridge, even across controllers. */
+export async function clearRemoteGitHubOperationBroker(input: GitHubLauncherLocation & { broker: GitHubLauncherBroker }): Promise<void> {
+  const target = input.target;
+  if (target?.kind !== "remote") return;
+  const directory = githubOperationLauncherDirectory(input);
+  await syncRemoteTextFileWithHashSkip({
+    runner: adapterExecutionTargetCommandRunner(target), remoteCwd: target.remoteCwd, remoteDir: directory,
+    remotePath: path.posix.join(directory, "broker.json"), lockDir: path.posix.join(directory, ".broker.json.lock"),
+    label: "GitHub operation launcher", action: "clear lost GitHub broker", private: true,
+    body: githubBrokerFileBody({ url: "", token: "" }),
+    replaceOnlyIfSha256: createHash("sha256").update(githubBrokerFileBody(input.broker)).digest("hex"),
+    timeoutMs: 15_000, shellCommand: adapterExecutionTargetShellCommand(target),
+  });
+}
+
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
-  broker?: { url: string; token: string };
+  broker?: GitHubLauncherBroker;
+  requireDuplexBroker?: boolean;
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
@@ -1889,9 +1910,9 @@ export async function prepareGitHubOperationLaunchers(input: {
     // Remote launchers live beneath the checkout. Pin their own package scope
     // so an enclosing project's "type": "module" cannot reinterpret require().
     ["package.json", '{"type":"commonjs"}\n'],
-    ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined })] as const),
+    ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, requireDuplexBroker: input.requireDuplexBroker })] as const),
     ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, profile] as const),
-    ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
+    ...(input.broker ? [["broker.json", githubBrokerFileBody(input.broker)] as const] : []),
   ]);
   if (remote) {
     const runner = adapterExecutionTargetCommandRunner(remote);
@@ -4466,9 +4487,12 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   // setting `enableSandboxDuplexBridge`. The default is the file bridge.
   // HTTP/2 is the preferred transport. `queue_v1` is the soft-deprecated fallback.
   enableSandboxDuplexBridge?: boolean | null;
+  // With the setting on, fail admission rather than starting FILE if duplex
+  // cannot be established. Used by the managed native GitHub path.
+  requireSandboxDuplexBridge?: boolean;
   // The deadline for the duplex readiness handshake, in milliseconds. On a
-  // timeout the host closes the partial channel and selects the file bridge. The
-  // default is `DEFAULT_DUPLEX_READINESS_TIMEOUT_MS`.
+  // timeout the host closes the partial channel. The default is
+  // `DEFAULT_DUPLEX_READINESS_TIMEOUT_MS`.
   duplexReadinessTimeoutMs?: number | null;
   // Return the current-run parent-context token. The factory threads it into the
   // callback bridge worker, which reads it per request so each request
@@ -4712,9 +4736,13 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   // Two strict gates guard the duplex transport. Select duplex only when the
   // experimental setting is exactly `true`, the resolved capability
   // `duplexCommandStream` is exactly `true`, and the runner exposes the duplex
-  // channel. Any other value of either gate selects the file bridge below.
-  // HTTP/2 is the preferred transport. `queue_v1` is the soft-deprecated fallback.
+  // channel. Callers that require duplex must never reach the file worker.
   const duplexRequested = input.enableSandboxDuplexBridge === true;
+  const duplexRequired = duplexRequested && input.requireSandboxDuplexBridge === true;
+  const refuseFileBridge = async (reason: DuplexFallbackReason): Promise<never> => {
+    await bridgeAsset.cleanup().catch(() => undefined);
+    throw new Error(`${DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE}: ${reason}`);
+  };
   const capabilityGranted =
     "effectiveCapabilities" in target &&
     target.effectiveCapabilities?.duplexCommandStream === true;
@@ -4726,12 +4754,21 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   if (!duplexRequested) {
     duplexObservability.recordFallback("gate_off");
   } else if (!capabilityGranted || typeof openDuplexChannel !== "function") {
+    if (duplexRequired) await refuseFileBridge("capability_absent");
     duplexObservability.recordFallback("capability_absent");
   }
   if (duplexRequested && capabilityGranted && typeof openDuplexChannel === "function") {
     // Begin the channel-open attempt. The block reports exactly one terminal:
-    // `ready` on success, or `fallback(reason)` on an open or a readiness failure.
+    // `ready` on success, or `failed` / `fallback` on an open or readiness failure.
     const duplexChannelOpen = duplexObservability.startChannelOpen();
+    const failDuplexOpen = async (reason: DuplexFallbackReason, message: string) => {
+      if (duplexRequired) {
+        duplexChannelOpen.failed(reason);
+        return refuseFileBridge(reason);
+      }
+      duplexChannelOpen.fallback(reason);
+      await onLog("stderr", `${message} Using the file bridge.\n`);
+    };
     const readinessTimeoutMs =
       typeof input.duplexReadinessTimeoutMs === "number" &&
       Number.isFinite(input.duplexReadinessTimeoutMs) &&
@@ -4791,8 +4828,8 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     } catch (error) {
       // The channel never opened, so no request could carry the bridge token.
       // The open call is the last statement of the try, so `channel` is still
-      // null here; there is nothing to close. Fall through to the file bridge
-      // below. Bind and keep the caught error, so the fallback names the exact
+      // null here; there is nothing to close. If fallback is allowed, the
+      // file bridge below can start. Keep the caught error to name the exact
       // open-failure stage: a full process-scoped route ceiling is `route_busy`;
       // otherwise the stage is the entrypoint sync or the channel open. The log
       // line names only the fixed stage enum, so no raw provider error rides a log
@@ -4802,11 +4839,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
         : openStage === "entrypoint_sync"
           ? "entrypoint_sync_failed"
           : "channel_open_failed";
-      duplexChannelOpen.fallback(reason);
-      await onLog(
-        "stderr",
-        `[paperclip] Could not open the sandbox duplex channel (${reason}). Using the file bridge.\n`,
-      );
+      await failDuplexOpen(reason, `[paperclip] Could not open the sandbox duplex channel (${reason}).`);
       channel = null;
     }
 
@@ -4817,26 +4850,23 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       });
       const readiness = await gate.ready;
       if (!readiness.ok) {
-        // Fail closed. Close the partial channel inside a bounded budget, then
-        // select the file bridge. The broker never started, so no request that
+        // Close the partial channel inside a bounded budget before refusing or
+        // falling back. The broker never started, so no request that
         // carries the bridge token reached the channel or any endpoint. The reason
         // is a fixed enum, so it rides the log line and the fallback telemetry
         // with no raw value.
         gate.disposePendingReplay();
         await closeDuplexChannelWithinBudget(channel, DEFAULT_DUPLEX_CLEANUP_BUDGET_MS);
-        duplexChannelOpen.fallback(duplexReadinessFallbackReason(readiness.reason));
-        await onLog(
-          "stderr",
-          `[paperclip] Sandbox duplex readiness failed (${readiness.reason}). Using the file bridge.\n`,
-        );
+        await failDuplexOpen(duplexReadinessFallbackReason(readiness.reason),
+          `[paperclip] Sandbox duplex readiness failed (${readiness.reason}).`);
       } else {
         // Readiness passed. The gate retained every byte that followed the
         // accepted READY line. Scan those retained bytes for the HTTP/2
         // client connection preface — the scan window opens only now, after
         // the gate accepted the nonce — and start the HTTP/2 session at that
         // offset, inclusive. A missing preface inside the bounded readiness
-        // buffer aborts the open; the run falls back to `queue_v1` exactly
-        // one time (accepted security fix 6).
+        // buffer aborts the open; callers that allow it fall back to `queue_v1`
+        // exactly once (accepted security fix 6).
         const openedChannel = channel;
         const prefaceScan = scanForHttp2ClientPreface(gate.brokerChannel, {
           capBytes: DUPLEX_READINESS_BUFFER_CAP_BYTES,
@@ -4845,16 +4875,13 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
         const prefaceResult = await prefaceScan.settled;
         if (prefaceResult === "missing") {
           // Fail closed, the same shape as a readiness failure: close the
-          // partial channel inside the cleanup budget, then select the file
-          // bridge. No HTTP/2 server ever bound to this channel, so no
+          // partial channel inside the cleanup budget before refusing or
+          // falling back. No HTTP/2 server ever bound to this channel, so no
           // request reached it or any endpoint.
           gate.disposePendingReplay();
           await closeDuplexChannelWithinBudget(openedChannel, DEFAULT_DUPLEX_CLEANUP_BUDGET_MS);
-          duplexChannelOpen.fallback("preface_missing");
-          await onLog(
-            "stderr",
-            "[paperclip] Sandbox HTTP/2 client preface did not appear inside the bounded readiness buffer (preface_missing). Using the file bridge.\n",
-          );
+          await failDuplexOpen("preface_missing",
+            "[paperclip] Sandbox HTTP/2 client preface did not appear inside the bounded readiness buffer (preface_missing).");
         } else {
           // The run disposition latch for the http2_v1 path, in the same
           // shape the retired duplex_v1 broker exposed. A loss ordered before
@@ -4877,7 +4904,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
             }
             const lossClass = anyStreamDispatched ? "post_dispatch" : "pre_dispatch";
             duplexObservability.recordLoss(lossClass, reason);
-            void onLog("stderr", `[paperclip] Sandbox HTTP/2 channel lost (${reason}). The run fails.\n`);
+            void onLog("stderr", `[paperclip] Sandbox HTTP/2 channel lost (${reason}).${duplexRequired ? "" : " The run fails."}\n`);
           };
 
           // The forward handler applies the real host token and the run id

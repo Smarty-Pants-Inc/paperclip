@@ -12,11 +12,20 @@ import type { DuplexLossReason } from "./duplex-observability.js";
 
 /**
  * The typed error code the host reports when the bridge control channel
- * died before an orderly completion. Both the ACP lane and the CLI lane
- * report this one code, so the run disposition is identical across the two
- * lanes.
+ * died before an orderly completion. The ACP, CLI and strict native GitHub
+ * paths share this run disposition.
  */
 export const DUPLEX_CHANNEL_LOST_ERROR_CODE = "duplex_channel_lost";
+/** A caller required duplex but could not establish a usable channel. */
+export const DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE = "duplex_channel_unavailable";
+
+export function duplexChannelFailureCode(error: unknown) {
+  for (let depth = 0; depth < 6 && error instanceof Error; depth++, error = error.cause) {
+    const [code] = error.message.split(":", 1);
+    if (code === DUPLEX_CHANNEL_LOST_ERROR_CODE || code === DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE) return code;
+  }
+  return undefined;
+}
 
 /**
  * The terminal run disposition a bridge transport computes from its ordered

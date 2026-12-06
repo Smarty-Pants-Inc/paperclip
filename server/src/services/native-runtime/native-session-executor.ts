@@ -252,7 +252,13 @@ import {
   type RunnerProcessLaunchSpec,
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
-import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import {
+  adapterExecutionTargetEnablesSandboxDuplexBridge,
+  DUPLEX_CHANNEL_LOST_ERROR_CODE,
+  DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE,
+  duplexChannelFailureCode,
+  type AdapterExecutionTarget,
+} from "@paperclipai/adapter-utils/execution-target";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -9588,6 +9594,8 @@ export function nativeSessionFailureDisposition(
     // A same-run retry would meet the same unretired owner on the same sandbox;
     // the next run starts on a fresh one instead.
     sourceFailureCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+    sourceFailureCode === DUPLEX_CHANNEL_LOST_ERROR_CODE ||
+    sourceFailureCode === DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE ||
     sourceFailureCode === "runner_task_admission_rejected" ||
     sourceFailureCode === "runner_ingress_access_rejected" ||
     sourceFailureCode === "native_provider_runtime_missing" ||
@@ -9829,7 +9837,8 @@ function runnerClosedTurnStartSession(error: unknown, depth = 0): boolean {
 }
 
 export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDiskFull = false) {
-  return nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
+  return duplexChannelFailureCode(error)
+    ?? nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
 }
 
 function classifyNativeSessionFailure(
@@ -13125,6 +13134,10 @@ async function executePaperclipNativeSessionAttempt(
   let managedCredentialSession: NativeSession | undefined;
   let githubAccess: NativeGitHubAccess | undefined;
   let releaseGitHubRun: (() => void) | undefined;
+  // Backend creation can defer GitHub setup until openSession. Install the
+  // run signal before the runner starts, then bind it to the exact access.
+  const githubRunFailure = needsCoreGitHubAccess(input) && adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget)
+    ? new AbortController() : undefined;
   let persistedWarmSession: PersistedNativeSession | null | undefined = stagedRestart && !stagedRestart.hasTargetCheckpoint
     ? stagedRestart.checkpoint : undefined;
   let executionContext: NativeExecutionContext | undefined;
@@ -13411,7 +13424,13 @@ async function executePaperclipNativeSessionAttempt(
           deferTransportCheck: overlapGitHubPreparation,
         }));
         executionContext?.assertOpen();
-        releaseGitHubRun = githubAccess.activate(input.execution.binding);
+        releaseGitHubRun?.();
+        const release = githubAccess.activate(input.execution.binding);
+        const failureSignal = githubAccess.failureSignal;
+        const abortRun = () => githubRunFailure?.abort(failureSignal?.reason);
+        failureSignal?.addEventListener("abort", abortRun, { once: true });
+        if (failureSignal?.aborted) abortRun();
+        releaseGitHubRun = () => { failureSignal?.removeEventListener("abort", abortRun); release(); };
         input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
       }
       return input.runnerEnvironment;
@@ -13763,6 +13782,7 @@ async function executePaperclipNativeSessionAttempt(
               ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
               : runnerExecution,
             startup: executionContext && (!usesPluginTask || executionContext.pluginSupported) ? executionContext : undefined,
+            runSignal: githubRunFailure?.signal,
             remoteCleanupScope: remoteCleanupLease ? remoteLeaseCleanupScope(remoteCleanupLease) : undefined,
             retainedRunnerReattachment: input.restartRecovery?.kind === "reattach_remote_runner"
               && input.restartRecovery.runId === input.execution.binding.runId,
@@ -14536,6 +14556,7 @@ async function executePaperclipNativeSessionAttempt(
         && nativeRepeatedStartupFailure(error, previousStartupSignature);
       const sourceFailureCode =
         classifiedFailureCode === "native_event_replay_conflict" || classifiedFailureCode === "command_journal_full"
+          || classifiedFailureCode === DUPLEX_CHANNEL_LOST_ERROR_CODE || classifiedFailureCode === DUPLEX_CHANNEL_UNAVAILABLE_ERROR_CODE
           ? classifiedFailureCode
           : providerUsageLimitObserved
             ? "native_provider_usage_limit"

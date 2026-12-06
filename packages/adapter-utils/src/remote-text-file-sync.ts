@@ -13,6 +13,8 @@ export interface RemoteTextFileSyncFile {
   lockDir: string;
   executable?: boolean;
   private?: boolean;
+  /** A conditional replacement, fenced under the same lock as normal writes. */
+  replaceOnlyIfSha256?: string;
 }
 
 export interface RemoteTextFileSyncInput extends RemoteTextFileSyncFile {
@@ -80,6 +82,12 @@ function program(input: RemoteTextFileSyncFile) {
       "if [ -f \"$remote_path\" ]; then",
       "  current_sha=\"$(hash_file \"$remote_path\" 2>/dev/null)\" || current_sha=\"\"",
       "fi",
+      ...(input.replaceOnlyIfSha256 === undefined ? [] : [
+        `if [ "$current_sha" != ${shellQuote(input.replaceOnlyIfSha256)} ]; then`,
+        "  printf '{\"uploaded\":false}\\n'",
+        "  exit 0",
+        "fi",
+      ]),
       "if [ -n \"$current_sha\" ] && [ \"$current_sha\" = \"$expected_sha\" ]; then",
       ...(input.executable ? ['  chmod 700 "$remote_path"'] : input.private ? ['  chmod 600 "$remote_path"'] : []),
       "  printf '{\"uploaded\":false}\\n'",

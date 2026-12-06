@@ -8912,6 +8912,59 @@ describe("native startup restart detachment", () => {
     }
   });
 
+  it("ends an active native run by name when its managed duplex channel is cut", async () => {
+    const current = structuredClone(execution);
+    current.binding.runId = "managed-github-channel-cut";
+    current.session.normalizedSessionId = "managed-github-channel-cut-session";
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const lost = new AbortController();
+    const stop = vi.fn(async () => undefined);
+    githubAccess.create.mockImplementationOnce(async () => ({ env: {}, ready: true, duplexRequested: true,
+      failureSignal: lost.signal, activate: vi.fn(() => vi.fn()), stop }));
+    const identity = { ...current.binding, sessionId: current.session.normalizedSessionId };
+    let unblock!: () => void;
+    const drained = new Promise<void>(resolve => { unblock = resolve; });
+    const close = vi.fn(async () => { unblock(); });
+    const capabilities = { resume: false, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    const startTurn = vi.fn(async () => {
+      lost.abort(new Error("duplex_channel_lost"));
+      return { turnId: "held-turn" };
+    });
+    const backend = {
+      descriptor: async () => ({ kind: "mock" as const, name: "duplex-cut", version: "1", capabilities }),
+      openSession: async () => ({ identity: () => identity, capabilities: async () => capabilities,
+        startTurn, close, cancel: () => { unblock(); return { cleanup: Promise.resolve() }; },
+        async *events() { await drained; }, result: async () => null,
+        snapshot: async () => ({ backendKind: "mock" as const, sessionId: identity.sessionId, identity }) }),
+    };
+    const completeRun = vi.fn(async () => undefined);
+    state.execute.mockReset().mockImplementationOnce(options => executeNativeSession({ ...options,
+      getFirstTurnQueuedInput: undefined, getUnreadSteeredMessages: undefined,
+      controlPlane: { openRun: async () => {}, checkpointSession: async () => {},
+        appendEvent: async () => ({ cursor: 1, highestContiguousSourceSeq: 1, disposition: "committed" as const }),
+        completeRun, replayEvents: async () => ({ events: [], highestContiguousSourceSeq: 0 }) },
+    }));
+    const db = leaseDb(current, {}, {}, updates);
+    const issueService = vi.spyOn(await import("../issues.js"), "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof import("../issues.js").issueService>);
+    try {
+      await expect(executePaperclipNativeSession({ db, execution: current,
+        runnerInstanceId: "runner", managedGitHub: true, backend,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", providerKey: "test", remoteCwd: "/tmp",
+          runner: { execute: vi.fn() }, enableSandboxDuplexBridge: true },
+        turnTimeoutMs: 300,
+      })).rejects.toThrow("duplex_channel_lost");
+      expect(startTurn).toHaveBeenCalledOnce();
+      expect(completeRun).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledOnce();
+      expect(updates).toContainEqual({ table: heartbeatRuns,
+        values: expect.objectContaining({ status: "failed", errorCode: "duplex_channel_lost", nativePhase: "terminal_failure" }) });
+      expect(updates).toContainEqual({ table: nativeRunFinalizations,
+        values: expect.objectContaining({ failureCode: "duplex_channel_lost", nextAttemptAt: null }) });
+    } finally { unblock(); issueService.mockRestore(); }
+  });
+
   it("uses one admission deadline for the whole restart sweep", async () => {
     const inputs = ["first", "second"].map(label => {
       const input = structuredClone(execution);

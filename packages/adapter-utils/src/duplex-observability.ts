@@ -268,6 +268,8 @@ export interface DuplexChannelOpenAttempt {
    * transport event for the file bridge.
    */
   fallback(reason: DuplexFallbackReason): void;
+  /** Record a failed open without claiming FILE was selected. */
+  failed(reason: DuplexFallbackReason): void;
 }
 
 /**
@@ -276,7 +278,7 @@ export interface DuplexChannelOpenAttempt {
  * the fixed names and dimensions, then calls the recorder inside an error swallow.
  */
 export interface DuplexObservability {
-  /** Begin a channel-open attempt. The caller reports `ready` or `fallback`. */
+  /** Begin a channel-open attempt. Report `ready`, `fallback` or `failed`. */
   startChannelOpen(): DuplexChannelOpenAttempt;
   /**
    * Record a fallback to the file bridge with no channel-open attempt. Use it for
@@ -357,6 +359,17 @@ export function createDuplexObservability(options: DuplexObservabilityOptions = 
   return {
     startChannelOpen(): DuplexChannelOpenAttempt {
       let settled = false;
+      const fail = (reason: DuplexFallbackReason, fallbackToFile: boolean) => {
+        if (settled) return;
+        settled = true;
+        // The failure span belongs to duplex; only an actual fallback also
+        // records the FILE counter and event.
+        safeSpan({
+          name: DUPLEX_SPAN_CHANNEL_OPEN,
+          dimensions: { provider, transport, outcome: "error", fallback_reason: reason },
+        });
+        if (fallbackToFile) recordFallback(reason);
+      };
       return {
         ready(): void {
           if (settled) return;
@@ -370,20 +383,8 @@ export function createDuplexObservability(options: DuplexObservabilityOptions = 
           safeCounter({ metric: DUPLEX_COUNTER_CHANNEL_OPEN_TOTAL, dimensions });
           safeEvent({ name: DUPLEX_TRANSPORT_EVENT, dimensions });
         },
-        fallback(reason: DuplexFallbackReason): void {
-          if (settled) return;
-          settled = true;
-          // The channel-open span records the failed attempt on the duplex
-          // transport; the counter and the event record the file-bridge fallback.
-          // The span carries `fallback_reason` on this fallback path only, so a
-          // reader can group the failed opens by reason. `fallback_reason` is a
-          // closed dimension key, so no new key reaches a sink.
-          safeSpan({
-            name: DUPLEX_SPAN_CHANNEL_OPEN,
-            dimensions: { provider, transport, outcome: "error", fallback_reason: reason },
-          });
-          recordFallback(reason);
-        },
+        fallback: (reason) => fail(reason, true),
+        failed: (reason) => fail(reason, false),
       };
     },
     recordFallback,
