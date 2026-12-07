@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   DndContext,
   KeyboardSensor,
@@ -85,6 +85,8 @@ function queueActionErrorCode(error: unknown): string | null {
 }
 
 export interface TaskChatQueuedMessagesProps {
+  /** A generic deferred-wake reason alone does not establish recovery. */
+  executionRecoveryPending?: boolean;
   queue: IssueQueuedCommentQueue;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
@@ -98,6 +100,7 @@ export interface TaskChatQueuedMessagesProps {
 }
 
 function SortableQueuedMessage({
+  agentStarting, stopPending, waitingForRun,
   entry,
   queue,
   busy,
@@ -110,6 +113,7 @@ function SortableQueuedMessage({
   onDiscard,
   onCancelAutoSteer,
 }: {
+  agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean;
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
   busy: boolean;
@@ -188,6 +192,7 @@ function SortableQueuedMessage({
       </div>
 
       {autoSteerSecondsLeft !== null ? (
+      {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
             Sending in {autoSteerSecondsLeft}s
@@ -289,6 +294,7 @@ function SortableQueuedMessage({
 
 /** Compact production queue shown immediately above the default task composer. */
 export function TaskChatQueuedMessages({
+  executionRecoveryPending = true,
   queue,
   onEdit,
   onReorder,
@@ -299,6 +305,9 @@ export function TaskChatQueuedMessages({
   autoSteerDelayMs = null,
 }: TaskChatQueuedMessagesProps) {
   const [entries, setEntries] = useState(queue.entries);
+  // Keep the server wait for admission/actions; only its presentation changes.
+  const waitingForRun = queue.executionWait?.reason === "first_turn_pending" ||
+    (queue.state === "deferred" && queue.executionWait?.reason === "execution_recovery" && !executionRecoveryPending);
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
@@ -327,7 +336,8 @@ export function TaskChatQueuedMessages({
     }),
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // Remove delivered rows before paint, when the thread draws their bubbles.
     // Polling can return the old queue while delivery is still in flight.
     setEntries(queue.entries.filter(
       (entry) => !optimisticDeliveryIds.current.has(entry.comment.id),
@@ -530,6 +540,8 @@ export function TaskChatQueuedMessages({
   const statusMessage = deferredStatus?.message
     ?? (queue.state === "deferred" && !queue.queueId && !queue.targetRunId && entries.length > 0
       ? queue.executionWait?.message ?? null : null);
+  const statusMessage = entries.length && !waitingForRun
+    ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
 
   if (entries.length === 0 && !visibleError && !statusMessage) return null;
 
@@ -558,6 +570,7 @@ export function TaskChatQueuedMessages({
             );
             return (
               <SortableQueuedMessage
+                agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun}
                 key={entry.comment.id}
                 entry={entry}
                 queue={queue}

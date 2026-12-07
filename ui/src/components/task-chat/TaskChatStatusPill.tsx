@@ -5,6 +5,7 @@ import type { TaskChatStatusItem } from "./task-chat-model";
 import { statusLabelIcon, toolTaxonomy } from "./tool-taxonomy";
 import { isGenericStatusLabel, whimsyWord } from "./status-whimsy";
 import { motionTokenMs } from "./motion-tokens";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 function elapsedLabel(ms?: number): string | null {
   if (ms == null) return null;

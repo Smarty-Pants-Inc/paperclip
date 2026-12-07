@@ -1,8 +1,15 @@
 import type { ComponentType } from "react";
-import type { CreateConfigValues } from "@paperclipai/adapter-utils";
+import type { CreateConfigValues, TranscriptEntry as SharedTranscriptEntry } from "@paperclipai/adapter-utils";
 
-// Re-export shared types so local consumers don't need to change imports
-export type { TranscriptEntry, StdoutLineParser, CreateConfigValues } from "@paperclipai/adapter-utils";
+// Placement keeps event order across session reads; completion owns the clock.
+export type TranscriptEntry = SharedTranscriptEntry & {
+  completedAt?: string;
+  /** A completed-only tool record supplied no durable call/start timestamp. */
+  authoredAtUnknown?: boolean;
+  eventSeq?: number;
+  steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean };
+};
+export type { StdoutLineParser, CreateConfigValues } from "@paperclipai/adapter-utils";
 
 export interface StatefulStdoutParser {
   parseLine: (line: string, ts: string) => import("@paperclipai/adapter-utils").TranscriptEntry[];
@@ -88,6 +95,6 @@ export interface UIAdapterModule extends TranscriptParserSource {
      * auto-follows the newest line — for backends whose delta volume
      * overwhelms the ticker.
      */
-    liveReasoningView?: "ticker" | "scrollLog";
+    liveReasoningView?: "ticker" | "scrollLog" | "inline";
   };
 }

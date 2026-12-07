@@ -164,12 +164,10 @@ export function createInvalidationBatcher(
     lastFlushAt = Date.now();
     inFlightFlushes += 1;
     try {
-      await Promise.all(entries.map(({ filters, options: invalidateOptions }) => {
-        const effective = getPageVisibility().visible ? filters : { ...filters, refetchType: "none" as const };
-        return invalidateOptions
-          ? queryClient.invalidateQueries(effective, invalidateOptions)
-          : queryClient.invalidateQueries(effective);
-      }));
+      // Ours (group 13): a hidden page refetches like a visible one, so a returning reader does not see stale chat.
+      await Promise.all(entries.map(({ filters, options: invalidateOptions }) => invalidateOptions
+        ? queryClient.invalidateQueries(filters, invalidateOptions)
+        : queryClient.invalidateQueries(filters)));
     } finally {
       deferred?.resolve();
       if (flushGeneration === generation) {

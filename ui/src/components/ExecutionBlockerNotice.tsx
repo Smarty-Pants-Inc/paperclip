@@ -36,7 +36,53 @@ const blockerAction: Record<string, string> = {
 };
 
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
-export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, hideQuestionReminder }: {
+function hasDecisiveStartupFact(presentation?: TaskInterruptionPresentation | null, blocker?: ExecutionBlocker | null,
+  wait?: IssueQueuedCommentQueue["executionWait"]) {
+  return Boolean(presentation?.projectAccess || presentation?.setupFailure || presentation?.workspaceFailure
+    || blocker?.workspaceRepairRequired || wait?.reason === "workspace_repair_required"
+    || presentation?.retryWait?.reason === "workspace_repair_required");
+}
+
+/** Legacy projections can describe a wait without a workspace status. This is
+ * presentation only: neither prose nor tone grants a continuation capability. */
+function isWaitingCopy(text: string) {
+  return /\bwaiting\b|\bis recovering\b|\bautomatically\b|\bis finishing\b|\bis still shutting down\b/i.test(text)
+    && !/\bfailed\b|\brefused\b|\bdenied\b|couldn[’']t|could not|can[’']t/i.test(text);
+}
+
+const retryAlternative = "Or press Retry to try again now.";
+const hasRetryInstruction = (text: string) => /\bretry\s+to\b|\b(?:press|click|choose|select)\s+retry\b/i.test(text);
+const hasOtherContinuation = (text: string) => /\bsend\s+(?:a\s+(?:new\s+)?|your\s+|another\s+|new\s+)(?:chat\s+)?message\b|\/new\b/i.test(text);
+
+function statusCopy(text: string, content: ReactNode) {
+  return <TaskStatusCopy text={text}>{content}</TaskStatusCopy>;
+}
+
+export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus">) {
+  const { heldVisible } = useTaskChatStatus();
+  const errorState = useRef<{ error: Error; presentation: string; active: boolean } | null>(null);
+  const identity = JSON.stringify([props.presentation, props.blocker]);
+  if (!props.error) errorState.current = null;
+  else if (errorState.current?.error !== props.error) errorState.current = { error: props.error, presentation: identity, active: true };
+  else if (errorState.current.presentation !== identity) errorState.current.active = false;
+  const error = errorState.current?.active ? props.error : null;
+  const repair = props.blocker?.workspaceRepairRequired || props.queuedMessageWait?.reason === "workspace_repair_required"
+    || props.presentation?.retryWait?.reason === "workspace_repair_required";
+  const stopped = isPersonStoppedRun({ resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
+  const refused = isExecutionRetryRefused(props.presentation, props.observedErrorCode ?? props.blocker?.cause, props.observedResultJson);
+  const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
+    && (!stopped || repair && !(props.blocker?.savedMessageCount))
+    && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
+  const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
+    && (props.presentation.canRetry || props.blocker?.canRetry);
+  return <><ExecutionBlockerNoticeContent {...props} error={error} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
+    {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
+      <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
+      {retainSlowRetry ? <Button variant="outline" size="sm" onClick={props.onRetry} data-testid="task-execution-retry">Retry</Button> : null}
+    </div> : null}</>;
+}
+
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false, hideQuestionReminder }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   companyId?: string;
   blockers?: IssueRelationIssueSummary[];
@@ -59,24 +105,25 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   if (takingLonger) return <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>;
   const step = !optimistic && presentation?.responsibility === "system" && presentation.recoveryStep
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
-  const seconds = Math.max(0, Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000));
-  const retryIn = `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…`;
+  const retryIn = "Trying again…";
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") {
     if (hideQuestionReminder && !(canRetry && presentation.canRetry)) return null;
-    return <div role="status" data-testid="task-execution-waiting" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}>
-      {!hideQuestionReminder && <span>Respond to the pending question to continue.</span>}
-      {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
-    </div>;
+    return statusCopy(`Respond to the pending question to continue.${canRetry && presentation.canRetry ? ` ${retryAlternative}` : ""}`, <div role="status" data-testid="task-execution-waiting" className={cn(compact
+      ? "flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
+      : "flex items-center justify-between gap-2 rounded-lg bg-destructive/10 p-4 text-sm text-foreground", className)}>
+      {!compact ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" /> : null}
+      {!hideQuestionReminder && <span>Respond to the pending question to continue.{canRetry && presentation.canRetry ? ` ${retryAlternative}` : ""}</span>}      {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+    </div>);
   }
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    return <ProviderFailureNotice failure={presentation.providerFailure} className={className}
+    return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} className={className}
       actions={<>
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
-      {presentation.state === "retry_scheduled" && <p>{step ? `${step}. ${retryIn}` : "Paperclip will retry automatically."}</p>}
+      {presentation.state === "retry_scheduled" && <p>{step ? `${step}…` : "Paperclip will retry automatically."}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
       {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
     </ProviderFailureNotice>;
@@ -127,6 +174,16 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
         className="flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
         <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
         <span className="min-w-0 flex-1">{budgetWaitText(presentation)}</span>
+      </div>
+    </div>
+  );
+  if (!optimistic && presentation?.userAction === "unblock") return (
+    <div className={cn("pt-4", className)}>
+      <div role="status" aria-label="Task status" data-testid="task-execution-waiting"
+        className="flex items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
+        <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+        <span className="min-w-0 flex-1">The agent stopped and needs your help to continue. Read its last comment, do what it asks, then Retry.</span>
+        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
   );

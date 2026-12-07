@@ -17,6 +17,7 @@ interface PaperclipRunnerParserState {
   structuredFinalItemIds: Set<string>;
   runtimeRequests: Map<string, Extract<TranscriptEntry, { kind: "runtime_request" }>>;
   previousPiRuntimeFailure: string | null;
+  firstSeenAtByItem: Map<string, string>;
   bridgeCalls: BridgeCallPairing;
   /** The latest row of each Paperclip tool call in flight, for a bridge call that joins it. */
   paperclipExecutions: Map<string, { ts: string; eventType: string; summary: string; payload: JsonRecord }>;
@@ -247,7 +248,7 @@ function parseItemEvent(
   if (type === "agentmessage") {
     const value = itemText(item, payload);
     if (phase === "completed") state.itemChannels.delete(id);
-    if (!value || state.assistantDeltaItemIds.has(id)) return [];
+    if (!value || (phase !== "completed" && state.assistantDeltaItemIds.has(id))) return [];
     if (resolvedChannel === "final") {
       const summary = structuredResultSummary(value);
       if (summary) {
@@ -755,7 +756,7 @@ function parsePrpEvent(
         else state.paperclipExecutions.delete(executionId);
       }
     }
-    return [{ kind: "provider_activity", ts, family, eventType, status, title, summary, payload }];
+    return [{ kind: "provider_activity", ts, providerEventId: canonicalRunnerEventId(event, ts), family, eventType, status, title, summary, payload }];
   }
   if (eventType === "workspace.change.updated" || eventType === "workspace.diff.recorded") {
     return [workspaceChangeEntry(payload, ts)];
@@ -831,6 +832,7 @@ function createParserState(): PaperclipRunnerParserState {
     previousPiRuntimeFailure: null,
     bridgeCalls: createBridgeCallPairing(),
     paperclipExecutions: new Map(),
+    firstSeenAtByItem: new Map(),
   };
 }
 
@@ -849,6 +851,8 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
   }
   const event = record(envelope.event);
   if (Object.keys(event).length > 0) return parsePrpEvent(event, ts, state);
+      return { ...entry,
+        ...(firstSeenAt ? { firstSeenAt } : {}),
   state.previousPiRuntimeFailure = null;
   return [];
 }
@@ -870,4 +874,5 @@ export const paperclipRunnerUIAdapter: UIAdapterModule = {
   },
   ConfigFields: CodexLocalConfigFields,
   buildAdapterConfig: buildPaperclipRunnerConfig,
+  transcriptPresentation: { liveReasoningView: "inline" },
 };

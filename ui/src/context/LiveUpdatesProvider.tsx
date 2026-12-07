@@ -85,6 +85,7 @@ import {
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
 import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { hasLocalCommentSend } from "../lib/local-comment-send";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -1840,7 +1841,7 @@ function invalidateActivityQueries(
     }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.list(companyId),
-      predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
+      predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId), queryKeys.issues.mentionPoolIndex(companyId)),
     });
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
@@ -1854,12 +1855,14 @@ function invalidateActivityQueries(
       invalidateVisibleRowDetails(queryClient, companyId, entityId);
     }
     refreshTaskIndexForActivity(queryClient, companyId, ownActorActivity);
-    refreshMentionPoolForActivity(
-      queryClient,
-      companyId,
-      entityId,
-      activityChangesTaskIdentity(payload, action, details),
-    );
+    for (const poolKey of [queryKeys.issues.mentionPool(companyId), queryKeys.issues.mentionPoolIndex(companyId)]) {
+      refreshMentionPoolForActivity(
+        queryClient,
+        poolKey,
+        entityId,
+        activityChangesTaskIdentity(payload, action, details),
+      );
+    }
     const inboxMineUrgency =
       options?.inboxMineUrgency ??
       classifyInboxMineActivityRefresh(queryClient, companyId, payload, currentActor, {
@@ -1953,6 +1956,15 @@ function invalidateActivityQueries(
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        if (selfCommentActivity && action === "issue.comment_added" && !visibleIssueAgentActivity && !visibleIssueCommentActivity) {
+          // Another browser can be the same user. At the batch flush, only the
+          // browser with the matching pending/settled submission may skip its
+          // active comments read. The POST response can beat that flush.
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.issues.comments(ref), type: "active",
+            predicate: () => !hasLocallySubmittedComment(queryClient, companyId, entityId, payload),
+          });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
@@ -2844,7 +2856,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             }
             return;
           }
-          if (!getPageVisibility().visible) return;
+          // Ours (group 13): a hidden page keeps reading live events, so a returning reader does not see stale chat.
           const currentActor = {
             userId: currentActorRef.current.userId,
             agentId: currentActorRef.current.agentId,
@@ -2867,7 +2879,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             liveCompanyId,
             pathnameRef.current,
             parsed,
-            pushToast,
+            (toast) => !closed && socket === nextSocket && getPageVisibility().visible &&
+              !(parsed.type === "heartbeat.run.status" &&
+                shouldSuppressRunStatusToastForVisibleIssue(queryClient, pathnameRef.current, parsed.payload ?? {}))
+              ? pushToast(toast) : null,
             gateRef.current,
             currentActor,
             { calmAttention: useCalmAttention, inboxMineUrgency },

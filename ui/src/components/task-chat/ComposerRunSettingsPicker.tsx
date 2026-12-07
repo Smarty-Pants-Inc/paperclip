@@ -21,6 +21,7 @@ import {
   type ComposerRunSettings,
 } from "./composer-run-settings";
 import "./composer-run-settings.css";
+import { useReasoningDisplay, type ReasoningDisplay } from "./reasoning-display";
 
 interface Props {
   companyId: string;
@@ -95,6 +96,7 @@ function AnimatedBody({ children }: { children: ReactNode }) {
 export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
+  triggerLayout = "inline", replyRunning = false,
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "",
 }: Props) {
   const [open, setOpen] = useState(initialOpen);
@@ -114,6 +116,7 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle();
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
+  const reasoning = useReasoningDisplay(agent?.adapterType);
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const modelSupported = supportsComposerModel(agent) && (!cloud || Boolean(agent && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig)));
@@ -320,17 +323,36 @@ export function ComposerRunSettingsPicker({
           <label htmlFor="composer-run-effort" data-testid="selected-effort" className="composer-run-settings-accent min-w-0 flex-1 text-center text-sm font-medium">{piLevel ? "Reasoning level · " : ""}{effortLabel}</label>
           <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={!changed} onClick={reset} className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button>
         </div>
-        <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effortLabel}
-          onChange={(event) => {
-            const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
-            rememberComposerEffort(companyId, nextEffort);
-            saveSelection({ ...selected, effort: nextEffort }, model);
-          }}
-          className="composer-run-effort-range mt-3 w-full" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties} />
+        <div className="composer-run-effort-control" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties}>
+          <div className="composer-run-effort-rail" aria-hidden="true" />
+          <div className="composer-run-effort-marks" aria-hidden="true">
+            {[null, ...choices].map((choice, index) => <span key={choice ?? "default"} data-selected={index <= effortIndex} />)}
+          </div>
+          <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effort ? EFFORT_LABELS[effort] ?? effort : "Default"} aria-describedby="composer-run-effort-notes"
+            onChange={(event) => {
+              const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
+              rememberComposerEffort(companyId, nextEffort);
+              saveSelection({ ...selected, effort: nextEffort }, model);
+            }}
+            className="composer-run-effort-range" />
+        </div>
+        <div data-testid="composer-run-effort-ends" className="flex justify-between text-xs text-muted-foreground"><span>Default</span><span>{EFFORT_LABELS[choices[choices.length - 1]!] ?? choices[choices.length - 1]}</span></div>
+        <div id="composer-run-effort-notes" role="status" className="mt-3 text-xs text-muted-foreground">
+          <p><strong className="font-semibold text-foreground">{nextEffortLabel}</strong> applies to your next message.</p>
+          <p>Earlier messages are unchanged.</p>
+          {replyRunning ? <p>The current reply is unchanged.</p> : null}
+        </div>
       </div> : null}
       {piLevel ? <p role="status" className="mt-3 px-1 text-xs text-muted-foreground">Takes effect at your next message</p> : null}
     </> : agent ? <div className="mt-3 rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="model-unavailable">{unavailableModelReason(agent)}</div> : null}
+    {reasoning.supported ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">
       <span className="flex-1 text-muted-foreground">Reasoning display</span>
+      <select aria-label="Reasoning display" value={reasoning.display} disabled={!reasoning.canSave}
+        onChange={event => reasoning.setDisplay(event.target.value as ReasoningDisplay)}
+        className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <option value="inline">Inline</option><option value="folded">Folded</option>
+      </select>
+    </label> : null}
   </div> : view === "agents" ? <div className="composer-run-settings-list-view p-2">
     <div className="flex items-center gap-2 px-1 py-1.5"><span className="min-w-0 flex-1 text-xs font-semibold">Choose assignee</span>{closeButton}</div>
     <div className="relative mt-2"><Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" aria-hidden /><input autoFocus type="search" aria-label="Search assignees" placeholder="Search assignees…" value={assigneeSearch} onChange={(event) => { setAssigneeSearch(event.target.value); setHighlightedAssignee(0); }} onKeyDown={(event) => {

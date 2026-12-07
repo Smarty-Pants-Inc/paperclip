@@ -64,6 +64,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   }, [queryClient, options.companyId, options.enabled, nativeRuns]);
   const [eventsByRun, setEventsByRun] = useState<Map<string, HeartbeatRunEvent[]>>(new Map());
   const persistedEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[]>());
+  // Deltas beyond a transport gap are not a contiguous answer yet. Keep them
+  // off the painted transcript until history has supplied the missing prefix.
+  const pendingEventsByRunRef = useRef(new Map<string, HeartbeatRunEvent[]>());
   const [errorsByRun, setErrorsByRun] = useState<Map<string, NativeRunTranscriptError>>(new Map());
   const [hydratedRunIds, setHydratedRunIds] = useState<ReadonlySet<string>>(new Set());
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, string>());
@@ -81,72 +84,18 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   };
   const gapPendingRef = useRef(new Set<string>());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
-  const inFlightStatusByRunRef = useRef(new Map<string, string>());
-  const latestRunByIdRef = useRef(new Map<string, NativeRunTranscriptSource>());
-  const controllersByRunRef = useRef(new Map<string, AbortController>());
-  const timersByRunRef = useRef(new Map<string, number>());
-  const pendingRefreshRef = useRef(new Set<string>());
   const interruptedReadsRef = useRef(new Set<string>());
   const refreshByRunRef = useRef(new Map<string, (force?: boolean) => void>());
-  const hydratedStatusByRunRef = useRef(new Map<string, string>());
-  const errorsByRunRef = useRef(new Map<string, NativeRunTranscriptError>());
-  const streamHealthyRef = useRef(false);
-  const mountedRef = useRef(true);
   const previousCompanyRef = useRef(options.companyId);
-  const previousContextRef = useRef<{
-    retryGeneration: number;
-    visible: boolean;
-    enabled: boolean | undefined;
-    companyId: string | null | undefined;
-    streamHealthy: boolean;
-    streamEpoch: number;
-  } | null>(null);
-
-  const abortRun = useCallback((runId: string, markInterrupted: boolean) => {
-    const timer = timersByRunRef.current.get(runId);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      timersByRunRef.current.delete(runId);
-    }
-    const controller = controllersByRunRef.current.get(runId);
-    if (controller) {
-      if (historyReadsRef.current.get(runId) === controller.signal) {
-        if (markInterrupted) interruptedReadsRef.current.add(runId);
-        historyReadsRef.current.delete(runId);
-        inFlightStatusByRunRef.current.delete(runId);
-      }
-      controllersByRunRef.current.delete(runId);
-      controller.abort();
-    }
-    pendingRefreshRef.current.delete(runId);
-    refreshByRunRef.current.delete(runId);
-  }, []);
-
-  const abortAllRuns = useCallback((markInterrupted: boolean) => {
-    for (const runId of [...new Set([...controllersByRunRef.current.keys(), ...timersByRunRef.current.keys(), ...refreshByRunRef.current.keys()])]) {
-      abortRun(runId, markInterrupted);
-    }
-  }, [abortRun]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      abortAllRuns(false);
-    };
-  }, [abortAllRuns]);
-
+  const refreshContextRef = useRef<readonly unknown[]>([]);
   useEffect(() => {
     if (previousCompanyRef.current === options.companyId) return;
     previousCompanyRef.current = options.companyId;
-    abortAllRuns(false);
     setEventsByRun(new Map()); setErrorsByRun(new Map()); setHydratedRunIds(new Set()); setHydratedStatusByRun(new Map());
-    hydratedStatusByRunRef.current.clear(); errorsByRunRef.current.clear();
-    inFlightStatusByRunRef.current.clear(); latestRunByIdRef.current.clear();
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
-    persistedEventsByRunRef.current.clear();
+    persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
     sequencesRef.current.clear(); gapPendingRef.current.clear(); interruptedReadsRef.current.clear();
-  }, [options.companyId, abortAllRuns]);
+  }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
     const runId = typeof event.payload.runId === "string" ? event.payload.runId : null;
     if (!runId || !nativeRuns.some(run => run.id === runId)) return;
@@ -163,54 +112,37 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       gapPendingRef.current.add(runId);
       refreshByRunRef.current.get(runId)?.();
     }
-    if (hasTranscriptBody) setEventsByRun(previous => new Map(previous).set(runId, mergeRunEvents(previous.get(runId) ?? [], [row])));
+    if (!hasTranscriptBody) return;
+    if (cursor.needsCatchup) {
+      pendingEventsByRunRef.current.set(runId, mergeRunEvents(pendingEventsByRunRef.current.get(runId) ?? [], [row]));
+      return;
+    }
+    setEventsByRun(previous => new Map(previous).set(runId, mergeRunEvents(previous.get(runId) ?? [], [row])));
   });
 
 
-  streamHealthyRef.current = stream.healthy;
-
   useEffect(() => {
-    const prev = previousContextRef.current;
-    const retryChanged = prev !== null && prev.retryGeneration !== retryGeneration;
-    const companyChanged = prev !== null && prev.companyId !== options.companyId;
-    const becameActive = prev !== null && ((!prev.visible && visible) || (prev.enabled === false && options.enabled !== false));
-    previousContextRef.current = {
-      retryGeneration,
-      visible,
-      enabled: options.enabled,
-      companyId: options.companyId,
-      streamHealthy: stream.healthy,
-      streamEpoch: stream.epoch,
-    };
-    if (!visible || options.enabled === false) {
-      abortAllRuns(true);
-      return;
-    }
-    const nextLatestById = new Map<string, NativeRunTranscriptSource>();
-    for (const run of nativeRuns) nextLatestById.set(run.id, run);
-    latestRunByIdRef.current = nextLatestById;
+    const context = [retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch];
+    const refreshExisting = context.some((value, index) => value !== refreshContextRef.current[index]);
+    refreshContextRef.current = context;
+    if (!visible || options.enabled === false) return;
     const changedModes = new Set<string>();
     for (const run of nativeRuns) {
       const mode = Boolean(run.conversationOnly);
       if (conversationOnlyByRunRef.current.get(run.id) !== mode) {
         changedModes.add(run.id); cursorByRunRef.current.delete(run.id); sequencesRef.current.delete(run.id);
-        abortRun(run.id, false);
+        for (const row of pendingEventsByRunRef.current.get(run.id) ?? []) sequence(run.id).requireHistory(row.seq);
       }
       if (changedModes.has(run.id) || !persistedEventsByRunRef.current.has(run.id)) {
         persistedEventsByRunRef.current.set(run.id, savedHistory.get(run.id)?.events ?? []);
       }
       conversationOnlyByRunRef.current.set(run.id, mode);
     }
+    let cancelled = false;
+    const controller = new AbortController();
+    const timers = new Map<string, number>();
+    const pendingRefresh = new Set<string>();
     const retainedIds = new Set(nativeRuns.map((run) => run.id));
-    for (const id of [...controllersByRunRef.current.keys()]) {
-      if (!retainedIds.has(id)) abortRun(id, false);
-    }
-    for (const id of [...timersByRunRef.current.keys()]) {
-      if (!retainedIds.has(id)) abortRun(id, false);
-    }
-    for (const id of [...refreshByRunRef.current.keys()]) {
-      if (!retainedIds.has(id)) refreshByRunRef.current.delete(id);
-    }
     for (const id of interruptedReadsRef.current) if (!retainedIds.has(id)) interruptedReadsRef.current.delete(id);
     const retainMap = <T,>(previous: Map<string, T>) => {
       const next = new Map([...previous].filter(([id]) => retainedIds.has(id)));
@@ -226,16 +158,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       }
       return next;
     });
-    setErrorsByRun((previous) => {
-      const next = retainMap(previous);
-      errorsByRunRef.current = next;
-      return next;
-    });
-    setHydratedStatusByRun((previous) => {
-      const next = retainMap(previous);
-      hydratedStatusByRunRef.current = next;
-      return next;
-    });
+    setErrorsByRun(retainMap);
+    setHydratedStatusByRun(retainMap);
     setHydratedRunIds((previous) => {
       const next = new Set([...previous].filter((id) => retainedIds.has(id)));
       return next.size === previous.size ? previous : next;
@@ -245,22 +169,16 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         cursorByRunRef.current.delete(id); sequencesRef.current.delete(id); gapPendingRef.current.delete(id);
       }
     }
-    for (const id of persistedEventsByRunRef.current.keys()) {
-      if (!retainedIds.has(id)) persistedEventsByRunRef.current.delete(id);
+    for (const map of [persistedEventsByRunRef.current, pendingEventsByRunRef.current]) {
+      for (const id of map.keys()) if (!retainedIds.has(id)) map.delete(id);
     }
 
     const refreshRun = async (run: NativeRunTranscriptSource) => {
-      if (!mountedRef.current || historyReadsRef.current.has(run.id)) return;
-      pendingRefreshRef.current.delete(run.id);
-      const existingTimer = timersByRunRef.current.get(run.id);
-      if (existingTimer !== undefined) {
-        window.clearTimeout(existingTimer);
-        timersByRunRef.current.delete(run.id);
-      }
-      const controller = new AbortController();
-      controllersByRunRef.current.set(run.id, controller);
+      if (cancelled || historyReadsRef.current.has(run.id)) return;
+      pendingRefresh.delete(run.id);
+      window.clearTimeout(timers.get(run.id));
+      timers.delete(run.id);
       historyReadsRef.current.set(run.id, controller.signal);
-      inFlightStatusByRunRef.current.set(run.id, run.status);
       let failed = false;
       try {
         const saved = savedHistory.get(run.id);
@@ -272,7 +190,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, cursor, EVENT_PAGE_SIZE, { signal }),
             controller.signal,
           );
-          if (!mountedRef.current || controller.signal.aborted) return;
+          if (cancelled) return;
           const last = page.at(-1);
           const nextCursor = last ? Math.max(cursor, last.seq) : cursor;
           incoming.push(...page.filter((event) => event.seq > cursor));
@@ -289,9 +207,12 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         sequence(run.id).confirm(coveredCursor);
         failed = sequence(run.id).needsCatchup;
         if (!failed) gapPendingRef.current.delete(run.id);
-        if (incoming.length > 0) setEventsByRun((previous) => {
+        const pending = pendingEventsByRunRef.current.get(run.id) ?? [];
+        const ready = pending.filter(row => !failed || row.seq <= coveredCursor);
+        pendingEventsByRunRef.current.set(run.id, pending.filter(row => failed && row.seq > coveredCursor));
+        if (incoming.length > 0 || ready.length > 0) setEventsByRun((previous) => {
           const next = new Map(previous);
-          next.set(run.id, mergeRunEvents(previous.get(run.id) ?? saved?.events ?? [], incoming));
+          next.set(run.id, mergeRunEvents(previous.get(run.id) ?? saved?.events ?? [], [...ready, ...incoming]));
           return next;
         });
         const previousEvents = persistedEventsByRunRef.current.get(run.id) ?? [];
@@ -308,18 +229,15 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           if (!previous.has(run.id)) return previous;
           const next = new Map(previous);
           next.delete(run.id);
-          errorsByRunRef.current = next;
           return next;
         });
         interruptedReadsRef.current.delete(run.id);
         setHydratedStatusByRun((previous) => {
           if (previous.get(run.id) === run.status) return previous;
-          const next = new Map(previous).set(run.id, run.status);
-          hydratedStatusByRunRef.current = next;
-          return next;
+          return new Map(previous).set(run.id, run.status);
         });
       } catch (error) {
-        if (!mountedRef.current || controller.signal.aborted) return;
+        if (cancelled) return;
         failed = true;
         setErrorsByRun((previous) => {
           if (previous.has(run.id)) return previous;
@@ -328,66 +246,41 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             message: error instanceof Error ? error.message : "Native run activity could not be loaded",
             failedAt: new Date().toISOString(),
           });
-          errorsByRunRef.current = next;
           return next;
         });
       }
-      if (historyReadsRef.current.get(run.id) === controller.signal) {
-        historyReadsRef.current.delete(run.id);
-        inFlightStatusByRunRef.current.delete(run.id);
-      }
-      if (controllersByRunRef.current.get(run.id) === controller) controllersByRunRef.current.delete(run.id);
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (historyReadsRef.current.get(run.id) === controller.signal) historyReadsRef.current.delete(run.id);
+      if (cancelled) return;
       setHydratedRunIds((previous) => previous.has(run.id) ? previous : new Set([...previous, run.id]));
-      const latestRun = latestRunByIdRef.current.get(run.id);
-      if (!latestRun) return;
-      if (pendingRefreshRef.current.has(run.id)) {
-        void refreshRun(latestRun);
-      } else if ((isLive(latestRun.status) && !streamHealthyRef.current) || failed) {
+      if (pendingRefresh.has(run.id)) {
+        void refreshRun(run);
+      } else if ((isLive(run.status) && !stream.healthy) || failed) {
         const timer = window.setTimeout(() => {
-          timersByRunRef.current.delete(run.id);
-          const currentRun = latestRunByIdRef.current.get(run.id);
-          if (currentRun) void refreshRun(currentRun);
+          timers.delete(run.id);
+          void refreshRun(run);
         }, EVENT_POLL_INTERVAL_MS);
-        timersByRunRef.current.set(run.id, timer);
+        timers.set(run.id, timer);
       }
     };
     for (const run of nativeRuns) {
       refreshByRunRef.current.set(run.id, (force = false) => {
-        if (force) pendingRefreshRef.current.add(run.id);
-        void refreshRun(latestRunByIdRef.current.get(run.id) ?? run);
+        if (force) pendingRefresh.add(run.id);
+        void refreshRun(run);
       });
-      // Do not abort sibling in-flight reads or re-fetch already-hydrated
-      // terminal runs merely because another run arrived or the live stream
-      // transitioned state; only live/unhydrated/errored/explicitly-retried
-      // runs need a fetch.
-      const needsRefresh =
-        retryChanged ||
-        companyChanged ||
-        becameActive ||
-        changedModes.has(run.id) ||
-        interruptedReadsRef.current.has(run.id) ||
-        isLive(run.status) ||
-        hydratedStatusByRunRef.current.get(run.id) !== run.status ||
-        errorsByRunRef.current.has(run.id) ||
-        sequence(run.id).needsCatchup;
-      if (needsRefresh) {
-        if (historyReadsRef.current.has(run.id)) {
-          if (
-            retryChanged ||
-            companyChanged ||
-            becameActive ||
-            inFlightStatusByRunRef.current.get(run.id) !== run.status ||
-            sequence(run.id).needsCatchup
-          ) {
-            pendingRefreshRef.current.add(run.id);
-          }
-        } else {
-          void refreshRun(run);
-        }
-      }
+      if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || isLive(run.status)
+        || hydratedStatusByRun.get(run.id) !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun(run);
     }
-  }, [nativeRuns, retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory, abortRun, abortAllRuns]);
+    return () => {
+      cancelled = true;
+      refreshByRunRef.current.clear();
+      controller.abort();
+      for (const [id, signal] of historyReadsRef.current) if (signal === controller.signal) {
+        interruptedReadsRef.current.add(id);
+        historyReadsRef.current.delete(id);
+      }
+      for (const timer of timers.values()) window.clearTimeout(timer);
+    };
+  }, [nativeRuns, retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
 
   const transcriptByRun = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();

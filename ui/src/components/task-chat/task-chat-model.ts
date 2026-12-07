@@ -172,6 +172,9 @@ export interface TaskChatMessageItem {
   interstitial?: boolean;
   /** Epoch ms of the message's first streamed chunk. */
   atMs?: number;
+  /** First authored event, independent of a later canonical completion. */
+  authoredAtMs?: number;
+  eventSeq?: number;
   /** Index of the latest transcript event folded into this logical block. */
   transcriptIndex?: number;
   /**
@@ -202,6 +205,9 @@ export interface TaskChatMessageItem {
 export interface TaskChatThinkingItem {
   id: string;
   kind: "thinking";
+  /** Authoring boundary for render-only saved-answer insertion. */
+  atMs?: number;
+  eventSeq?: number;
   lines: string[];
   streaming?: boolean;
   /** When true, render collapsed ("Worked for N") with an expand affordance. */
@@ -228,6 +234,9 @@ export interface TaskChatAutoReview {
 export interface TaskChatToolItem {
   id: string;
   kind: "tool";
+  /** First invocation, not its later result/update time. */
+  atMs?: number;
+  eventSeq?: number;
   name: string;
   /** Raw ACP tool name pre-collapse ("mcp__server__tool") for taxonomy lookup. */
   rawName?: string;

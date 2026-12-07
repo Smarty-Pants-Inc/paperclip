@@ -4,7 +4,7 @@ import type { TranscriptEntry } from "@/adapters";
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
 import { createBridgeCallPairing } from "./bridge-call-pairing";
-import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
+import { canonicalRunnerItemId as normalizedItemId, canonicalRunnerToolResult, canonicalRunnerItemText, canonicalRunnerEventId, canonicalRunnerContentVersion, canonicalRunnerChannel, suppressStructuredFinalDelta, structuredResultSummary, workspaceChangeEntry } from "@/adapters/paperclip-runner";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -700,6 +700,7 @@ interface NativeToolItemDetails {
   input?: unknown;
   result?: unknown;
   isError: boolean;
+  startedAt?: string;
 }
 
 function nativeToolItemDetails(
@@ -715,11 +716,16 @@ function nativeToolItemDetails(
   const id = kind === "toolresult"
     ? text(item.tool_use_id) ?? text(item.id)
     : text(item.id);
+  const startedAt = [item.startedAt, item.createdAt].find((value): value is string =>
+    typeof value === "string" && Number.isFinite(Date.parse(value)));
   return {
     id,
     kind,
     details: {
       name: text(item.name),
+      // A completed-only record can still carry its call's authored time.
+      // Completion/emission time is not a substitute for a missing start.
+      ...(startedAt ? { startedAt } : {}),
       ...(Object.prototype.hasOwnProperty.call(item, "input")
         ? { input: item.input }
         : {}),
@@ -902,8 +908,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       envelope: Record<string, unknown>;
     }
   >();
-  const completedAgentMessageIds = new Set<string>();
-  const completedReasoningIds = new Set<string>();
+  const completedAgentMessages = new Map<string, { payload: Record<string, unknown>; ts: string }>();
+  const completedReasoning = new Map<string, { payload: Record<string, unknown>; ts: string }>();
+  const emittedCompletedItems = new Set<string>();
   const completionItemIdentityById = new Map<string, ItemIdentity>();
   const nativeToolItemsById = new Map<string, NativeToolItemDetails>();
   // An edit call reports an optimistic patch when it starts and the exact one
@@ -934,7 +941,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType.startsWith("tool.execution.")) bridgeCalls.execution(event.eventType, payload);
     else if (event.eventType === "item.started") {
       const tool = nativeToolItemDetails(payload);
-      if (tool?.kind === "tooluse" && tool.id) bridgeCalls.bridgeCall(tool.id, tool.details.name);
+      const envelope = record(event.payload?.prpEvent);
+      const toolItemId = tool?.kind === "tooluse" && envelope ? normalizedItemId(envelope, payload, record(event)?.sourceEventId) : null;
+      if (tool && toolItemId) bridgeCalls.bridgeCall(toolItemId, tool.details.name);
     }
   }
   for (const event of orderedEvents) {
@@ -953,10 +962,11 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (!itemId) continue;
     const toolItem = nativeToolItemDetails(payload);
     if (toolItem) {
-      const toolId = (toolItem.id && bridgeCalls.pairedExecution(toolItem.id)) ?? toolItem.id ?? itemId;
+      const toolId = (itemId && bridgeCalls.pairedExecution(itemId)) ?? itemId;
       const previous = nativeToolItemsById.get(toolId);
       nativeToolItemsById.set(toolId, {
         name: toolItem.details.name ?? previous?.name ?? null,
+        startedAt: toolItem.details.startedAt ?? previous?.startedAt ?? (event.eventType === "item.started" ? timestamp(event, envelope) : undefined),
         ...(toolItem.details.input !== undefined
           ? { input: toolItem.details.input }
           : previous?.input !== undefined
@@ -978,14 +988,16 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType !== "item.completed") continue;
     const kind = identity.kind;
     if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
-      completedAgentMessageIds.add(itemId);
+      completedAgentMessages.set(itemId, { payload, ts: timestamp(event, envelope) });
     }
     if (kind === "reasoning" && itemId && normalizedItemText(payload)) {
-      completedReasoningIds.add(itemId);
+      completedReasoning.set(itemId, { payload, ts: timestamp(event, envelope) });
     }
   }
 
   const itemIdentityById = new Map<string, ItemIdentity>();
+  const inlineOffsets = new Map<string, number>();
+  const inputItemIds = new Set<string>();
   // Context occupancy rides on usage items. A compaction divider takes its
   // "before" size from the last report and its "after" size from the next.
   let latestContextUsedTokens: number | null = null;
@@ -998,6 +1010,12 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let lastAssistantDeltaItemId: string | null = null;
   let lastAssistantDeltaMessageId: string | null = null;
   for (const event of orderedEvents) {
+    // Every row keeps its durable cursor, including tools/cards whose clock
+    // can equal a delivery event's clock. Preserve object identity for updates.
+    const append = (...rows: TranscriptEntry[]) => {
+      for (const row of rows) row.eventSeq ??= event.seq;
+      entries.push(...rows);
+    };
     const envelope = record(event.payload?.prpEvent);
     if (
       !envelope
@@ -1018,6 +1036,36 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       itemIdentityById.set(itemId, itemIdentity);
     }
     const itemKind = itemIdentity.kind;
+
+    if (event.eventType === "turn.completed" || event.eventType === "turn.failed" || event.eventType === "turn.cancelled") {
+      append({ kind: "system", text: "", ts, steeringEvent: { kind: "end", turnId: text(envelope.turnId) } });
+      continue;
+    }
+
+    // Keep delivery evidence in the projection, not as a visible system row.
+    // The ACK item names the question; userMessage marks when the session read
+    // it. These are the same events used by unreadSteeredMessageIds on recovery.
+    if (itemKind === "usermessage") {
+      // Some saved streams retain only completed items. The first occurrence
+      // is the read point; started+completed for one input must not split twice.
+      // Empty input content is control evidence, never a chat bubble.
+      if ((event.eventType === "item.started" || event.eventType === "item.completed") &&
+          itemId && !inputItemIds.has(itemId)) {
+        inputItemIds.add(itemId);
+        append({ kind: "system", text: "", ts, steeringEvent: {
+          kind: "input", turnId: text(envelope.turnId), inputId: itemId,
+          ...(/^\/compact(?:\s|$)/.test(normalizedItemText(payload)?.trim() ?? "") ? { command: true } : {}),
+        } });
+      }
+      continue;
+    }
+    if (event.eventType === "item.completed" && itemKind === "steeringacknowledgement") {
+      append({ kind: "system", text: "", ts, steeringEvent: {
+        kind: "ack", turnId: text(envelope.turnId),
+        commentId: /:steer:(.+)$/.exec(itemId ?? "")?.[1],
+      } });
+      continue;
+    }
 
     if (event.eventType === "item.completed" && payload.kind === "usage") {
       const context = contextUsageFromUsagePayload(payload.usage);
@@ -1047,7 +1095,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       };
       if (compaction.postTokens === null) awaitingPostCompaction = compaction;
       lastCompaction = compaction;
-      entries.push({
+      append({
         kind: "provider_activity",
         ts,
         family: "context",
@@ -1060,68 +1108,40 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       continue;
     }
 
-    if (event.eventType === "item.delta" && isAssistantItemKind(itemKind)) {
-      const value = normalizedItemText(payload);
-      if (!value || !itemId) continue;
-      // Once the loss-resistant completion is present, prefer its full text.
-      // Before that point the deltas still provide the live streaming view.
-      if (completedAgentMessageIds.has(itemId)) continue;
-      const channel = itemIdentity.assistantChannel;
-      const messageId = providerMessageId(payload);
-      const startsNewMessage =
-        lastAssistantDeltaIndex === entries.length - 1
-        && lastAssistantDeltaItemId === itemId
-        && messageId !== null
-        && lastAssistantDeltaMessageId !== null
-        && messageId !== lastAssistantDeltaMessageId;
-      entries.push({
-        kind: "assistant",
-        ts,
-        text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
-        delta: true,
-        channel,
-        itemId,
-      });
-      lastAssistantDeltaIndex = entries.length - 1;
-      lastAssistantDeltaItemId = itemId;
-      lastAssistantDeltaMessageId = messageId;
-      continue;
-    }
-
-    if (event.eventType === "item.completed" && isAssistantItemKind(itemKind)) {
-      // A `<proposed_plan>` block is shown by its plan proposal card instead.
-      const raw = normalizedItemText(payload) ?? "";
+    // A final answer has one owner. Inline reasoning/progress instead keeps
+    // each delta's durable event time/cursor, so a long item can continue below
+    // a steer without pulling its earlier words down (or later words up).
+    // Completion supplies canonical text but must not erase those boundaries.
+    if ((event.eventType === "item.delta" || event.eventType === "item.completed") &&
+      (isAssistantItemKind(itemKind) || itemKind === "reasoning")) {
+      if (event.eventType === "item.delta" && !itemId) continue;
+      const completion = itemId ? (itemKind === "reasoning" ? completedReasoning : completedAgentMessages).get(itemId) : undefined;
+      const contentIdentity = completion ? resolveItemIdentity(completion.payload, itemIdentity) : itemIdentity;
+      const inline = itemKind === "reasoning" || contentIdentity.assistantChannel !== "final";
+      if (!inline && completion && itemId && emittedCompletedItems.has(itemId)) continue;
+      let raw = normalizedItemText(completion?.payload ?? payload) ?? "";
+      if (inline && itemId) {
+        const offset = inlineOffsets.get(itemId) ?? 0;
+        const length = event.eventType === "item.delta" ? (normalizedItemText(payload) ?? "").length : raw.length - offset;
+        raw = completion ? raw.slice(offset, offset + Math.max(0, length)) : raw;
+        inlineOffsets.set(itemId, offset + raw.length);
+        if (event.eventType === "item.completed" && !raw) {
+          const last = entries.findLast(entry => entry.kind === "thinking" && entry.itemId === itemId);
+          if (last?.kind === "thinking") last.lifecycle = "completed";
+        }
+      }
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : raw;
       if (!value) continue;
-      const channel = itemIdentity.assistantChannel;
-      entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}) });
-      continue;
-    }
-
-    if (event.eventType === "item.delta" && itemKind === "reasoning") {
-      const value = normalizedItemText(payload);
-      if (!value || !itemId || completedReasoningIds.has(itemId)) continue;
-      entries.push({
-        kind: "thinking",
-        ts,
-        text: value,
-        delta: true,
-        lifecycle: "started",
-        channel: itemIdentity.reasoningChannel,
-        itemId,
-      });
-      continue;
-    }
-
-    if (event.eventType === "item.completed" && itemKind === "reasoning") {
-      const value = normalizedItemText(payload);
-      if (!value) continue;
-      entries.push({
-        kind: "thinking",
-        ts,
-        text: value,
-        lifecycle: "completed",
-        channel: itemIdentity.reasoningChannel,
+      if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
+      const delta = inline || (!completion && event.eventType === "item.delta");
+      append(itemKind === "reasoning" ? {
+        kind: "thinking", ts, text: value, ...(delta ? { delta: true } : {}), completedAt: completion?.ts,
+        lifecycle: event.eventType === "item.completed" ? "completed" : "started",
+        channel: contentIdentity.reasoningChannel,
+        ...(itemId ? { itemId } : {}),
+      } : {
+        kind: "assistant", ts, text: value, ...(delta ? { delta: true } : {}), completedAt: completion?.ts,
+        channel: contentIdentity.assistantChannel,
         ...(itemId ? { itemId } : {}),
       });
       continue;
@@ -1129,7 +1149,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
 
     if (event.eventType === "item.completed" && payload.kind === "verification") {
       const entry = verificationActivityEntry(payload, itemId, ts);
-      if (entry) entries.push(entry);
+      if (entry) append(entry);
       continue;
     }
 
@@ -1152,12 +1172,14 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const presentation = toolPresentation({}, nativeToolItem);
       if (!startedToolIds.has(toolId)) {
         startedToolIds.add(toolId);
-        entries.push({
+        append({
           kind: "tool_call",
           ts,
           name: presentation.name,
           input: presentation.input,
           toolUseId: toolId,
+          firstSeenAt: nativeToolItem.startedAt,
+          ...(nativeToolItem.startedAt ? {} : { authoredAtUnknown: true }),
         });
       }
       if (
@@ -1167,7 +1189,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         && !completedToolIds.has(toolId)
       ) {
         completedToolIds.add(toolId);
-        entries.push({
+        append({
           kind: "tool_result",
           ts,
           toolUseId: toolId,
@@ -1183,7 +1205,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     // and category for the shared notice row instead of serializing an input blob.
     if (event.eventType === "provider.notice.recorded" && payload.schema === "paperclip.provider.notice.v1") {
       if (isRunLogOnlyProviderEvent(event.eventType, payload)) continue;
-      entries.push({
+      append({
         kind: "provider_activity",
         ts,
         family: "provider_notice",
@@ -1199,7 +1221,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     // The plan carries its steps to the turn plan card, so keep the full
     // snapshot instead of flattening it into a generic tool row.
     if (event.eventType === "plan.updated" && payload.schema === "paperclip.plan.updated.v1" && text(payload.planId)) {
-      entries.push({
+      append({
         kind: "provider_activity",
         ts,
         family: "plan",
@@ -1228,7 +1250,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const markdown = text(payload.markdown) ?? proposedPlanMarkdown(proposalMarkdownById.get(proposalId) ?? "");
       if (completed) completedProposalIds.add(proposalId);
       proposalMarkdownById.set(proposalId, markdown);
-      entries.push(planProposalEntry(ts, event.eventType, proposalId, markdown, completed, payload));
+      append(planProposalEntry(ts, event.eventType, proposalId, markdown, completed, payload));
       continue;
     }
 
@@ -1238,7 +1260,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       if (completedProposalIds.has(itemId)) continue;
       const accumulated = (proposalMarkdownById.get(itemId) ?? "") + (normalizedItemText(payload) ?? "");
       proposalMarkdownById.set(itemId, accumulated);
-      entries.push(planProposalEntry(ts, "plan.proposed", itemId, proposedPlanMarkdown(accumulated), false, {}));
+      append(planProposalEntry(ts, "plan.proposed", itemId, proposedPlanMarkdown(accumulated), false, {}));
       continue;
     }
 
@@ -1247,7 +1269,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if ((event.eventType === "hook.started" || event.eventType === "hook.completed")
       && payload.schema === "paperclip.hook.v1" && text(payload.hookId)) {
       const outcome = text(payload.outcome) ?? text(payload.status);
-      entries.push({
+      append({
         kind: "provider_activity",
         ts,
         family: "hook",
@@ -1262,7 +1284,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if ((event.eventType === "safety.review.started" || event.eventType === "safety.review.completed")
       && payload.schema === "paperclip.safety.review.v1" && text(payload.reviewId)) {
       const decision = text(payload.decision);
-      entries.push({
+      append({
         kind: "provider_activity",
         ts,
         family: "safety",
@@ -1284,7 +1306,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       && text(payload.delegationId)
     ) {
       const status = text(payload.status);
-      entries.push({
+      append({
         kind: "provider_activity",
         ts,
         family: "delegation",
@@ -1305,7 +1327,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
 
     const cardActivity = cardProviderActivityEntry(event, payload, ts);
     if (cardActivity) {
-      entries.push(cardActivity);
+      append(cardActivity);
       continue;
     }
 
@@ -1313,7 +1335,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (providerActivity) {
       if (!startedToolIds.has(providerActivity.id)) {
         startedToolIds.add(providerActivity.id);
-        entries.push({
+        append({
           kind: "tool_call",
           ts,
           name: providerActivity.name,
@@ -1322,7 +1344,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         });
       }
       if (providerActivity.terminal) {
-        entries.push({
+        append({
           kind: "tool_result",
           ts,
           toolUseId: providerActivity.id,
@@ -1338,7 +1360,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       (event.eventType === "workspace.change.updated" || event.eventType === "workspace.diff.recorded")
       && payload.schema === "paperclip.workspace.diff.v1"
     ) {
-      entries.push(workspaceChangeEntry(payload, ts));
+      append(workspaceChangeEntry(payload, ts));
       continue;
     }
 
@@ -1367,7 +1389,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         startedToolIds.add(executionId);
         const fileChanges = fileChangesByExecutionId.get(executionId);
         const editedPath = text(record(fileChanges?.[0])?.path);
-        entries.push({
+        append({
           kind: "tool_call",
           ts,
           name: presentation.name,
@@ -1379,7 +1401,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           detail,
           ...(parentToolUseId ? { parentToolUseId } : {}),
         });
-        if (firstEmission) entries.push(...fileChangeDiffEntries(fileChanges, executionId, ts));
+        if (firstEmission) append(...fileChangeDiffEntries(fileChanges, executionId, ts));
       }
       if (event.eventType === "tool.execution.completed" && !completedToolIds.has(executionId)) {
         completedToolIds.add(executionId);
@@ -1387,7 +1409,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         const content = output ?? (nativeToolItem
           ? serializedNativeToolResult(nativeToolItem)
           : "");
-        entries.push({
+        append({
           kind: "tool_result",
           ts,
           toolUseId: executionId,
@@ -1451,7 +1473,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       });
       if (entry) {
         runtimeRequests.set(entry.requestId, entry);
-        entries.push(entry);
+        append(entry);
       }
       continue;
     }
@@ -1459,7 +1481,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "run.terminal") {
       const terminal = runTerminalEntry(payload, ts);
       if (terminal) {
-        entries.push(terminal);
+        append(terminal);
         terminalsByRun.set(event.runId, {
           entry: terminal,
           seq: event.seq,
@@ -1488,7 +1510,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       if (!hasRunResult) {
         const entry = runResultEntry(result, ts);
-        entries.push(entry);
+        append(entry);
         const continuation = record(result.continuation);
         const sourceEventId = text(envelope.sourceEventId);
         const sourceInstanceId = text(envelope.sourceInstanceId);

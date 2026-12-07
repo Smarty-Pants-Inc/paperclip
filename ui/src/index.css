@@ -613,7 +613,7 @@
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
   --mobile-nav-height: 4rem;
-  --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
+  --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--mobile-nav-bottom));
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
   --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
@@ -903,7 +903,17 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   }
 }
 
+/* An answer owns its ending row from its first text, including touch actions. */
+.task-chat-answer-footer-slot {
+  width: 100%;
+  min-height: calc(var(--spacing) * 9);
+}
+
 @media (pointer: coarse) {
+  .task-chat-answer-footer-slot {
+    min-height: calc(var(--spacing) * 13);
+  }
+
   /* iOS Safari zooms when focusing text smaller than 16px. Floor the small
      typography tokens on editable controls, preserving larger title sizes. */
   input,
@@ -1893,6 +1903,16 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   font-size: inherit;
   font-weight: inherit;
   line-height: inherit;
+}
+
+/* Inline reasoning shares the answer's inset and type; only tone and italic differ. */
+.task-chat-reasoning-inline .paperclip-markdown,
+.task-chat-reasoning-inline .paperclip-markdown :is(p, h1, h2, h3, h4, h5, h6, strong, em, a) {
+  color: inherit;
+  font-style: inherit;
+}
+.task-chat-reasoning-inline .paperclip-markdown code {
+  font-style: normal;
 }
 
 /* Activity rows stay on one bounded line until explicitly expanded. The mask
@@ -5363,7 +5383,7 @@ html:not(.dark) .coordinator-sidebar {
 .coordinator-workspace [data-conversation-text] { font-size: var(--coordinator-body-size); line-height: var(--coordinator-body-leading); }
 .coordinator-workspace [data-conversation-text="progress"] { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-workspace [data-conversation-text] .paperclip-markdown { font-size: inherit; line-height: inherit; }
-.coordinator-workspace [data-conversation-text="human"] { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
+.coordinator-workspace [data-conversation-text="human"]:not([data-delivery-state="unheard"]) { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
 .coordinator-workspace [data-question-answer] { background: var(--card); }
 .dark .coordinator-workspace [data-question-answer] { background: var(--muted); }
 .coordinator-workspace .task-chat-composer-dock {

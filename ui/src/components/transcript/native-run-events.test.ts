@@ -73,6 +73,22 @@ function runResult(summary: string): Record<string, unknown> {
   };
 }
 
+describe("completed-only tool start custody", () => {
+  it.each([true, false])("uses only a persisted start, never completion as the start (stamp=%s)", stamped => {
+    const startedAt = "2026-08-25T18:00:01.000Z";
+    const transcript = nativeRunEventsToTranscript([itemEvent(9, "item.completed", "sleep", {
+      kind: "dynamicToolCall", item: { type: "tool_use", id: "sleep", name: "Bash",
+        input: { command: "sleep 20" }, result: "done", ...(stamped ? { startedAt } : {}) },
+    })]);
+    const call = transcript.find(entry => entry.kind === "tool_call");
+    expect(call?.kind === "tool_call" && call.firstSeenAt).toBe(stamped ? startedAt : undefined);
+    expect(call?.kind === "tool_call" && Boolean(call.authoredAtUnknown)).toBe(!stamped);
+    const tool = transcriptToTaskChatItems(transcript, { runId: RUN_ID, agentName: "Agent", running: false })
+      .find(item => item.kind === "tool");
+    expect(tool?.atMs).toBe(stamped ? Date.parse(startedAt) : undefined);
+  });
+});
+
 describe("provider notice presentation", () => {
   it("omits unrelated information from saved chat without removing warnings or responses", () => {
     const legacyNotice = {
