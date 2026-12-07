@@ -5436,6 +5436,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           ) : null
                         }
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${Boolean(blockedChatNotice)}`}
+                        followKey={localStatusSend?.clientRequestId}
                         className={isMobile ? undefined : "pt-3"}
                       />
                     )}

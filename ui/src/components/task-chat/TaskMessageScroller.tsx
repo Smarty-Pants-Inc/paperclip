@@ -33,6 +33,8 @@ interface TaskMessageScrollerProps {
   children: ReactNode;
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
+  /** Identifies the reader's latest send; one made near latest is followed. */
+  followKey?: unknown;
   className?: string;
 }
 
@@ -52,7 +54,7 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, className, scrollingHistory }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, followKey, className, scrollingHistory }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
   const initialPositionApplied = useRef(false);
@@ -61,6 +63,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
+  const followedKey = useRef(followKey);
+  const readerBottom = useRef(0);
   const easingRef = useRef(false);
   const clientHeightRef = useRef<number | null>(null);
   const clientWidthRef = useRef<number | null>(null);
@@ -127,10 +131,10 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     setPillPhase((phase) => (phase === "hidden" ? phase : motionDisabled() ? "hidden" : "out"));
   }, []);
 
-  const isPinned = useCallback(() => {
+  const isPinned = useCallback((threshold = PIN_THRESHOLD_PX) => {
     const el = ref.current;
     if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_THRESHOLD_PX;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
   }, []);
 
   const scrollToBottom = useCallback(() => {
@@ -207,6 +211,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     const moved = top !== previousScrollTop.current;
     const scrollingUp = top < previousScrollTop.current;
     previousScrollTop.current = top;
+    readerBottom.current = top + ref.current.clientHeight;
     if (previousScrollHeight.current > 0 && pinnedRef.current && !scrollingUp && !upwardIntent.current &&
       ref.current.scrollHeight > previousScrollHeight.current) {
       reconcileContent();
@@ -224,7 +229,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       if (pinnedRef.current) hidePill();
       return;
     }
-    const pinned = requestingHistory.current ? false : isPinned();
+    const pinned = !requestingHistory.current && isPinned(scrollingUp ? 0 : PIN_THRESHOLD_PX);
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
@@ -258,8 +263,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     upwardIntent.current = false;
     const el = ref.current;
     if (!el) return;
-    if (isPinned()) {
-      // Already at (or within threshold of) the bottom: no glide needed.
+    if (isPinned(0)) {
+      // Already at the bottom: no glide needed.
       pinnedRef.current = true;
       hidePill();
       return;
@@ -342,8 +347,13 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       }
       initialPositionApplied.current = true;
     }
+    if (followKey && followedKey.current !== followKey) {
+      followedKey.current = followKey;
+      // Near latest (measured before it was added), the reader's own send is still followed.
+      if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) pinnedRef.current = true;
+    }
     reconcileContent();
-  }, [contentKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
+  }, [contentKey, followKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
     reconcileContent, navigation.key, navigation.hash, navigation.ready]);
 
   return (
