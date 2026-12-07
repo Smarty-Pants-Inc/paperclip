@@ -12,10 +12,10 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import { HtmlArtifactPreview } from "@/components/HtmlArtifactPreview";
 import { FilePreviewModeToggle, type FilePreviewMode } from "@/components/FilePreviewModeToggle";
 import { isHtmlPreview } from "@/lib/html-preview";
-import { attachmentDownloadPath, isMarkdownAttachment, isTextAttachment } from "@/lib/issue-attachments";
+import { attachmentDownloadPath, canPreviewTextAttachment, isMarkdownAttachment } from "@/lib/issue-attachments";
 import { queryKeys } from "@/lib/queryKeys";
 
-import { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
+import { readTextPreview } from "@/lib/text-preview";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 export { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
@@ -61,7 +61,7 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   });
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
-  const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
+  const eligible = attachment && canPreviewTextAttachment(attachment);
   const content = useQuery({
     queryKey: ["task-text-attachment", issueId, attachmentId],
     queryFn: async ({ signal }) => readTextPreview(await fetch(
