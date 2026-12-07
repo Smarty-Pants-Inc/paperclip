@@ -194,6 +194,7 @@ export function clearDraft(draftKey: string, attemptId?: string) {
  */
 export interface ComposerSendRequest {
   body: string;
+  chatDelivery?: import("@paperclipai/shared").IssueCommentMetadata["chatDelivery"];
   reopen?: boolean;
   reassignment?: { assigneeAgentId: string | null; assigneeUserId: string | null };
   attachmentIds?: string[];
@@ -233,7 +234,11 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "chatDelivery"].includes(key))) return false;
+  if (row.chatDelivery !== undefined) {
+    const delivery = row.chatDelivery as ComposerSendRequest["chatDelivery"];
+    if (!delivery || !["queue", "interrupt"].includes(delivery.mode) || typeof delivery.targetRunId !== "string") return false;
+  }
   if (typeof row.body !== "string") return false;
   if (row.reopen !== undefined && typeof row.reopen !== "boolean") return false;
   if (row.reassignment !== undefined) {

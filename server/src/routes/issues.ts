@@ -114,6 +114,7 @@ import {
 } from "@paperclipai/db";
 import {
   addIssueCommentSchema,
+  type AddIssueComment,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
   attachmentArtifactWorkProductMetadataSchema,
@@ -17700,64 +17701,7 @@ export function issueRoutes(
         }
       }
       const actor = getActorInfo(req);
-      const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
-        const locked = await queuedCommentQueue.lockBoardQueue({
-          tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
-          allowStoppedTarget: true,
-        });
-        requireQueuedCommentMutationTarget(locked.queue, req.body.queueId, req.body.revision);
-        // Explicit Interrupt is also the fallback when a native turn cannot
-        // accept steering. Cancellation and ordinary admission still own Stop
-        // confirmation, cleanup, and delivery; this click only records intent.
-        if (locked.state !== "deferred" ||
-            !locked.queue.entries.length ||
-            (locked.activeRun && locked.activeRun.agentId !== locked.wake.agentId)) {
-          throw conflict("This queue does not support interruption");
-        }
-        if (locked.activeRun?.status === "running" && locked.activeRun.id !== req.body.targetRunId) {
-          throw conflict("The queued message targets a stale run", { code: "queued_comment_stale_target" });
-        }
-        // A run that has not started its first provider turn takes these
-        // messages into that turn. Stopping it would only discard its setup.
-        if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
-            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
-            await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
-              responsibleUserId: locked.activeRun.responsibleUserId,
-              commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
-            await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
-          return { firstTurnRunId: locked.activeRun.id };
-        }
-        // The click is durable fresh user intent, including when the message
-        // predates a failed run's stop. Keep its content and original attribution.
-        await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, requestId: locked.wake.id });
-        await tx.update(agentWakeupRequests).set({
-          payload: { ...readObject(locked.wake.payload), queuedCommentInterrupt: {
-            actorId: actor.actorId, requestedAt: new Date().toISOString(),
-            ...(locked.queue.protocol === "paperclip_runner_v1" && locked.activeRun?.status === "running"
-              ? { targetRunId: locked.activeRun.id } : {}),
-          } },
-          updatedAt: new Date(),
-        }).where(eq(agentWakeupRequests.id, locked.wake.id));
-        return { runToInterrupt: locked.activeRun?.status === "running" ? locked.activeRun.id : null };
-      }));
-      const firstTurnRunId = "firstTurnRunId" in interruptPlan ? interruptPlan.firstTurnRunId : null;
-      const runToInterrupt = "runToInterrupt" in interruptPlan ? interruptPlan.runToInterrupt : null;
-      // Never hold the issue lock while joining the adapter. Queue edits and
-      // discards stay authoritative until the dispatcher claims the successor.
-      const options = operatorInterruptCancelOptions({ issueId: issue.id, actor });
-      if (runToInterrupt) await heartbeat.cancelRun(runToInterrupt, "Interrupted to send queued messages", {
-        ...options,
-        suppressImmediateRecovery: true,
-        resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: req.body.queueId },
-      });
-      if (!firstTurnRunId) await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, req.body.queueId, { retryCleanup: true });
-      await logActivity(db, {
-        companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
-        agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.queued_comments_interrupted", entityType: "issue", entityId: issue.id,
-        details: { queueId: req.body.queueId, targetRunId: req.body.targetRunId,
-          ...(firstTurnRunId ? { deliveredWithFirstTurnOfRunId: firstTurnRunId } : {}) },
-      });
+      const firstTurnRunId = await interruptSavedQueue(issue, actor, req.body);
       const currentIssue = await svc.getById(issue.id);
       const queue = await queuedCommentQueue.readBoardQueue({
         executor: db, issue: currentIssue ?? issue,
@@ -17770,6 +17714,85 @@ export function issueRoutes(
       res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, queue));
     },
   );
+
+  async function interruptSavedQueue(issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>, actor: ReturnType<typeof getActorInfo>,
+    target: { queueId: string; revision: string; targetRunId?: string | null } | { savedCommentId: string; targetRunId: string }) {
+      const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx) => {
+        let queueId: string;
+        if ("savedCommentId" in target) {
+          // Follow this comment's receipt, not the first row of a possibly different queue.
+          const [current] = await tx.select({ runId: issueRows.executionRunId }).from(issueRows).where(and(
+            eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
+          )).for("update");
+          if (current?.runId !== target.targetRunId) return null;
+          const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${target.savedCommentId}`),
+          )).for("update");
+          if (!wake) return null;
+          queueId = wake.id;
+        } else queueId = target.queueId;
+        const locked = await queuedCommentQueue.lockBoardQueue({
+          tx, issue, actor, queueId, targetRunId: target.targetRunId ?? undefined,
+          allowStoppedTarget: true,
+        });
+        if ("savedCommentId" in target) {
+          if (locked.activeRun?.status !== "running" || !locked.queue.entries.some(entry => entry.comment.id === target.savedCommentId)) return null;
+        } else requireQueuedCommentMutationTarget(locked.queue, queueId, target.revision);
+        // Explicit Interrupt is also the fallback when a native turn cannot
+        // accept steering. Cancellation and ordinary admission still own Stop
+        // confirmation, cleanup, and delivery; this click only records intent.
+        if (locked.state !== "deferred" ||
+            !locked.queue.entries.length ||
+            (locked.activeRun && locked.activeRun.agentId !== locked.wake.agentId)) {
+          throw conflict("This queue does not support interruption");
+        }
+        if (locked.activeRun?.status === "running" && locked.activeRun.id !== target.targetRunId) {
+          throw conflict("The queued message targets a stale run", { code: "queued_comment_stale_target" });
+        }
+        // A run that has not started its first provider turn takes these
+        // messages into that turn. Stopping it would only discard its setup.
+        if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
+            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+            await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
+              responsibleUserId: locked.activeRun.responsibleUserId,
+              commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
+            await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
+          return { queueId, firstTurnRunId: locked.activeRun.id, runToInterrupt: null };
+        }
+        // The click is durable fresh user intent, including when the message
+        // predates a failed run's stop. Keep its content and original attribution.
+        await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, requestId: locked.wake.id });
+        await tx.update(agentWakeupRequests).set({
+          payload: { ...readObject(locked.wake.payload), queuedCommentInterrupt: {
+            actorId: actor.actorId, requestedAt: new Date().toISOString(),
+            ...(locked.queue.protocol === "paperclip_runner_v1" && locked.activeRun?.status === "running"
+              ? { targetRunId: locked.activeRun.id } : {}),
+          } },
+          updatedAt: new Date(),
+        }).where(eq(agentWakeupRequests.id, locked.wake.id));
+        return { queueId, firstTurnRunId: null, runToInterrupt: locked.activeRun?.status === "running" ? locked.activeRun.id : null };
+      }));
+      if (!interruptPlan) return null;
+      const { firstTurnRunId, runToInterrupt, queueId } = interruptPlan;
+      // Never hold the issue lock while joining the adapter. Queue edits and
+      // discards stay authoritative until the dispatcher claims the successor.
+      const options = operatorInterruptCancelOptions({ issueId: issue.id, actor });
+      if (runToInterrupt) await heartbeat.cancelRun(runToInterrupt, "Interrupted to send queued messages", {
+        ...options,
+        suppressImmediateRecovery: true,
+        resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: queueId },
+      });
+      if (!firstTurnRunId) await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, queueId, { retryCleanup: true });
+      await logActivity(db, {
+        companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+        agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.queued_comments_interrupted", entityType: "issue", entityId: issue.id,
+        details: { queueId, targetRunId: target.targetRunId,
+          ...(firstTurnRunId ? { deliveredWithFirstTurnOfRunId: firstTurnRunId } : {}) },
+      });
+      return firstTurnRunId;
+  }
 
   router.post(
     "/issues/:id/queued-comments/:commentId/steer",
@@ -19528,6 +19551,7 @@ export function issueRoutes(
         if (req.body.body.trim() !== "/new" && !(await assertBoardCommentNotPaused(req, res, issue))) return;
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
+        const delivery: AddIssueComment["chatDelivery"] = req.body.chatDelivery;
         const publications: ActivityPublication[] = [];
         const comment = await db.transaction(async (tx) => {
           await tx.select({ id: issueRows.id }).from(issueRows).where(and(
@@ -19539,7 +19563,11 @@ export function issueRoutes(
           ));
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(delivery ? { metadata: { version: 1, chatDelivery: delivery, sections: [{ rows: [{ type: "text",
+              text: delivery.mode === "queue" ? "Queued after the current reply" : "Interrupt and send" }] }] } } : {}),
           }, tx);
+          if (saved.metadata?.chatDelivery?.mode !== delivery?.mode || saved.metadata?.chatDelivery?.targetRunId !== delivery?.targetRunId)
+            throw conflict("Message request ID was already used with different send options");
           if (!existing) await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
@@ -19552,6 +19580,9 @@ export function issueRoutes(
         for (const publication of publications) publishActivity(publication);
         await issueReferencesSvc.syncComment(comment.id);
         await deliverConversationComments(db, issue, heartbeat.wakeup);
+        if (delivery?.mode === "interrupt" && issue.executionRunId === delivery.targetRunId) {
+          await interruptSavedQueue(issue, actor, { savedCommentId: comment.id, targetRunId: delivery.targetRunId });
+        }
         res.status(201).json(comment);
         return;
       }

@@ -30,7 +30,7 @@ export function isAutomaticSteeringComment(comment: {
 /** Only ordinary comment wakes may join a live turn; completion/review paths
  * retain their independent admission contract, even when they name a comment. */
 export function isAutomaticSteeringWake(reason: unknown, context: Record<string, unknown>): boolean {
-  return context.forceFreshSession !== true &&
+  return !context.afterRunId && context.forceFreshSession !== true &&
     ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(String(context.wakeReason ?? reason));
 }
 

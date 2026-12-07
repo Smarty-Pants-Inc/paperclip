@@ -330,6 +330,7 @@ export async function claimFirstTurnQueuedInput(
     // message too. Only later arrivals belong to the live-turn steer path.
     const ownsIssue = ownsFirstTurnIssue(issue, run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run) &&
+      record(wake.payload?._paperclipWakeContext).afterRunId !== run.id &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true &&
       (wake.payload?.preDispatchInputOnly !== true || !issue?.conversationAgentId ||
         record(wake.payload?._paperclipWakeContext).conversationSessionGeneration === issue.conversationSessionGeneration));

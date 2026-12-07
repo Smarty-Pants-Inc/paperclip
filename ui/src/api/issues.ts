@@ -1,4 +1,4 @@
-import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
+import type { IssueCommentMetadata, IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
@@ -736,6 +736,7 @@ export const issuesApi = {
     interrupt?: boolean,
     attachmentIds?: string[],
     clientRequestId?: string,
+    chatDelivery?: IssueCommentMetadata["chatDelivery"],
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
@@ -743,6 +744,7 @@ export const issuesApi = {
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
+        ...(chatDelivery ? { chatDelivery } : {}),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
       }),
       hasCommentReceipt,

@@ -45,6 +45,7 @@ export function queuedMessageAutoSteerEligible(input: {
     && queue.protocol === "paperclip_runner_v1"
     && entry.canEdit
     && input.holdsSend
+    && !entry.comment.metadata?.chatDelivery
     && entry.source?.kind !== "interaction"
     && !entry.source?.requiresFreshSession
     && !entry.comment.id.startsWith("optimistic-")

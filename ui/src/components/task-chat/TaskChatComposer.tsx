@@ -122,6 +122,7 @@ interface TaskChatComposerProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    chatDelivery?: ComposerSendRequest["chatDelivery"],
   ) => Promise<void> | void;
   /** New tasks share the editor and controls, but retain their draft until creation succeeds. */
   creation?: {
@@ -147,6 +148,7 @@ interface TaskChatComposerProps {
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
   onStop?: () => Promise<void>;
+  deliveryRunId?: string;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -406,6 +408,7 @@ export function TaskChatComposer({
   onRetainedSubmissionChange,
   onRestoreReady,
   onStop,
+  deliveryRunId,
   confirmedStoppedRunIds,
   stopPending = false,
   workMode,
@@ -938,6 +941,10 @@ export function TaskChatComposer({
     body.trim().length === 0 &&
     draftAttachments.length === 0 &&
     Boolean(onStop);
+  const [delivery, setDelivery] = useState<ComposerSendRequest["chatDelivery"]>();
+  const offerDelivery = Boolean(onStop && deliveryRunId && !showStop && !queuedEdit && body.trim() !== "/new");
+  const chatDelivery = offerDelivery && delivery?.targetRunId === deliveryRunId ? delivery : undefined;
+  const sendLabel = chatDelivery?.mode === "queue" ? "Queue after this reply" : chatDelivery ? "Interrupt and send" : "Send";
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -1073,6 +1080,7 @@ export function TaskChatComposer({
     // text from the composer at the same time. The editor remains writable for
     // the next draft while the request is pending.
     bodyRef.current = "";
+    setDelivery(undefined);
     if (draftTimer.current) {
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
@@ -1140,6 +1148,7 @@ export function TaskChatComposer({
       // an outage can resend it with the same ID instead of losing it.
       request = {
         body: fullBody,
+        ...(chatDelivery ? { chatDelivery } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(reassignment ? { reassignment } : {}),
         ...(attachmentIds.length ? { attachmentIds } : {}),
@@ -1153,7 +1162,9 @@ export function TaskChatComposer({
       }
       sentModeChoice.current = { attemptId, generation: submittedModeGeneration };
       try {
-        if (runSettings) {
+        if (chatDelivery) {
+          await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId, runSettings ?? undefined, chatDelivery);
+        } else if (runSettings) {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
         } else {
           await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
@@ -1263,7 +1274,8 @@ export function TaskChatComposer({
       submission.attemptId,
     ] as const;
     try {
-      if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
+      if (request.chatDelivery) await onAdd(...args, undefined, request.chatDelivery);
+      else if (request.runSettings) await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
       else await onAdd(...args);
     } catch (error) {
       if (!isCurrentAccount()) return "pending";
@@ -1777,6 +1789,17 @@ export function TaskChatComposer({
                 )}
               </button>
             ) : null}
+            {offerDelivery && deliveryRunId && (
+              <select aria-label="Send options" data-testid="task-chat-composer-send-menu"
+                className="h-8 rounded-md bg-muted px-1 text-xs text-foreground" value={chatDelivery?.mode ?? "send"}
+                disabled={disabled || submitting || stopControl.stopping || !!pause || !!uncertainSubmission}
+                onChange={({ currentTarget: { value } }) => setDelivery(value === "queue" || value === "interrupt"
+                  ? { mode: value, targetRunId: deliveryRunId } : undefined)}>
+                <option value="send">Send</option>
+                <option value="queue" data-testid="task-chat-send-mode-queue">Queue</option>
+                <option value="interrupt" data-testid="task-chat-send-mode-interrupt">Interrupt</option>
+              </select>
+            )}
             <button
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}
@@ -1805,7 +1828,7 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
+                        : `${creation?.submitLabel ?? sendLabel} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
               }
               aria-label={
                 showStop
@@ -1816,7 +1839,7 @@ export function TaskChatComposer({
                     ? queuedEdit.stale
                       ? "Queue as new message"
                       : "Save queued message"
-                    : creation?.submitLabel ?? "Send"
+                    : creation?.submitLabel ?? sendLabel
               }
               aria-busy={submitting}
               className={cn(
