@@ -27,7 +27,6 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   'let encodedIdentity="";try{encodedIdentity=fs.readFileSync(identity).toString("base64")}catch{}',
   'const statePath=path.join(path.dirname(identity),"runner-state.json");let raw,state=null;',
   'try{if(fs.lstatSync(statePath).isFile())raw=fs.readFileSync(statePath)}catch{}',
-  'if(raw&&raw.length>6*1024*1024)throw new Error("runner state exceeds inventory limit");',
   'try{const v=JSON.parse(raw?.toString("utf8")||"");if(v&&typeof v==="object"&&!Array.isArray(v))state=v}catch{}',
   'const compact=state&&{runId:typeof state.runId==="string"?(state.runId.length<=36?state.runId:"invalid-run-id"):undefined,',
   'runnerInstanceId:typeof state.runnerInstanceId==="string"?state.runnerInstanceId:undefined,',
