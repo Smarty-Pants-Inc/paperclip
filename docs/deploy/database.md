@@ -101,3 +101,5 @@ The server ends its pools during shutdown (SIGINT/SIGTERM) and when startup fail
 | `postgres://...supabase.com...` | Hosted Supabase |
 
 The Drizzle schema (`packages/db/src/schema/`) is the same regardless of mode.
+
+If your previous fork build ran continuous Pi mode, follow the [pre-upgrade drain](./pi-continuity-upgrade.md) before swapping versions.
