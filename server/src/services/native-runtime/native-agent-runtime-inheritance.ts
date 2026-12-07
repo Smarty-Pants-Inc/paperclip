@@ -18,6 +18,8 @@ export const INHERITABLE_NATIVE_RUNNER_CONFIG_KEYS = [
   "piRpcThinkingLevel",
   "lifecycleMode",
   "modelReasoningEffort",
+  "reasoningEffort",
+  "effort",
   "maxIterations",
   "maxOutputTokens",
   "timeoutSeconds",
