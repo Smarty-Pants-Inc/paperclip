@@ -1247,9 +1247,9 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   });
 
   it.each([
-    { key: "model", continuity: "continuous", retain: true, conversation: true },
+    { key: "model", continuity: "continuous", retain: false, conversation: true },
     { key: "piRpcThinkingLevel", continuity: "continuous", retain: true, conversation: true },
-    { key: "model", continuity: "continuous", retain: true, conversation: false },
+    { key: "model", continuity: "continuous", retain: false, conversation: false },
     { key: "piRpcThinkingLevel", continuity: "continuous", retain: true, conversation: false },
     { key: "model", continuity: "paperclip", retain: false },
     { key: "piRpcThinkingLevel", continuity: "paperclip", retain: false },
@@ -1291,7 +1291,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     { continuity: "continuous", conversation: false, retain: true },
     { continuity: "paperclip", conversation: true, retain: false },
     { continuity: "paperclip", conversation: false, retain: false },
-  ])("idle issue override: model then level in $continuity (agent chat=$conversation) retains session: $retain", async ({ continuity, conversation, retain }) => {
+  ])("idle issue override: model resets; level in $continuity (agent chat=$conversation) retains session: $retain", async ({ continuity, conversation, retain }) => {
     const f = await seed(), cwd = await mkdtemp(join(tmpdir(), "issue-config-continuation-"));
     const mode = vi.spyOn(nativeRuntimeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({
       kind: "legacy", reason: "persisted_legacy_selection", resolverVersion: nativeRuntimeMode.NATIVE_RUNTIME_PROFILE_RESOLVER_VERSION });
@@ -1302,11 +1302,12 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       if (conversation) await db.update(issues).set({ conversationAgentId: f.agentId, conversationUserId: f.userId, conversationState: "active" }).where(eq(issues.id, f.issueId));
       await execute(f);
       const [saved] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
-      for (const adapterConfig of [
+      for (const [index, adapterConfig] of [
         { model: "fixture/model-b", piRpcThinkingLevel: "low" },
         { model: "fixture/model-b", piRpcThinkingLevel: "high" },
         { model: "fixture/model-b", piRpcThinkingLevel: "high", env: { CONTEXT_NOTE: "new" } },
-      ]) {
+      ].entries()) {
+        const retainThisTurn = index > 0 && retain;
         const [idle] = await db.select().from(agents).where(eq(agents.id, f.agentId));
         expect(idle.status).toBe("idle");
         await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig }, updatedAt: new Date() }).where(eq(issues.id, f.issueId));
@@ -1314,11 +1315,11 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
         expect(before.id).toBe(saved.id);
         const next = await execute(f);
         expect(next.input.config).toMatchObject(adapterConfig);
-        expect(next.input.runtime.sessionId).toBe(retain ? "saved-session" : null);
-        expect(next.input.runtime.sessionParams).toEqual(retain ? { sessionId: "saved-session", adapterState: "preserved" } : null);
-        expect(next.finished.sessionIdBefore).toBe(retain ? "saved-session" : null);
+        expect(next.input.runtime.sessionId).toBe(retainThisTurn ? "saved-session" : null);
+        expect(next.input.runtime.sessionParams).toEqual(retainThisTurn ? { sessionId: "saved-session", adapterState: "preserved" } : null);
+        expect(next.finished.sessionIdBefore).toBe(retainThisTurn ? "saved-session" : null);
         expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: {
-          reset: !retain, taskSessionAvailable: true, taskSessionReused: retain,
+          reset: !retainThisTurn, taskSessionAvailable: true, taskSessionReused: retainThisTurn,
         } } });
       }
       await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: {

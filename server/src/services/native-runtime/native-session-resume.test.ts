@@ -1753,9 +1753,9 @@ describe("rebindNativeSessionCheckpoint", () => {
   });
 
   it.each([
-    { key: "model", continuous: true, conversation: true, retain: true },
+    { key: "model", continuous: true, conversation: true, retain: false },
     { key: "piRpcThinkingLevel", continuous: true, conversation: true, retain: true },
-    { key: "model", continuous: true, conversation: false, retain: true },
+    { key: "model", continuous: true, conversation: false, retain: false },
     { key: "piRpcThinkingLevel", continuous: true, conversation: false, retain: true },
     { key: "model", continuous: false, conversation: false, retain: false },
     { key: "piRpcThinkingLevel", continuous: false, conversation: false, retain: false },

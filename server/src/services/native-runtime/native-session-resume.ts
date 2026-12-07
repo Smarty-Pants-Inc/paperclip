@@ -601,8 +601,8 @@ export function nativeSessionProvidersMatch(
   if (previous.kind === "pi_rpc" && current.kind === "pi_rpc" &&
       resolveSessionContinuity(previous.kind, previous.sessionContinuity) === "continuous" &&
       resolveSessionContinuity(current.kind, current.sessionContinuity) === "continuous")
-    return isDeepStrictEqual({ ...previous, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined },
-      { ...current, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined });
+    return isDeepStrictEqual({ ...previous, piRpcThinkingLevel: undefined, sessionContinuity: undefined },
+      { ...current, piRpcThinkingLevel: undefined, sessionContinuity: undefined });
   return JSON.stringify(previous) === JSON.stringify(current);
 }
 

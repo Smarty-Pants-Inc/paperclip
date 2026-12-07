@@ -3259,7 +3259,6 @@ export function resolveTaskSessionConfigFreshness(input: {
   compatibleCategoryMetadata?: readonly EffectiveRunSessionConfigMetadata[];
   wakeResetReason?: string | null;
   preserveLegacySessionWithoutConfigMetadata?: boolean;
-  preserveSessionOnModelChange?: boolean;
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3282,7 +3281,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     configuredModel: input.configuredModel,
     taskSessionParams: input.taskSessionParams,
   });
-  if (!input.preserveSessionOnModelChange && modelChangedSinceTaskSession && taskSessionConfiguredModel) {
+  if (modelChangedSinceTaskSession && taskSessionConfiguredModel) {
     reasons.push(
       `configured model changed from "${taskSessionConfiguredModel}" to "${input.configuredModel}"`,
     );
