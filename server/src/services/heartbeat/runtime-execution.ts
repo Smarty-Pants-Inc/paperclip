@@ -195,6 +195,7 @@ export interface HeartbeatRuntimeExecutionInput {
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
+    onDeferredSpanEvents?: NativeSessionInput["onDeferredSpanEvents"];
     onAdapterMeta: AdapterExecutionContext["onMeta"];
     identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
     appendIdentityRedactedLog: AdapterExecutionContext["onLog"];
@@ -721,6 +722,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
+              onDeferredSpanEvents: input.output.onDeferredSpanEvents,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,

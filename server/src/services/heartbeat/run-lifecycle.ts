@@ -112,9 +112,11 @@ import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
+  appendHeartbeatRunEventBatch,
   type AppendHeartbeatRunEventInput,
+  type AppendHeartbeatRunEventResult,
 } from "../heartbeat-run-events.js";
-import type { AdapterExecutionResult } from "../../adapters/index.js";
+import type { AdapterExecutionResult, AdapterRuntimeEvent } from "../../adapters/index.js";
 import {
   parseObject,
   asBoolean,
@@ -219,6 +221,9 @@ import type { issueTreeControlService } from "../issue-tree-control.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
+type RunEvent = AdapterRuntimeEvent & {
+  retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
+};
 
 /** Lifecycle owns run writes; the service supplies reporting and admission effects. */
 export interface HeartbeatLifecycleDependencies extends Pick<ReturnType<typeof createHeartbeatRunState>,
@@ -2251,20 +2256,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
   }
 
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    event: {
-      eventType: string;
-      stream?: "system" | "stdout" | "stderr";
-      level?: "info" | "warn" | "error";
-      color?: string;
-      message?: string;
-      payload?: Record<string, unknown>;
-      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-    },
+  function prepareRunEvent(
+    run: HeartbeatRun,
+    event: RunEvent,
+    eventAt: Date,
+    currentUserRedactionOptions: CurrentUserRedactionOptions,
   ) {
-    const eventAt = new Date();
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const sanitizedMessage = event.message
       ? redactSensitiveText(
           redactCurrentUserText(event.message, currentUserRedactionOptions),
@@ -2289,7 +2286,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       payload: sanitizedPayload ?? null,
       at: eventAt,
     });
-    const persistedEvent = await appendHeartbeatRunEvent(db, {
+    const input = {
       companyId: run.companyId,
       runId: run.id,
       agentId: run.agentId,
@@ -2300,7 +2297,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       message: sanitizedMessage,
       payload: sanitizedPayload,
       retryExhaustion: event.retryExhaustion,
-    });
+    } satisfies AppendHeartbeatRunEventInput;
+    return { event, input, issueId, progress, eventAt };
+  }
+
+  function publishRunEvent(
+    run: HeartbeatRun,
+    { event, input, issueId, progress, eventAt }: ReturnType<typeof prepareRunEvent>,
+    persistedEvent: AppendHeartbeatRunEventResult,
+  ) {
     if (persistedEvent.disposition === "duplicate") return;
     const seq = persistedEvent.row.seq;
 
@@ -2316,14 +2321,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         stream: event.stream ?? null,
         level: event.level ?? null,
         color: event.color ?? null,
-        message: sanitizedMessage ?? null,
+        message: input.message ?? null,
         currentToolName: progress?.currentToolName ?? null,
         lastAssistantSnippet: progress?.lastAssistantSnippet ?? null,
         lastEventAt: (progress?.lastEventAt ?? eventAt).toISOString(),
         // Mark the stored row, before transport can strip a paintable body.
         // Lifecycle rows share event types with canonical transcript events.
         ...(persistedEvent.row.payload?.prpEvent == null ? { transcriptBody: false } : {}),
-        payload: sanitizedPayload ?? null,
+        payload: input.payload ?? null,
       },
     });
     if (progress && isHeartbeatRunRuntimeStatusActive(run.status)) {
@@ -2340,6 +2345,29 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         lastEventAt: progress.lastEventAt,
       });
       if (status) publishHeartbeatRunRuntimeProgress(status);
+    }
+  }
+
+  async function appendRunEvent(run: HeartbeatRun, event: RunEvent) {
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = prepareRunEvent(run, event, eventAt, currentUserRedactionOptions);
+    const receipt = await appendHeartbeatRunEvent(db, prepared.input);
+    publishRunEvent(run, prepared, receipt);
+  }
+
+  // The caller already deferred these diagnostics; awaited events stay on the single path.
+  async function appendRunEventBatch(run: HeartbeatRun, events: readonly AdapterRuntimeEvent[]) {
+    if (events.length === 0) return;
+    if (events.some((event) => event.eventType !== "run.performance.span")) {
+      throw new Error("heartbeat_run_event_batch_unsupported");
+    }
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = events.map((event) => prepareRunEvent(run, event, eventAt, currentUserRedactionOptions));
+    const receipts = await appendHeartbeatRunEventBatch(db, prepared.map(({ input }) => input));
+    for (const [index, receipt] of receipts.entries()) {
+      publishRunEvent(run, prepared[index]!, receipt);
     }
   }
 
@@ -3227,6 +3255,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   return {
     appendRunEvent,
+    appendRunEventBatch,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,
