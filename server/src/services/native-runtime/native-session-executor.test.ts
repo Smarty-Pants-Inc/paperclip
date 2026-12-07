@@ -12237,7 +12237,7 @@ describe("native session same-turn steering", () => {
       { source: "instance default", delivery: "queued", busy: false },
       { source: "agent env", delivery: "queued", busy: true },
       { source: "instance default", delivery: "queued", busy: true },
-    ] as const)("v11/v12 $source save answers $delivery person input exactly once with the expected Pi session (busy=$busy)", async ({ source, delivery, busy }) => {
+    ] as const)("v11/v12 $source save answers $delivery person input exactly once (busy=$busy)", async ({ source, delivery, busy }) => {
       const { agentService } = await import("../agents.js");
       const { secretService } = await import("../secrets.js");
       const { companyMemberships, environments, agentTaskSessions } = await import("@paperclipai/db");
@@ -12251,8 +12251,9 @@ describe("native session same-turn steering", () => {
       const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), userId = randomUUID(), sessionId = randomUUID();
       const scope = { companyId, agentId, issueId, runId };
       const settings = instanceSettingsService(db), originalSettings = await settings.get();
-      const freshSession = source === "instance default", nextSessionId = freshSession ? randomUUID() : sessionId;
-      const selectedEnvironments = freshSession ? await db.insert(environments).values([
+      const freshSession = source === "instance default";
+      const nextSessionId = freshSession ? randomUUID() : sessionId;
+      const selectedEnvironments = source === "instance default" ? await db.insert(environments).values([
         { name: `V11 old ${companyId}`, driver: "sandbox", status: "active", config: { provider: "fixture" }, envVars: { CONTEXT_NOTE: "old" } },
         { name: `V11 current ${companyId}`, driver: "sandbox", status: "active", config: { provider: "fixture" }, envVars: { CONTEXT_NOTE: "current" } },
       ]).returning() : [];
@@ -12303,9 +12304,9 @@ describe("native session same-turn steering", () => {
         sessionDisplayId: sessionId, lastRunId: runId,
         sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, "fixture/model", initial.sessionConfigMetadata) }).returning();
       let running: Promise<unknown> | undefined;
-      const final = (binding: { runId: string }, id: string, text: string, answers: string[] = [], normalizedSessionId = sessionId): PrpEvent => ({
+      const final = (binding: { runId: string }, id: string, text: string, answers: string[] = []): PrpEvent => ({
         schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1, priority: 0,
-        emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId, eventType: "item.completed",
+        emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: sessionId, eventType: "item.completed",
         turnId: "provider-turn-1", runId: binding.runId, itemId: id, sourceEventId: id, payload: { kind: "agentMessage", channel: "final", text, answers },
       });
       try {
@@ -12388,7 +12389,7 @@ describe("native session same-turn steering", () => {
           await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeSessionId: nextSessionId, nativeIssueId: issueId }).where(eq(heartbeatRuns.id, next.id));
           state.release = null;
           ({ running } = await startActiveSession(nextExecution, leaseDb(nextExecution, {}, {})));
-          const answer = final(nextExecution.binding, "queued-answer", prepared.configuredTaskEnvironment.CONTEXT_NOTE, [comment.id], nextSessionId);
+          const answer = { ...final(nextExecution.binding, "queued-answer", prepared.configuredTaskEnvironment.CONTEXT_NOTE, [comment.id]), normalizedSessionId: nextSessionId };
           await publish({ db, execution: nextExecution, cursor: 100, event: answer });
           await publish({ db, execution: nextExecution, cursor: 100, event: answer });
           (state.release as (() => void) | null)?.(); await running; running = undefined;
