@@ -60,9 +60,11 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       sourceRun: { id: runId, status: "failed", errorCode: "reusable_sandbox_resume_failed" } });
     expect((await notice()).body).toContain("Press Retry to start it again.");
     expect((await notice()).body).not.toContain("Paperclip tries again automatically.");
+    await db.update(issueComments).set({ clientRequestId: randomUUID() }).where(eq(issueComments.id, message.id));
+    expect(await project()).toMatchObject({ state: "working", canRetry: false });
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
       triggerDetail: "system", reason: "issue_comment", status: "deferred_issue_execution",
-      payload: { issueId: issue.id, queuedCommentIds: [message.id] } }).returning();
+      idempotencyKey: `conversation-comment:${message.id}`, payload: { issueId: issue.id, queuedCommentIds: [message.id] } }).returning();
     expect(await project()).toMatchObject({ state: "working", canRetry: false });
     expect((await project())?.unansweredCommentId).toBeUndefined();
     expect((await notice()).body).toContain("Paperclip tries again automatically.");
