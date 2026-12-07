@@ -1050,6 +1050,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
+      // Task before run, in a checkout's order. After a legacy lease renewal the run write below
+      // re-checks the run's task foreign key, and must not wait for the task while holding the run.
+      await tx.execute(sql`select 1 from issues where id = ${issueRef.id} and company_id = ${agent.companyId} for key share`);
       const lockedRun = await measureRunPhase("runtime_selection.row_lock", () => tx
         .select()
         .from(heartbeatRuns)
