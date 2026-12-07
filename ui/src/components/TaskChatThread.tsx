@@ -3908,7 +3908,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // the live-run record can hold its first value for the whole run.
   const liveExecution = (liveRun ? linkedRunMetaById.get(liveRun.id)?.execution : undefined) ?? liveRun?.execution ?? null;
   const tailEnded = tailEntries.some((entry) => entry.kind === "run_terminal") || liveExecution?.phase === "finishing";
-  const tailBeforeTurn = !!liveRun && (!paperclipRunnerTail || tailTimelineAnchors.length === 0) && !tailEnded && !isTerminalRunStatus(liveRun.status) &&
+  // A slot reserved at send time for one of this run's own opening inputs is not a steer.
+  const tailBeforeTurn = !!liveRun && (!paperclipRunnerTail || !steeringSlotsByRun.get(tailRunId ?? "")?.some(slot =>
+    !openingInputsByRun.get(tailRunId ?? "")?.questionIds.has(slot.id))) && !tailEnded && !isTerminalRunStatus(liveRun.status) &&
     (!liveExecution || ["working", "reconnecting"].includes(liveExecution.phase) || (liveExecution.phase === "queued" && !liveExecution.cause)) &&
     !tailEntries.some(entry => ["assistant", "thinking", "tool_call", "tool_result", "result"].includes(entry.kind) ||
       (entry.kind === "system" && entry.text === "Turn started"));
