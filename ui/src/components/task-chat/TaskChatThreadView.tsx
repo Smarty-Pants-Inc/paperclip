@@ -92,6 +92,8 @@ interface TaskChatThreadViewProps {
   tail?: ReactNode;
   /** Optional streaming-aware key when `tail` changes without changing `items`. */
   contentKey?: unknown;
+  /** Identifies the reader's latest send, so the scroller brings it into view. */
+  followKey?: unknown;
   className?: string;
   /** When false, render the list without the scroll container (e.g. previews). */
   scroll?: boolean;
@@ -371,6 +373,7 @@ export function TaskChatThreadView({
   retryFailedRunId = null,
   tail,
   contentKey,
+  followKey,
   className,
   scroll = true,
   attachments = EMPTY_ATTACHMENTS,
@@ -566,7 +569,7 @@ export function TaskChatThreadView({
   if (!scroll) return body;
 
   return (
-    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} scrollingHistory={scrollingHistory}>
+    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} followKey={followKey} scrollingHistory={scrollingHistory}>
       {body}
     </TaskMessageScroller>
   );
