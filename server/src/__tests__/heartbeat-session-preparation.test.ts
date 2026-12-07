@@ -3721,7 +3721,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   it.each([
     { category: "instructions", retain: true },
     { category: "adapterConfig", retain: false },
-    { category: "environment", retain: true },
+    { category: "environment", retain: false },
     { category: "envBindings", retain: true },
     { category: "runtimeSkills", retain: true },
     { category: "agentRuntimeConfig", retain: false },
@@ -3732,7 +3732,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     { category: "instructions,runtimeSkills", retain: true },
     { category: "adapterConfig,runtimeSkills", retain: false },
     { category: "instructions", retain: true, workspaceChanged: true },
-    { category: "environment", retain: true, workspaceChanged: true },
+    { category: "environment", retain: false, workspaceChanged: true },
     { category: "runtimeSkills", retain: true, workspaceChanged: true },
     { category: "missing", retain: false },
     { category: "version", retain: false },
