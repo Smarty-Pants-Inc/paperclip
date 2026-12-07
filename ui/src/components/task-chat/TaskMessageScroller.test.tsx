@@ -498,7 +498,8 @@ describe("TaskMessageScroller", () => {
     render(1);
     const el = scroller();
     fakeGeometry(el);
-    await scrollTo(el, 100); // 500px from bottom → unpinned
+    await scrollTo(el, 600);
+    await scrollTo(el, 553); // 47px up from the bottom → unpinned
     await waitForPill(true);
     const btn = pill();
     expect(btn).not.toBeNull();
@@ -511,7 +512,7 @@ describe("TaskMessageScroller", () => {
     expect(btn!.textContent).toBe("");
     // New content must not yank the held position.
     render(2);
-    expect(el.scrollTop).toBe(100);
+    expect(el.scrollTop).toBe(553);
   });
 
   it("follows a shrinking viewport while pinned so a growing composer cannot cover the latest text", async () => {
