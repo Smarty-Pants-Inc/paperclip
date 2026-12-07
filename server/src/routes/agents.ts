@@ -4876,20 +4876,21 @@ export function agentRoutes(
         hireInput.adapterConfig.piRpcThinkingLevel = validatePiReasoningSelection(caller);
       }
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
-      if (hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     } else {
       await inheritCallerEnvironment(req, companyId, hireInput);
-      hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
-      if (hireInput.adapterType === "paperclip_runner" && hireInput.adapterConfig?.provider === "pi_rpc") {
-        hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
-      }
     }
+    if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     let configurationWarnings: AgentConfigurationWarning[] = [];
-    Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
-      onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    if (inheritRuntimeFrom !== "caller") {
+    if (inheritRuntimeFrom !== "caller")
+    hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
+    if (hireInput.adapterType === "paperclip_runner" && hireInput.adapterConfig?.provider === "pi_rpc") {
+      if (inheritRuntimeFrom !== "caller")
       hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     }
+    Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
+      onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
+    if (inheritRuntimeFrom !== "caller")
+    hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
