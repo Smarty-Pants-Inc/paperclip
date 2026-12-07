@@ -1770,8 +1770,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const reads = [activeRun?.id === run.id ? activeRun : undefined,
       liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id)];
     const start = reads.find(read => read?.startedAt)?.startedAt ?? reads.find(read => read?.createdAt)?.createdAt;
-    return [run.id, steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined)];
-  })), [runs, rawTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
+    const delivery = steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined);
+    // A fresher text log can supply output without carrying the opening read.
+    delivery.opening ??= steeringDeliveryPoints(nativeTranscriptByRun.get(run.id) ?? []).opening;
+    return [run.id, delivery];
+  })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById]);
   // A missing ACK/question never suppresses later output, finals or terminal.
   const transcriptByRun = rawTranscriptByRun;
 
