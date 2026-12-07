@@ -2332,9 +2332,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // Retain committed rows independently of queue/history refresh order.
   const paintedComments = useRef({ issueId, rows: [] as IssueDetailComment[] });
   if (paintedComments.current.issueId !== issueId) paintedComments.current = { issueId, rows: [] };
-  // One placement projection. A queue record is transport state, not a request
-  // to wait: this composer offers Send, not Wait. Ordinary human sends belong
-  // in the thread; interaction queues retain their existing tray controls.
   // Keep transport entries for auto-steer, without letting either child infer
   // placement from clientStatus. Only this owner retains committed thread rows.
   const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds } = useMemo(() => {
@@ -2350,20 +2347,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
-    // The tray is part of THIS person's composer, never an agent/bridge inbox.
-    const hiddenQueuedCommentIds = new Set(queueEntries.filter(entry =>
-      entry.comment.authorType !== "user" || !currentUserId || entry.comment.authorUserId !== currentUserId).map(entry => entry.comment.id));
+    const hiddenQueuedCommentIds = new Set<string>();
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
-    const interactionIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
-      // Send ownership is a property of the message, not its viewer or whether
-      // this mount has painted it. Identical queue/history snapshots must give
-      // the same thread after reload and in another person's tab.
-      const sent = (comment.authorType === "user" &&
-        !interactionIds.has(comment.id) && !comment.id.startsWith("interaction-response:")) ||
-        deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
+      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
       if (sent) { sentCommentIds.add(comment.id); hiddenQueuedCommentIds.add(comment.id); }
       if (discardedQueuedCommentIds.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!sent && queuedIds.has(comment.id)) ||
@@ -2390,7 +2379,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     } : null;
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedCommentIds,
-    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, currentUserId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
+    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
