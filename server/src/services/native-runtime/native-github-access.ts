@@ -130,13 +130,17 @@ export async function createNativeGitHubAccess(input: {
     await verification?.catch(() => undefined);
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
-    const results = await Promise.allSettled([
+    // A file bridge's gateway is stopped through the PID file in its runtime
+    // directory, so the bridges stop before that directory is removed.
+    const stops = await Promise.allSettled([
       stopBridge(),
       lostBridge?.stop(),
       new Promise<void>(resolve => server.close(() => resolve())),
+    ]);
+    const results = [...stops, ...await Promise.allSettled([
       ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
       ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
-    ]);
+    ])];
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
     }
