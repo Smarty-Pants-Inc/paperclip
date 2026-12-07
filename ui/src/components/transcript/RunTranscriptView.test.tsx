@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 import { buildTranscript, type RunLogChunk, type TranscriptEntry } from "../../adapters";
@@ -21,20 +21,18 @@ describe("RunTranscriptView", () => {
     const output = "Partial: first 800 lines omitted\n" + "long\n".repeat(3000) + "LAST-LINE\n";
     const host = document.createElement("div");
     const root = createRoot(host);
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     try {
-      act(() => root.render(<RunTranscriptView entries={[{
+      flushSync(() => root.render(<RunTranscriptView entries={[{
         kind: "provider_activity", ts: "2026-08-21T12:00:00.000Z", family: "tool_execution",
         eventType: "tool.execution.completed", status: "failed", title: "Bash", summary: "Bash failed",
         payload: { executionId: "bash:long", name: "bash", transport: "process", output, outputTruncated: true, exitCode: 7 },
       }]} />));
-      act(() => host.querySelector("button[aria-expanded]")!.click());
+      flushSync(() => host.querySelector("button[aria-expanded]")!.click());
       expect(host.querySelector("pre")?.textContent).toBe(output);
       expect(host.textContent).toContain("Partial output. Some text was not saved.");
       expect(host.textContent).toContain("Command exited with code 7");
     } finally {
-      act(() => root.unmount());
-      vi.unstubAllGlobals();
+      root.unmount();
     }
   });
   it("folds repeated tool_call status updates for the same toolUseId into one block", () => {
