@@ -30,8 +30,8 @@ function readTrustedPrWorkflow() {
   const caller = readFileSync(prCallerWorkflow, "utf8");
   assert.match(
     caller,
-    /^\s+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@master\s*$/m,
-    "pr.yml must call the trusted workflow from CODEOWNERS-protected master",
+    /^[ \t]+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@1b1861c29d13427bac196932c19cb683c930e205[ \t]*\r?$/m,
+    "pr.yml must call the trusted workflow at the approved upstream commit",
   );
   // Validate proposed workflow changes locally; CI executes the merged master version.
   return readFileSync(trustedPrWorkflow, "utf8");
