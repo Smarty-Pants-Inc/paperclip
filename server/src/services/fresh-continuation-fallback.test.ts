@@ -156,7 +156,7 @@ suite("fresh-continuation fallback", () => {
 
   // Catch: recovery must not resubmit an impossible retained Pi session without a fresh-session escape.
   it.each([
-    { chat: true, enabled: undefined }, { chat: true, enabled: true },
+    { chat: true, enabled: undefined },
     { chat: false, enabled: undefined }, { chat: false, enabled: false },
   ].flatMap(setting => (["active", "restored", "fresh", "admission"] as const).map(phase => ({ ...setting, phase }))))(
     "stops exact retained-binding recovery once (chat=$chat, enabled=$enabled, phase=$phase)", async ({ chat, enabled, phase }) => {
@@ -252,6 +252,7 @@ suite("fresh-continuation fallback", () => {
     { name: "current structured refusal overrides historical exact error", refusal: "remote_warm_session_not_idle", error: "native_controller_recovery_missing_evidence:retained_sandbox_binding" },
   ].map(control => ({ ...control, chat: true, enabled: false, fresh: false })).concat([
     { name: "non-chat exact retained binding with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:retained_sandbox_binding", error: "old failure", chat: false, enabled: true, fresh: true },
+    { name: "chat exact retained binding with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:retained_sandbox_binding", error: "old failure", chat: true, enabled: true, fresh: true },
     { name: "non-chat different refusal with fresh-session recovery disabled", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure", chat: false, enabled: false, fresh: false },
     { name: "non-chat different refusal with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure", chat: false, enabled: true, fresh: false },
   ]))("preserves today's session choice for $name", async ({ refusal, error, chat, enabled, fresh }) => {
