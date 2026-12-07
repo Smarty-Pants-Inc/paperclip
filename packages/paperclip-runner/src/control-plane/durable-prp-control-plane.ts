@@ -2227,7 +2227,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   #lastInboundAt = Date.now();
   #liveness: NodeJS.Timeout;
 
-  constructor(socket: Duplex) {
+  constructor(socket: Duplex, liveness = { intervalMs: inboundLivenessIntervalMs, timeoutMs: inboundLivenessTimeoutMs }) {
     this.socket = socket;
     socket.on("data", (chunk: Buffer) => this.#consume(chunk));
     // An upgraded HTTP socket is half-open by default. A peer may exit during
@@ -2238,11 +2238,11 @@ class RawWebSocketWireConnection implements PrpWireConnection {
       const now = Date.now();
       // A blocked event loop delays this timer and the queued pongs alike.
       // That silence is not runner evidence; restart the window.
-      if (now - lastTickAt > inboundLivenessIntervalMs * 2) this.#lastInboundAt = now;
+      if (now - lastTickAt > liveness.intervalMs * 2) this.#lastInboundAt = now;
       lastTickAt = now;
-      if (now - this.#lastInboundAt >= inboundLivenessTimeoutMs) this.close();
+      if (now - this.#lastInboundAt >= liveness.timeoutMs) this.close();
       else this.#sendControl(0x9, Buffer.alloc(0));
-    }, inboundLivenessIntervalMs);
+    }, liveness.intervalMs);
     this.#liveness.unref?.();
     socket.on("close", () => {
       clearInterval(this.#liveness);
@@ -3469,6 +3469,8 @@ export class DurablePrpControlPlane {
     socket: Duplex,
     expectedPath = "/api/runner/v1/connect",
     head: Buffer<ArrayBufferLike> = Buffer.alloc(0),
+    /** Ping interval and silence bound of this Runner-dialed connection. Default 20 s and 90 s. */
+    liveness?: { intervalMs: number; timeoutMs: number },
   ): void {
     const requestPath = new URL(request.url ?? "/", "http://paperclip.invalid")
       .pathname;
@@ -3506,7 +3508,7 @@ export class DurablePrpControlPlane {
         "\r\n",
       ].join("\r\n"),
     );
-    const wire = new RawWebSocketWireConnection(socket);
+    const wire = new RawWebSocketWireConnection(socket, liveness);
     this.attachWireConnection(wire);
     wire.acceptInitialData(head);
   }
