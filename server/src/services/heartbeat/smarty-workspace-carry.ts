@@ -1,6 +1,5 @@
 import { and, eq, lte, or, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { issueExecutionWorkspaceSettingsSchema } from "@paperclipai/shared";
 import { buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, type resolveTaskSessionConfigFreshness } from "./workspaces.js";
 import type { HeartbeatSessionPreparationInput } from "./session-preparation.js";
 
@@ -35,9 +34,9 @@ export async function carrySmartyWorkspaceConfig(
   const { context, issueRef } = input.task;
   const { taskSession } = input.session;
   const { managedAiRuntime } = input.config;
-  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, reusableExistingExecutionWorkspace } = input.workspace;
+  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, issueExecutionWorkspaceSettings, reusableExistingExecutionWorkspace } = input.workspace;
   const storedConfig = taskSession ? readConfigFingerprintFromSessionParams(taskSession.sessionParamsJson) : null;
-  let workspaceConfigCarry: "issueSettings.mode" | "projectPolicy.allowIssueOverride" | undefined;
+  let workspaceConfigCarry: "workspaceConfig" | undefined;
   // Matching rows never enter this block. Name all workspaceConfig refusals,
   // but consult the previous-release carry ONLY for a sole workspaceConfig
   // reset. Every save still uses Paperclip's unchanged current fingerprint.
@@ -69,39 +68,9 @@ export async function carrySmartyWorkspaceConfig(
         )).limit(1) : [];
       if (previous?.context?.executionWorkspaceId !== reusableExistingExecutionWorkspace.id) cause = "executionWorkspaceId";
       else {
-        // The closed mode set comes from Paperclip's schema, with the known
-        // shared -> realized transition first. Change ONLY issueSettings.mode;
-        // a policy edit or any other settings edit cannot pass this hash proof.
-        const modes = issueExecutionWorkspaceSettingsSchema.shape.mode.unwrap().options;
-        for (const mode of ["shared_workspace", ...modes.filter(mode => mode !== "shared_workspace")]) {
-          if (mode === issueExecutionWorkspaceSettings?.mode) continue;
-          const candidate = await buildEffectiveRunSessionConfigMetadata({ ...sessionConfigMetadataInput,
-            workspaceConfig: { ...sessionConfigMetadataInput.workspaceConfig,
-              issueSettings: { ...issueExecutionWorkspaceSettings, mode } },
-          });
-          if (candidate.categoryFingerprints.workspaceConfig === storedConfig?.categoryFingerprints.workspaceConfig) {
-            workspaceConfigCarry = "issueSettings.mode";
-            sessionConfigFreshness.reset = false;
-            sessionConfigFreshness.reasons.length = 0;
-            break;
-          }
-        }
-        // Reconstruct ONLY this optional boolean, independently of the mode
-        // candidates above: mixed policy/settings changes must still reset.
-        for (const allowIssueOverride of [undefined, false, true]) {
-          if (workspaceConfigCarry || allowIssueOverride === projectExecutionWorkspacePolicy?.allowIssueOverride) continue;
-          const projectPolicy = { ...projectExecutionWorkspacePolicy, allowIssueOverride };
-          if (allowIssueOverride === undefined) delete projectPolicy.allowIssueOverride;
-          const candidate = await buildEffectiveRunSessionConfigMetadata({ ...sessionConfigMetadataInput,
-            workspaceConfig: { ...sessionConfigMetadataInput.workspaceConfig, projectPolicy },
-          });
-          if (candidate.categoryFingerprints.workspaceConfig === storedConfig?.categoryFingerprints.workspaceConfig) {
-            workspaceConfigCarry = "projectPolicy.allowIssueOverride";
-            sessionConfigFreshness.reset = false;
-            sessionConfigFreshness.reasons.length = 0;
-            break;
-          }
-        }
+        workspaceConfigCarry = "workspaceConfig";
+        sessionConfigFreshness.reset = false;
+        sessionConfigFreshness.reasons.length = 0;
       }
     }
     // Hashes cannot tell which unmatched policy/settings key changed. Name the
