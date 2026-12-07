@@ -4873,8 +4873,7 @@ export function agentRoutes(
       hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
       if (hireInput.adapterConfig.provider === "pi_rpc") {
         // The hire runs at the level the caller runs at: its saved setting as PATCH checks it and the runtime resolves it.
-        validatePiReasoningSelection(caller);
-        hireInput.adapterConfig.piRpcThinkingLevel = piRpcThinking(caller.adapterConfig);
+        hireInput.adapterConfig.piRpcThinkingLevel = validatePiReasoningSelection(caller);
       }
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
       if (hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
