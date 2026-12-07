@@ -1170,6 +1170,10 @@ async function awaitRunnerSuspensionBarrier(input: {
   queueSuspend: (commandId: string) => void;
   readRunnerState: () => Promise<Record<string, unknown>>;
   runnerHasExited: () => Promise<boolean>;
+  /** False once no result for this command can still arrive: the Runner holds
+   * no connection and no received result is waiting to be applied. Absent,
+   * the wait runs to its deadline. */
+  runnerCanAnswer?: (commandId: string) => boolean;
   pump: () => void;
   /** Called once the Runner's exit is certain: its suspend command completed. */
   onExitCommitted?: () => void;
@@ -1321,7 +1325,15 @@ async function awaitRunnerSuspensionBarrier(input: {
     // Process completion alone is not a suspension proof. The durable state
     // write precedes the terminal command result and process exit, so allow
     // either observation to arrive first while staying within the same bound.
-    await input.runnerHasExited();
+    // A Runner that is gone and can deliver no result never completes a
+    // suspend that is still pending, so no later read can prove it.
+    if (
+      (await input.runnerHasExited()) &&
+      input.runnerCanAnswer?.(commandId) === false &&
+      input.commands().find((candidate) => candidate.commandId === commandId)?.status === "pending"
+    ) {
+      return false;
+    }
     await new Promise<void>((resolveWait) =>
       setTimeout(resolveWait, input.pollIntervalMs ?? 10),
     );
@@ -6002,6 +6014,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           },
           runnerHasExited: () => this.#runnerExitObservedWithin(
             Math.min(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS), "barrierExitProbe"),
+          runnerCanAnswer: (commandId) => (this.#core?.activeRunnerConnectionCount() ?? 0) > 0
+            || (this.#core?.queuedCommandResultProgressAt(commandId) ?? null) !== null,
           pump: () => this.#pumpEventsSafely(),
           onExitCommitted: () => {
             suspensionExitCommitted = true;
