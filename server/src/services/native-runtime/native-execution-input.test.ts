@@ -645,7 +645,7 @@ describe("native serialized-command budget", () => {
     expect(decideNativeContinuation({ ...args, ...extra, hasSession: true, previousRunId: "previous" }).promptOnly).toBe(sessionContinuity === "continuous");
   });
   it("budgets a failed-resume full bootstrap only when that fallback is selected", () => {
-    // Read-operation results may still be shortened; old-generation messages may not.
+    // Shortening the read result is enough to fit without omitting messages.
     const c = shape(31, 100, 1);
     c.completedActions![0]!.result = { body: "r".repeat(900000) };
     c.trigger.reason = "issue_commented";
@@ -1137,27 +1137,40 @@ describe("native serialized-command budget", () => {
     expect(nativeContinuationReadState({ lastRunAt: saved.lastRunAt, readCommentIds: ["read"] },
       { nativeSessionId: "session", providerSessionId: "provider" }).readCommentIds).toEqual([]);
   });
-  it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 fresh fallback never cuts old-only input (%s)", generation => {
-    const c = shape(3, 100);
-    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(480000);
-    c.originCommentIds = [c.messages.at(-1)!.id];
+  it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 cuts old-only input only on the fresh path (%s)", generation => {
+    const c = shape(3, 100), latest = c.messages.at(-1)!;
+    const { id, updatedAt } = c.messages[1]!;
+    const body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(480000);
+    c.messages[1]!.body = body;
+    c.originCommentIds = [latest.id];
     const readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id),
       ...(generation === "legacy" ? {} : { nativeSessionId: generation === "other-native-session" ? "another-session" : "session",
         providerSessionId: generation === "other-provider" ? "another-provider" : "provider-generation-1" }) };
-    if (generation === "other-provider" || generation === "other-native-session" || generation === "fresh") {
-      expect(() => prepare(c, { continuationReadState: readState, ...(generation === "fresh" ? { resumedSession: false } : {}) }))
+    if (generation === "other-provider" || generation === "other-native-session") {
+      expect(() => prepare(c, { continuationReadState: readState }))
         .toThrow(expect.objectContaining({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "unread_message" }) }));
       return;
     }
-    c.trigger.reason = "issue_commented";
-    c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
+    const fresh = generation === "fresh";
+    if (!fresh) {
+      c.trigger.reason = "issue_commented";
+      c.resumeDelta = { baseRunId: "previous", messages: [latest] };
+    }
     const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload, previousTurn: { runId: "previous", task: args.issue }, continuationReadState: readState });
-    expect(() => budgetNativeFreshFallback(input, wakePayload, readState)).toThrow(expect.objectContaining({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 480028,
-        remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-    }));
-    expect(input.task.prompt).toContain(c.messages[1]!.body);
+    const { input, retained } = prepare(c, { wakePayload, continuationReadState: readState,
+      ...(fresh ? { resumedSession: false, normalizedSessionId: null } : { previousTurn: { runId: "previous", task: args.issue } }) });
+    let bounded = retained;
+    if (!fresh) {
+      expect(input.continuationPrompt).toContain(latest.body);
+      expect(input.task.prompt).toContain(body);
+      bounded = budgetNativeFreshFallback(input, wakePayload, readState)!;
+    }
+    expect(input.task.prompt).not.toContain(body);
+    expect(input.task.prompt).toContain(latest.body);
+    expect(input.task.prompt).toContain("History was cut for this turn:");
+    expect(bounded.messages.map(m => m.id)).not.toContain(id);
+    expect(bounded.coverage).toMatchObject({ omitted: expect.arrayContaining([{ id, updatedAt }]) });
+    expect(c.messages[1]!.body).toBe(body);
     expect(c.coverage).not.toHaveProperty("omitted");
   });
   it("C31 same-generation full resume still permits exact read-message omission", () => {
@@ -1177,21 +1190,26 @@ describe("native serialized-command budget", () => {
       code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "protected_inputs" }),
     }));
   });
-  it("classifies an unread oversized message when a kept turn falls back to fresh input", () => {
-    const c = shape(3, 100);
-    c.messages[1]!.body = "x".repeat(600000);
+  it("omits an oversized unprotected message with no prior read on fresh fallback", () => {
+    const c = shape(3, 100), latest = c.messages.at(-1)!;
+    const { id, updatedAt } = c.messages[1]!;
+    const body = "x".repeat(600000);
+    c.messages[1]!.body = body;
     c.trigger.reason = "issue_commented";
-    c.originCommentIds = [c.messages.at(-1)!.id];
-    c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
+    c.originCommentIds = [latest.id];
+    c.resumeDelta = { baseRunId: "previous", messages: [latest] };
     const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
     const { input } = prepare(c, { wakePayload, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
-    try {
-      budgetNativeFreshFallback(input, wakePayload, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] });
-      throw new Error("oversized unread fallback was accepted");
-    } catch (error) {
-      expect(error).toMatchObject({ promptCause: { kind: "unread_message", bytes: 600000 } });
-      expect(String(error)).toMatch(/unread message.*new short follow-up task/);
-    }
+    expect(input.continuationPrompt).toContain(latest.body);
+    expect(input.task.prompt).toContain(body);
+    const bounded = budgetNativeFreshFallback(input, wakePayload, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] })!;
+    expect(input.task.prompt).not.toContain(body);
+    expect(input.task.prompt).toContain(latest.body);
+    expect(input.task.prompt).toContain("History was cut for this turn:");
+    expect(bounded.messages.map(m => m.id)).not.toContain(id);
+    expect(bounded.coverage).toMatchObject({ omitted: expect.arrayContaining([{ id, updatedAt }]) });
+    expect(c.messages[1]!.body).toBe(body);
+    expect(c.coverage).not.toHaveProperty("omitted");
   });
   it("carries an unread comment over the queued share whole or refuses with its cause, never shortens it", () => {
     const c = shape(3, 100), readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] };

@@ -30,7 +30,7 @@ export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "description-once-1";
+export const NATIVE_TURN_BUILD_REVISION = "fresh-history-cut-1";
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -208,6 +208,8 @@ export type NativeContinuationCoverage = ExecutionContinuationEnvelope["coverage
   providerSessionId?: string;
 };
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+// Freshness belongs to this selection, not the saved IDs or serialized state.
+const freshContinuationReadStates = new WeakSet<NativeContinuationReadState>();
 export function nativeContinuationReadState(value: unknown, target?: {
   nativeSessionId: string | null; providerSessionId: string | null;
 } | null): NativeContinuationReadState {
@@ -218,10 +220,12 @@ export function nativeContinuationReadState(value: unknown, target?: {
   // authorizes cuts in a selected session; parsing alone preserves old state.
   const sameGeneration = target === undefined || !!(target && nativeSessionId && providerSessionId
     && nativeSessionId === target.nativeSessionId && providerSessionId === target.providerSessionId);
-  return { lastRunAt: typeof state.lastRunAt === "string" ? state.lastRunAt : null,
+  const readState = { lastRunAt: typeof state.lastRunAt === "string" ? state.lastRunAt : null,
     nativeSessionId, providerSessionId,
     readCommentIds: sameGeneration && Array.isArray(state.readCommentIds)
       ? state.readCommentIds.filter((id): id is string => typeof id === "string") : [] };
+  if (target === null) freshContinuationReadStates.add(readState);
+  return readState;
 }
 
 /** Resolve the previous provider from the saving run's own evidence, never
@@ -240,7 +244,7 @@ export function nativeContinuationProviderSessionId(
   return state.nativeSessionId === normalizedSessionId ? state.providerSessionId ?? null : null;
 }
 
-/** Pure rendering budget: unknown read state protects everything, never guesses. */
+/** Rendering budget: only an explicitly fresh selection can omit unread history. */
 export function boundNativeExecutionContinuation(
   original: ExecutionContinuationEnvelope,
   measure: (continuation: ExecutionContinuationEnvelope) => number,
@@ -264,7 +268,19 @@ export function boundNativeExecutionContinuation(
     serialized: JSON.stringify(receipt.result) ?? "null" }))
     .map(value => ({ ...value, bytes: commandTextBytes(value.serialized) }))
     .sort((a, b) => b.bytes - a.bytes);
+  const shortenReceipt = ({ receipt, index, serialized, bytes }: (typeof receipts)[number], result: Record<string, unknown>, note: string) => {
+    const shortened = { ...result, resultOmittedForSize: true, note,
+      resultSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
+    if (commandTextBytes(JSON.stringify(shortened)) >= bytes) return false;
+    continuation.completedActions[index] = { ...receipt, result: shortened };
+    mark(); coverage.shortenedCompletedActions! += 1;
+    return measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES;
+  };
   const pick = (value: Record<string, unknown>, keys: readonly string[]) => Object.fromEntries(keys.filter(key => key in value).map(key => [key, value[key]]));
+  // Outcome is independent of whether a confirmed success is findable.
+  const failedOrUnknown = (result: Record<string, unknown>) => result.ok !== true
+    || (result.status !== undefined && !(typeof result.status === "number" && result.status >= 200 && result.status < 300))
+    || result.outcome === "unknown" || Boolean(result.error);
   const identity = (value: unknown) => pick(record(value), continuationResultIdentityKeys);
   const locator = (value: unknown) => typeof value === "string" && value.trim().length > 0
     || typeof value === "number" && Number.isSafeInteger(value);
@@ -276,15 +292,12 @@ export function boundNativeExecutionContinuation(
     return { ...identity(resource), ...Object.fromEntries(Object.entries(resource)
       .filter(([, child]) => findable(record(child))).map(([key, child]) => [key, identity(child)])) };
   };
-  for (const write of [false, true]) for (const { receipt, index, serialized, bytes } of receipts) {
+  for (const write of [false, true]) for (const candidate of receipts) {
+    const { receipt } = candidate;
     if (write ? isReadOperation(receipt.operationId) || !isWriteOperation(receipt.operationId) : !isReadOperation(receipt.operationId)) continue;
     const result = record(receipt.result);
     if (result.resultOmittedForSize === true) continue;
-    // Failed/unknown writes are evidence, not successful save receipts. Keep
-    // their errors, outcome and retry guidance whole, even under size pressure.
-    if (write && (result.ok !== true || result.status !== undefined
-      && !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
-      || result.outcome === "unknown" || result.error)) continue;
+    if (write && failedOrUnknown(result)) continue;
     if (write && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
     const topIdentity = write ? identity(result) : {};
     const dataIdentity = write ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
@@ -296,26 +309,37 @@ export function boundNativeExecutionContinuation(
     if (write && !findable(topIdentity) && !(Array.isArray(dataIdentity)
       ? dataIdentity.length > 0 : hasResourceIdentity(dataIdentity))
       && !locator(artifact.artifactId) && !locator(artifact.url)) continue;
-    const shortened = { ...pick(result, ["operationId", "ok", "status", "kind", "target"]), ...topIdentity,
+    if (shortenReceipt(candidate, { ...pick(result, ["operationId", "ok", "status", "kind", "target"]), ...topIdentity,
       ...(Object.keys(dataIdentity).length ? { data: dataIdentity } : {}),
-      ...(write && result.artifact !== undefined ? { artifact: result.artifact } : {}),
-      resultOmittedForSize: true, note: write
-        ? "Result omitted for size; the write succeeded. Re-read the target by its id if needed."
-        : "Result omitted for size; re-read if needed.",
-      resultSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
-    if (commandTextBytes(JSON.stringify(shortened)) >= bytes) continue;
-    continuation.completedActions[index] = { ...receipt, result: shortened };
-    mark(); coverage.shortenedCompletedActions! += 1;
-    if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
+      ...(write && result.artifact !== undefined ? { artifact: result.artifact } : {}) }, write
+      ? "Result omitted for size; the write succeeded. Re-read the target by its id if needed."
+      : "Result omitted for size; re-read if needed.")) return continuation;
+  }
+  const fresh = readState !== undefined && freshContinuationReadStates.has(readState);
+  // Producer order is oldest run first; receipts within one run have no timestamps.
+  if (fresh) for (const candidate of receipts.toSorted((a, b) => a.index - b.index)) {
+    const { receipt } = candidate;
+    if (isReadOperation(receipt.operationId) || !isWriteOperation(receipt.operationId)) continue;
+    const result = record(receipt.result);
+    if (result.resultOmittedForSize === true || !failedOrUnknown(result)) continue;
+    // HTTP denials can carry the error only in the response body.
+    const data = record(result.data);
+    const error = [result.error, result.message, data.error, data.message, result.data, result.preview]
+      .find((value): value is string => typeof value === "string" && value.length > 0)?.slice(0, 256);
+    if (shortenReceipt(candidate, { ...pick(result, ["operationId", "ok", "status", "outcome"]), ...(error ? { error } : {}) },
+      "Result omitted for size; this receipt does not confirm the write took effect. Inspect current state before retrying.")) return continuation;
   }
   const read = new Set(readState?.readCommentIds ?? []);
   const lastRunAt = Date.parse(readState?.lastRunAt ?? "");
   const latestPerson = original.messages.findLast(message => message.authorType === "user" && !message.createdByRunId && !message.deleted);
   const protectedIds = new Set([...original.originCommentIds, original.objectiveSource?.id, latestPerson?.id]);
   for (const message of original.messages) {
-    const createdAt = Date.parse(message.createdAt), updatedAt = Date.parse(message.updatedAt);
-    if (protectedIds.has(message.id) || !read.has(message.id) || !Number.isFinite(lastRunAt)
-      || !Number.isFinite(createdAt) || !Number.isFinite(updatedAt) || createdAt >= lastRunAt || updatedAt >= lastRunAt) continue;
+    if (protectedIds.has(message.id)) continue;
+    if (!fresh) {
+      const createdAt = Date.parse(message.createdAt), updatedAt = Date.parse(message.updatedAt);
+      if (!read.has(message.id) || !Number.isFinite(lastRunAt)
+        || !Number.isFinite(createdAt) || !Number.isFinite(updatedAt) || createdAt >= lastRunAt || updatedAt >= lastRunAt) continue;
+    }
     continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
     continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
     mark(); coverage.omittedMessages! += 1;
