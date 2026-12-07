@@ -2225,6 +2225,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   #onJson: (value: unknown) => void = () => undefined;
   #onClose: (reason: TransportCloseReason) => void = () => undefined;
   #lastInboundAt = Date.now();
+  #liveness: NodeJS.Timeout;
 
   constructor(socket: Duplex) {
     this.socket = socket;
@@ -2233,7 +2234,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     // handoff without a WebSocket close frame; retain no writable half-owner.
     socket.on("end", () => this.close());
     let lastTickAt = Date.now();
-    const liveness = setInterval(() => {
+    this.#liveness = setInterval(() => {
       const now = Date.now();
       // A blocked event loop delays this timer and the queued pongs alike.
       // That silence is not runner evidence; restart the window.
@@ -2242,9 +2243,9 @@ class RawWebSocketWireConnection implements PrpWireConnection {
       if (now - this.#lastInboundAt >= inboundLivenessTimeoutMs) this.close();
       else this.#sendControl(0x9, Buffer.alloc(0));
     }, inboundLivenessIntervalMs);
-    liveness.unref?.();
+    this.#liveness.unref?.();
     socket.on("close", () => {
-      clearInterval(liveness);
+      clearInterval(this.#liveness);
       if (!this.#closed) {
         this.#closed = true;
         this.#onClose({ message: "socket_closed" });
@@ -2298,6 +2299,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
       return;
     }
     this.#closed = true;
+    clearInterval(this.#liveness);
     this.socket.destroy();
     this.#onClose({ message: "local_close" });
   }
