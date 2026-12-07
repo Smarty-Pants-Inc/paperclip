@@ -2,6 +2,7 @@
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 queue_rules:
   - name: fix-line-solo
+    max_checks_retries: 1
     batch_size: 1
     merge_method: merge
     queue_conditions:
@@ -17,6 +18,7 @@ queue_rules:
       - check-success = boat-image
       - check-success = boat-real-run
   - name: fix-line
+    max_checks_retries: 1
     batch_size: 5
     batch_max_failure_resolution_attempts: null
     batch_max_wait_time: 30 seconds
