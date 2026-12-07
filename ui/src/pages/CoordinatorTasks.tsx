@@ -1,7 +1,7 @@
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
-import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
+import { startTransition, useDeferredValue, useEffect, useOptimistic, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TaskCancellationDismissedError, useTaskCancellation } from "@/hooks/useTaskCancellation";
@@ -102,6 +102,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const inboxArchive = userId && !needsAttention ? (archivedView ? "archived" : "include") : undefined;
   const getArchiveAction = useTaskArchiveAction(companyId, userId);
   const query = params.get("q") ?? "";
+  const [searchDraft, setSearchDraft] = useOptimistic(query);
   const deferredQuery = useDeferredValue(query.trim());
   const useListSort = layout === "list" && !deferredQuery;
   const serverSortField = useListSort && sort?.column === "created" ? "created" : "updated";
@@ -292,7 +293,10 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   if (archivedView && identitySettled && !userId) return <EmptyState icon={ListChecks} message="Sign in to view archived tasks." />;
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><section ref={listRef} className="coordinator-task-list task-row-design-preview flex min-w-0 flex-col gap-8" aria-label="Tasks">
     <TaskListToolbar view={view} onViewChange={setView} viewControl={viewControl}
-      query={collection.query} onQueryChange={collection.setQuery} layout={collection.layout} onLayoutChange={collection.setLayout}
+      query={searchDraft} onQueryChange={value => startTransition(() => {
+        setSearchDraft(value);
+        collection.setQuery(value);
+      })} layout={collection.layout} onLayoutChange={collection.setLayout}
       allExpanded={collection.allExpanded} onToggleExpanded={collection.toggleExpanded} onNewTask={() => openNewIssue()}
       filters={{ enableRoutineTasksFilter: true, state: collection.filters, onChange: updateFilters, activeFilterCount: collection.activeFilterCount,
         agents: agents.data ?? [], projects: projects.data ?? [], labels: labels.data ?? [], currentUserId: userId, creators: collection.creators }} />
