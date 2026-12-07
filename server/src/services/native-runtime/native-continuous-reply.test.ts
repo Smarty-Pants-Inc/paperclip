@@ -21,8 +21,7 @@ describe.skipIf(!support.supported)("continuous native reply recovery projection
   it("reads only final message items among many completed tool items and preserves ordered idempotent publication", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Reply projection", issuePrefix: "RP" });
-    // Unset continuity is continuous for Pi, just like an explicit setting.
-    await db.insert(agents).values({ id: agentId, companyId, name: "Pi", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" } });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Pi", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Recover replies", status: "in_progress", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
       nativeSessionId: sessionId, status: "succeeded", runtimeMode: "native", contextSnapshot: {} });

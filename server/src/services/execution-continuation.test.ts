@@ -525,7 +525,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         context: { wakeReason: "issue_commented", commentId: history.at(-1)!.id }, summary: null, exposeLowTrustRaw: false });
       let delivered = baseline;
       if (freshCut) {
-        buildNativeExecutionInput({ companyId, runId: previousRunId, agentId, provider: "pi_rpc", normalizedSessionId: sessionId,
+        buildNativeExecutionInput({ companyId, runId: previousRunId, agentId, provider: "pi_rpc", sessionContinuity: "continuous", normalizedSessionId: sessionId,
           resumedSession: true, continuationProviderSessionId: "provider-generation-1",
           issue: { id: taskId, identifier: "BUDGET-1", title: "Retained conversation", description: null, workMode: "standard" }, taskPrompt: "Preserve the objective.",
           wakePayload: { reason: "issue_commented", executionContinuation: baseline }, boundCommandBytes: true,
@@ -569,7 +569,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         let stored = snapshot;
         const issue = { id: taskId, identifier: "BUDGET-1", title: "Retained conversation", description: null, workMode: "standard" };
         const wakePayload = { reason: "issue_commented", commentIds: [commentId], executionContinuation: snapshot };
-        const input = buildNativeExecutionInput({ companyId, runId: nextRunId, agentId, provider: "pi_rpc", normalizedSessionId: sessionId, resumedSession: true,
+        const input = buildNativeExecutionInput({ companyId, runId: nextRunId, agentId, provider: "pi_rpc", sessionContinuity: "continuous", normalizedSessionId: sessionId, resumedSession: true,
           previousTurn: { runId: previousRunId, task: issue }, issue, taskPrompt: "Preserve the objective.", wakePayload, boundCommandBytes: true,
           continuationReadState: readState, onContinuationBudgeted: value => { stored = value; },
           workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
@@ -579,7 +579,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         expect(stored.coverage).not.toHaveProperty("truncated");
         expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
         expect(buildNativeModelEnvelope(input, { resumedSession: true })).toMatchObject({ events: body });
-        expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, previousRunId, agentId, wakePayload })).toEqual({ continue: true, promptOnly: true });
+        expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, previousRunId, agentId, wakePayload })).toEqual({ continue: true, promptOnly: true });
         await db.insert(heartbeatRuns).values({ id: nextRunId, companyId, agentId, nativeSessionId: sessionId, status: "succeeded", contextSnapshot: { issueId: taskId, executionContinuation: stored } });
         // Each retained follow-up records its own provider evidence, as real
         // session.resumed events do; a normalized ID alone is not authority.

@@ -29,7 +29,7 @@ export function isWarmRecoveryRefusal(run: { status: string; error?: string | nu
 export const CONTINUOUS_PI_MODEL_KEYS = ["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant"] as const;
 
 export function resolveSessionContinuity(provider: unknown, setting: unknown) {
-  return setting === "continuous" || setting === "paperclip" ? setting : provider === "pi_rpc" ? "continuous" : "paperclip";
+  return setting === "continuous" || setting === "paperclip" ? setting : "paperclip";
 }
 
 /** Keep continuous Pi turns open unless the task configuration explicitly overrides the hold. */

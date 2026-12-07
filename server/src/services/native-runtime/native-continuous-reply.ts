@@ -24,8 +24,7 @@ export async function recoverContinuousNativeReplies(db: Db, scope: { id: string
     .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId),
       eq(heartbeatRuns.runtimeMode, "native"), sql`${heartbeatRuns.nativeIssueId} is not null`,
       sql`${agents.adapterConfig}->'provider' = '"pi_rpc"'::jsonb`,
-      // Pi defaults to continuous for every value except the explicit paperclip setting.
-      sql`${agents.adapterConfig}->'sessionContinuity' is distinct from '"paperclip"'::jsonb`));
+      sql`${agents.adapterConfig}->'sessionContinuity' = '"continuous"'::jsonb`));
   if (!row?.issueId) return;
   const prpEvent = sql`${heartbeatRunEvents.payload}->'prpEvent'`;
   const payload = sql`${prpEvent}->'payload'`;

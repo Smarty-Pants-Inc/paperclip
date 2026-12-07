@@ -403,7 +403,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       : input.provider === "pi_rpc"
         ? { kind: "pi_rpc", model: input.model, ...(piConversation ? { conversationMode: true } : {}),
-            ...(continuity === "paperclip" ? { sessionContinuity: "paperclip" } : {}),
+            sessionContinuity: continuity,
             ...(input.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: input.piRpcThinkingLevel }) }
       : input.provider === "opencode"
         ? {
