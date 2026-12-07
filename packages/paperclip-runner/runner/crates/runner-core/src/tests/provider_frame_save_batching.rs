@@ -580,3 +580,338 @@ fn trace_interpretations_survive_a_provider_exit_in_the_same_poll() {
     fs::remove_dir_all(directory).unwrap();
     let _ = fs::remove_file(trace_path);
 }
+
+#[test]
+fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_them() {
+    let directory = std::env::temp_dir().join(format!(
+        "paperclip-result-store-backend-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let operation = streamed_task_context_operation();
+    let mut bridge = ProviderToolBridge::default();
+    bridge
+        .prepare(AuthorizedToolSet {
+            schema: TOOL_SET_SCHEMA.to_owned(),
+            schema_version: 1,
+            catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                .unwrap(),
+            operations: vec![operation],
+        })
+        .unwrap();
+    bridge
+        .begin_call(
+            "call-1".to_owned(),
+            "get_task_context".to_owned(),
+            json!({}),
+        )
+        .unwrap();
+    // The provider turn ended with the call pending, so its late result
+    // settles without a provider process.
+    bridge.settle_turn("provider_turn_terminated").unwrap();
+    let mut state = frame_test_state();
+    state.config.provider = "codex".to_owned();
+    state.config.driver = "codex_app_server".to_owned();
+    state.config.command = PathBuf::from("/bin/sh");
+    state.config.model = None;
+    state.tool_bridge = bridge;
+    CodexCommandExecutor::new(&directory)
+        .persist_state(&state)
+        .unwrap();
+
+    let mut executor = CodexCommandExecutor::new(&directory);
+    executor.load_state_without_provider().unwrap();
+    executor.event_identity = Some(ProviderEventIdentity {
+        runner_instance_id: "runner-1".to_owned(),
+        run_id: "run-1".to_owned(),
+        normalized_session_id: "session-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        item_id: "item-1".to_owned(),
+    });
+    let body = json!({"body": "x".repeat(20_000)});
+    let execution = executor
+        .deliver_semantic_result(&json!({
+            "callId": "call-1", "operationId": "get_task_context",
+            "result": body, "isError": false,
+        }))
+        .unwrap();
+    assert_eq!(execution.result["status"], "settled_after_turn");
+    let store = directory.join(RESULT_STORE_DIRECTORY);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap())
+            .unwrap();
+    let receipt = &saved["toolBridge"]["settledResults"]["call-1"];
+    assert!(receipt["result"]["result"].is_null(), "{receipt}");
+    assert_eq!(
+        receipt["storedResult"]["bytes"],
+        json!(serde_json::to_vec(&body).unwrap().len())
+    );
+
+    // A restarted runner returns the original result from the file.
+    let mut recovered = CodexCommandExecutor::new(&directory);
+    recovered.load_state_without_provider().unwrap();
+    let replay = recovered
+        .state
+        .as_ref()
+        .unwrap()
+        .tool_bridge
+        .replay_result("call-1", "get_task_context", &json!({}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.result, body);
+    // The file is released only after the next turn's state is saved.
+    recovered
+        .state
+        .as_mut()
+        .unwrap()
+        .tool_bridge
+        .prepare_turn()
+        .unwrap();
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    recovered.save_state().unwrap();
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// One provider that makes `calls` tool calls in a row, each sent as soon as
+/// the previous result arrives (a code-mode script's call pattern).
+#[cfg(unix)]
+fn serial_tool_calls_turn(calls: usize) -> (PathBuf, CodexCommandExecutor) {
+    let after = r#"n=1
+      while IFS= read -r reply; do
+        case "$reply" in *'"contentItems"'*) ;; *) continue ;; esac
+        [ "$n" -lt CALLS ] || break
+        n=$((n+1))
+        printf '{"id":"tool-%s","method":"item/tool/call","params":{"threadId":"thread-1","turnId":"turn-1","callId":"call-%s","tool":"get_task_context","arguments":{}}}\n' "$n" "$n"
+      done"#
+        .replace("CALLS", &calls.to_string());
+    let first = r#"{"id":"tool-1","method":"item/tool/call","params":{"threadId":"thread-1","turnId":"turn-1","callId":"call-1","tool":"get_task_context","arguments":{}}}"#;
+    let (directory, mut executor) = streamed_turn_then(0, 0, first, &after, true, |_| {});
+    executor
+        .state
+        .as_mut()
+        .unwrap()
+        .tool_bridge
+        .attach_result_store(directory.join(RESULT_STORE_DIRECTORY));
+    (directory, executor)
+}
+
+#[cfg(unix)]
+fn tool_result_command(index: usize, body_bytes: usize) -> Command {
+    Command {
+        schema: "paperclip.prp.command.v1".to_owned(),
+        command_id: format!("tool-result-{index}"),
+        controller_seq: index as u64,
+        command_type: "semantic_tool.result".to_owned(),
+        issued_at: "2026-08-24T00:00:00.000Z".to_owned(),
+        deadline_at: None,
+        precondition: None,
+        payload: json!({
+            "callId": format!("call-{index}"),
+            "operationId": "get_task_context",
+            "result": {"body": "x".repeat(body_bytes)},
+            "isError": false,
+        }),
+    }
+}
+
+/// The runner's order for a polled batch (`commit_executor_events`): an event
+/// it holds no receipt for goes to its outbox, then the batch is
+/// acknowledged. Returns how many events were new to the runner.
+#[cfg(unix)]
+fn commit_as_the_runner_does(
+    runner: &mut crate::durable::DurableState,
+    config: &crate::durable::DurableRunnerConfig,
+    executor: &mut CodexCommandExecutor,
+    events: Vec<PolledEvent>,
+) -> usize {
+    let count = events.len();
+    let mut new_to_the_runner = 0;
+    for event in events {
+        if !runner
+            .has_executor_event_receipt(
+                &event.executor_event_id,
+                &event.event_type,
+                event.priority,
+                &event.payload,
+            )
+            .unwrap()
+        {
+            runner
+                .enqueue_executor_event(
+                    config,
+                    event.executor_event_id,
+                    event.event_type,
+                    event.priority,
+                    event.payload,
+                )
+                .unwrap();
+            new_to_the_runner += 1;
+        }
+    }
+    executor.acknowledge_events(count).unwrap();
+    new_to_the_runner
+}
+
+/// The guarantee behind an acknowledgement that is not a save of its own: a
+/// process that dies right after it leaves the acknowledged batch in the saved
+/// queue, the next process hands that batch out again, and the runner's
+/// receipt journal recognizes every event in it, so its outbox gains nothing.
+#[cfg(unix)]
+#[test]
+fn a_crash_right_after_an_acknowledgement_replays_only_events_the_runner_holds() {
+    let (directory, mut executor) = serial_tool_calls_turn(1);
+    let config = crate::durable::DurableRunnerConfig {
+        connect_url: "ws://127.0.0.1/runner".to_owned(),
+        ca_bundle_path: None,
+        state_dir: directory.clone(),
+        runner_instance_id: "runner-1".to_owned(),
+        environment_lease_id: "lease-1".to_owned(),
+        run_id: "run-1".to_owned(),
+        normalized_session_id: "session-1".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        item_id: "item-1".to_owned(),
+        runner_version: "0.0.0".to_owned(),
+        runner_digest: "sha256:test".to_owned(),
+        acpx_launch_profile: None,
+        opencode_launch_profile: None,
+        cursor_cloud_launch_profile: None,
+        max_outbox_bytes: 1024 * 1024,
+        p0_reserve_bytes: 64 * 1024,
+        max_frame_bytes: 1024 * 1024,
+        reconnect_delay: std::time::Duration::from_millis(1),
+        reconnect_grace: None,
+        max_runtime: std::time::Duration::from_secs(60),
+        turn_scoped: false,
+        controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
+    };
+    let mut runner = crate::durable::DurableState::new(&config);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        assert!(std::time::Instant::now() < deadline);
+        let events = executor.poll_events().unwrap();
+        let input = events
+            .iter()
+            .any(|event| event.event_type == "semantic_tool.input");
+        commit_as_the_runner_does(&mut runner, &config, &mut executor, events);
+        if input {
+            break;
+        }
+    }
+    let outbox = runner.outbox.clone();
+    assert_eq!(
+        outbox
+            .iter()
+            .filter(|event| event.event_type == "semantic_tool.input")
+            .count(),
+        1
+    );
+    // The process dies here: no shutdown, no further save.
+    drop(executor);
+    let state_path = directory.join(CODEX_PROVIDER_STATE_FILE);
+    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        saved["pendingEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["eventType"] == "semantic_tool.input"),
+        "the acknowledged batch is still in the saved queue: {saved}"
+    );
+
+    let mut recovered = CodexCommandExecutor::new(&directory);
+    recovered.load_state_without_provider().unwrap();
+    let replayed = recovered.retained_events().unwrap();
+    assert!(replayed
+        .iter()
+        .any(|event| event.event_type == "semantic_tool.input"));
+    assert!(replayed.len() <= MAX_EVENTS_PER_POLL);
+    assert_eq!(
+        commit_as_the_runner_does(&mut runner, &config, &mut recovered, replayed),
+        0,
+        "the runner already holds every replayed event"
+    );
+    assert_eq!(runner.outbox, outbox);
+    // The next hand-off saves the queue without the acknowledged batch.
+    assert!(recovered.retained_events().unwrap().is_empty());
+    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["pendingEvents"], json!([]), "{saved}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn acknowledging_a_tool_calls_events_adds_no_provider_state_save() {
+    let calls = 40;
+    let (directory, mut executor) = serial_tool_calls_turn(calls);
+    let mut per_call = Vec::new();
+    let mut elapsed = Vec::new();
+    for index in 1..=calls {
+        let started = std::time::Instant::now();
+        let before = executor.persist_count.get();
+        // The runner's order: poll, commit to its outbox, acknowledge.
+        let observed = poll_until_semantic_tool_call(&mut executor);
+        let input_saves = executor.persist_count.get() - before;
+        executor.acknowledge_events(observed.len()).unwrap();
+        let acknowledged_saves = executor.persist_count.get() - before;
+        // The result arrives as the runner delivers it: a command, not a
+        // direct call, so whatever a command saves first is counted too.
+        let delivered = executor
+            .execute(&tool_result_command(index, 3_000))
+            .unwrap();
+        assert_eq!(delivered.result["status"], "delivered");
+        let reply_saves = executor.persist_count.get() - before;
+        // The result event is retained, committed and acknowledged next.
+        let retained = executor.retained_events().unwrap();
+        assert!(retained
+            .iter()
+            .any(|event| event.event_type == "semantic_tool.result"));
+        executor.acknowledge_events(retained.len()).unwrap();
+        per_call.push((
+            input_saves,
+            acknowledged_saves,
+            reply_saves,
+            executor.persist_count.get() - before,
+        ));
+        elapsed.push(started.elapsed());
+    }
+    let state_bytes = fs::metadata(directory.join(CODEX_PROVIDER_STATE_FILE))
+        .unwrap()
+        .len();
+    eprintln!(
+        "B1 serial tool calls: saves per call (input, +ack, +reply, +result ack) first={:?} last={:?}; ms per call first={:?} last={:?}; state bytes after {calls} calls={state_bytes}",
+        per_call[0],
+        per_call[calls - 1],
+        elapsed[0],
+        elapsed[calls - 1],
+    );
+    // One save admits the call before its event leaves, one records the
+    // result before the reply, and one follows the acknowledged result event,
+    // when no call is in flight any more. Acknowledging the call's input
+    // while the call is in flight adds none, and neither does the start of
+    // the result command: the result's own save carries that trim. The first
+    // call's input may show one more save, for the turn's opening events.
+    assert!(
+        per_call.iter().all(
+            |(input, acknowledged, reply, result)| (1..=2).contains(input)
+                && acknowledged == input
+                && *reply == input + 1
+                && *result == reply + 1
+        ),
+        "{per_call:?}"
+    );
+    assert!(
+        per_call[1..].iter().all(|(input, ..)| *input == 1),
+        "{per_call:?}"
+    );
+    // Shutdown still leaves no acknowledged event in the saved state.
+    executor.shutdown().unwrap();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(saved["pendingEvents"], json!([]), "{saved}");
+    let _ = fs::remove_dir_all(directory);
+}
