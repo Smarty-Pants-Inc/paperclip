@@ -71,7 +71,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     .flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : []), [chats.data]);
   // Prefer the latest visible message; chats without messages retain their title/role fallback.
   const listed = useMemo(() => detailed ? chats.data ?? [] : [], [detailed, chats.data]);
-  const previews = useMemo(() => Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview ?? chat.title])), [listed]);
+  const previews = useMemo(() => Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview || chat.title])), [listed]);
   const chatActivity = useMemo(() => Object.fromEntries(listed.map(chat => [chat.conversationAgentId!, { at: chat.updatedAt }])), [listed]);
   const pinnedAgentIds = useMemo(() => {
     const prefix = `agent-chat:${companyId}:`;
