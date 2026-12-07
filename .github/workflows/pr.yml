@@ -16,4 +16,4 @@ jobs:
     if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci'
     # Master requires CODEOWNERS review for .github/**, including this workflow.
     # The AWS runner group permits pr-trusted.yml@refs/heads/master.
-    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@1b1861c29d13427bac196932c19cb683c930e205
