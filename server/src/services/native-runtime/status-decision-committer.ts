@@ -34,6 +34,7 @@ import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wai
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
+import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1843,7 +1844,12 @@ export async function commitNativeStatusDecision(input: {
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!issue) throw new NativeStatusRaceError();
-    const [originRun] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+    const [originRun] = await tx.select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      startedAt: heartbeatRuns.startedAt,
+      firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
+    }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     if (input.requireReassessmentSource) {
       const expected = input.requireReassessmentSource;
@@ -2308,10 +2314,20 @@ export async function commitNativeStatusDecision(input: {
         })
         .where(eq(nativeRunFinalizations.runId, input.runId));
     };
+    const answeredQuestionProof = originRun?.startedAt && issue.executionRunId === input.runId &&
+      issue.assigneeAgentId === originRun.agentId
+      ? {
+          startedAt: originRun.startedAt,
+          firstTurnInteractionIds: readFirstTurnQueuedInputReceipt({
+            id: originRun.id,
+            contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: originRun.firstTurnQueuedInput },
+          })?.interactionIds ?? [],
+        }
+      : undefined;
     const awaitingInteractionIds = await questionsAwaitedByAgentBlock(tx as unknown as Db, {
       companyId: input.companyId, issueId: input.issueId, agentId: originRun?.agentId, reasonCode,
       toStatus: input.decision.toStatus, unblockOwner: input.decision.unblockDescriptor?.owner,
-      blockerOwnerKind: input.decision.blockerOwnerKind,
+      blockerOwnerKind: input.decision.blockerOwnerKind, answeredQuestionProof,
     });
     const decisionJson = {
       statusAction: input.decision.statusAction,
