@@ -39,6 +39,7 @@ import {
 } from "../native-runtime/native-cancellation-request.js";
 import {
   canContinueCancelledRun,
+  isAcknowledgedLegacyUserStop,
   readRunCancellation,
   requestedRunCancellation,
   userStopBoundaryAt,
@@ -788,8 +789,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
     if (stoppedNativeExecution) await observeStoppedWorkspaceRecovery(db, { companyId: run.companyId, issueId, runId: run.id });
     const stoppedNativeContinuation = stoppedNativeExecution && !(await getExecutionBlocker(db, run.companyId, issueId));
+    // A confirmed Stop of a cancelled preparation left no provider work to reconcile.
     const legacyContinuation = run.runtimeMode === "legacy" &&
-      hasConversationContinuationPolicy((await getRunExecutionWait(run.companyId, run.id))?.resultJson) &&
+      ((cancelledPreparation && isAcknowledgedLegacyUserStop(run)) ||
+        hasConversationContinuationPolicy((await getRunExecutionWait(run.companyId, run.id))?.resultJson)) &&
       !(await getExecutionBlocker(db, run.companyId, issueId));
     if (run.runtimeMode !== "native" && run.runtimeMode !== "legacy") return;
     const pending = await db.select().from(agentWakeupRequests).where(and(
