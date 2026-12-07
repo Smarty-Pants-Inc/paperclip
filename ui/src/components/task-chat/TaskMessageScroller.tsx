@@ -127,10 +127,10 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     setPillPhase((phase) => (phase === "hidden" ? phase : motionDisabled() ? "hidden" : "out"));
   }, []);
 
-  const isPinned = useCallback(() => {
+  const isPinned = useCallback((threshold = PIN_THRESHOLD_PX) => {
     const el = ref.current;
     if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_THRESHOLD_PX;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
   }, []);
 
   const scrollToBottom = useCallback(() => {
@@ -224,7 +224,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       if (pinnedRef.current) hidePill();
       return;
     }
-    const pinned = requestingHistory.current ? false : isPinned();
+    const pinned = !requestingHistory.current && isPinned(scrollingUp ? 0 : PIN_THRESHOLD_PX);
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
@@ -258,8 +258,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     upwardIntent.current = false;
     const el = ref.current;
     if (!el) return;
-    if (isPinned()) {
-      // Already at (or within threshold of) the bottom: no glide needed.
+    if (isPinned(0)) {
+      // Already at the bottom: no glide needed.
       pinnedRef.current = true;
       hidePill();
       return;
