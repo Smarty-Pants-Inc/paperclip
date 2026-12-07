@@ -21,7 +21,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { issueService } from "./issues.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
-import { executionBlockerPredicate, hasPendingRunCleanup } from "./execution-blocker.js";
+import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
@@ -811,24 +811,15 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
 }
 
-/** Make the existing check due, never clear its deadline (null means never
- * due). Exact-recovery events keep their existing narrow behavior. A person's
- * saved receipt may re-arm only explicit effective blockers of its locked task,
- * including a prior not_applicable/null check; eligibility stays with the pass. */
-export async function expediteFreshContinuationChecks(tx: Db, input: { companyId: string; issueId: string } &
-  ({ runId: string } | { actionIds: string[] }), now = new Date()) {
-  if ("actionIds" in input && !input.actionIds.length) return;
-  const target = "actionIds" in input
-    ? and(inArray(issueRecoveryActions.id, input.actionIds), executionBlockerPredicate(),
-      sql`jsonb_typeof(${issueRecoveryActions.evidence}->'freshContinuationCheck') = 'object'`)
-    : and(or(sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
-        sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${input.runId}`),
-      sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'`,
-      sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`);
+export async function expediteFreshContinuationChecks(tx: Db, input: { companyId: string; issueId: string; runId: string },
+  now = new Date()) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
   await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
     '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId), target));
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    or(sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${input.runId}`),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'`,
+    sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
 }
 
 /** Not yet checked, or due for another check. */

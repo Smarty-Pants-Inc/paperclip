@@ -4,9 +4,7 @@ import { notifyDeferredExecutionEligibility } from "./deferred-execution-notific
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { agentWakeupRequests, issueRecoveryActions, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
-import { isPersonOwnWake } from "./person-own-wake.js";
+import type { Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
 export type ExecutionWorkScope = { companyId: string; agentId?: string; runId?: string; issueId?: string };
@@ -31,32 +29,6 @@ export async function notifyExecutionRunWork(transaction: object, scope?: Execut
     DELIVERY_QUEUES.remoteWorkspaceSnapshots]) {
     await notifyDeliveryWork(transaction, queue);
   }
-}
-
-/** Register with the saved person receipt, under the issue lock. A saved
- * Retry/message can make a held execution eligible for the disposition owner;
- * receipt re-admission does not run that pass. Re-arm only this task's effective
- * blockers: a prior not_applicable check with no deadline otherwise stays
- * excluded even after a signal. This grants no eligibility, hold-clearance or
- * replay authority. Do not call on receipt rechecks. */
-export async function notifySavedPersonExecutionDisposition(transaction: object, scope: {
-  companyId: string; issueId: string; actorType?: string | null;
-  wake?: Pick<typeof agentWakeupRequests.$inferSelect, "id" | "companyId" | "requestedByActorType" | "payload" | "idempotencyKey">;
-}) {
-  if ((scope.wake?.requestedByActorType ?? scope.actorType) !== "user") return;
-  const { executionBlockerPredicate } = await import("./execution-blocker.js");
-  const db = transaction as Pick<Db, "select">;
-  const held = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
-    executionBlockerPredicate(),
-  ));
-  if (!held.length || scope.wake && !isPersonOwnWake(scope.wake)) return;
-  // Lazy import avoids adding this producer to the recovery owner's module
-  // initialization cycle. Its existing make-due road owns the deadline write.
-  const { expediteFreshContinuationChecks } = await import("./fresh-continuation-fallback.js");
-  await expediteFreshContinuationChecks(transaction as Db, {
-    companyId: scope.companyId, issueId: scope.issueId, actionIds: held.map(action => action.id),
-  });
 }
 
 export function writeExecutionControl<T>(
