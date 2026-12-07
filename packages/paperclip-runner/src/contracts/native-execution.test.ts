@@ -60,6 +60,18 @@ const input: NativeExecutionInputV1 = {
 };
 
 describe("NativeExecutionInputV1", () => {
+  it("preserves saved Pi continuity stamps and rejects unknown values", () => {
+    const pi = { ...input, session: { ...input.session, driverKind: "pi_rpc" },
+      provider: { kind: "pi_rpc", model: "fixture/pi" } };
+    expect(parseNativeExecutionInput(pi).provider).toEqual(pi.provider);
+    for (const sessionContinuity of ["continuous", "paperclip"]) {
+      const provider = { ...pi.provider, sessionContinuity };
+      expect(parseNativeExecutionInput({ ...pi, provider }).provider).toEqual(provider);
+    }
+    expect(() => parseNativeExecutionInput({ ...pi, provider: { ...pi.provider, sessionContinuity: 42 } }))
+      .toThrow("input.provider.sessionContinuity must be continuous or paperclip");
+  });
+
   it.each(["paperclip.native-execution-input.v3", "paperclip.native-execution-input.v4", NATIVE_EXECUTION_INPUT_SCHEMA])(
     "preserves a saved %s execution through recovery parsing",
     (schema) => {

@@ -807,9 +807,10 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     };
   } else if (provider.kind === "pi_rpc") {
     if (provider.conversationMode !== undefined && provider.conversationMode !== true) throw new NativeExecutionInputError("input.provider.conversationMode must be true when present");
+    if (provider.sessionContinuity !== undefined && provider.sessionContinuity !== "continuous" && provider.sessionContinuity !== "paperclip") throw new NativeExecutionInputError("input.provider.sessionContinuity must be continuous or paperclip");
     parsedProvider = { kind: "pi_rpc", model: providerModel!,
       ...(provider.conversationMode === true ? { conversationMode: true as const } : {}),
-      ...(provider.sessionContinuity === undefined ? {} : { sessionContinuity: "paperclip" as const }),
+      ...(provider.sessionContinuity === undefined ? {} : { sessionContinuity: provider.sessionContinuity }),
       ...(provider.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: provider.piRpcThinkingLevel as Extract<NativeProviderConfig, { kind: "pi_rpc" }>["piRpcThinkingLevel"] }) };
   } else if (provider.kind === "opencode") {
     if (isV4 && provider.permissionMode !== "allow" && provider.permissionMode !== "ask" && provider.permissionMode !== "deny") {
