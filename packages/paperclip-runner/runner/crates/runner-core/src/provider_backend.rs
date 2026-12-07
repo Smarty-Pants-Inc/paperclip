@@ -4384,6 +4384,7 @@ impl CodexCommandExecutor {
                         reasoning_mode,
                     },
                     payload.get("effort"),
+                    payload.get("model"),
                     run_id.as_deref(),
                 )
             };

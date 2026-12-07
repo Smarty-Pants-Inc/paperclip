@@ -2132,7 +2132,7 @@ impl CodexProvider {
         cwd: &str,
         options: CodexTurnOptions<'_>,
     ) -> Result<Value, LocalRunnerError> {
-        self.start_turn_with_options_and_effort(message, cwd, options, None, None)
+        self.start_turn_with_options_and_effort(message, cwd, options, None, None, None)
     }
 
     pub(crate) fn start_turn_with_options_and_effort(
@@ -2141,6 +2141,7 @@ impl CodexProvider {
         cwd: &str,
         options: CodexTurnOptions<'_>,
         effort: Option<&Value>,
+        model: Option<&Value>,
         run_id: Option<&str>,
     ) -> Result<Value, LocalRunnerError> {
         let CodexTurnOptions {
@@ -2224,6 +2225,11 @@ impl CodexProvider {
                 opencode_turn_identity_params(run_id, self.completion_contract.as_ref())
             {
                 turn_params_object.insert(key.to_owned(), value);
+            }
+        }
+        if self.config.provider == "pi_rpc" {
+            if let Some(model) = model {
+                turn_params_object.insert("model".to_owned(), model.clone());
             }
         }
         if let Some(effort) = effort {
