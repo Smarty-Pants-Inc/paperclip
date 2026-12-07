@@ -113,9 +113,11 @@ export function commentsToTaskChatItems(
     if (comment.deletedAt) continue;
     if (isConversationSessionStartComment(comment)) {
       items.push({ id: comment.id, kind: "marker", variant: "session_start", label: "New session",
-        detail: lostFilesSessions.has(comment.id)
-          ? "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace."
-          : "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here.", createdAtIso: new Date(comment.createdAt).toISOString() });
+        detail: comment.authorType === "system"
+          ? lostFilesSessions.has(comment.id)
+            ? "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace."
+            : "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here."
+          : "Earlier messages and files are still available.", createdAtIso: new Date(comment.createdAt).toISOString() });
       continue;
     }
     const kind = authorKind(comment);

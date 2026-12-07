@@ -333,8 +333,14 @@ describe("commentsToTaskChatItems", () => {
     expect(items.find(item => item.id === "fresh-workspace")).toMatchObject({ kind: "marker",
       detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace." });
     expect(items.find(item => item.id === "later-session")).toMatchObject({ kind: "marker", detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
-    const ordinary = commentsToTaskChatItems([marker("ordinary", "2026-11-27T11:44:00Z")] as unknown as IssueChatComment[]);
-    expect(ordinary[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
+    const ordinary = commentsToTaskChatItems([{
+      id: "ordinary",
+      authorType: "user",
+      body: "/new",
+      conversationSessionGeneration: 1,
+      createdAt: "2026-11-27T11:44:00Z",
+    }] as unknown as IssueChatComment[]);
+    expect(ordinary[0]).toMatchObject({ detail: "Earlier messages and files are still available." });
     const deleted = commentsToTaskChatItems([marker("ordinary", "2026-11-27T11:44:00Z"), { ...lost, deletedAt: lost.createdAt }] as unknown as IssueChatComment[]);
     expect(deleted[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
   });
