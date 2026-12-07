@@ -980,7 +980,9 @@ describe("persistent agent directories", () => {
         free.push(await agentRowLockFree());
         await original(source, destination, options);
         // A canonical writer finishes after the unlocked copy read the tree.
-        if (free.length === 1) await fs.writeFile(path.join(root, "late.txt"), "late");
+        if (free.length === 1) {
+          await agentFileStore(db).write({ ...target(), path: "late.txt", bytes: Buffer.from("late"), baseHash: null }, board());
+        }
       });
       try {
         const row = await run();
