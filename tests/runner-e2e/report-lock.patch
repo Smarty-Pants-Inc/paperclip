@@ -1,12 +1,32 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index ced60385..b925688a 100644
+index b925688a82..498e9251b1 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -5145,6 +5145,7 @@ packages:
-   '@sapphire/shapeshift@4.0.0':
-     resolution: {integrity: sha512-d9dUmWVA7MMiKobL3VpLF8P2aeanRTu6ypG2OIaEv/ZHH/SUQ2iHOVyi5wAPjQ+HmnMuL0whK9ez8I/raWbtIg==}
-     engines: {node: '>=v16'}
-+    deprecated: Shapeshift was created when other validation libraries had significant limitations in performance and error reporting. Those advantages have diminished as libraries such as Zod have become faster and improved their error messages, while also gaining broader environment support, a larger community, and custom error printers.
+@@ -39,6 +39,9 @@ patchedDependencies:
+   '@discordjs/ws@1.2.3':
+     hash: vbylpnnxt5av2zdnuqmf6hjyjy
+     path: patches/@discordjs__ws@1.2.3.patch
++  '@mdxeditor/editor@4.2.3':
++    hash: c5n7gwwh2tjddlbp2cuxvfhfqu
++    path: patches/@mdxeditor__editor@4.2.3.patch
+   acpx@0.22.0:
+     hash: 7cirnxnu5r6knlf33oxlyqv52u
+     path: patches/acpx@0.22.0.patch
+@@ -1239,7 +1242,7 @@ importers:
+         version: 1.2.3
+       '@mdxeditor/editor':
+         specifier: ^4.2.3
+-        version: 4.2.3(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)
++        version: 4.2.3(patch_hash=c5n7gwwh2tjddlbp2cuxvfhfqu)(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)
+       '@paperclipai/adapter-claude-local':
+         specifier: workspace:*
+         version: link:../packages/adapters/claude-local
+@@ -11782,7 +11785,7 @@ snapshots:
+       '@types/react': 19.2.18
+       react: 19.2.8
  
-   '@sapphire/snowflake@3.5.5':
-     resolution: {integrity: sha512-xzvBr1Q1c4lCe7i6sRnrofxeO1QTP/LKQ6A6qy0iB4x5yfiSfARMEQEghojzTNALDTcv8En04qYNIco9/K9eZQ==}
+-  '@mdxeditor/editor@4.2.3(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)':
++  '@mdxeditor/editor@4.2.3(patch_hash=c5n7gwwh2tjddlbp2cuxvfhfqu)(@codemirror/language@6.12.4)(@lezer/highlight@1.2.3)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@7.0.2)(yjs@13.6.32)':
+     dependencies:
+       '@codemirror/commands': 6.11.0
+       '@codemirror/lang-markdown': 6.5.2
