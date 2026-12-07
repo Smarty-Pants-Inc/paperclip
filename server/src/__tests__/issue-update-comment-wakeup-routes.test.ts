@@ -58,7 +58,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   cancelRun: vi.fn(async (
     _runId: string,
     _reason: string,
-    _options: { resultJson: Record<string, unknown> },
+    _options: { resultJson: Record<string, unknown>; waitForStartupStop?: boolean },
   ): Promise<Record<string, unknown> | null> => null),
 }));
 const mockIssueThreadInteractionService = vi.hoisted(() => ({
@@ -317,7 +317,9 @@ describe("issue update comment wakeups", () => {
         resultJson: expect.objectContaining({ terminalizationStopConfirmed: true }),
         eventPayload: { issueId: existing.id, status },
       }));
-    const stopMetadata = mockHeartbeatService.cancelRun.mock.calls[0]![2].resultJson;
+    const stopOptions = mockHeartbeatService.cancelRun.mock.calls[0]![2];
+    expect(stopOptions.waitForStartupStop).toBe(status === "cancelled" ? true : undefined);
+    const stopMetadata = stopOptions.resultJson;
     // Exercise the recovery consumer with the route's actual producer fields.
     // A Stop receipt alone must not authorize this intentional-stop exception.
     expect(isAcknowledgedNativeStop({ id: SOURCE_RUN_ID, companyId: existing.companyId,

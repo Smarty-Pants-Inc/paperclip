@@ -313,6 +313,7 @@ export async function cancelHeartbeatNativeRun(input: {
   reason: string;
   runtimeMode: string | null;
   cancellationRequestId?: string;
+  waitForStartupStop?: boolean;
   cancel?: (
     runId: string,
     reason: string,
@@ -332,6 +333,7 @@ export async function cancelHeartbeatNativeRun(input: {
         db: input.db,
         scope: "run",
         ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
+        ...(input.waitForStartupStop ? { waitForStartupStop: true } : {}),
       });
   if (!cancellation.decision || !cancellation.auditId) {
     throw new Error("native_cancellation_outcome_not_audited");
@@ -350,6 +352,7 @@ export type CancelRunOptions = {
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;
     cancellationRequestedByUserId?: string | null;
+    waitForStartupStop?: boolean;
     errorCode?: string;
     resultJson?: Record<string, unknown>;
     eventMessage?: string;
@@ -1708,6 +1711,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   reason,
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
+                  ...(options.waitForStartupStop ? { waitForStartupStop: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native

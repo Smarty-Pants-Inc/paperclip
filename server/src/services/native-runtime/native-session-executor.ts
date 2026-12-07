@@ -10683,6 +10683,17 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
 
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
 
+type NativeSessionCancellationOptions = {
+  db: Db;
+  scope?: "turn" | "run" | "issue";
+  replacementAccepted?: boolean;
+  cancellationRequestId?: string;
+  /** Internal: the startup owner fenced this Stop before any provider turn. */
+  beforeProviderTurn?: boolean;
+  /** Task cancellation waits for the original startup owner before closing the task. */
+  waitForStartupStop?: boolean;
+};
+
 export function cancelNativeSession(
   runId: string,
   reason: string,
@@ -10690,14 +10701,7 @@ export function cancelNativeSession(
 export function cancelNativeSession(
   runId: string,
   reason: string,
-  options: {
-    db: Db;
-    scope?: "turn" | "run" | "issue";
-    replacementAccepted?: boolean;
-    cancellationRequestId?: string;
-    /** Internal: the startup owner fenced this Stop before any provider turn. */
-    beforeProviderTurn?: boolean;
-  },
+  options: NativeSessionCancellationOptions,
 ): Promise<{
   dispatched: boolean;
   decision: NativeStatusDecision | null;
@@ -10707,14 +10711,7 @@ export function cancelNativeSession(
 export async function cancelNativeSession(
   runId: string,
   reason: string,
-  options?: {
-    db: Db;
-    scope?: "turn" | "run" | "issue";
-    replacementAccepted?: boolean;
-    cancellationRequestId?: string;
-    /** Internal: the startup owner fenced this Stop before any provider turn. */
-    beforeProviderTurn?: boolean;
-  },
+  options?: NativeSessionCancellationOptions,
 ): Promise<
   | boolean
   | {
@@ -10739,8 +10736,7 @@ export async function cancelNativeSession(
 async function performNativeCancellation(
   runId: string,
   reason: string,
-  options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean },
+  options?: NativeSessionCancellationOptions,
 ) {
   const runStop = (options?.scope ?? "run") === "run";
   let decision: NativeStatusDecision | null = null;
@@ -11071,8 +11067,11 @@ async function performNativeCancellation(
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
   try {
-    const active = activeNativeSessions.get(runId) ??
-      (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
+    const active = activeNativeSessions.get(runId) ?? (startup
+      ? await (options?.waitForStartupStop && beforeProviderTurn
+          ? startup.promise
+          : waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()))
+      : null);
     let dispatched = false;
     if (active) {
       dispatched = true;

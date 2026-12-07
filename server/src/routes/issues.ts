@@ -15496,7 +15496,7 @@ export function issueRoutes(
       const assigneeWillChange =
         nextAssigneeAgentId !== existing.assigneeAgentId ||
         nextAssigneeUserId !== existing.assigneeUserId;
-      const checkedExecutionLock = await assertAgentStatusChangeKeepsLiveRunBound(req, existing, {
+      let checkedExecutionLock = await assertAgentStatusChangeKeepsLiveRunBound(req, existing, {
         requestedStatus: updateFields.status,
         assigneeWillChange,
         stopsGoalOnCompletion: true,
@@ -15654,11 +15654,16 @@ export function issueRoutes(
         const mustStopNativeRun = req.actor.type === "board" &&
           runToStopForTerminalization?.runtimeMode === "native";
         if (runToStopForTerminalization && (goalStopAction || mustStopNativeRun)) {
+          // The status picker must complete the task write after a confirmed Stop,
+          // even if the opening session outlasts the standalone Stop response.
+          const waitForStartupStop = mustStopNativeRun && updateFields.status === "cancelled" &&
+            req.body.status === "cancelled" && Object.keys(req.body).length === 1;
           const cancelled = await heartbeat.cancelRun(
             runToStopForTerminalization.id,
             "Cancelled before issue terminalization",
             {
               errorCode: "issue_terminalized",
+              ...(waitForStartupStop ? { waitForStartupStop: true } : {}),
               resultJson: {
                 terminalizationStopConfirmed: true,
                 issueMutationStopId,
@@ -15683,6 +15688,10 @@ export function issueRoutes(
               },
             );
           }
+          if (waitForStartupStop) checkedExecutionLock = {
+            executionRunId: existing.executionRunId,
+            checkoutRunId: existing.checkoutRunId,
+          };
           interruptedRunId = cancelled.id;
         }
       }
