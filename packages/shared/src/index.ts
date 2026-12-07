@@ -3211,6 +3211,7 @@ export * from "./provider-rate-limits.js";
 export * from "./agent-interaction-permissions.js";
 export * from "./run-failure-cause.js";
 export * from "./run-diagnostics.js";
+export * from "./unrecovered-files-notice.js";
 export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
