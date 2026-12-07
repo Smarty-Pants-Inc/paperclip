@@ -81,10 +81,10 @@ import type {
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
 import { ensureSshWorkspaceReady } from "@paperclipai/adapter-utils/ssh";
+import { ROOT_CONTEXT, trace, type Context, type SpanContext } from "@opentelemetry/api";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
-  type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -1583,7 +1583,7 @@ function createSandboxEnvironmentDriver(
   };
 
 
-  const runExecParentByLeaseId = new Map<string, StartupSpanContext>();
+  const runExecParentByLeaseId = new Map<string, SpanContext>();
 
   // Run a lease-release RPC under the lease's recorded exec parent context, and
   // then drop the entry — the lease is gone. Under the parent the host mints a
@@ -1594,7 +1594,9 @@ function createSandboxEnvironmentDriver(
   function runLeaseReleaseWithRunParent<T>(leaseId: string, call: () => Promise<T>): Promise<T> {
     const runParent = runExecParentByLeaseId.get(leaseId);
     runExecParentByLeaseId.delete(leaseId);
-    return runParent !== undefined ? runWithRuntimeParent(runParent, call) : call();
+    return runParent !== undefined
+      ? runWithRuntimeParent(trace.setSpanContext(ROOT_CONTEXT, runParent), call)
+      : call();
   }
 
   async function resolveSandboxProviderPlugin(input: { provider: string; pluginId?: string }) {
@@ -2302,6 +2304,10 @@ function createSandboxEnvironmentDriver(
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
         };
+        const replacesReusableLeaseId =
+          providerLease && reusableLease && reusableLease.heartbeatRunId !== input.heartbeatRunId
+            ? reusableLease.id
+            : null;
         const recordedLease = await environmentsSvc.acquireLease({
           creationOperationId: providerLease ? undefined : acquiredLease.metadata?.creationOperationId as string | undefined,
           companyId: input.companyId,
@@ -2323,12 +2329,11 @@ function createSandboxEnvironmentDriver(
             reusableLease?.heartbeatRunId === input.heartbeatRunId
               ? reusableLease.id
               : null,
-          replacesReusableLeaseId:
-            providerLease &&
-            reusableLease?.heartbeatRunId !== input.heartbeatRunId
-              ? reusableLease?.id
-              : null,
+          replacesReusableLeaseId,
         });
+        if (replacesReusableLeaseId) {
+          runExecParentByLeaseId.delete(replacesReusableLeaseId);
+        }
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
         // restart before this point leaves it eligible for the next attempt.
@@ -2992,14 +2997,14 @@ function createSandboxEnvironmentDriver(
         // RPC `traceparent` from this same context, so a provider `session.setup`
         // span parents to the run trace only when this context is present.
         const activeStep = getActiveStepContext();
-        // Record the run-time exec parent context for this lease, so a later
-        // lease-release RPC that emits the provider `session.teardown` span can
-        // parent to the same run trace. This is the same context the
-        // `sandbox.exec` span reads. Keep only a defined context; a local or SSH
-        // target with no host trace context yields undefined and stores nothing.
-        const execParentContext = activeStep?.parentContext;
-        if (execParentContext !== undefined) {
-          runExecParentByLeaseId.set(input.lease.id, execParentContext);
+        // Keep only the span identity for the release RPC. The live context
+        // may be a proxy that keeps the entire run reachable.
+        const execParentContext = activeStep?.parentContext as Context | undefined;
+        if (typeof execParentContext?.getValue === "function") {
+          const runParent = trace.getSpanContext(execParentContext);
+          if (runParent !== undefined) {
+            runExecParentByLeaseId.set(input.lease.id, runParent);
+          }
         }
         // Bypass the persistent session for any command that runs with no active
         // run-parent context. Such a command runs before the run trace is active:
