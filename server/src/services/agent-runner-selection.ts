@@ -19,12 +19,14 @@ import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.j
 import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
 import { pluginEnvironmentRunnerTaskDriver, type PluginRunnerTaskWorkers } from "./plugin-runner-ai-connection.js";
+import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 
 export type RunnerTarget = {
   driver: string; platform?: string; architecture?: string; libc?: "glibc" | "musl" | "unknown"; glibcVersion?: string;
   /** A plugin environment whose driver declares Runner task execution. It runs agents only through Paperclip Runner. */
   runnerTasks?: boolean;
   managedCloudImage?: boolean;
+  pluginSandbox?: boolean;
   warmTaskVersion?: 1;
   supportedAdapters?: string[];
   executionMode?: ExecutionPolicy["executionMode"];
@@ -129,7 +131,7 @@ function resolvePiRunnerConfig(config: Record<string, unknown>): Record<string, 
 }
 
 function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?: boolean): Record<string, unknown> {
-  const unsupported = ["extraArgs", "args", "modelReasoningEffort", "reasoningEffort", "effort"]
+  const unsupported = ["extraArgs", "args"]
     .filter(key => config[key] !== undefined && config[key] !== "" && !(Array.isArray(config[key]) && config[key].length === 0));
   if (config.command && config.command !== "pi") unsupported.push("command");
   if (config.model !== undefined && typeof config.model !== "string") unsupported.push("model");
@@ -362,6 +364,10 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     }
     return { adapterType: "paperclip_runner", adapterConfig: config };
   }
+  return { adapterType: "paperclip_runner", adapterConfig: resolveCodexRunnerConfig(config) };
+}
+
+function resolveCodexRunnerConfig(config: Record<string, unknown>): Record<string, unknown> {
   const aliasSources = new Map<string, string>();
   for (const [canonical, alias] of [
     ["agentCommand", "acpAgentCommand"], ["stateDir", "acpStateDir"],
@@ -413,7 +419,7 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
     throw error;
   }
-  return { adapterType: "paperclip_runner", adapterConfig: config };
+  return config;
 }
 
 export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, companyId: string, input: {
@@ -498,6 +504,16 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
     return selected;
   }
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes, input.pluginWorkers);
+  if (input.adapterType === "codex_local" && (input.runner === undefined || input.runner === "auto")
+    && target.pluginSandbox && !target.platform) {
+    if (!runnerAdaptersAvailable("codex_local", target.driver, disabledTypes)) throw unprocessable(
+      "Paperclip Runner Codex is unavailable. Enable its adapters or explicitly select Legacy.",
+      { code: "agent_runner_unavailable" },
+    );
+    const nativeCodex = { adapterType: "paperclip_runner", adapterConfig: resolveCodexRunnerConfig({ ...input.adapterConfig }) };
+    assertRunnerTargetSupportsHarness(target, nativeCodex); // upstream's harness check also guards our shortcut
+    return nativeCodex;
+  }
   const selected = resolveNewAgentRunner({ ...input, target });
   assertRunnerTargetSupportsHarness(target, selected);
   return selected;
@@ -549,6 +565,9 @@ export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: stri
     const { readSandboxPlatformQualification } = await import("./environment-probe.js");
     const qualified = await readSandboxPlatformQualification(db, environment, companyId);
     if (qualified) target = { driver, ...qualified };
+    else if (typeof environment.config.provider === "string" && !isBuiltinSandboxProvider(environment.config.provider)) {
+      target = { driver, pluginSandbox: true };
+    }
   }
   const disabledForSsh = driver === "ssh" && environment
     ? disabledTypes ?? await adapterSettingsService(db).getDisabledTypes() : [];
