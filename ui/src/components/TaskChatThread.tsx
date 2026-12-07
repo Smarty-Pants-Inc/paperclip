@@ -1625,9 +1625,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const run of nativeRuns) {
       // A reload must not briefly draw the older source just because its HTTP
       // read won the race. Existing paint still bridges later refresh gaps.
-      if ((!hydratedNativeRunIds.has(run.id) &&
+      if ((!nativeHydrated(run.id) &&
         !(historyWaitExpired && isTerminalRunStatus(run.status) && !nativeEventsAreInitiallyHydrating)) ||
-        (!["queued", "scheduled_retry"].includes(run.status) && !hydratedLogRunIds.has(run.id) && logsAreInitiallyHydrating)) {
+        (!["queued", "scheduled_retry"].includes(run.status) && !logHydrated(run.id) && logsAreInitiallyHydrating)) {
         next.delete(run.id);
         continue;
       }
@@ -1759,10 +1759,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const unavailableRunIds = useMemo(() => new Set(transcriptRuns.filter(run =>
     historyWaitExpired && isTerminalRunStatus(run.status) &&
     !logsAreInitiallyHydrating && !(run.runtimeMode === "native" && nativeEventsAreInitiallyHydrating) &&
-    (!hydratedLogRunIds.has(run.id) || (run.runtimeMode === "native" && !hydratedNativeRunIds.has(run.id))) &&
-    !(hydratedNativeRunIds.has(run.id) && nativeTranscriptByRun.get(run.id)?.length) &&
+    (!logHydrated(run.id) || (run.runtimeMode === "native" && !nativeHydrated(run.id))) &&
+    !(nativeHydrated(run.id) && nativeTranscriptByRun.get(run.id)?.length) &&
     !rawTranscriptByRun.get(run.id)?.length &&
-    !nativeTranscriptErrorsByRun.has(run.id) && !logErrorsByRun.has(run.id),
+    !nativeTranscriptErrorsByRun.has(run.id) && !logErrorsByRun?.has(run.id),
   ).map(run => run.id)), [transcriptRuns, historyWaitExpired, logsAreInitiallyHydrating,
     nativeEventsAreInitiallyHydrating, hydratedLogRunIds, hydratedNativeRunIds,
     nativeTranscriptByRun, rawTranscriptByRun, nativeTranscriptErrorsByRun, logErrorsByRun]);
@@ -5125,7 +5125,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       !logsAreInitiallyHydrating && !(run.runtimeMode === "native" && nativeEventsAreInitiallyHydrating)) return false;
     // A complete native source does not wait forever for an absent alternate
     // log. Still wait for a real log read before choosing between fresh sources.
-    if (run.runtimeMode === "native" && hydratedNativeRunIds.has(run.id) &&
+    if (run.runtimeMode === "native" && nativeHydrated(run.id) &&
       nativeTranscriptByRun.get(run.id)?.length && !logsAreInitiallyHydrating) return false;
     if (slowTranscriptRunIds.has(run.id) || isUserStop(run.id) || nativeTranscriptErrorsByRun.has(run.id) || logErrorsByRun?.has(run.id)) return false;
     // A scheduled retry has not started and has no log to hydrate yet.
