@@ -169,9 +169,20 @@ async function openTraceTransport(tracePath: string, provider: "codex" | "pi_rpc
   // a real pre-fake-clock retry interval into that writer's correlation queue.
   const environment: Record<string, string> = {};
   const session = await openTransport("file", undefined, environment, provider);
+  // PROBE3 (do not merge): every committed event of the session (number, type, diagnostic code, start-up phase) at each step.
+  const listed = () => session.core.store.state.committedEvents.map((event) => {
+    const payload = (event.envelope as { payload?: { code?: unknown; startup?: { phase?: unknown } } }).payload;
+    return [event.sourceSeq, event.eventType, payload?.code ?? null, payload?.startup?.phase ?? null];
+  });
+  const opened = performance.now();
+  const probe3 = (where: string) => console.log("PROBE3 pump " + JSON.stringify({ provider, where,
+    msSinceOpen: Math.round(performance.now() - opened), events: listed() }));
+  probe3("opened");
   await nextTask();
   environment.PAPERCLIP_PROVIDER_TRACE_PATH = tracePath;
-  return session;
+  probe3("trace path set");
+  const close = session.close.bind(session);
+  return Object.assign(session, { close: async () => { probe3("closing"); await close(); } });
 }
 
 describe("native trace correlation retry lifetime", () => {
