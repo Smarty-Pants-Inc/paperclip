@@ -242,6 +242,7 @@ import {
   type IssueChatRunFinalizationAction,
 } from "../components/IssueChatThread";
 import { TaskChatThread } from "../components/TaskChatThread";
+import { isTerminalRunStatus } from "../components/task-chat/transcript-adapter";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "../components/task-chat/queued-message-auto-steer";
 import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
 import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
@@ -1706,9 +1707,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const linkedRuns = useMemo(() => {
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
-    // Batches fill older runs, but must not overwrite the every-second poll's receipts.
+    // The poll owns receipts, but a stale non-terminal row cannot undo completion.
     for (const run of conversationMode && !historyExpanded ? commentRuns.data ?? [] : []) {
-      if (!byId.has(run.runId)) byId.set(run.runId, run);
+      const polled = byId.get(run.runId);
+      if (!polled) byId.set(run.runId, run);
+      else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
+        byId.set(run.runId, {
+          ...polled,
+          status: run.status,
+          finishedAt: run.finishedAt,
+        });
+      }
     }
     return [...byId.values()];
   }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data]);
@@ -1784,11 +1793,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     if (resolvedActiveRun) ids.add(resolvedActiveRun.id);
     return ids;
   }, [resolvedActiveRun, resolvedLiveRuns]);
+  // The live-run records keep their first execution projection between status
+  // events; the run history the page polls every second while live has the
   // current execution and runtime mode. Both status and transcript selection need them.
   const polledRunMetaById = useMemo(() => new Map((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => [run.runId, {
     ...(run.execution ? { execution: run.execution } : {}),
     ...(run.runtimeMode ? { runtimeMode: run.runtimeMode } : {}),
   }])), [linkedRunHistory]);
+  const freshLiveRuns = useMemo(() => resolvedLiveRuns.map((run) =>
     polledRunMetaById.has(run.id) ? { ...run, ...polledRunMetaById.get(run.id) } : run),
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
@@ -3754,6 +3766,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ? shouldTrackIssueActiveRun(issue) && hasActiveRun
     : hasActiveRun;
   const hasLiveRuns = liveRunCount > 0 || resolvedHasActiveRun;
+  const interruptionRunId = issue?.interruption?.observedRunId;
+  const { data: interruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
+    queryKey: historyExpanded ? queryKeys.issues.runs(issueId ?? "") : recentIssueRunWindowQueryKey(issueId ?? ""),
+    enabled: false, // Observe the thread's existing run window; do not add another poll.
+    select: history => (Array.isArray(history) ? history : history.runs).find(run => run.runId === interruptionRunId),
+  });
   // Every live run is still waiting to start: say so instead of "Live".
   const headerWaiting = hasLiveRuns
     && (liveRunCount === 0 || liveRunSummary.waitingOnly)

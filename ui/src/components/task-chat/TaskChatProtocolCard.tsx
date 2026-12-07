@@ -1,8 +1,10 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import type { IssueThreadInteraction } from "@paperclipai/shared";
 import { TaskChatImageGrid } from "./TaskChatImageGrid";
 import { imageResourceSource } from "./image-resources";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
 import { isStatusNotice } from "./status-notice-presentation";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import {
   AlertTriangle,
   Bot,
@@ -58,6 +60,9 @@ import { parseUnifiedDiffLines } from "./diff-lines";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromDocumentSummary, subjectFromWorkProduct, workProductStateBadge } from "@/components/artifacts/v1";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+
+/** Saved questions, not a provider turn's end, own whether a person can answer. */
+export const TaskChatQuestionInteractionsContext = createContext<readonly IssueThreadInteraction[]>([]);
 
 export interface TaskChatProtocolCardProps {
   item: TaskChatProtocolItem;
@@ -159,6 +164,8 @@ function CardShell({
   testId: string;
   presentation?: "timeline" | "takeover";
 }) {
+  const currentRun = useTaskChatSessionRun();
+  const showStatus = !(currentRun && presentation === "timeline" && ["running", "in_progress"].includes(status ?? ""));
   const titleRow = (
     <div className="flex min-w-0 items-center gap-2">
       <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -219,7 +226,7 @@ function CardShell({
             <strong className="text-sm font-medium text-foreground">
               {title}
             </strong>
-            {status ? (
+            {status && showStatus ? (
               <span
                 className={cn(
                   "inline-flex items-center gap-1 text-xs capitalize",
@@ -244,12 +251,13 @@ function CardShell({
 }
 
 function PlanSteps({ steps }: { steps: TaskChatProtocolStep[] }) {
+  const currentRun = useTaskChatSessionRun();
   if (steps.length === 0) return null;
   return (
     <ol className="flex flex-col gap-1.5" aria-label="Plan steps">
       {steps.map((step) => (
         <li key={step.id} className="flex items-start gap-2 text-sm">
-          <StatusIcon status={step.status} className="mt-0.5 shrink-0" />
+          <StatusIcon status={currentRun && step.status === "in_progress" ? "informational" : step.status} className="mt-0.5 shrink-0" />
           <span
             className={cn(
               "min-w-0 flex-1",
@@ -1155,6 +1163,13 @@ export function TaskChatProtocolCard({
   imageUploadHandler,
   mentions,
 }: TaskChatProtocolCardProps) {
+  const interactions = useContext(TaskChatQuestionInteractionsContext);
+  // A terminal transcript can call its runtime request cancelled while the
+  // saved question remains open. Let that question's card own the state.
+  if (presentation === "timeline" && item.surface === "runtime_request" && item.requestType === "input"
+    && item.status !== "pending" && interactions.some(interaction =>
+      interaction.kind === "ask_user_questions" && interaction.status === "pending"
+      && interaction.sourceRunId === item.runId && interaction.payload.runtimeRequestId === item.requestId)) return null;
   switch (item.surface) {
     case "provider_activity":
       return isStatusNotice(item)

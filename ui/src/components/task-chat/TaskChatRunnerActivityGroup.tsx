@@ -36,6 +36,7 @@ import { useInlineReasoning } from "./reasoning-display";
 import { latestReasoningHeadline } from "./reasoning-summary";
 import { retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { useTaskReferenceLabel, withTaskReference } from "./task-reference";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -252,9 +253,12 @@ function ActivityRowContent({
   active: boolean;
   taskLabel?: string;
 }) {
-  const row = presentation(item, active, taskLabel);
+  const presented = presentation(item, active, taskLabel);
   const shimmer = useTaskChatShimmer(item.id);
-  if (!row) return null;
+  const dockRunId = useTaskChatSessionRun();
+  if (!presented) return null;
+  // The pinned line owns the live verb and motion; retain the icon and subject.
+  const row = dockRunId && presented.running ? { ...presented, running: false,
     label: presented.target ? "" : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
@@ -647,8 +651,10 @@ function FoldedActivityGroup({
     defaultExpanded,
   );
   const historyId = useId();
+  const dockRunId = useTaskChatSessionRun();
   const activities = item.items.filter(
-    (activity) => presentation(activity, false) !== null,
+    (activity) => presentation(activity, false) !== null &&
+      !(dockRunId && activity.kind === "thinking" && !activity.lines.some(line => line.trim())),
   );
   const latest = activities.at(-1);
   // Whole prose can leave finished work in the trailing live phase. Its

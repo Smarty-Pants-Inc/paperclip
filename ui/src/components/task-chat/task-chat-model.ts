@@ -123,6 +123,8 @@ export interface TaskChatTokenUsage {
 
 /** A human/agent/system message bubble. */
 export interface TaskChatMessageItem {
+  /** This answer's native final completion; independent of the run's tail. */
+  completedAtMs?: number;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -153,6 +155,8 @@ export interface TaskChatMessageItem {
   queueTargetRunId?: string | null;
   /** Run that wrote this agent reply; its MCP Apps views show with the reply. */
   sourceRunId?: string;
+  /** Provenance of a saved terminal notice (not an authored agent response). */
+  endStateRunId?: string;
   /** Non-blocking verification limitations attached to the run's durable reply. */
   verificationCaveats?: Array<{
     commandOrCheck: string;
@@ -658,7 +662,12 @@ export interface TaskChatTurnItem {
   liveStatus?: TaskChatStatusItem;
   /** Animate the fold when settling (false = collapse instantly, e.g. history). */
   animateFold?: boolean;
-  /** New-runner turns keep Worked/Stopped fixed above their ordered timeline. */
+  /** The answer, not its identity header, owns the run's terminal notice. */
+  footerNotice?: TaskChatMarkerItem | TaskChatMessageItem;
+  footerRetryMarker?: TaskChatMarkerItem;
+  waitingLabel?: string | null;
+  finishedAtMs?: number | null;
+  /** New-runner turns keep identity above their ordered timeline. */
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;

@@ -1,6 +1,7 @@
 import { createContext, useContext, type ReactNode } from "react";
 import type { TaskChatItem } from "./task-chat-model";
 import { protocolActivityIsRunning } from "./task-chat-activity-presentation";
+import { TaskChatRunStatusScope, useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 const ShimmerOwner = createContext<string | null | undefined>(undefined);
 
@@ -21,14 +22,16 @@ export function taskChatShimmerOwner(items: readonly TaskChatItem[]): string | n
   return "working";
 }
 
-export function TaskChatShimmerScope({ items, children }: { items: readonly TaskChatItem[]; children: ReactNode }) {
-  return <ShimmerOwner.Provider value={taskChatShimmerOwner(items)}>{children}</ShimmerOwner.Provider>;
+export function TaskChatShimmerScope({ items, children, runId }: { items: readonly TaskChatItem[]; children: ReactNode; runId?: string | null }) {
+  const content = <ShimmerOwner.Provider value={taskChatShimmerOwner(items)}>{children}</ShimmerOwner.Provider>;
+  return runId === undefined ? content : <TaskChatRunStatusScope runId={runId}>{content}</TaskChatRunStatusScope>;
 }
 
 /** Standalone specimens retain their own state unless a turn elects an owner. */
 export function useTaskChatShimmer(id: string): boolean {
   const owner = useContext(ShimmerOwner);
-  return owner === undefined || owner === id;
+  const dockRunId = useTaskChatSessionRun();
+  return !dockRunId && (owner === undefined || owner === id);
 }
 
 /** Startup plumbing is already represented by Working, rather than appearing

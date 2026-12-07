@@ -283,12 +283,15 @@ export function TaskChatStatusPill({
   chevronOpen,
   onToggle,
 }: TaskChatStatusPillProps) {
+  const dockRunId = useTaskChatSessionRun();
   const { Icon, spin, tone } = CONFIG[item.status];
   const awaiting = item.status === "awaiting_approval";
   const live = item.status === "running" || item.status === "working";
-  const liveElapsedMs = useLiveElapsedMs(item.startedAtMs, live);
-  const heldSelfTalk = useHeldSelfTalk(live ? item.selfTalk : undefined, live);
+  const liveElapsedMs = useLiveElapsedMs(item.startedAtMs, live && !dockRunId);
+  const heldSelfTalk = useHeldSelfTalk(live && !dockRunId ? item.selfTalk : undefined, live && !dockRunId);
   const elapsed = elapsedLabel(item.elapsedMs);
+
+  if (live && dockRunId) return item.selfTalk ? <div className="px-1 text-sm text-muted-foreground">{item.selfTalk}</div> : null;
 
   if (live) {
     const liveElapsed = liveElapsedLabel(liveElapsedMs ?? item.elapsedMs);

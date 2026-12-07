@@ -19,6 +19,7 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
   ImageGalleryModal,
@@ -79,6 +80,8 @@ interface TaskChatBubbleProps {
    * so this bubble skips them. Human/system bubbles pass nothing.
    */
   actions?: ReactNode;
+  /** A run owns its entire footer, placed with its prose; null hides live timestamps. */
+  footer?: ReactNode;
   attachments?: IssueAttachment[];
   /** Saved mid-run input without a delivery receipt. Does not change custody. */
   unheard?: boolean;
@@ -166,6 +169,8 @@ export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
 }
+  return !target && visible && item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity
+    agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : null;
 function TaskChatBubbleContent({
   item,
   animateEntry = true,
@@ -174,6 +179,7 @@ function TaskChatBubbleContent({
   beforeTurn,
   hideAgentIdentity = false,
   actions,
+  footer,
   attachments = [],
   unheard = false,
   onTryAgainNoLiveExecutionPath,
@@ -183,6 +189,8 @@ function TaskChatBubbleContent({
   const showAnswerIdentity = useTaskChatAnswerIdentity(item.id);
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
+  const currentRunId = useTaskChatSessionRun();
+  const answerTarget = useTaskChatAnswerTarget(item.id, item.author === "agent" && footer !== undefined);
   const coordinator = useCoordinatorPresentation();
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
@@ -282,6 +290,8 @@ function TaskChatBubbleContent({
     lightboxSrc === null
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
+  if (currentRunId && (!item.sourceRunId || item.sourceRunId === currentRunId) && item.author === "agent" &&
+      !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn) return null;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
@@ -315,7 +325,7 @@ function TaskChatBubbleContent({
       ) : null}
       {bodyText.length > 0 ? (
         <TaskChatPlacedAnswer itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
-          identity={item.authorName ? <TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /> : undefined}>
+          identity={item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : undefined}>
         <div
           data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
             && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
@@ -355,6 +365,8 @@ function TaskChatBubbleContent({
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
+        {/* Only relocated prose takes its footer; retained files stay at source. */}
+        {!isHuman && answerTarget ? footer : null}
         </TaskChatPlacedAnswer>
       ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
         <div className="w-full px-1 py-1">
@@ -476,8 +488,8 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
-      {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
-      {item.optimistic ? (
+      {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
+      {footer !== undefined ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
@@ -547,6 +559,8 @@ function TaskChatBubbleContent({
           </ArtifactRowGroup>
         </div>
       ) : null}
+      {/* Unmoved answers finish after every image, file and verification caveat. */}
+      {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? footer : null}
       {lightboxSrc !== null && lightboxIndex >= 0 ? (
         <ImageGalleryModal
           items={galleryItems}
