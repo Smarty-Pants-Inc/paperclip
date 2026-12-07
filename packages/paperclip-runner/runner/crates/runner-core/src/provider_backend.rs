@@ -2041,6 +2041,7 @@ pub struct CodexCommandExecutor {
     opencode_launch_profile: Option<OpenCodeLaunchProfile>,
     cursor_cloud_launch_profile: Option<CursorCloudLaunchProfile>,
     startup_command: Option<ProviderStartupCommand>,
+    startup_terminal_result_ids: Option<(String, String)>,
     startup_evidence_error: Option<DurableRunnerError>,
     /// This runner process retired the fence of a provider launch that failed
     /// (see `retire_failed_startup_proven_gone`). It may drain, suspend and
@@ -2070,6 +2071,7 @@ impl CodexCommandExecutor {
             opencode_launch_profile: None,
             cursor_cloud_launch_profile: None,
             startup_command: None,
+            startup_terminal_result_ids: None,
             startup_evidence_error: None,
             failed_startup_retired: false,
             recovery_pending_effects: None,
@@ -3181,6 +3183,13 @@ impl CodexCommandExecutor {
                         // conservatively so the controller cannot wait forever or
                         // mistake an unknown outcome for success.
                         let restart_continuable = restart_lost_turn_is_continuable(&provider_label);
+                        let result_ids = self.startup_terminal_result_ids.as_ref();
+                        let pending_terminal_result = provider_label == "pi_rpc"
+                            && result_ids.is_some_and(|(call_id, op)| {
+                                state.tool_bridge.pending_calls().any(|call| {
+                                    (&call.call_id, &call.operation_id) == (call_id, op)
+                                })
+                            });
                         let provider_terminal = NormalizedProviderEvent {
                             event_type: "turn.failed".to_owned(),
                             priority: EventPriority::P0,
@@ -3189,17 +3198,18 @@ impl CodexCommandExecutor {
                                 "providerTurnId": previous_active_turn_id,
                                 "status": "failed",
                                 "providerTerminalObserved": false,
-                                "error": if restart_continuable { json!({
+                                "error": if restart_continuable || pending_terminal_result { json!({
                                     "code": "provider_turn_lost_on_restore",
                                     "recoverable": true,
                                     "message": "The runner restored the conversation after process loss, but the previous turn is no longer active.",
                                 }) } else { Value::Null },
                             }),
                         };
-                        if restart_continuable && !state.active_terminal_tool_rejected {
-                            // No provider result was observed. Preserve the lost
-                            // turn as a fact, but leave the run open for the
-                            // controller's bounded same-conversation recovery.
+                        if pending_terminal_result
+                            || (restart_continuable && !state.active_terminal_tool_rejected)
+                        {
+                            // Preserve the lost turn, but let the controller settle
+                            // its held result or perform bounded recovery.
                             state.push_terminal_event(provider_terminal)?;
                         } else {
                             let outcome = terminal_events(
@@ -6210,6 +6220,17 @@ impl CommandExecutor for CodexCommandExecutor {
             controller_seq: command.controller_seq,
             command_type: command.command_type.clone(),
         });
+        self.startup_terminal_result_ids = if command.command_type == "semantic_tool.result"
+            && command.payload.get("isError").and_then(Value::as_bool) == Some(false)
+        {
+            let id = |key: &str| command.payload.get(key).and_then(Value::as_str);
+            id("callId")
+                .zip(id("operationId"))
+                .filter(|(_, op)| matches!(*op, "paperclip_finish" | "paperclip_block"))
+                .map(|(call_id, operation_id)| (call_id.to_owned(), operation_id.to_owned()))
+        } else {
+            None
+        };
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
             if command.command_type != "semantic_tool.result" {
@@ -6323,6 +6344,7 @@ impl CommandExecutor for CodexCommandExecutor {
             }
         })();
         self.startup_command = None;
+        self.startup_terminal_result_ids = None;
         outcome
     }
 
