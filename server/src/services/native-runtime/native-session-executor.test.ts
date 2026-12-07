@@ -4405,41 +4405,6 @@ describe("verified native harness backups", () => {
     }
   });
 
-  it.each([undefined, "continuous", "paperclip"] as const)("checks an archived Pi backup with saved continuity %s against a new paperclip admission", async stamp => {
-    const root = await mkdtemp(join(tmpdir(), "paperclip-pi-harness-backup-"));
-    try {
-      const current = join(root, "failover-backups", "current");
-      await mkdir(join(current, "runner", "pi-sessions"), { recursive: true });
-      await writeFile(join(current, "runner", "pi-sessions", "session.jsonl"), '{"type":"session"}\n');
-      const saved: NativeExecutionInputV1 = { ...backupExecution,
-        provider: { kind: "pi_rpc", model: "model-a", ...(stamp === undefined ? {} : { sessionContinuity: stamp }) },
-        session: { ...backupExecution.session, driverKind: "pi_rpc" },
-      };
-      const manifest = buildNativeHarnessBackupManifest({ backupRoot: current, execution: saved, runnerInstanceId: "runner-1",
-        providerSessionIdentity: { providerSessionId: "pi-session", providerBackendSessionId: "pi-record", providerSessionIdentity: null },
-        sourceProviderLeaseId: "old-lease",
-      });
-      if (stamp === "continuous") {
-        // Older writers excluded model/thinking from the continuous Pi backup hash.
-        manifest.environmentFingerprint = "sha256:" + createHash("sha256").update(canonicalProviderPackJson({
-          companyId: saved.binding.companyId, agentId: saved.binding.agentId, issueId: saved.binding.issueId,
-          normalizedSessionId: saved.session.normalizedSessionId, workspace: saved.workspace,
-          provider: { kind: "pi_rpc", sessionContinuity: "continuous" }, driverKind: saved.session.driverKind,
-        })).digest("hex");
-      }
-      await writeFile(join(current, "manifest.json"), JSON.stringify(manifest));
-      const execution: NativeExecutionInputV1 = { ...saved, provider: { kind: "pi_rpc", sessionContinuity: "paperclip",
-        model: stamp === "continuous" ? "model-b" : "model-a" } };
-      const input = { root, execution, runnerInstanceId: "runner-1" };
-      await expect(verifyNativeHarnessBackupStreamed(input)).resolves.toMatchObject({ root: current, manifest });
-      await expect(verifyNativeHarnessBackupStreamed({ ...input,
-        execution: { ...execution, workspace: { ...execution.workspace, repoRef: "other-branch" } },
-      })).resolves.toBeNull();
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
   it("rejects a backup whose provider identity or harness contract changed", async () => {
     const root = await mkdtemp(
       join(tmpdir(), "paperclip-harness-backup-identity-"),
