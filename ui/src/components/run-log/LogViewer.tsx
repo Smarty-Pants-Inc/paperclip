@@ -42,12 +42,7 @@ import {
 } from "./RunDetails";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
-export function LogViewer({ run, adapterType, runPath, savedOutputId }: {
-  run: HeartbeatRun;
-  adapterType: string;
-  runPath?: string;
-  savedOutputId?: string | null;
-}) {
+export function LogViewer({ run, adapterType, runPath, savedOutputId }: { run: HeartbeatRun; adapterType: string; runPath?: string; savedOutputId?: string | null }) {
   const { visible } = usePageVisibility();
   const connection = useConnectivityStore();
   const [events, setEvents] = useState<HeartbeatRunEvent[]>([]);
@@ -446,12 +441,12 @@ export function LogViewer({ run, adapterType, runPath, savedOutputId }: {
   const savedOutputFound = !!savedOutputId && transcript.some(entry => entry.kind === "provider_activity"
     && entry.eventType === "tool.execution.completed" && entry.payload.name === "bash"
     && entry.payload.transport === "process" && entry.payload.executionId === savedOutputId);
-  const { refetch: readNextLogPage } = persistedLog;
+  const { refetch: readNextLogPage, error: logReadError } = persistedLog;
   useEffect(() => {
-    if (visible && hasMoreLog && !loadingMoreLog && !logError && savedOutputId && !savedOutputFound) {
+    if (visible && hasMoreLog && !loadingMoreLog && logReadError == null && savedOutputId && !savedOutputFound) {
       readNextLogPage();
     }
-  }, [visible, hasMoreLog, loadingMoreLog, logError, savedOutputId, savedOutputFound, readNextLogPage]);
+  }, [visible, hasMoreLog, loadingMoreLog, logReadError, savedOutputId, savedOutputFound, readNextLogPage]);
 
   const toolDecisionLookup = useQuery({
     queryKey: queryKeys.tools.runDecisions(run.companyId, run.id),

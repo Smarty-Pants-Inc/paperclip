@@ -3537,9 +3537,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
       })()}
 
       {/* Log viewer */}
-      <LogViewer
-        run={run}
-        adapterType={adapterType}
+      <LogViewer run={run} adapterType={adapterType}
         runPath={`/agents/${agentRouteId}/runs/${run.id}`}
         savedOutputId={new URLSearchParams(search).get("output")}
       />

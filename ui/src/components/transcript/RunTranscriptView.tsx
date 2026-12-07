@@ -886,12 +886,7 @@ function transcriptBlockIdentity(block: TranscriptBlock): string {
   }
 }
 
-function TranscriptProviderActivity({ block, density, savedOutputId, runPath }: {
-  block: Extract<TranscriptBlock, { type: "provider_activity" }>;
-  density: TranscriptDensity;
-  savedOutputId?: string | null;
-  runPath?: string;
-}) {
+function TranscriptProviderActivity({ block, density, savedOutputId, runPath }: { block: Extract<TranscriptBlock, { type: "provider_activity" }>; density: TranscriptDensity; savedOutputId?: string | null; runPath?: string }) {
   const executionId = typeof block.payload.executionId === "string" ? block.payload.executionId : null;
   const savedBash = block.eventType === "tool.execution.completed" && block.payload.name === "bash" && block.payload.transport === "process";
   const showSaved = savedBash && executionId !== null && executionId === savedOutputId;
