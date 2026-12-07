@@ -313,6 +313,7 @@ suite("fresh-continuation fallback", () => {
   const evidenceOf = async (actionId: string) =>
     (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)))[0]!;
 
+    const [producedBy] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, later.id));
   it("continues only recent interruptions from the held backlog, newest first, and leaves the rest untouched (staging herd)", async () => {
     // paperclip.staging, 22:53Z: the first release with the fallback continued 176 held tasks in 30 minutes;
     // 74 had a source run that ended more than 7 days ago, many with configuration or provider failures.
@@ -939,15 +940,19 @@ suite("fresh-continuation fallback", () => {
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
   }, 60_000);
 
-  it("shows a task at the hourly continuation cap as scheduled, not as continuing", async () => {
+  it("does not present the hourly-cap backoff check as a scheduled retry", async () => {
     const f = await setupFailedAfterWork("complete");
     const nextCheckAt = Date.now() + 30 * 60_000;
     await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
       freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt } })}::jsonb` })
       .where(eq(issueRecoveryActions.id, f.actionId!));
     expect(await runsAwaitingSystemContinuation(db, companyId, [f.issueId], [f.runId])).toEqual(new Set());
-    expect(await taskInterruptionPresentation(db, await issue(f.issueId))).toMatchObject({ state: "retry_scheduled", canRetry: false,
-      nextRetryAt: new Date(nextCheckAt).toISOString() });
+    // 63821e053b698c2775f8b52b4b75e7ad28d01712: a backoff check is not a retry.
+    expect(await nextFreshContinuationCheckAt(db)).toBe(nextCheckAt);
+    // This fixture still has an unverified restore hold; backoff does not lift its Retry fence.
+    expect((await getExecutionBlocker(db, companyId, f.issueId))?.canRetry).toBe(false);
+    expect(await taskInterruptionPresentation(db, await issue(f.issueId))).toMatchObject({ state: "failed", canRetry: false,
+      nextRetryAt: null });
   }, 60_000);
 
   it("leaves a setup failure for a person once its saved-work recovery is exhausted", async () => {

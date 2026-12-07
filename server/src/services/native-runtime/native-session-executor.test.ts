@@ -392,9 +392,22 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
     QUALIFIED_ACPX_PROFILES: profiles,
     bundledRemoteProviderPackManifestPath: vi.fn((moduleUrl?: string, target?: "linux-x64" | "linux-arm64") => state.bundledPackManifestPath ?? original.bundledRemoteProviderPackManifestPath(moduleUrl, target)),
     bundledRemoteRunnerBinary: () => state.bundledRunnerBinary ?? original.bundledRemoteRunnerBinary(),
-    createNativeSessionBackend: state.createBackend,
+    createNativeSessionBackend: (...args: Parameters<typeof original.createNativeSessionBackend>) => {
+      const backend = state.createBackend(args[0] as NativeExecutionInputV1, args[1] as BackendFactoryOptions) as unknown as ReturnType<typeof original.createNativeSessionBackend>;
+      return { ...backend,
+        ...(backend.openSession ? { openSession: async (...openArgs: Parameters<typeof backend.openSession>) =>
+          withSnapshot(await backend.openSession(...openArgs), args[0]) } : {}),
+        ...(backend.recoverSession ? { recoverSession: async (...recoverArgs: Parameters<NonNullable<typeof backend.recoverSession>>) => {
+          const recovered = await backend.recoverSession!(...recoverArgs);
+          return { ...recovered, session: withSnapshot(recovered.session, args[0]) };
+        } } : {}),
+      };
+    },
     createRunnerdCodexTransport: state.createTransport,
-    executeNativeSession: state.execute,
+    executeNativeSession: (options: Parameters<typeof original.executeNativeSession>[0]) => state.execute({
+      ...options,
+      onSession: (session: Parameters<NonNullable<typeof options.onSession>>[0]) => options.onSession?.(withSnapshot(session, options.input)),
+    }),
     settleRetainedRunnerdSession: state.cleanup,
     retainedRunnerdMaintenanceIsIdle: state.maintenanceIdle,
     drainRetainedRunnerdMaintenanceOperations: state.drainMaintenance,
@@ -4252,7 +4265,9 @@ describe("remote provider pack manifest", () => {
       });
       const execute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
         expect(command.timeoutMs).toBeGreaterThan(0);
-        expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+        // Smarty seam: only the stale-pack delete gets 120 s (a 3 GB tree on a busy sandbox); every other command stays <= 30 s.
+        if (command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
+        else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
         const verification = command.args?.[0] === "-e";
         const packRoot = command.args?.[2];
         const valid = mode === "staged" || mode === "preinstalled" && packRoot === "/opt/paperclip-runner/provider-pack"
@@ -8948,6 +8963,20 @@ type LeaseCoordinator = {
   resultId: string | null;
 };
 
+/** A backup-stamp write (Smarty seam, Astra T1): `coalesce(metadata, '{}') || $json` on the row's current metadata.
+ * Returns whether it is that merge and the JSON it merges, which must be the stamp alone (the row's other keys stay). */
+function stampMerge(metadata: unknown): { merges: boolean; set: unknown } {
+  const chunks = (metadata as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+  const text = chunks.map(chunk => {
+    const value = chunk && typeof chunk === "object" ? (chunk as { value?: unknown }).value : undefined;
+    return Array.isArray(value) ? value.join("") : "";
+  }).join("");
+  const json = chunks.map(chunk => typeof chunk === "string" ? chunk
+    : chunk && typeof chunk === "object" && typeof (chunk as { value?: unknown }).value === "string" ? (chunk as { value: string }).value : null)
+    .find(value => typeof value === "string" && value.startsWith("{"));
+  return { merges: /coalesce\(/.test(text) && /\|\|/.test(text), set: json ? JSON.parse(json) : undefined };
+}
+
 function leaseDb(
   boundExecution: NativeExecutionInput = execution,
   coordinatorOverrides: Partial<LeaseCoordinator> = {},
@@ -10028,7 +10057,7 @@ describe("native turn budget executor metadata", () => {
         const [own] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: userId,
           body: `Fresh own request ${index}` }).returning();
         const [run] = await db.insert(heartbeatRuns).values({ ...scope, status: "running", runtimeMode: "native", nativeIssueId: issue.id,
-          nativeSessionId: sessionId, responsibleUserId: userId, startedAt: new Date(),
+          nativeSessionId: sessionId, responsibleUserId: userId, startedAt: new Date(own.createdAt.getTime() + 1),
           contextSnapshot: { issueId: issue.id, wakeCommentId: own.id, wakeCommentIds: [own.id] } }).returning();
         await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issue.id));
         // Constructed mixed-config seam test: saved Pi agent, supported Codex
@@ -12291,6 +12320,63 @@ describe("native session same-turn steering", () => {
       expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(true);
       expect(interrupt).toHaveBeenCalledOnce();
     } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it("restores the latest committed task claim from PostgreSQL when the executor reattaches", async () => {
+    const tables = await import("@paperclipai/db");
+    const { eq } = await import("drizzle-orm");
+    const { startRecoveryPostgres } = await import("../../__tests__/helpers/recovery-postgres.js");
+    const { prepareNativeHeartbeatRun } = await import("./prepare-native-run.js");
+    const database = await startRecoveryPostgres("task-claim-reattach-");
+    const db = tables.createDb(database.connectionString);
+    try {
+      const companyId = randomUUID(), agentId = randomUUID();
+      await db.insert(tables.companies).values({ id: companyId, name: "Task claim recovery", issuePrefix: "CLAIM" });
+      await db.insert(tables.agents).values({ id: agentId, companyId, name: "Task worker", adapterType: "paperclip_runner", status: "active" });
+      for (const rejected of [false, true]) {
+        state.release = null;
+        steer.mockClear();
+        const runId = randomUUID(), issueId = randomUUID(), sessionId = randomUUID();
+        const [issue] = await db.insert(tables.issues).values({ id: issueId, companyId, title: "Resume task work",
+          status: "in_progress", assigneeAgentId: agentId }).returning();
+        const [run] = await db.insert(tables.heartbeatRuns).values({ id: runId, companyId, agentId,
+          status: "running", runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: sessionId }).returning();
+        await db.update(tables.issues).set({ executionRunId: runId }).where(eq(tables.issues.id, issueId));
+        await db.insert(tables.nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+        await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId: randomUUID() });
+        const [contract] = await db.select().from(tables.completionContracts).where(eq(tables.completionContracts.issueId, issueId));
+        const current: NativeExecutionInputV1 = { ...execution, binding: { companyId, agentId, runId, issueId, executionWorkspaceId: runId },
+          provider: { kind: "pi_rpc", model: "fixture/model" }, session: { ...execution.session, driverKind: "pi_rpc", normalizedSessionId: sessionId },
+          completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+            contract: contract!.contractJson as unknown as NativeExecutionInputV1["completionContract"]["contract"] } };
+        const committed: PrpEvent["eventType"][] = rejected ? ["run.result.proposed", "run.result.rejected"] : ["run.result.proposed"];
+        await db.transaction(async tx => {
+          for (const [index, eventType] of committed.entries()) {
+            const event: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", priority: 0,
+              emittedAt: new Date().toISOString(), sourceInstanceId: sessionId, normalizedSessionId: sessionId, runId,
+              sourceSeq: index + 1, sourceEventId: randomUUID(), eventType, payload: {} };
+            await tx.insert(tables.heartbeatRunEvents).values({ companyId, agentId, runId, seq: index + 1, eventType,
+              sourceInstanceId: sessionId, sourceSeq: event.sourceSeq, sourceEventId: event.sourceEventId, payload: { prpEvent: event } });
+          }
+        });
+        expect((await db.select().from(tables.heartbeatRunEvents).where(eq(tables.heartbeatRunEvents.runId, runId)).orderBy(tables.heartbeatRunEvents.seq))
+          .map(event => event.eventType)).toEqual(committed);
+        // No live event callback is delivered: the replacement executor must read the committed journal.
+        const running = executePaperclipNativeSession({ db, execution: current, runnerInstanceId: sessionId });
+        try {
+          await vi.waitFor(() => expect(state.release).toBeTypeOf("function"));
+          const pending = steerNativeSession({ runId, message: "Continue the task", correlationId: randomUUID() });
+          if (rejected) {
+            await expect(pending).resolves.toEqual({ turnId: "provider-turn-1" });
+            expect(steer).toHaveBeenCalledWith({ turnId: "provider-turn-1", message: { role: "user", text: "Continue the task" }, correlationId: expect.any(String) });
+          } else {
+            await expect(pending).rejects.toMatchObject({ code: "steering_stale_turn",
+              message: "This task run has finished its work; your message will start the next run." });
+            expect(steer).not.toHaveBeenCalled();
+          }
+        } finally { (state.release as (() => void) | null)?.(); await running; }
+      }
+    } finally { await database.cleanup(); }
   });
 
   it.each(["held", "working", "steered", "question", "pending-tool"])("closes a reset hold only when idle: %s", async mode => {
@@ -21955,7 +22041,8 @@ describe("runnerd provider runtime wiring", () => {
     });
     const append = vi.spyOn(nativeCredentialEvents, "appendNativeCredentialUpdate").mockImplementation(async (_db, input) => { await input.liveWriteback?.synchronize(); });
     const binding = { grantId: "10000000-0000-4000-8000-000000000001", secretId: "10000000-0000-4000-8000-000000000002", sessionEpoch: 1, versionSelector: "latest" as const };
-    const session = { close: vi.fn(async () => {}) } as unknown as NativeSession;
+    const session = { close: vi.fn(async () => {}), snapshot: async () => ({ backendKind: "mock" as const,
+      sessionId: current.session.normalizedSessionId!, identity: { ...current.binding, sessionId: current.session.normalizedSessionId! } }) } as unknown as NativeSession;
     try {
       const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: "managed-runner",
         managedAiCredentialHome: firstHome, managedAiCredentialWriteback: binding });
@@ -22047,8 +22134,13 @@ describe("runnerd provider runtime wiring", () => {
       const notification = { eventType: "auth.credentials.updated" } as never;
       await options.onCredentialsUpdated!(notification);
       expect(owner.mock.results.at(-1)!.value.credentialsUpdated).toHaveBeenCalledWith(notification);
-      expect(options).toMatchObject({ ...driver, runnerArtifact: { version: "fixture" },
+      expect(options).toMatchObject({ ...driver, controlPlaneRegistration: expect.any(Function), runnerArtifact: { version: "fixture" },
         prpIdentity: { environmentLeaseId: "plugin-task-lease" } });
+      // The registration is now a guard-installing wrapper, not the original
+      // function by identity. It still forwards to the plugin's registration.
+      await (options as RunnerTransportOptions & { controlPlaneRegistration: (authority: unknown) => Promise<unknown> })
+        .controlPlaneRegistration({ queueCommand: vi.fn() });
+      expect(registration).toHaveBeenCalledOnce();
       if (kind === "acpx") expect(options).toMatchObject({ acpxAgent: "claude", claudeEffort: "high", providerStartedTurns: true });
       else expect(options).not.toHaveProperty("providerStartedTurns");
       for (const key of ["environment", "codexCommand", "codexArgs", "runnerRuntimePaths", "readRunnerState", "archiveExternalRunnerState"]) {
@@ -25073,6 +25165,105 @@ describe("runnerd provider runtime wiring", () => {
     expect(runnerEnvironment).toMatchObject(paths);
   });
 
+  // Keep reason: real-driver guard for stamp merges and the concurrent-successor fence; no copied stamp SQL.
+  it.each([false, true])("real Postgres backup stamp preserves metadata and fences a successor (race=%s)", async race => {
+    const pg = await startRecoveryPostgres("native-stamp-guard-");
+    const { createDb, companies, agents, executionWorkspaces } = await import("@paperclipai/db");
+    const realDb = createDb(pg.connectionString);
+    const cleanup = await import("../environment-cleanup-notifications.js");
+    const tips = await import("./native-backup-tip-lease.js");
+    const writeCleanup = cleanup.writeEnvironmentCleanup, selectTip = tips.nativeBackupTipLease;
+    const logs: string[] = [];
+    try {
+      const [company] = await realDb.insert(companies).values({ name: "Native stamp guard" }).returning();
+      const [agent] = await realDb.insert(agents).values({ companyId: company.id, name: "Stamp owner" }).returning();
+      const normalizedSessionId = randomUUID();
+      const [run] = await realDb.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+        status: "succeeded", nativeSessionId: normalizedSessionId }).returning();
+      const [workspace] = await realDb.insert(executionWorkspaces).values({ companyId: company.id,
+        mode: "shared", strategyType: "project", name: "Stamp workspace" }).returning();
+      const providerLeaseId = randomUUID(), successor = { runId: randomUUID() };
+      const lease = { companyId: company.id, heartbeatRunId: run.id, executionWorkspaceId: workspace.id, providerLeaseId };
+      const [launch] = await realDb.insert(environmentLeases).values({ ...lease,
+        metadata: { retainedLaunch: { yes: true }, reusableLeaseSuccessor: successor } }).returning();
+      const [tip] = await realDb.insert(environmentLeases).values({ ...lease, metadata: { retainedTip: { yes: true } } }).returning();
+      const current: NativeExecutionInputV1 = { ...execution, binding: { ...execution.binding,
+        companyId: company.id, agentId: agent.id, runId: run.id, issueId: randomUUID(), executionWorkspaceId: workspace.id },
+        session: { ...execution.session, normalizedSessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } } };
+      // Only unrelated controller bookkeeping is simulated: all lease reads, writes, and cleanup transactions use Postgres.
+      const db = leaseDb(current), select = db.select.bind(db);
+      db.select = ((fields?: Parameters<Db["select"]>[0]) => ({ from: (table: unknown) =>
+        (table === environmentLeases || table === heartbeatRunEvents ? (fields ? realDb.select(fields) : realDb.select())
+          : (fields ? select(fields) : select())).from(table as never) })) as unknown as Db["select"];
+      vi.spyOn(cleanup, "writeEnvironmentCleanup").mockImplementation((_db, write, scope) => writeCleanup(realDb, write, scope));
+      vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue(null);
+      vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRegistration").mockReturnValue(async () => undefined);
+      vi.spyOn(tips, "nativeBackupTipLease").mockImplementation(async (database, input) => {
+        const selected = await selectTip(database, input);
+        if (race && selected) await realDb.update(environmentLeases)
+          .set({ metadata: { ...selected.metadata, reusableLeaseSuccessor: successor } }).where(eq(environmentLeases.id, selected.id));
+        return selected;
+      });
+      const remoteCwd = join(isolatedStateDirectory, "stamp-remote"), runnerInstanceId = "stamp-guard-runner";
+      const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
+        if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+          schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner",
+          binaryContractVersion: 2, durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"] }) };
+        if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.170.0" };
+        if (command.command === "sh" && /base64|tar |\.paperclip-checkpoint-/.test(command.args?.[1] ?? "")) {
+          try { return { exitCode: 0, timedOut: false, stderr: "", stdout: execFileSync("sh", command.args!, { encoding: "utf8" }) }; }
+          catch { return { exitCode: 1, timedOut: false, stderr: "", stdout: "" }; }
+        }
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      });
+      const artifact = join(isolatedStateDirectory, "stamp-runnerd"); await writeFile(artifact, "fixture bootstrap artifact");
+      await createRunnerdBackend({ db, execution: current, runnerInstanceId, runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: artifact, runnerRemoteCodexPath: artifact, onLog: async (_stream, message) => { logs.push(message); },
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment", leaseId: launch.id,
+          providerKey: "daytona", reusableLeaseConfigured: true, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },
+          effectiveCapabilities: { runnerWebSocketIngress: true }, runner: { execute: remoteExecute, syncIn: vi.fn(),
+            syncOut: async (operations: Parameters<typeof copySyncedFiles>[0]) => {
+              for (const operation of operations) for (const file of operation.files) await cp(file.sourcePath, file.targetPath, { recursive: true });
+            } },
+          getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+            secretHeaders: [], generation: "1", refresh: vi.fn(), close: vi.fn(async () => undefined) }) } as never });
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+        controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]> };
+      const remoteSession = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions", createHash("sha256").update(normalizedSessionId).digest("hex"));
+      for (const directory of resolveNativeHarnessPersistenceProfile(current).directories)
+        await mkdir(join(remoteSession, directory.location === "runner" ? "runner" : "filesystem", directory.location === "runner" ? "" : directory.name), { recursive: true });
+      await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(durableRunnerState({ runId: run.id,
+        normalizedSessionId, runnerInstanceId, environmentLeaseId: launch.id, turnId: "turn", itemId: "item" }, "suspended")));
+      await writeFile(join(remoteSession, "runner/codex-provider-state.json"), JSON.stringify({ schema: "paperclip.runner.codex-provider-state.v1",
+        lifecycle: "prepared", threadId: "stamp-thread", providerSessionId: null, activeProviderTurnId: null,
+        config: { provider: "codex", driver: "codex_app_server" } }));
+      const controller = new DurablePrpControlPlane({ stateDirectory: join(options.stateDirectory!, "control-plane"),
+        identity: options.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
+        expectedRunnerVersion: "stamp-fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+      const registration = await options.controlPlaneRegistration(controller);
+      try { await registration.checkpoint!("settled"); }
+      finally { await registration.release(); await controller.stop(); }
+      const [savedLaunch] = await realDb.select().from(environmentLeases).where(eq(environmentLeases.id, launch.id));
+      const [savedTip] = await realDb.select().from(environmentLeases).where(eq(environmentLeases.id, tip.id));
+      expect(savedLaunch.metadata).toMatchObject({ retainedLaunch: { yes: true }, reusableLeaseSuccessor: successor,
+        nativeHarnessBackup: { schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId } });
+      expect(savedTip.metadata).toMatchObject({ retainedTip: { yes: true } });
+      if (race) {
+        expect(savedTip.metadata).toHaveProperty("reusableLeaseSuccessor", successor);
+        expect(savedTip.metadata).not.toHaveProperty("nativeHarnessBackup");
+        expect(logs.join("")).toContain("not stamped");
+      } else {
+        expect(savedTip.metadata).toHaveProperty("nativeHarnessBackup", savedLaunch.metadata!.nativeHarnessBackup);
+        expect(logs.join("")).toContain("backup stamp copied");
+      }
+      // Successful row assertions above and no caught tip error prove the production raw '?' predicate executed.
+      expect(logs.join("")).not.toContain("backup stamp was not copied");
+    } finally {
+      vi.restoreAllMocks(); await realDb.$client.end({ timeout: 2 }); await pg.cleanup();
+    }
+  }, 120_000);
+
   it("keeps the provider backup fence while its accepted result is saving the workspace", async () => {
     const current = { ...execution, binding: { ...execution.binding, runId: randomUUID(), issueId: randomUUID(),
       executionWorkspaceId: randomUUID() }, session: { ...execution.session, normalizedSessionId: randomUUID() } };
@@ -25274,12 +25465,13 @@ describe("runnerd provider runtime wiring", () => {
         createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
       expect(await readFile(join(remoteSession, "filesystem/codex-home/sentinel.txt"), "utf8")).toBe("retained provider home");
-      expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
-        values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
-          normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId,
-          sourceProviderLeaseId: "prior-sandbox", authorizedProviderLeaseId: "sandbox-created",
-        }) } }),
-      })]);
+      const leaseWrites = updates.filter(update => update.table === environmentLeases);
+      expect(leaseWrites).toHaveLength(1);
+      // The stamp merges into the row's current metadata and writes nothing else.
+      expect(stampMerge(leaseWrites[0]!.values.metadata)).toEqual({ merges: true, set: { nativeHarnessBackup: expect.objectContaining({
+        normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId,
+        sourceProviderLeaseId: "prior-sandbox", authorizedProviderLeaseId: "sandbox-created",
+      }) } });
     } else {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow("backup_without_reusable_lease");
       expect(syncIn).not.toHaveBeenCalled();
@@ -25435,16 +25627,15 @@ describe("runnerd provider runtime wiring", () => {
         createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
       expect(await readFile(join(remoteSession, "filesystem/codex-home/sentinel.txt"), "utf8")).toBe("retained provider home");
-      expect(updates.filter(update => update.table === environmentLeases)).toEqual([
-        // The idle source is claimed first: its reuse scope moves into a superseded
-        // receipt, so it is never resumed with the older state again.
-        ...(idleWarm ? [expect.objectContaining({ values: expect.objectContaining({
-          metadata: expect.not.objectContaining({ reusableSandboxLease: expect.anything() }) }) })] : []),
-        expect.objectContaining({
-          values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
-            normalizedSessionId: current.session.normalizedSessionId, sourceProviderLeaseId: "prior-sandbox",
-            authorizedProviderLeaseId: "sandbox-created" }) } }),
-        })]);
+      const leaseWrites = updates.filter(update => update.table === environmentLeases);
+      expect(leaseWrites).toHaveLength(idleWarm ? 2 : 1);
+      // The idle source is claimed first: its reuse scope moves into a superseded
+      // receipt, so it is never resumed with the older state again.
+      if (idleWarm) expect(leaseWrites[0]!.values.metadata).toEqual(expect.not.objectContaining({ reusableSandboxLease: expect.anything() }));
+      // The stamp merges into the row's current metadata and writes nothing else.
+      expect(stampMerge(leaseWrites.at(-1)!.values.metadata)).toEqual({ merges: true, set: { nativeHarnessBackup: expect.objectContaining({
+        normalizedSessionId: current.session.normalizedSessionId, sourceProviderLeaseId: "prior-sandbox",
+        authorizedProviderLeaseId: "sandbox-created" }) } });
       if (idleWarm) expect(updates.filter(update => update.table === environmentLeases)[0]!.values.metadata).toEqual(
         expect.objectContaining({ reusableSandboxLeaseSuperseded: expect.objectContaining({
           supersededByRunId: current.binding.runId, supersededByProviderLeaseId: "sandbox-created",
@@ -25988,8 +26179,8 @@ describe("runnerd provider runtime wiring", () => {
       expect(syncIn).toHaveBeenCalled();
       // Failed inspection must not erase the durable provenance of files that
       // were already copied. The next invocation must still use the END fence.
-      expect(cleanupUpdates.find(update => update.table === environmentLeases)?.values.metadata)
-        .toHaveProperty("nativeHarnessBackup");
+      expect(stampMerge(cleanupUpdates.find(update => update.table === environmentLeases)?.values.metadata))
+        .toEqual({ merges: true, set: { nativeHarnessBackup: expect.anything() } });
     }
   });
 
@@ -26099,7 +26290,7 @@ describe("runnerd provider runtime wiring", () => {
       .calls[0]![0] as RunnerTransportOptions & {
       controlPlaneRegistration: (authority: unknown) => Promise<unknown>;
     };
-    await expect(transport.controlPlaneRegistration({})).rejects.toThrow(
+    await expect(transport.controlPlaneRegistration({ queueCommand: vi.fn() })).rejects.toThrow(
       "reached-preinstalled-codex-verification",
     );
     if (version !== "0.170.0") {
@@ -26218,7 +26409,7 @@ describe("runnerd provider runtime wiring", () => {
         version === "0.158.0" ? "gpt-6-sol" : "gpt-5.6-sol",
       );
     }
-    await expect(transport.controlPlaneRegistration({})).rejects.toThrow(
+    await expect(transport.controlPlaneRegistration({ queueCommand: vi.fn() })).rejects.toThrow(
       "reached-preinstalled-codex-verification",
     );
     expect(remoteExecute.mock.calls.some(([call]) => call.command === "npm")).toBe(false);

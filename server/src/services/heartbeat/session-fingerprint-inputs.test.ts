@@ -190,6 +190,36 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
   });
 });
 
+
+  const routing = { kind: "gateway", protocol: "responses", baseUrl: "https://gateway.example/v1", auth: "bearer", region: "us-east-1",
+    models: [{ id: "model-a", label: "Model A" }] };
+  const routedMetadata = (provider: string, sessionContinuity: string | undefined, managedAiRouting: Record<string, unknown>) =>
+    buildEffectiveRunSessionConfigMetadata({ ...baseInput,
+      effectiveAdapterConfig: { ...baseInput.effectiveAdapterConfig, provider, sessionContinuity, managedAiRouting } });
+
+  it.each<[string, unknown]>([
+    ["a new model id", [{ id: "model-a", label: "Model A" }, { id: "model-b" }]],
+    ["a changed label", [{ id: "model-a", label: "Renamed" }]],
+    ["an emptied list", []],
+    ["a removed list", undefined],
+  ])("exempts the AI connection's model list in continuous Pi only: %s", async (_label, models) => {
+    for (const [provider, sessionContinuity, continues] of [
+      ["pi_rpc", "continuous", true], ["pi_rpc", undefined, true],
+      ["pi_rpc", "paperclip", false], ["codex", "continuous", false],
+    ] as const) {
+      const saved = await routedMetadata(provider, sessionContinuity, routing);
+      const next = await routedMetadata(provider, sessionContinuity, { ...routing, models });
+      expect(next.fingerprint === saved.fingerprint, `${provider}/${sessionContinuity}`).toBe(continues);
+    }
+  });
+
+  it.each<[string, unknown]>([
+    ["kind", "openrouter"], ["protocol", "messages"], ["baseUrl", "https://other.example/v1"], ["region", "eu-west-1"],
+  ])("keeps the AI connection's routing %s, even alongside a model list change", async (key, value) => {
+    const saved = await routedMetadata("pi_rpc", "continuous", routing);
+    const next = await routedMetadata("pi_rpc", "continuous", { ...routing, [key]: value, models: [] });
+    expect(next.categoryFingerprints.adapterConfig).not.toBe(saved.categoryFingerprints.adapterConfig);
+  });
 describe("session fingerprint still resets for thread changes", () => {
   it.each<[string, Partial<MetadataInput>]>([
     ["the model", withAdapterConfig({ model: "model-b" })],
