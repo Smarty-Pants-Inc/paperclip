@@ -804,7 +804,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(responseAgent.adapterConfig).not.toHaveProperty("dangerouslyBypassApprovalsAndSandbox");
   });
 
-  it.each(["gpt-6.1-sol", undefined])("caller-runtime Codex defaults model and level regardless of caller model %s", async model => {
+  it.each(["gpt-6.1-sol", undefined])("caller-runtime Codex preserves reasoning effort with caller model %s", async model => {
     const companyId = await seedCompany();
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
     const environmentId = randomUUID();
@@ -817,8 +817,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    expect(child!.adapterConfig.modelReasoningEffort).toBe("medium");
-    expect(child!.adapterConfig.model).toBe("claude-opus-5-5");
+    expect(child!.adapterConfig.modelReasoningEffort).toBe("high");
+    expect(child!.adapterConfig.model).toBe(model ?? "gpt-6.1-sol");
     expect(child!.defaultEnvironmentId).toBe(environmentId);
   });
 
@@ -957,7 +957,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(responseAgent.adapterConfig).toMatchObject(expected);
   });
 
-  it.each([undefined, null, "", " \t", "fable/gpt-6.1-sol"])("pi_rpc caller-runtime hire defaults model and level regardless of caller model %j", async callerModel => {
+  it.each([undefined, null, "", " \t", "fable/gpt-6.1-sol"])("pi_rpc caller-runtime hire preserves settings or rejects a missing caller model (%j)", async callerModel => {
     const companyId = await seedCompany();
     await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -967,9 +967,15 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
+    if (!callerModel?.trim()) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: ["model"] } });
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+      return;
+    }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    const expected = { piRpcThinkingLevel: "medium", model: "paperclip/claude-opus-5-5" };
+    const expected = { piRpcThinkingLevel: "xhigh", model: callerModel };
     expect(child!.adapterConfig).toMatchObject(expected);
     expect(res.body.agent.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
