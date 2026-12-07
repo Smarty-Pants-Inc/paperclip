@@ -29,7 +29,7 @@ import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
-import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
@@ -81,6 +81,7 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
@@ -2128,6 +2129,42 @@ export async function commitNativeStatusDecision(input: {
             companyId: input.companyId, issueId: input.issueId, runId: input.runId, executionState: record(issue.executionState),
           })) throw new NativeStatusRaceError();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    }
+    if (reasonCode === "scheduled_monitor_cleared") {
+      try {
+        if (input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+            input.decision.effects.length !== 1 || input.decision.effects[0]?.kind !== "release_checkout") {
+          throw new NativeStatusRaceError();
+        }
+        const [run] = await tx.select({
+          id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
+          acceptedAt: nativeRunResults.createdAt,
+        }).from(heartbeatRuns).innerJoin(nativeRunResults, and(
+          eq(nativeRunResults.companyId, input.companyId), eq(nativeRunResults.issueId, input.issueId),
+          eq(nativeRunResults.runId, heartbeatRuns.id), eq(nativeRunResults.id, coordinator.resultId!),
+          eq(nativeRunResults.schemaStatus, "accepted"),
+        )).where(and(
+          eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.runtimeMode, "native"),
+        )).limit(1).for("share", { of: [heartbeatRuns], noWait: true });
+        if (!run || !hasClearedNativeMonitorWait(issue, run, run.acceptedAt)) throw new NativeStatusRaceError();
+        const executionState = record(issue.executionState);
+        if (executionState.status !== "pending") await lockNativeGovernanceSources({
+          db: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+        });
+        const governanceGate = await pendingNativeGovernance({
+          db: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+          runId: input.runId, executionState,
+        });
+        const pauseHold = await issueTreeControlService(tx as unknown as Db)
+          .getActivePauseHoldGate(input.companyId, input.issueId);
+        if (governanceGate || pauseHold) throw new NativeStatusRaceError();
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") {
+          throw new NativeStatusRaceError();
+        }
+        throw error;
+      }
     }
     // Recheck under the parent status lock: a child can finish between the
     // finalizer's read and this commit. Re-arbitrate instead of discarding its wake.
