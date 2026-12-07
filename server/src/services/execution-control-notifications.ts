@@ -6,7 +6,6 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { agentWakeupRequests, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
-import { executionBlockerPredicate } from "./execution-blocker.js";
 import { isPersonOwnWake } from "./person-own-wake.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
@@ -45,6 +44,7 @@ export async function notifySavedPersonExecutionDisposition(transaction: object,
   wake?: Pick<typeof agentWakeupRequests.$inferSelect, "id" | "companyId" | "requestedByActorType" | "payload" | "idempotencyKey">;
 }) {
   if ((scope.wake?.requestedByActorType ?? scope.actorType) !== "user") return;
+  const { executionBlockerPredicate } = await import("./execution-blocker.js");
   const db = transaction as Pick<Db, "select">;
   const held = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
