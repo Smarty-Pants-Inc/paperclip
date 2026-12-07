@@ -4730,18 +4730,25 @@ export function agentRoutes(
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
       hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
+      if (hireInput.adapterConfig.provider === "pi_rpc") {
+        // The hire runs at the level the caller runs at: its saved setting as PATCH checks it and the runtime resolves it.
+        hireInput.adapterConfig.piRpcThinkingLevel = validatePiReasoningSelection(caller);
+      }
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     } else {
       await inheritCallerEnvironment(req, companyId, hireInput);
     }
     if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     let configurationWarnings: AgentConfigurationWarning[] = [];
+    if (inheritRuntimeFrom !== "caller")
     hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     if (hireInput.adapterType === "paperclip_runner" && hireInput.adapterConfig?.provider === "pi_rpc") {
+      if (inheritRuntimeFrom !== "caller")
       hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     }
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
+    if (inheritRuntimeFrom !== "caller")
     hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
