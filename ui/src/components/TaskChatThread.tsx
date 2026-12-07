@@ -4134,7 +4134,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // run is still closing. Keep the send's identity independently of that run.
   const [statusSend, setStatusSend] = useState<{
     scope: typeof historyKey; clientRequestId: string; atMs: number; agentId: string | null;
-    runIds: Set<string>; failed?: boolean;
+    runIds: Set<string>;
   } | null>(null);
   // Status is readable even when this viewer cannot Stop. Execution authority
   // and the existing Stop/Send controls remain unchanged; an ended attempt or
@@ -4517,7 +4517,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           setSelectedPendingKey(selectedPendingInput?.key ?? null);
           setTakeoverMode(takeoverMode);
         }
-        setStatusSend(current => current && current.clientRequestId === args[4] ? { ...current, failed: true } : current);
         rejectSubmission(attempt, error);
         throw error;
       }
@@ -4620,7 +4619,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusInput = localStatusSend && (!statusComment || statusComment.clientRequestId === localStatusSend.clientRequestId)
     ? { ...localStatusSend, key: localStatusSend.clientRequestId }
     : statusComment ? { key: statusComment.clientRequestId ?? statusComment.id,
-      atMs: toMs(statusComment.serverCreatedAt ?? statusComment.createdAt), agentId: issueAssigneeAgentId, failed: false } : null;
+      atMs: toMs(statusComment.serverCreatedAt ?? statusComment.createdAt), agentId: issueAssigneeAgentId } : null;
   const statusInputRunId = (statusComment ? requestRun?.id ?? statusComment.consumedByRunId ??
     statusComment.steeredIntoRunId ?? inputRunIds.get(statusComment.id) : undefined) ??
     (localStatusSend && statusInput?.key === localStatusSend.clientRequestId ? runs.findLast(run =>
@@ -4638,22 +4637,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const sealedStatusInput = useRef<{ scope: typeof historyKey; key: string } | null>(null);
   if (statusInput && statusInputAnswered) sealedStatusInput.current = { scope: historyKey, key: statusInput.key };
   const statusInputSealed = statusInput && sealedStatusInput.current?.scope === historyKey && sealedStatusInput.current.key === statusInput.key;
-  const statusInputRunStatus = statusInputRunId ? terminalStatuses.get(statusInputRunId) ??
-    linkedRunMetaById.get(statusInputRunId)?.status ?? runs.find(run => run.id === statusInputRunId)?.status : undefined;
-  // A successful run record is not an answer receipt. Non-success terminals
-  // already have their own stopped/failed notice in the conversation.
-  const statusInputEnded = statusInputRunStatus !== "succeeded" && isTerminalRunStatus(statusInputRunStatus);
-  const inputStatusPending = statusInput && !statusInputSealed && !statusInput.failed && !statusInputEnded &&
-    !(props.interruption?.state === "failed" && props.interruption.canRetry) &&
-    (localStatusSend && statusInput.key === localStatusSend.clientRequestId ? localStatusSend.runIds.size > 0
-      : runs.some(run => toMs(run.createdAt) < statusInput.atMs)) && !retryStartup &&
-    statusInput.agentId && !startupBlocked && !composerPause && !heldRequestVisible &&
-    issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus);
-  const inputStatusLine = inputStatusPending ? <TaskChatStatusLine
-    clockKey={`send:${statusInput.key}`} startedAtMs={statusInput.atMs}
-    agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
-    state={{ label: "Message on its way", working: true }}
-  /> : null;
   // An answered input can close its own run's strip, or a successor already
   // present at its answer while the next input catches up. A later automatic
   // run has no new person input, but must still show its working status.
@@ -4675,7 +4658,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     agentName={requestAgent?.name}
     state={{ label: "Starting", working: true }}
-  /> : inputStatusLine);
+  /> : null);
 
   const latestRun = runs.reduce<(typeof runs)[number] | undefined>((latest, run) =>
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
