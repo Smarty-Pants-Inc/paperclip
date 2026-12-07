@@ -761,8 +761,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
     }
     // The continuation owner checked this under the issue lock. Do not turn
-    // its answered-held verdict into a generic empty-input fallback wake.
-    if (fresh?.kind === "person_owned" && fresh.reason === "continuous_held_input_already_answered") {
+    // an answered-held or terminal-retention verdict into a generic fallback wake.
+    if ((fresh?.kind === "person_owned" && fresh.reason === "continuous_held_input_already_answered") ||
+        (fresh?.kind === "not_applicable" && fresh.reason === "retained_chat_session_cannot_resume")) {
       if (claimed.restoredTo) await revertRestoredBlock(issue, claimed);
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason });
       return { verdict: claimed.verdict, outcome: "left_person_work", retryAt: null };

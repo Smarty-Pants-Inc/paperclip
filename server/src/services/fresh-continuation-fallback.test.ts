@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
-  heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
+  activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
+  heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships, instanceSettings,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
@@ -17,7 +17,9 @@ import {
 import { heartbeatService } from "./heartbeat.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { currentProcessSpaceHash, observedProcessStartedAt } from "./controller-process-identity.js";
-import { executionControlSchedule } from "./execution-control-work.js";
+import { executionControlSchedule, registerExecutionControlWork } from "./execution-control-work.js";
+import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "./delivery-work-notifications.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -30,6 +32,15 @@ import { requestTaskRetry } from "./task-retry.js";
 import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
+import { conversationOwedInputs } from "./conversation-owed-input.js";
+import { publishContinuousNativeReply } from "./native-runtime/native-continuous-reply.js";
+import { prepareHeartbeatSession, type HeartbeatSessionPreparationInput } from "./heartbeat/session-preparation.js";
+import { getAdapterSessionCodec } from "./heartbeat/run-state.js";
+import { attachPaperclipSessionMetadataToSessionParams } from "./heartbeat/workspaces.js";
+import { requeueContinuousUnanswered } from "./native-runtime/native-continuous-unanswered.js";
+import { notifySavedPersonExecutionDisposition } from "./execution-control-notifications.js";
+import { interruptionEligibility } from "./fresh-continuation-eligibility.js";
+import { isPersonOwnWake, isPersonOwnWakeSql } from "./person-own-wake.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -154,8 +165,210 @@ suite("fresh-continuation fallback", () => {
     return next[0]!;
   }
 
+  // Catch: recovery must not resubmit an impossible retained Pi session without a fresh-session escape.
+  it.each([
     { chat: true, enabled: undefined },
+    { chat: false, enabled: undefined }, { chat: false, enabled: false },
+  ].flatMap(setting => (["active", "restored", "fresh", "admission"] as const).map(phase => ({ ...setting, phase }))))(
+    "stops exact retained-binding recovery once (chat=$chat, enabled=$enabled, phase=$phase)", async ({ chat, enabled, phase }) => {
+    const refusal = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation" });
+    const sessionId = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      // Omitted setting exercises the real default, not only an explicit false.
+      await db.insert(instanceSettings).values({ singletonKey: "default", experimental: enabled === undefined ? {} : { autoFreshSessionOnRecovery: enabled } })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental: enabled === undefined ? {} : { autoFreshSessionOnRecovery: enabled } } });
+      await db.update(issues).set({ status: "todo", ...(chat ? { conversationAgentId: agentId, conversationUserId: userId,
+        conversationState: "waiting" } : {}) }).where(eq(issues.id, f.issueId));
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId, processPid: 999999999,
+        error: `native_session_interrupted: old failure; exact checkpoint resume refused: ${refusal}`,
+        resultJson: { nativeExactResumeRefusal: { refusal } },
+        runnerProfileJson: { sessionCheckpoint: { goal: { status: "paused" } } },
+      }).where(eq(heartbeatRuns.id, f.runId));
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+        sessionDisplayId: sessionId, sessionParamsJson: { sessionId }, lastRunId: f.runId });
+      if (phase !== "active") await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
+        cause: phase === "fresh" ? "fresh_continuation" : "native_continuation_requires_reconciliation",
+        evidence: { runId: f.runId, continuationDelivery: "pending", executionReconciliation: {
+          runId: f.runId, providerStopped: true, actionOutcome: "mixed", outcomeEvidence: "The original execution stopped." } },
+        wakePolicy: { kind: "resume_native_run", runId: f.runId }, monitorPolicy: { kind: "run_status", runId: f.runId },
+      }).where(eq(issueRecoveryActions.id, f.actionId!));
+      if (phase === "restored") await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+        triggerDetail: "system", reason: "issue_recovery_action_restored", status: "queued",
+        requestedByActorType: "system", requestedByActorId: "execution-recovery",
+        idempotencyKey: `execution-reconciliation:${f.actionId}`, payload: { issueId: f.issueId, recoveryActionId: f.actionId } });
+      if (phase === "active") await settleUnrecoverableExecutions(db);
+      if (phase === "admission") await heartbeatService(db).wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_recovery_action_restored",
+        idempotencyKey: `execution-reconciliation:${f.actionId}`,
+        requestedByActorType: "system", requestedByActorId: "execution-recovery",
+        payload: { issueId: f.issueId, recoveryActionId: f.actionId },
+        contextSnapshot: { issueId: f.issueId, recoveryActionId: f.actionId, previousRunId: f.runId,
+          retryOfRunId: f.runId, forceFreshSession: true, wakeReason: "issue_recovery_action_restored", source: "execution.reconciled" },
+      });
+      for (const offset of [0, 30_000, 60_000, FRESH_CONTINUATION_WINDOW_MS + 1]) {
+        await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + offset));
+      }
+      await heartbeatService(db).drainActiveRunExecutions();
+      expect(await successors(f.runId)).toHaveLength(0);
+      expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+      const note = "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
+      expect(action).toMatchObject({ status: "resolved", outcome: "blocked", wakePolicy: null, monitorPolicy: null,
+        resolutionNote: note, nextAction: note, evidence: { automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked" } } });
+      expect(action.evidence.continuationDelivery).not.toBe("pending");
+      expect(await nextFreshContinuationCheckAt(db)).toBeNull();
+      expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.runId),
+        eq(heartbeatRunEvents.message, note)))).toHaveLength(1);
+      expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`, inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])))).toHaveLength(0);
+      expect((await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issueId)))[0].sessionDisplayId).toBe(sessionId);
+      process.stdout.write(`RETAINED-RECOVERY ${JSON.stringify({ chat, enabled: enabled ?? "default", phase, sourceRunId: f.runId, actionId: f.actionId,
+        sessionId, status: action.status, outcome: action.outcome, notices: 1, successors: 0 })}\n`);
+      if (phase !== "admission") {
+        // Stopping automation does not consume or prohibit a later person's intent.
+        await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+        await occupySlot();
+        if (phase === "active") {
+          const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId,
+            observedRunId: f.runId, idempotencyKey: randomUUID() });
+          expect(retry).toMatchObject({ accepted: true, stale: false });
+          await heartbeatService(db).resumeTaskRetry(companyId, retry.requestId!);
+          const personalRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+            sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${retry.requestId}`));
+          expect(personalRuns).toHaveLength(1);
+        } else {
+          const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+            authorUserId: userId, body: "Continue with my new message." }).returning();
+          const personalRun = await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
+            reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
+            payload: { issueId: f.issueId, commentId: comment.id },
+            contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
+          expect(personalRun).not.toBeNull();
+        }
+      }
+    } finally {
+      await db.update(instanceSettings).set({ experimental: {} }).where(eq(instanceSettings.singletonKey, "default"));
+      await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId));
+    }
+  });
+
+  it.each([
+    { name: "another missing-evidence suffix", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure" },
+    { name: "unsettled runner", refusal: "remote_warm_session_not_idle", error: "old failure" },
+    { name: "ordinary retained chat", refusal: null, error: "ordinary provider failure" },
+    { name: "historical chain only", refusal: null, error: "native_controller_recovery_missing_evidence:retained_sandbox_binding; exact checkpoint resume refused: remote_warm_session_not_idle" },
+    { name: "current structured refusal overrides historical exact error", refusal: "remote_warm_session_not_idle", error: "native_controller_recovery_missing_evidence:retained_sandbox_binding" },
+  ].map(control => ({ ...control, chat: true, enabled: false, fresh: false })).concat([
+    { name: "non-chat exact retained binding with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:retained_sandbox_binding", error: "old failure", chat: false, enabled: true, fresh: true },
     { name: "chat exact retained binding with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:retained_sandbox_binding", error: "old failure", chat: true, enabled: true, fresh: true },
+    { name: "non-chat different refusal with fresh-session recovery disabled", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure", chat: false, enabled: false, fresh: false },
+    { name: "non-chat different refusal with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:runner_not_settled", error: "old failure", chat: false, enabled: true, fresh: false },
+  ]))("preserves today's session choice for $name", async ({ refusal, error, chat, enabled, fresh }) => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", error });
+    const sessionId = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      await db.insert(instanceSettings).values({ singletonKey: "default", experimental: { autoFreshSessionOnRecovery: enabled } })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental: { autoFreshSessionOnRecovery: enabled } } });
+      if (chat) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId,
+        resultJson: refusal ? { nativeExactResumeRefusal: { refusal } } : {},
+      }).where(eq(heartbeatRuns.id, f.runId));
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+        sessionDisplayId: sessionId, sessionParamsJson: { sessionId }, lastRunId: f.runId });
+      await settleUnrecoverableExecutions(db);
+      const next = await expectOneFreshSuccessor(f);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      const preparation: HeartbeatSessionPreparationInput = {
+        run: next, agent,
+        task: { context: { ...next.contextSnapshot }, issueRef: { id: f.issueId }, issueContext: null,
+          taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null,
+          acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
+        session: { taskSession: null, taskSessionDecodedParams: null, explicitResumeSessionParams: null,
+          explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec(agent.adapterType) },
+        config: { runtimeConfig: agent.adapterConfig, agentIdentity: undefined, issueAssigneeOverrides: null,
+          originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined,
+          secretManifest: [], runtimeSkillEntries: [], routineEnvContext: { env: null } },
+        workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
+          projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: {} as never,
+          requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
+        environment: { environmentResolution: { environmentId: null, source: "default" }, selectedEnvironmentId: null,
+          selectedEnvironmentForConfig: null }, getLatestAgentConfigRevision: async () => ({ id: agent.id, changedKeys: [], createdAt: agent.createdAt }),
+      };
+      const baseline = await prepareHeartbeatSession(db, preparation);
+      const [saved] = await db.update(agentTaskSessions).set({ sessionParamsJson:
+        attachPaperclipSessionMetadataToSessionParams({ sessionId }, null, baseline.sessionConfigMetadata),
+      }).where(eq(agentTaskSessions.taskKey, f.issueId)).returning();
+      const resumed = await prepareHeartbeatSession(db, { ...preparation, session: { ...preparation.session,
+        taskSession: saved, taskSessionDecodedParams: { sessionId } } });
+      expect(resumed.resetTaskSession).toBe(fresh);
+      expect(resumed.taskResumeSessionId).toBe(fresh ? null : sessionId);
+      if (fresh) {
+        expect(resumed.previousSessionParams).toBeNull();
+        expect(preparation.task.context.warmRecoveryFreshSession).toMatchObject({ runId: next.id, refusedRunId: f.runId, retainedSessionId: sessionId });
+      } else expect(resumed.previousSessionParams).toMatchObject({ sessionId });
+      process.stdout.write(`RETAINED-SESSION-CHOICE ${JSON.stringify({ chat, enabled, refusal, sourceRunId: f.runId,
+        successorRunId: next.id, sessionId, reset: resumed.resetTaskSession, resumedSessionId: resumed.taskResumeSessionId })}\n`);
+    } finally {
+      await db.update(instanceSettings).set({ experimental: {} }).where(eq(instanceSettings.singletonKey, "default"));
+      await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId));
+    }
+  });
+
+  it.each(["per_run", "task_retry", "task_retry_lost_context"] as const)("a person's new-session Retry attributes its answer to the source question and clears interruption: %s", async route => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "reusable_sandbox_resume_failed", hold: "none" });
+    const questionId = randomUUID(), oldSessionId = randomUUID(), newSessionId = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      await db.insert(issueComments).values({ id: questionId, companyId, issueId: f.issueId, authorType: "user", authorUserId: userId,
+        body: "Please answer this saved question.", createdAt: new Date(Date.now() - 120_000) });
+      await db.update(heartbeatRuns).set({ nativeSessionId: oldSessionId, createdAt: new Date(Date.now() - 119_000),
+        startedAt: new Date(Date.now() - 118_000), contextSnapshot: { issueId: f.issueId,
+          ...(route === "task_retry_lost_context" ? {} : { wakeCommentId: questionId }), conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, f.runId));
+      expect((await conversationOwedInputs(db, companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(questionId);
+      await occupySlot();
+      if (route !== "per_run") {
+        const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId, observedRunId: f.runId,
+          idempotencyKey: randomUUID() });
+        await heartbeatService(db).resumeTaskRetry(companyId, retry.requestId!);
+      } else await heartbeatService(db).wakeup(agentId, { failedRunId: f.runId,
+        source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", requestedByActorType: "user", requestedByActorId: userId,
+        payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+      const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
+        sql`${heartbeatRuns.id} <> ${f.runId}`));
+      expect(next).toBeDefined();
+      expect(next!.contextSnapshot).toMatchObject({ forceFreshSession: true, wakeCommentIds: [questionId] });
+      const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
+      expect(await personRetryOwedQuestionIds(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId, userId: "another-person" })).toEqual([]);
+      const currentIssue = await issue(f.issueId);
+      await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: f.issueId,
+        nativeSessionId: newSessionId, startedAt: new Date(), contextSnapshot: { ...next.contextSnapshot,
+          conversationSessionGeneration: currentIssue.conversationSessionGeneration } }).where(eq(heartbeatRuns.id, next.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: next.id, conversationState: "active" }).where(eq(issues.id, f.issueId));
+      await publishContinuousNativeReply({ db, cursor: 10,
+        execution: { binding: { companyId, issueId: f.issueId, runId: next.id, agentId }, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: next.id, normalizedSessionId: newSessionId,
+          sourceEventId: "person-retry-final", itemId: "person-retry-final", turnId: "replacement-turn",
+          payload: { kind: "agentMessage", channel: "final", text: "Here is the answer to your saved question." } } });
+      const [answered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.id));
+      expect(answered.resultJson?.continuousReplies).toMatchObject({ "person-retry-final": { questionCommentIds: [questionId], commentId: expect.any(String) } });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
+      await db.update(issues).set({ executionRunId: null, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      expect((await conversationOwedInputs(db, companyId, [f.issueId])).has(f.issueId)).toBe(false);
+      const presentation = await taskInterruptionPresentation(db, await issue(f.issueId));
+      expect(presentation).toBeNull();
+      expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+      process.stdout.write("person-retry-answer-proof " + JSON.stringify({ route, sourceRunId: f.runId, successorRunId: next.id,
+        oldSessionId, newSessionId, questionId, replies: answered.resultJson?.continuousReplies, owedAfterAnswer: false, presentation }) + "\n");
+    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  }, 60_000);
+
   // The five most frequent endings on staging (2026-11-12): each left the task
   // Blocked for a person with no successor run.
   it.each([
@@ -313,15 +526,456 @@ suite("fresh-continuation fallback", () => {
   const evidenceOf = async (actionId: string) =>
     (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)))[0]!;
 
+  // Catch: DEFERRED.md §2, saved person input must wake the sleeping disposition owner without restart.
+  it.each(["retry", "comment", "answer", "remote_cleanup", "old_hold_comment_listed"] as const)("saved person %s wakes disposition without restart and continues once", async route => {
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+    await occupySlot();
+    // Both old-hold routes need make-due AND durable backlog listing.
+    let f = route === "retry" || route === "old_hold_comment_listed"
+      ? await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000) : null;
+    if (f) {
+      const endedAt = new Date(Date.now() - 3 * 86_400_000);
+      await db.update(heartbeatRuns).set({ createdAt: new Date(endedAt.getTime() - 11 * 60_000),
+        startedAt: new Date(endedAt.getTime() - 10 * 60_000), finishedAt: endedAt }).where(eq(heartbeatRuns.id, f.runId));
+    }
+    const neverDue = { kind: "not_applicable", reason: "previously_ineligible", checks: 1, checkedAt: Date.now(), nextCheckAt: null };
+    if (f) await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+      || ${JSON.stringify({ freshContinuationCheck: neverDue })}::jsonb` }).where(eq(issueRecoveryActions.id, f.actionId!));
+    let unrelated: Awaited<ReturnType<typeof unfinishedRun>> | null = null;
+    let passes = 0;
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true,
+      onError: error => { errors.push(error); } });
+    let requestId = "", commentId: string | null = null, interactionId: string | null = null;
+    try {
+      await registerExecutionControlWork(coordinator, [{ queue: DELIVERY_QUEUES.executionDisposition,
+        run: async () => { passes++; await settleUnrecoverableExecutions(db); },
+        next: executionControlSchedule(db).disposition }]).ready;
+      expect(passes).toBe(1);
+      expect(coordinator.nextWakeAt()).toBeNull();
+      f ??= await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked", hold: "settled_blocked" });
+      await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+        || ${JSON.stringify({ freshContinuationCheck: neverDue })}::jsonb` }).where(eq(issueRecoveryActions.id, f.actionId!));
+      if (route === "remote_cleanup") {
+        unrelated = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked", hold: "settled_blocked" });
+        await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+          || ${JSON.stringify({ freshContinuationCheck: neverDue })}::jsonb` }).where(eq(issueRecoveryActions.id, unrelated.actionId!));
+        const [environment] = await db.insert(environments).values({ name: `wakeedge-${f.runId}`, driver: "sandbox" }).returning();
+        await db.insert(environmentLeases).values({ companyId, issueId: f.issueId, heartbeatRunId: f.runId,
+          environmentId: environment!.id, provider: "daytona", providerLeaseId: `wakeedge-${f.runId}`, status: "pending_cleanup",
+          leasePolicy: "retain_on_failure", cleanupStatus: "failed", metadata: { remoteCwd: "/home/daytona/work", driver: "sandbox" } });
+      }
+      if (route === "retry") await db.update(issues).set({ conversationAgentId: agentId,
+        conversationUserId: userId, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+      const source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
+      const [unknownEffect] = await db.insert(toolInvocations).values({ companyId, agentId, issueId: f.issueId, runId: f.runId,
+        toolName: "github.merge_pull_request", riskLevel: "write", status: "executing", startedAt: new Date() }).returning();
+      if (route === "retry") {
+        const [question] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+          authorUserId: userId, body: "Please answer WAKEEDGE-RETRY.", createdAt: new Date(source.createdAt.getTime() - 1000) }).returning();
+        commentId = question.id;
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...source.contextSnapshot, wakeCommentIds: [commentId] } })
+          .where(eq(heartbeatRuns.id, f.runId));
+        const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId,
+          observedRunId: f.runId, idempotencyKey: randomUUID() });
+        expect(retry.accepted).toBe(true);
+        requestId = retry.requestId!;
+      } else {
+        if (route !== "answer") {
+          const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+            authorUserId: userId, body: "Please answer WAKEEDGE-COMMENT." }).returning();
+          commentId = comment.id;
+        } else {
+          const [answer] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId,
+            kind: "ask_user_questions", status: "answered", sourceRunId: f.runId,
+            createdByAgentId: agentId, resolvedByUserId: userId,
+            resolvedAt: new Date(), payload: { version: 1, questions: [{ id: "scope", label: "What should continue?", options: [] }] },
+            result: { version: 1, answers: [{ questionId: "scope", optionIds: [], otherText: "WAKEEDGE-ANSWER" }] } } as never).returning();
+          interactionId = answer.id;
+        }
+        await heartbeatService(db).wakeup(agentId, { source: route === "answer" ? "automation" : "on_demand",
+          triggerDetail: route === "answer" ? "system" : "manual", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: userId,
+          payload: { issueId: f.issueId, ...(commentId ? { commentId, mutation: "comment" }
+            : { interactionId, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered",
+              sourceCommentId: null, sourceRunId: f.runId }) },
+          contextSnapshot: { issueId: f.issueId, ...(commentId ? { wakeCommentId: commentId }
+            : { interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered" }) } });
+        const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`, eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        expect(saved).toBeDefined();
+        requestId = saved.id;
+        if (route === "remote_cleanup") expect(saved.payload).toMatchObject({ executionWait: { reason: "remote_cleanup" } });
+      }
+      const checkAfterSave = (await evidenceOf(f.actionId!)).evidence.freshContinuationCheck;
+      if (route === "old_hold_comment_listed") {
+        expect(checkAfterSave).toMatchObject({ ...neverDue, nextCheckAt: expect.any(Number) });
+        expect(await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100)).toContainEqual(expect.objectContaining({ runId: f.runId }));
+      }
+      if (unrelated) expect((await evidenceOf(unrelated.actionId!)).evidence.freshContinuationCheck).toEqual(neverDue);
+      process.stdout.write(`WAKEEDGE-SAVED ${JSON.stringify({ route, issueId: f.issueId, sourceRunId: f.runId,
+        actionId: f.actionId, requestId, commentId, interactionId, passes, checkAfterSave })}\n`);
+      const fixture = f;
+      await expect.poll(async () => {
+        const hold = await evidenceOf(fixture.actionId!);
+        return { passes: passes > 1, continuation: Boolean(hold.evidence.freshContinuation) };
+      }, { timeout: 22_000, interval: 50 }).toEqual({ passes: true, continuation: true });
+      expect(checkAfterSave).toMatchObject({ ...neverDue, nextCheckAt: expect.any(Number) });
+      expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+      // Normal receipt/continuation admission, never a direct fallback call or a restart.
+      for (let pass = 0; pass < 3; pass++) {
+        if (route === "retry") await heartbeatService(db).resumeTaskRetry(companyId, requestId);
+        await deliver();
+        await heartbeatService(db).resumeQueuedRuns();
+      }
+      const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.issueId, f.issueId), sql`${heartbeatRuns.id} <> ${f.runId}`));
+      expect(next).toHaveLength(1);
+      expect(next[0]!.sessionIdBefore).toBeNull();
+      if (route === "retry") expect(next[0]!.contextSnapshot?.forceFreshSession).toBe(true);
+      if (commentId) expect(next[0]!.contextSnapshot?.wakeCommentIds).toContain(commentId);
+      if (interactionId) {
+        expect(next[0]!.contextSnapshot?.interactionId).toBe(interactionId);
+        expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)))[0]!.result)
+          .toMatchObject({ answers: [{ otherText: "WAKEEDGE-ANSWER" }] });
+      }
+      expect(await db.select().from(toolInvocations).where(eq(toolInvocations.issueId, f.issueId)))
+        .toEqual([expect.objectContaining({ id: unknownEffect.id, runId: f.runId, status: "executing" })]);
+      expect((await evidenceOf(f.actionId!)).evidence.freshContinuationSettlement).toMatchObject({ replay: "none" });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.status).toBe("failed");
+      if (unrelated) expect((await evidenceOf(unrelated.actionId!)).evidence.freshContinuationCheck).toEqual(neverDue);
+      await expect.poll(() => coordinator.nextWakeAt(), { timeout: 20_000, interval: 50 }).toBeNull();
+      const settledPasses = passes;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(passes).toBe(settledPasses);
+      expect(errors).toEqual([]);
+      process.stdout.write(`WAKEEDGE-GREEN ${JSON.stringify({ route, issueId: f.issueId, sourceRunId: f.runId,
+        requestId, successorRunId: next[0]!.id, commentId, interactionId, passes, nextWakeAt: coordinator.nextWakeAt(),
+        sourceStatus: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.status,
+        unknownEffectStatus: "executing", replay: "none" })}\n`);
+    } finally {
+      process.stdout.write(`WAKEEDGE-END ${JSON.stringify({ route, requestId, passes, errors: errors.map(String),
+        hold: f?.actionId ? await evidenceOf(f.actionId) : null,
+        receipt: requestId ? (await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+          payload: agentWakeupRequests.payload })
+          .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))[0] : null })}\n`);
+      await coordinator.stop();
+    }
+  }, 70_000);
+
+  it.each(["system", "automatic_owed", "no_hold", "rollback", "retry_system", "retry_no_hold", "retry_rollback"] as const)(
+    "saved-input disposition wake preserves %s behavior", async control => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked",
+      hold: control.endsWith("no_hold") ? "none" : "settled_blocked" });
+    if (f.actionId) await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+      || ${JSON.stringify({ freshContinuationCheck: { kind: "not_applicable", checkedAt: Date.now(), nextCheckAt: null } })}::jsonb` })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    const notifications: number[] = [];
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.executionDisposition, () => { notifications.push(Date.now()); });
+    try {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: userId, body: "WAKEEDGE-CONTROL",
+        ...(control === "automatic_owed" ? { createdAt: new Date(Date.now() - 120_000) } : {}) }).returning();
+      if (control === "automatic_owed") {
+        // The failed turn already owed C. Its automatic successor carries C
+        // again; neither that run nor its system receipt is a person's write.
+        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentIds: [comment.id] } })
+          .where(eq(heartbeatRuns.id, f.runId));
+        await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: f.issueId, status: "failed", retryOfRunId: f.runId,
+          scheduledRetryReason: "transient_failure", contextSnapshot: { issueId: f.issueId, wakeCommentIds: [comment.id],
+            previousRunId: f.runId, wakeReason: "issue_recovery_action_restored" } });
+      }
+      const save = async (database: typeof db) => {
+        if (control.startsWith("retry_")) return requestTaskRetry({ db: database, companyId, issueId: f.issueId,
+          actorId: userId, observedRunId: f.runId, idempotencyKey: randomUUID(),
+          ...(control === "retry_system" ? { initiatedBy: "restart_recovery" as const } : {}) });
+        return heartbeatService(database).wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
+          reason: control === "automatic_owed" ? "issue_recovery_action_restored" : "issue_commented",
+          requestedByActorType: control === "system" || control === "automatic_owed" ? "system" : "user", requestedByActorId: userId,
+          payload: { issueId: f.issueId, commentId: comment.id }, contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
+      };
+      await occupySlot();
+      const before = (await evidenceOf(f.actionId ?? "00000000-0000-0000-0000-000000000000"))?.evidence;
+      if (control.endsWith("rollback")) await expect(db.transaction(async tx => {
+        await save(tx as unknown as typeof db);
+        expect(notifications).toEqual([]); // A released savepoint is not an outer commit.
+        throw new Error("rollback saved input");
+      })).rejects.toThrow("rollback saved input");
+      else await save(db);
+      // The existing work-signal protocol may notify after rollback to reconcile
+      // an uncertain XID; no receipt or recovery decision may have committed.
+      if (!control.endsWith("rollback")) expect(notifications).toEqual([]);
+      if (f.actionId) expect((await evidenceOf(f.actionId)).evidence).toEqual(before);
+      if (control.endsWith("rollback")) expect(await db.select().from(agentWakeupRequests)
+        .where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)).toHaveLength(0);
+      process.stdout.write(`WAKEEDGE-CONTROL ${JSON.stringify({ control, issueId: f.issueId, dispositionNotifications: notifications.length })}\n`);
+    } finally { unsubscribe(); }
+  }, 60_000);
+
+  // BUGS-41 v5 §7.1: obtain the hand-back through the exact producer run-control calls.
+  it("handback_not_person keeps the real producer's receipt from making a hold due", async () => {
+    const f = await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000);
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "ACKNOWLEDGED BUT UNANSWERED" }).returning();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+        [comment.id]: { status: "acknowledged", acknowledgedAt: new Date().toISOString() },
+      } } }).where(eq(heartbeatRuns.id, f.runId));
+      const neverDue = { kind: "not_applicable", reason: "retained_chat_session_cannot_resume", nextCheckAt: null };
+      await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+        || ${JSON.stringify({ freshContinuationCheck: neverDue })}::jsonb` }).where(eq(issueRecoveryActions.id, f.actionId!));
+      // An ancillary effective blocker need not carry a source run marker.
+      // A hand-back is still not a person's own act for ANY hold of this task.
+      const [ancillary] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", status: "active", ownerType: "board", cause: "native_continuation_requires_reconciliation",
+        nextAction: "Waiting for the previous execution to settle.",
+        fingerprint: `handback-ancillary:${f.runId}`, evidence: { freshContinuationCheck: neverDue } }).returning();
+      const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
+      const ancillaryBefore = JSON.stringify(ancillary.evidence.freshContinuationCheck);
+      const notifications: number[] = [];
+      const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.executionDisposition, () => notifications.push(Date.now()));
+      try {
+        await requeueContinuousUnanswered(db, { id: f.runId, companyId });
         const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
           `continuous-unanswered:${f.runId}`));
+        expect(wake).toMatchObject({ requestedByActorType: "user", status: "deferred_issue_execution" });
+        expect(wake.payload?.preDispatchInputOnly).not.toBe(true);
+        expect(notifications).toEqual([]); // The real producer itself never signals disposition.
+        // Check the saved-receipt consumer on that real row as well. This is
+        // the predicate regression (fix2's actor-only helper signals here),
+        // not a claim that the producer currently calls this notification.
+        await db.transaction(async tx => {
+          await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId))).for("update");
+          await notifySavedPersonExecutionDisposition(tx, { companyId, issueId: f.issueId, actorType: wake.requestedByActorType, wake });
+        });
+        expect(notifications).toEqual([]);
+        expect(JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck)).toBe(before);
+        expect(JSON.stringify((await evidenceOf(ancillary.id)).evidence.freshContinuationCheck)).toBe(ancillaryBefore);
+        expect(await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100)).not.toContainEqual(expect.objectContaining({ runId: f.runId }));
+        await continueHeldExecutions(db);
+        expect(await continuedFrom(f.runId)).toHaveLength(0);
+        expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId),
+          sql`${heartbeatRuns.id} <> ${f.runId}`))).toHaveLength(0);
+        process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "handback_not_person", issueId: f.issueId,
+          sourceRunId: f.runId, wakeId: wake.id, notifications: notifications.length, before,
+          after: JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck),
+          ancillaryHoldId: ancillary.id, ancillaryUnchanged: true, successors: 0 })}\n`);
+      } finally { unsubscribe(); }
+    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  }, 60_000);
+
+  /** H belongs to R0; only later failed R1 names the real producer's W1. */
+  async function laterRunHandback(hold: "none" | "settled") {
+    const f = await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000);
+    const oldEnd = new Date(Date.now() - 3 * 86_400_000), laterEnd = new Date(Date.now() - 2 * 86_400_000);
+    await db.update(heartbeatRuns).set({ createdAt: new Date(oldEnd.getTime() - 11 * 60_000),
+      startedAt: new Date(oldEnd.getTime() - 10 * 60_000), finishedAt: oldEnd }).where(eq(heartbeatRuns.id, f.runId));
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "LATER RUN ACKNOWLEDGED BUT UNANSWERED", createdAt: new Date(laterEnd.getTime() - 30_000) }).returning();
+    const [later] = await db.insert(heartbeatRuns).values({ companyId, agentId, runtimeMode: "native", status: "failed",
+      // Exercise both indexed task links, without a coincidental second link.
+      issueId: hold === "none" ? f.issueId : null, nativeIssueId: hold === "settled" ? f.issueId : null,
+      responsibleUserId: userId, errorCode: "native_restart_recovery_blocked", error: "native_restart_recovery_blocked",
+      createdAt: new Date(laterEnd.getTime() - 11 * 60_000), startedAt: new Date(laterEnd.getTime() - 10 * 60_000), finishedAt: laterEnd,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" }, resultJson: { queuedSteeringAcknowledgements: {
+        [comment.id]: { status: "acknowledged", acknowledgedAt: new Date(laterEnd.getTime() - 20_000).toISOString() },
+      } } }).returning();
+    const neverDue = { kind: "not_applicable", reason: "retained_chat_session_cannot_resume", nextCheckAt: null };
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+      || ${JSON.stringify({ freshContinuationCheck: neverDue })}::jsonb` }).where(eq(issueRecoveryActions.id, f.actionId!));
+    let laterHoldId: string | null = null;
+    if (hold === "settled") {
+      const [laterHold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", status: "resolved", outcome: "blocked", resolvedAt: laterEnd, ownerType: "board",
+        returnOwnerAgentId: agentId, cause: "native_continuation_requires_reconciliation", fingerprint: `later-handback:${later.id}`,
+        nextAction: "Automatic recovery stopped.", evidence: { runId: later.id, nativeFailureBlock: { runId: later.id, statusVersion: 4 },
+          automaticRecovery: { policy: "preserve_without_replay_v1", runId: later.id, replay: "blocked", actionOutcome: "unknown",
+            recordedAt: laterEnd.toISOString() }, freshContinuationCheck: neverDue } }).returning();
+      laterHoldId = laterHold.id;
+    }
+    await requeueContinuousUnanswered(db, { id: later.id, companyId });
     const [producedBy] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, later.id));
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
       `continuous-unanswered:${later.id}`));
+    expect(wake).toMatchObject({ companyId, requestedByActorType: "user", status: "deferred_issue_execution" });
+    expect(wake.payload?.preDispatchInputOnly).not.toBe(true);
+    expect(wake.requestedAt.getTime()).toBeGreaterThan(oldEnd.getTime());
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    return { ...f, source, later: producedBy, wake, laterHoldId, commentId: comment.id };
+  }
+
+  async function personAskedFor(issueId: string, runId: string) {
+    const { personAsked } = interruptionEligibility({ now: new Date(), companyId: sql`${companyId}::uuid`,
+      issueId: sql`${issueId}::uuid`, sourceRunId: sql`${runId}` });
+    const [result] = await db.select({ asked: personAsked }).from(issues).where(eq(issues.id, issueId));
+    return result.asked;
+  }
+
+  // BUGS-41 v5 §7.1(ii): hand-back ownership follows ANY run of the company/task, not a hold's source.
+  it.each(["none", "settled"] as const)("later_run_handback_not_person with later run hold %s", async hold => {
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    const notifications: number[] = [];
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.executionDisposition, () => notifications.push(Date.now()));
+    try {
+      const f = await laterRunHandback(hold);
+      const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
+      const laterBefore = f.laterHoldId ? JSON.stringify((await evidenceOf(f.laterHoldId)).evidence.freshContinuationCheck) : null;
       const ownTs = isPersonOwnWake(f.wake);
+      const [ownSql] = await db.select({ own: isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
+        companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
+        payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
+        .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+      const asked = await personAskedFor(f.issueId, f.runId);
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId))).for("update");
+        await notifySavedPersonExecutionDisposition(tx, { companyId, issueId: f.issueId, wake: f.wake });
+      });
+      const after = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
+      const laterAfter = f.laterHoldId ? JSON.stringify((await evidenceOf(f.laterHoldId)).evidence.freshContinuationCheck) : null;
+      const listed = (await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100)).some(row => row.runId === f.runId);
+      await continueHeldExecutions(db);
+      const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        sql`(${heartbeatRuns.issueId} = ${f.issueId} or ${heartbeatRuns.nativeIssueId} = ${f.issueId})`,
+        sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
+      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_not_person", hold, issueId: f.issueId,
+        sourceRunId: f.runId, laterRunId: f.later.id, wakeId: f.wake.id, ownTs, ownSql: ownSql.own, personAsked: asked,
+        notifications: notifications.length, before, after, laterBefore, laterAfter, listed, successors: next.length })}\n`);
+      expect.soft(ownTs).toBe(false);
+      expect.soft(ownSql.own).toBe(false);
+      expect.soft(asked).toBe(false);
+      expect.soft(notifications).toEqual([]);
+      expect.soft(after).toBe(before);
+      expect.soft(laterAfter).toBe(laterBefore);
+      expect.soft(listed).toBe(false);
+      expect(next).toHaveLength(0);
+    } finally { unsubscribe(); await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  }, 60_000);
+
+  it("later_run_handback_then_real_person_comment lists the latest hold and continues once", async () => {
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+    await occupySlot();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      const f = await laterRunHandback("settled");
+      expect(await personAskedFor(f.issueId, f.runId)).toBe(false);
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: userId, body: "A REAL NEW PERSON ACT AFTER W1" }).returning();
+      await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: f.issueId, commentId: comment.id },
+        contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
+      const [personWake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
+      expect(personWake).toBeDefined();
       expect(isPersonOwnWake(personWake)).toBe(true);
+      expect(await personAskedFor(f.issueId, f.runId)).toBe(true);
+      const listed = await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100);
+      // The old source remains superseded; the existing latest-source guard is unchanged.
+      expect(listed).toContainEqual(expect.objectContaining({ runId: f.later.id }));
+      expect(listed).not.toContainEqual(expect.objectContaining({ runId: f.runId }));
+      const passes = [];
+      for (let pass = 0; pass < 2; pass++) {
+        passes.push(await continueHeldExecutions(db)); await deliver(); await heartbeatService(db).resumeQueuedRuns();
+      }
+      const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, f.issueId),
+        sql`${heartbeatRuns.id} not in (${f.runId}::uuid, ${f.later.id}::uuid)`));
+      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "real_person_control_observed", issueId: f.issueId,
+        oldSourceRunId: f.runId, laterRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
+        personAskedOldHold: await personAskedFor(f.issueId, f.runId), listedRunIds: listed.map(row => row.runId), passes,
+        blocker: await getExecutionBlocker(db, companyId, f.issueId), oldHold: await evidenceOf(f.actionId!),
+        latestHold: await evidenceOf(f.laterHoldId!), successors: next.length })}\n`);
+      expect(next).toHaveLength(1);
+      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(comment.id);
+      expect(next[0].contextSnapshot?.wakeCommentIds).toContain(f.commentId);
+      process.stdout.write(`WAKEEDGE-FIX3B ${JSON.stringify({ cell: "later_run_handback_then_real_person_comment", issueId: f.issueId,
+        oldSourceRunId: f.runId, listedSourceRunId: f.later.id, handbackWakeId: f.wake.id, personWakeId: personWake.id,
+        commentId: comment.id, handbackCommentId: f.commentId, personAskedOldHold: true, latestHoldListed: true,
+        successorRunId: next[0].id, successors: next.length, commentIds: next[0].contextSnapshot?.wakeCommentIds })}\n`);
+    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  }, 60_000);
+
+  it("old_hold_unrelated_stays unlisted even when its existing check is due", async () => {
+    const f = await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000);
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, { kind: "not_applicable", reason: "retained_chat_session_cannot_resume" });
+    await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+      '{freshContinuationCheck,nextCheckAt}', ${JSON.stringify(Date.now() - 1)}::jsonb)` }).where(eq(issueRecoveryActions.id, f.actionId!));
+    const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence);
+    expect(await heldExecutionsAwaitingFreshContinuation(db, new Date(), 100)).not.toContainEqual(expect.objectContaining({ runId: f.runId }));
+    await continueHeldExecutions(db);
+    expect(await successors(f.runId)).toHaveLength(0);
+    expect(JSON.stringify((await evidenceOf(f.actionId!)).evidence)).toBe(before);
+    process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "old_hold_unrelated_stays", issueId: f.issueId,
+      sourceRunId: f.runId, listed: false, successors: 0, unchanged: true })}\n`);
+  }, 60_000);
+
+  it.each(["comment", "retry"] as const)("rollback_no_commit %s awaits the reread pass without granting work", async route => {
+    await occupySlot();
+    let passes = 0;
+    const errors: unknown[] = [];
+    let finishPass!: () => void;
+    const rereadFinished = new Promise<void>(resolve => { finishPass = resolve; });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { errors.push(error); } });
+    try {
+      await registerExecutionControlWork(coordinator, [{ queue: DELIVERY_QUEUES.executionDisposition,
+        run: async () => { await settleUnrecoverableExecutions(db); if (++passes > 1) finishPass(); },
+        next: executionControlSchedule(db).disposition }]).ready;
+      const f = await heldBacklog("native_restart_recovery_blocked", 3 * 86_400_000);
+      const neverDue = { kind: "not_applicable", reason: "retained_chat_session_cannot_resume", nextCheckAt: null };
+      await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+        || ${JSON.stringify({ freshContinuationCheck: neverDue })}::jsonb` }).where(eq(issueRecoveryActions.id, f.actionId!));
+      const before = JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck);
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: userId, body: "ROLLED BACK RECEIPT" }).returning();
+      await expect(db.transaction(async tx => {
+        const database = tx as unknown as typeof db;
+        if (route === "retry") await requestTaskRetry({ db: database, companyId, issueId: f.issueId, actorId: userId,
+          observedRunId: f.runId, idempotencyKey: randomUUID() });
+        else await heartbeatService(database).wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
+          reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
+          payload: { issueId: f.issueId, commentId: comment.id }, contextSnapshot: { issueId: f.issueId, wakeCommentId: comment.id } });
+        throw new Error("rollback saved input");
+      })).rejects.toThrow("rollback saved input");
+      // Await the actual post-rollback reread, not a fixed sleep or merely its notification.
+      await expect.poll(() => passes, { timeout: 22_000, interval: 50 }).toBeGreaterThan(1);
+      await rereadFinished;
+      await coordinator.stop(); // Includes the pass's pending/deadline read and finally.
+      expect(await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)).toHaveLength(0);
+      expect(JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck)).toBe(before);
+      expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId),
+        sql`${heartbeatRuns.id} <> ${f.runId}`))).toHaveLength(0);
+      expect(errors).toEqual([]);
+      process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "rollback_no_commit", route, issueId: f.issueId,
+        sourceRunId: f.runId, passes, wakes: 0, before, after: JSON.stringify((await evidenceOf(f.actionId!)).evidence.freshContinuationCheck),
+        successors: 0 })}\n`);
+    } finally { await coordinator.stop(); }
+  }, 70_000);
+
+  it("person-own wake TS and SQL agree on person, hand-back, input-only and system rows", async () => {
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, agentId));
+    try {
+      const f = await laterRunHandback("none");
+      const labels = ["person_comment", "handback", "preDispatchInputOnly", "system", "interaction_retained", "postpress", "automatic_retry", "later_run_handback"];
+      const ids = [...labels.slice(0, -1).map(() => randomUUID()), f.wake.id];
+      for (const [index, id] of ids.slice(0, -1).entries()) await db.insert(agentWakeupRequests).values({ id, companyId, agentId,
+        source: "on_demand", status: "deferred_issue_execution", reason: "issue_commented",
+        requestedByActorType: index === 3 ? "system" : "user",
         idempotencyKey: index === 1 ? `continuous-unanswered:${f.runId}` : index === 4 ? `interaction-retained:${f.runId}:${id}` : index === 5 ? `person-stop-postpress:${f.runId}:${id}` : null,
+        payload: { issueId: f.issueId, ...(index === 2 ? { preDispatchInputOnly: true } : {}),
+          ...(index === 6 ? { taskRetry: { initiatedBy: "restart_recovery" } } : {}) } });
+      const rows = await db.select({ wake: agentWakeupRequests, own: isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
+        companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
+        payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }) })
+        .from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, ids));
+      for (const row of rows) {
         const expected = row.wake.id === ids[0], ownTs = isPersonOwnWake(row.wake);
+        expect.soft(ownTs).toBe(expected);
+        expect.soft(row.own).toBe(expected);
+        process.stdout.write(`WAKEEDGE-FIX3 ${JSON.stringify({ cell: "ts_sql_agree", kind: labels[ids.indexOf(row.wake.id)],
+          wakeId: row.wake.id, ts: ownTs, sql: row.own })}\n`);
+      }
+    } finally { await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, agentId)); }
+  }, 60_000);
+
   it("continues only recent interruptions from the held backlog, newest first, and leaves the rest untouched (staging herd)", async () => {
     // paperclip.staging, 22:53Z: the first release with the fallback continued 176 held tasks in 30 minutes;
     // 74 had a source run that ended more than 7 days ago, many with configuration or provider failures.

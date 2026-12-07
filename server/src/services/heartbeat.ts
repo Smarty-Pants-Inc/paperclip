@@ -3731,6 +3731,7 @@ export function heartbeatService(
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
             configFreshness: configFreshnessResultMetadata,
+            warmRecoveryRetainSessionId: preparedSession.resetTaskSession ? null : preparedSession.warmRecoveryRetainSessionId,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },
@@ -4205,7 +4206,7 @@ export function heartbeatService(
           output: runOutput,
           session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },
           readFailureReportSecrets,
-          runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered,
+          runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered, configFreshnessResultMetadata,
           nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
         });

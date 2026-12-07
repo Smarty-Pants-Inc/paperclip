@@ -23,8 +23,21 @@ async function readProxyUserInputs(
   return Array.isArray(values) && values.every(value => typeof value === "string") ? values : null;
 }
 
+/** Provider-owned entries only: never derive presence from a submitted command. */
+export async function readCodexUserMessages(transport: Requester, threadId: string): Promise<string[] | null> {
   const proxyMessages = await readProxyUserInputs(transport, threadId, "messages");
   if (proxyMessages !== undefined) return proxyMessages;
+  const messages: string[] = [];
+  for (const turn of await readCodexTurnMetadata(transport, threadId)) {
+    for (const item of await readCodexTurnItems(transport, threadId, text(turn.id))) {
+      if (item.type !== "userMessage") continue;
+      if (!Array.isArray(item.content)) return null;
+      messages.push(item.content.map(part => text(record(part).text)).join("\n"));
+    }
+  }
+  return messages;
+}
+
 /** Identity must be returned on the provider's retained user item. In
  * particular a runner's synthetic ACK item id or matching text is not proof.
  * Old provider packs without correlationId safely return no certified input. */

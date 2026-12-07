@@ -1,4 +1,3 @@
-import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import { and, asc, desc, eq, inArray, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -105,7 +104,6 @@ export function renderNativeSessionHandoff(input: {
 /** All reads are company/task scoped; whole mode retains complete recent messages. */
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
-  throughCommentId?: string | null;
   throughCommentId?: string | null; excludeCommentIds?: string[]; mode?: HandoffMode;
   continuation?: ExecutionContinuationEnvelope | null; maxBytes?: number;
 }): Promise<string | null> {

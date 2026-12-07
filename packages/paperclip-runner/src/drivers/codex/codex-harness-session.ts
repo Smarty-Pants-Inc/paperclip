@@ -1,4 +1,3 @@
-import { readCodexThreadState, readCodexTurnMetadata, readCodexTurnItems } from "./codex-history.js";
 import { readCodexThreadState, readCodexTurnMetadata, readCodexTurnItems, readCodexUserMessages, readCodexUserInputIds } from "./codex-history.js";
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { codexRunUsage, codexUsageBaselineForNextRun, observeCodexUsage } from "./codex-usage-baseline.js";
@@ -920,6 +919,10 @@ export class CodexHarnessSession
       terminalTurnId: reconciledTerminalTurnId,
     });
     return snapshot;
+  }
+
+  async readUserMessages(): Promise<string[] | null> {
+    return readCodexUserMessages(this.transport, this.opened.threadId);
   }
 
   async readUserInputIds(): Promise<string[] | null> {

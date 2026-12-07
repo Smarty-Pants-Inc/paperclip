@@ -13,6 +13,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { drainContinuousPersonMessages } from "./native-continuous-drain.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
+import { readContinuousSessionInput, settleContinuousSessionInput } from "./continuous-session-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
 import { queuedInteractionId } from "../queued-interaction-response.js";
 
@@ -49,9 +50,11 @@ export async function publishContinuousNativeReply(input: {
   if (finalAgentMessage?.channel !== "final" || !input.event.itemId) return;
   const { companyId, issueId, runId, agentId } = input.execution.binding;
   if (input.event.runId !== runId) return;
+  const inheritedInput = await readContinuousSessionInput(input.db, { companyId, issueId, runId, agentId });
   let steerableFinal = false;
   const published = await input.db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
+    await settleContinuousSessionInput(tx, { companyId, issueId, runId, agentId }, inheritedInput);
     const [issue] = await tx.select().from(issues).where(and(
       eq(issues.id, issueId), eq(issues.companyId, companyId),
     )).for("no key update");
@@ -91,9 +94,6 @@ export async function publishContinuousNativeReply(input: {
       .filter(([, receipt]) => parseObject(receipt).turnId === input.event.turnId &&
         typeof parseObject(receipt).afterEventSeq === "number")
       .map(([id]) => id) : [];
-    const legacyPending = pending.find(([, receipt]) => !input.event.turnId || !parseObject(receipt).turnId);
-    // Explicit empty answers still cannot consume the next turn's FIFO head.
-    // Older receipts without turn identity retain the original FIFO behavior.
     const answers = input.event.payload.answers;
     const explicitAnswers = Array.isArray(answers);
     const sealed = readFirstTurnQueuedInputReceipt(row.run);
@@ -107,10 +107,11 @@ export async function publishContinuousNativeReply(input: {
     ].filter((id): id is string => typeof id === "string");
     const firstInputIds = Object.keys(replies).length === 0
       ? [...submittedInputIds, ...sealedIds].filter(id => !answered.has(id)) : [];
-    const questionCommentIds = [...new Set([
-      ...(explicitAnswers ? firstInputIds : typeof wakeId === "string" && !answered.has(wakeId) ? [wakeId] : []),
-        : sameTurnAcknowledgements.length ? sameTurnAcknowledgements : legacyPending ? [legacyPending[0]] : []),
-      ...(explicitAnswers ? sameTurnAcknowledgements : []),
+    const continued = parseObject(result.continuedSessionInput);
+    const impliedInputIds = Object.keys(replies).length === 0 && continued.runId === runId &&
+      continued.sessionId === row.run.nativeSessionId && Array.isArray(continued.commentIds)
+      ? continued.commentIds.filter((id): id is string => typeof id === "string" && !answered.has(id)) : [];
+    const handback = row.run.contextSnapshot?.preDispatchInputHandback === true;
     const nonemptyExplicitAnswers = explicitAnswers && answers.length > 0;
     // A driver's explicit answers name the steers it took in. The run's opening
     // is answered too when Pi took it in before this final: the driver's own
@@ -133,6 +134,14 @@ export async function publishContinuousNativeReply(input: {
         ...(input.event.turnId ? firstInputIds : []),
         ...(!explicitAnswers ? sameTurnAcknowledgements : []),
       ])];
+    if (handback && questionCommentIds.length) {
+      const chronological = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, questionCommentIds),
+      )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(comment => comment.id);
+      // Interaction delivery IDs are not comments; keep their attribution too.
+      const commentIds = new Set(chronological);
+      questionCommentIds = [...chronological, ...questionCommentIds.filter(id => !commentIds.has(id))];
+    }
     const clientRequestId = `${nativeFinalReplyKey(runId, input.event.itemId!)}:${questionCommentIds.join(",") || "opening"}`;
     const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
@@ -192,6 +201,24 @@ export async function publishContinuousNativeReply(input: {
         await tx.update(agentWakeupRequests).set({ ...(remaining.length
           ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
           : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
+      }
+    }
+    if (handback && questionCommentIds.length) {
+      const receipts = await tx.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+        sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
+      ));
+      const handled = new Set(questionCommentIds);
+      for (const receipt of receipts) {
+        const ids = queuedCommentIdsFromWakePayload(receipt.payload);
+        const remaining = ids.filter(id => !handled.has(id));
+        if (remaining.length === ids.length) continue;
+        await tx.update(agentWakeupRequests).set({
+          payload: withQueuedCommentIdsInWakePayload(receipt.payload, remaining), updatedAt: new Date(),
+          ...(!remaining.length ? { status: "completed", finishedAt: new Date() } : {}),
+        }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, receipt.id)));
       }
     }
     await logActivity(tx, { companyId, actorType: "agent", actorId: agentId, agentId, runId, issueId,

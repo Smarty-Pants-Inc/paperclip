@@ -8,6 +8,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
+import { reconcileContinuousSessionInput } from "./continuous-session-input.js";
 import { queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import { resolveSessionContinuity } from "./continued-session.js";
 import { commandTextBytes, FIRST_TURN_QUEUED_INPUT_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, nativePromptRefusalRemedies } from "./native-turn-budget.js";
@@ -283,6 +284,7 @@ export async function claimFirstTurnQueuedInput(
   validateTurnInput?: ValidateFirstTurnInput,
   options: { finalGuardInstalled?: boolean } = {},
 ): Promise<string | null> {
+  await reconcileContinuousSessionInput(db, binding);
   return db.transaction(async (tx) => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
@@ -332,18 +334,28 @@ export async function claimFirstTurnQueuedInput(
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run) &&
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
+      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true &&
+      (wake.payload?.preDispatchInputOnly !== true || !issue?.conversationAgentId ||
+        record(wake.payload?._paperclipWakeContext).conversationSessionGeneration === issue.conversationSessionGeneration));
+    // Passive pre-dispatch receipts join the next admitted turn; ordinary
+    // conversation input retains its existing first-turn and interaction rules.
+    const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
+    const ownInput = new Set([
+      ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
+      record(run.contextSnapshot).wakeCommentId,
+    ]);
     const interactions: Array<QueuedMessage & { wakeId: string }> = [];
     if (ownsIssue) for (const wake of wakes) {
       const response = await readFirstTurnInteraction(tx as unknown as Db, binding, wake, run.responsibleUserId);
       if (response) interactions.push({ ...response, wakeId: wake.id });
     }
-    const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
+    const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
       commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
+    if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const takenInteractions = interactions.filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     const candidates = await redact([...taken, ...takenInteractions]);
     const validate: ValidateFirstTurnInput = text => {
@@ -376,7 +388,8 @@ export async function claimFirstTurnQueuedInput(
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed,
+        ...(handback ? { preDispatchInputHandback: true } : {}) })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;

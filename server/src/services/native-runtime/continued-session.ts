@@ -1,4 +1,29 @@
 import { normalizePaperclipWakePayload } from "@paperclipai/adapter-utils/server-utils";
+import { currentRunFailureText } from "./native-exact-resume-failure.js";
+
+/** Only this run's exact current refusal, never a suffix family or a historical chain. */
+export function hasRetainedSandboxBindingRefusal(run: { error?: string | null; resultJson?: unknown } | undefined) {
+  return currentRunFailureText(run)?.trim() === "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+}
+
+/**
+ * A failed run whose own session can never be resumed: a person's Retry of it starts fresh.
+ * A lost resume state has its own error code; the retained-binding refusal is a plain server
+ * error finalized under a generic code, so the run's current failure text must be exactly it.
+ */
+export function sessionCannotContinue(run: { error?: string | null; errorCode?: string | null; resultJson?: unknown } | undefined) {
+  return run?.errorCode === "native_provider_state_incompatible"
+    || hasRetainedSandboxBindingRefusal(run);
+}
+
+/** Only the failed run's current refusal, never an earlier failure in a chained error. */
+export function isWarmRecoveryRefusal(run: { status: string; error?: string | null; errorCode?: string | null; resultJson?: unknown } | undefined) {
+  if (run?.status !== "failed") return false;
+  if (sessionCannotContinue(run)) return true;
+  const failure = (currentRunFailureText(run) ?? run.errorCode ?? "").trim();
+  return /^(?:runner_state_identity_mismatch:\s*)?(?:remote_warm_session_not_idle|current_run_not_admitted|prior_owner_terminal_state_indeterminate)(?:$|[;:\s])/.test(failure)
+    || failure.startsWith("native_controller_recovery_unsupported:");
+}
 
 /** Next-turn model inputs, shared by retained-session and backup compatibility. */
 export const CONTINUOUS_PI_MODEL_KEYS = ["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant"] as const;

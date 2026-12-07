@@ -15,6 +15,7 @@ import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/exter
 import { aiConnectionService } from "../../../services/ai-connections.js";
 import { heartbeatRuns } from "@paperclipai/db";
 import { executionProjectionsForRuns } from "../../../services/execution-projection.js";
+import { assertHarnessTestPassed } from "../../../services/agent-harness-verification.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_LIFECYCLE_VERIFICATION_RETRY_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();

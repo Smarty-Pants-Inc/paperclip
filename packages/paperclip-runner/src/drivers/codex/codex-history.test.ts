@@ -4,6 +4,7 @@ import {
   readCodexThreadState,
   readCodexTurnMetadata,
   readCodexTurnItems,
+  readCodexUserMessages,
   readCodexUserInputIds,
 } from "./codex-history.js";
 
@@ -30,10 +31,20 @@ describe("Codex paginated history", () => {
   });
   it("falls back on method-not-found to retained user history, including failed-turn steering, not assistant echoes", async () => {
     const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
+      .mockResolvedValueOnce({ data: [
+        { turnId: "one", item: { id: "c", type: "userMessage", content: [{ type: "text", text: "C" }] } },
+        { turnId: "one", item: { id: "a", type: "agentMessage", text: "D" } },
+      ] });
+    expect(await readCodexUserMessages({ request }, "thread")).toEqual(["C"]);
     expect(request.mock.calls.map(call => call[0])).toEqual([
       "paperclip/userInputs/read", "thread/turns/list", "thread/items/list",
     ]);
+  });
+  it("does not infer a user entry from incomplete provider history", async () => {
     const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
+      .mockResolvedValueOnce({ data: [{ turnId: "one", item: { id: "c", type: "userMessage" } }] });
+    expect(await readCodexUserMessages({ request }, "thread")).toBeNull();
+  });
   it("certifies only provider-retained user correlation IDs, not matching text, item ids or assistant echoes", async () => {
     const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
       .mockResolvedValueOnce({ data: [

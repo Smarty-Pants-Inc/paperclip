@@ -10445,7 +10445,12 @@ export async function resolveNativeRuntimeRequest(input: {
 /** Provider-retained identity only, never a submitted command or matching text.
  * Called before issue/run locks; old packs without this read provide no proof. */
 export async function readNativeSessionUserInputIds(runId: string, normalizedSessionId: string): Promise<string[] | null> {
+  const active = activeNativeSessions.get(runId);
+  if (!active || active.session.identity().sessionId !== normalizedSessionId) return null;
   try { return await active.session.readUserInputIds?.() ?? null; }
+  catch { return null; }
+}
+
 export async function getNativeSessionSteeringState(
   runId: string,
 ): Promise<NativeSessionSteeringState> {

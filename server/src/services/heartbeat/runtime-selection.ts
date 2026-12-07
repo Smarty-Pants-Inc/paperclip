@@ -77,6 +77,7 @@ import {
 import { readRemoteCodexModelCliVersion } from "../native-runtime/codex-model-fallback.js";
 import {
   describeRunnerdNativeSessionBackend,
+  NativeProviderStateIncompatibleError,
   parseNativeExecutionInput,
   type NativeExecutionInput,
 } from "../../vendor/paperclip-runner/index.js";
@@ -128,6 +129,8 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
     configFreshness?: Record<string, unknown>;
+    /** An automatic fresh attempt already spent this incident's one replacement. */
+    warmRecoveryRetainSessionId?: string | null;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -582,7 +585,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     const [previousNativeGeneration] = previousNativeRun ? await db.select({ providerSessionId: sql<string | null>`coalesce(
       (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
         from ${heartbeatRunEvents} generation_event
-        where generation_event.company_id = ${heartbeatRuns.companyId} and generation_event.run_id = ${heartbeatRuns.id}
+        -- Drizzle renders single-table columns unqualified; inside this subquery an
+        -- unqualified id / company_id would bind to heartbeat_run_events' own columns.
+        where generation_event.company_id = "heartbeat_runs"."company_id" and generation_event.run_id = "heartbeat_runs"."id"
           and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
         order by generation_event.seq desc limit 1),
       ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId',
@@ -1001,6 +1006,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeRunnerInstanceId = randomUUID();
       }
       nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
+    }
+    // Missing/incompatible checkpoints normally rotate here. An automatic
+    // recovery that already tried fresh must not silently spend another session
+    // (and another whole hand-over) through that stock fallback. Keep saved state
+    // and let the existing bounded recovery policy handle this named refusal.
+    if (input.session.warmRecoveryRetainSessionId && nativeSessionId !== input.session.warmRecoveryRetainSessionId) {
+      throw new NativeProviderStateIncompatibleError("warm_recovery_fresh_session_already_attempted");
     }
     if (nativeResumeCheckpoint && previousNativeRun && nativeExecution.provider.kind === "pi_rpc" &&
       resolveSessionContinuity("pi_rpc", parseObject(agent.adapterConfig).sessionContinuity) === "continuous" &&
