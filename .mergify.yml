@@ -14,9 +14,7 @@ queue_rules:
       - check-success = review
     merge_conditions:
       - check-success = boat-image
-      - check-success = size
       - check-success = boat-real-run
-      - check-success = review
 merge_protections_settings:
   auto_merge_conditions: true
 # Our write Apps queue and dequeue by command; their bots have no collaborator permission.
