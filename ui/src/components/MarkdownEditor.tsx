@@ -1051,7 +1051,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       listsPlugin(),
       quotePlugin(),
       tablePlugin(),
-      linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
+      linkPlugin({ validateUrl: isSafeMarkdownLinkUrl, disableAutoLink: true }),
       linkDialogPlugin(),
       mentionDeletionPlugin(),
       pasteNormalizationPlugin(),
