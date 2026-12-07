@@ -272,6 +272,26 @@ export function setupLiveEventsWebSocketServer(
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
+  // Reads for one event, shared by the sockets delivering it and dropped after
+  // 250 ms. A viewer's permission read is joined only while in flight, by an
+  // identical authorization context: a completed allow is never handed to
+  // another socket, and a joined read is not kept for that socket's later events.
+  const eventReads = new Map<number, LiveDeliveryReads>();
+  function eventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
+    const own = reads.get(key) as Promise<T> | undefined;
+    if (own) return own;
+    const opened = eventReads.get(event.id);
+    const shared = opened ?? new Map() as LiveDeliveryReads;
+    if (!opened) {
+      eventReads.set(event.id, shared);
+      setTimeout(() => eventReads.delete(event.id), 250).unref();
+    }
+    const sharedKey = viewer ? `${viewer}:${key}` : key;
+    return sharedDeliveryRead(shared, sharedKey, () => {
+      const pending = sharedDeliveryRead(reads, key, read);
+      return viewer ? pending.finally(() => shared.delete(sharedKey)) : pending;
+    });
+  }
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -294,6 +314,7 @@ export function setupLiveEventsWebSocketServer(
     }
 
     const access = authorizationService(db);
+    const viewer = JSON.stringify([context.actor, context.apiKeyId]);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
@@ -317,7 +338,7 @@ export function setupLiveEventsWebSocketServer(
         }
         return event;
       }
-      const principalActive = await sharedDeliveryRead(reads, "principal", async () => {
+      const principalActive = await eventRead(reads, event, viewer, "principal", async () => {
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
@@ -336,7 +357,7 @@ export function setupLiveEventsWebSocketServer(
       const runId = typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       if (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress") {
-        const allowed = await sharedDeliveryRead(reads, "transcript-scope", async () => (await access.decide({
+        const allowed = await eventRead(reads, event, viewer, "transcript-scope", async () => (await access.decide({
           actor: context!.actor, action: "company_scope:read",
           resource: { type: "company", companyId: event.companyId } })).allowed);
         if (!allowed) return null;
@@ -347,13 +368,13 @@ export function setupLiveEventsWebSocketServer(
         readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
       }
       if (runId) {
-        const run = await sharedDeliveryRead(reads, `run:${runId}`, async () =>
+        const run = await eventRead(reads, event, null, `run:${runId}`, async () =>
           (await liveEventRunBindingStatement(db).execute({ runId, companyId: event.companyId }))[0]);
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      if (!(await sharedDeliveryRead(reads, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
+      if (!(await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () =>
         (await getHeartbeatRunReadDecisions(db, access, context!.actor, readBindings)).every(Boolean)))) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
