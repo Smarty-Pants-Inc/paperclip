@@ -5,6 +5,7 @@ import { AgentAvatar } from "../AgentAvatar";
 import type { IssueChatComposerHandle } from "@/components/IssueChatThread";
 import {
   useEffect,
+  useLayoutEffect,
   useId,
   useImperativeHandle,
   useRef,
@@ -152,6 +153,8 @@ interface TaskChatComposerProps {
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
   confirmedSubmissionIds?: ReadonlySet<string>;
+  onRetainedSubmissionChange?: (requestId: string | null) => void;
+  onRestoreReady?: () => void;
   onStop?: () => Promise<void>;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
@@ -350,6 +353,8 @@ export function TaskChatComposer({
   onAdd,
   creation,
   confirmedSubmissionIds,
+  onRetainedSubmissionChange,
+  onRestoreReady,
   onStop,
   confirmedStoppedRunIds,
   stopPending = false,
@@ -518,6 +523,12 @@ export function TaskChatComposer({
       return !draftKey || loadDraft(draftKey).includes(submittedBody);
     },
   }));
+  // A cancellation can return while the original POST is still settling.
+  // Its page owner keeps the text visible and retries custody when this box
+  // becomes available; never acknowledge it while a submission owns the draft.
+  useLayoutEffect(() => {
+    if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
+  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, onRestoreReady]);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
@@ -1092,6 +1103,7 @@ export function TaskChatComposer({
     }
     setBody("");
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
+    setActionError(null);
     submittingRef.current = true;
     setSubmitting(true);
     // A new send replaces the previous refusal.
@@ -1189,6 +1201,8 @@ export function TaskChatComposer({
       setRunSettings(null);
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
+      if (!queuedEdit && classifySendFailure(error) === "rejected")
+        setActionError(describeError(error, { action: "send this message" }).body);
       const nextDraft = bodyRef.current;
       // Not delivered, or not known to be: keep it and resend with the same
       // ID when the connection allows. The server dedupes by that ID.
@@ -1234,6 +1248,8 @@ export function TaskChatComposer({
 
   /** A confirmed receipt for the retained send: drop its text, keep any next draft. */
   const settledSubmissionIds = useRef(new Set<string>());
+  const confirmedSubmissionIdsRef = useRef(confirmedSubmissionIds);
+  confirmedSubmissionIdsRef.current = confirmedSubmissionIds;
   function settleUncertainSubmission(submission: ComposerDraftSubmission) {
     const settlementKey = JSON.stringify([draftKey, submission.attemptId]);
     if (settledSubmissionIds.current.has(settlementKey)) return;
@@ -1252,10 +1268,13 @@ export function TaskChatComposer({
       : []);
   }
 
-  useEffect(() => {
-    if (!uncertainSubmission || !confirmedSubmissionIds?.has(uncertainSubmission.attemptId)) return;
-    settleUncertainSubmission(uncertainSubmission);
-  }, [confirmedSubmissionIds, draftKey, uncertainSubmission]);
+  useLayoutEffect(() => {
+    const confirmed = uncertainSubmission && confirmedSubmissionIds?.has(uncertainSubmission.attemptId);
+    onRetainedSubmissionChange?.(confirmed ? null : uncertainSubmission?.attemptId ?? null);
+    // The receipt can arrive via the queue poll before the POST response.
+    // Transfer box -> thread before paint, never through a second tray row.
+    if (confirmed) settleUncertainSubmission(uncertainSubmission);
+  }, [confirmedSubmissionIds, draftKey, uncertainSubmission, onRetainedSubmissionChange]);
 
   async function resendUncertainSubmission(): Promise<SendOutcome> {
     if (!isCurrentAccount()) return "pending";

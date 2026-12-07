@@ -94,6 +94,8 @@ interface TaskChatThreadViewProps {
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode;
   /** A streaming turn keeps its chronological keyed slot when it settles. */
   renderTurn?: (item: TaskChatTurnItem) => ReactNode;
+  /** One execution notice, replacing its current slot or following the last turn. */
+  executionNotice?: { itemId?: string; content: ReactNode };
   /** Requeues a blocked task from its no-live-execution-path failure surfaces. */
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
@@ -420,6 +422,7 @@ export function TaskChatThreadView({
   renderMessageActions,
   renderQueuedAction,
   renderTurn,
+  executionNotice,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending = false,
   onRetryFailedRun,
@@ -490,6 +493,7 @@ export function TaskChatThreadView({
   // Streaming tail and header updates must not rebuild settled markdown/tool trees.
   const history = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
+      if (executionNotice?.itemId === item.id) return executionNotice.content;
       const renderedTurn = item.kind === "turn" ? renderTurn?.(item) : undefined;
       if (renderedTurn !== undefined) return renderedTurn;
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
