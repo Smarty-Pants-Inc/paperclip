@@ -229,7 +229,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       if (pinnedRef.current) hidePill();
       return;
     }
-    const pinned = !requestingHistory.current && isPinned(scrollingUp ? 0 : PIN_THRESHOLD_PX);
+    const pinned = !requestingHistory.current && isPinned(scrollingUp || (!moved && !pinnedRef.current) ? 0 : PIN_THRESHOLD_PX);
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
