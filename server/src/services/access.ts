@@ -28,7 +28,8 @@ import {
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
-import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
+import { authorizationService, readInstanceAdmin, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
+import { readOncePerRequest } from "./authorization-read-scope.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
 
@@ -409,12 +410,7 @@ export function accessService(db: Db) {
 
   async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
     if (!userId) return false;
-    const row = await db
-      .select({ id: instanceUserRoles.id })
-      .from(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-      .then((rows) => rows[0] ?? null);
-    return Boolean(row);
+    return readOncePerRequest(`admin:${userId}`, () => readInstanceAdmin(db, userId));
   }
 
   async function getMembership(

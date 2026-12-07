@@ -17,7 +17,7 @@ import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceS
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
-  mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
+  mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryDryRunMark, recordTaskDirectoryDryRunMark, TASK_DIRECTORY_DRY_RUN_KEY, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
   sweepIsolatedTaskDirectories, inspectIsolatedTaskDirectoryFolders, taskDirectoryFoldersForHints, taskDirectoryCandidateFilter, TASK_DIRECTORY_RESTORE_POINT_EXPIRED_WARNING, TASK_DIRECTORY_RETENTION_KEY,
   TASK_DIRECTORY_RETRY_MS } from "./isolated-task-directory-retention.js";
 import { hasPendingIsolatedRepositoryRehomeCleanup, isIsolatedRepositoryRehomeCandidate, rehomeExpiredIsolatedRestoration, rehomeIsolatedRepositoryWorkspace, sweepOrphanedIsolatedRepositorySources } from "./isolated-repository-rehome.js";
@@ -45,6 +45,7 @@ import type { SQL } from "drizzle-orm";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
+import { gitDirtyWitness, gitDirtyWitnessHolds, gitInspectionStamp, type GitDirtyWitness } from "./git-inspection-stamp.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
   TERMINAL_WORKSPACE_RETRY_KEY, type TerminalWorkspaceFailure,
@@ -120,7 +121,7 @@ import { createGitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryReso
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
 import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
-import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
+import { isWorkspaceGitScanError, WORKSPACE_GIT_SCAN_ERROR_CODES, workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 import { isRuntimeOwnedGitBranch } from "./execution-workspace-branch-ownership.js";
 import {
   listCurrentRuntimeServicesForExecutionWorkspaces,
@@ -334,7 +335,7 @@ function preserveWorkspaceMetadataForPatch(
     }
   }
   const coreOwnedKeys = ["workspaceProviderFresh", "runnerTaskFreshWorkspace", "runnerTaskWorkspaceOwner", TERMINAL_WORKSPACE_RETRY_KEY,
-    TERMINAL_WORKSPACE_HOLD_KEY] as const;
+    TERMINAL_WORKSPACE_HOLD_KEY, TASK_DIRECTORY_DRY_RUN_KEY] as const;
   if (patch.metadata !== undefined && (patch.metadata !== null || coreOwnedKeys.some(key => current.metadata?.[key] !== undefined))) {
     nextPatch.metadata = { ...(nextPatch.metadata ?? patch.metadata) };
     for (const key of coreOwnedKeys) {
@@ -995,6 +996,10 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
   git: ExecutionWorkspaceCloseGitReadiness | null;
   warnings: string[];
   statusInspectionSucceeded: boolean;
+  // The first `git status` lines, so a caller can later prove the tree is still dirty.
+  dirtyEntries?: string[];
+  // `git status` ran to its time limit, so the working tree was not read to the end.
+  statusTimedOut?: boolean;
 }> {
   const warnings: string[] = [];
   const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
@@ -1080,6 +1085,8 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
   let dirtyEntryCount = 0;
   let untrackedEntryCount = 0;
   let statusInspectionSucceeded = false;
+  const dirtyEntries: string[] = [];
+  let statusTimedOut = false;
   if (repoRoot) {
     try {
       const statusOutput = (await runExpensiveGitStatus({
@@ -1094,6 +1101,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
       })).stdout;
       for (const line of statusOutput.split(/\r?\n/)) {
         if (!line) continue;
+        if (dirtyEntries.length < 16) dirtyEntries.push(line);
         if (line.startsWith("??")) {
           untrackedEntryCount += 1;
           continue;
@@ -1102,6 +1110,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
       }
       statusInspectionSucceeded = true;
     } catch (error) {
+      statusTimedOut = isWorkspaceGitScanError(error) && error.code === WORKSPACE_GIT_SCAN_ERROR_CODES.timeout;
       warnings.push(
         `Could not read git working tree status for "${workspacePath}": ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1145,6 +1154,8 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
     },
     warnings,
     statusInspectionSucceeded,
+    dirtyEntries,
+    statusTimedOut,
   };
 }
 
@@ -2037,6 +2048,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
   const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
+  // The last git inspection that kept a local workspace, by working tree, with a
+  // stamp of what it read (git-inspection-stamp.ts). While the stamp is unchanged
+  // a sweep reuses the answer and starts no git process. Hints do not end it:
+  // the stamp is checked on every visit and the task tree and pull requests are
+  // read again on every visit. Process memory only: a restart inspects each
+  // workspace once more.
+  // `timedOutAt` marks a `git status` that ran to its time limit. The sweep keeps
+  // such a workspace whatever else is true, so it is not scanned again until the
+  // stamp changes or a day has passed.
+  const keptGitInspections = new Map<string, { stamp: string; witness: GitDirtyWitness | null }
+    & ({ git: ExecutionWorkspaceCloseGitReadiness; headSha: string | null; timedOutAt?: undefined } | { timedOutAt: number })>();
+  const KEPT_GIT_TIMEOUT_RECHECK_MS = 24 * 60 * 60 * 1000;
   // A `workspace:` or `issue:` hint ends the persisted inspection holds it names
   // that were checked at or before the hint. A sweep visit clears such a hold
   // from the row, so an entry is dropped once a full rotation that started after
@@ -2248,6 +2271,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     git: ExecutionWorkspaceCloseGitReadiness | null,
     precomputedIssueTree?: Awaited<ReturnType<typeof listWorkspaceIssueTree>>,
     deliveryProof?: Extract<GitHubWorkspaceDeliveryResult, { status: "delivered" }>,
+    // The HEAD a caller already read for this working tree; skips the git process.
+    knownHeadSha?: string | null,
   ) {
     const issueTree = precomputedIssueTree ?? await listWorkspaceIssueTree(workspace);
     const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId) ?? null;
@@ -2266,7 +2291,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }
     let mergedPullRequest = false;
     let pullRequestStateUnknown = false;
-    const workspaceHeadSha = workspace.providerType === "plugin" ? git?.headSha ?? null : sourceIssueTerminal && git?.repoRoot && git.workspacePath
+    const workspaceHeadSha = workspace.providerType === "plugin" ? git?.headSha ?? null : knownHeadSha !== undefined ? knownHeadSha
+      : sourceIssueTerminal && git?.repoRoot && git.workspacePath
       ? await runGit(["rev-parse", "HEAD"], git.workspacePath)
         .then((result) => result.stdout.trim() || null)
         .catch(() => null)
@@ -3886,9 +3912,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (target.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] !== undefined) await clearTerminalWorkspaceRetry(db, target.id);
       };
       let taskDirectoryBudget = opts.taskDirectoryRetention?.perSweep ?? 8;
-      const expireTaskDirectory = async (workspace: ExecutionWorkspaceRow, notBefore: Date) => {
+      const expireTaskDirectory = async (workspace: ExecutionWorkspaceRow, notBefore: Date, terminalCycle: string | null = null) => {
         const settings = opts.taskDirectoryRetention!;
-        const skipped = taskDirectoryRowSkips.get(workspace.id);
+        let skipped = taskDirectoryRowSkips.get(workspace.id);
+        // A dry run decides nothing, so it reads a directory once each time its
+        // task tree closes. The skip is also stored on the row, where a restart,
+        // a hint, a reload of the queue or an unrelated write to the row does not
+        // lose it. A real run never reads it.
+        if ((!skipped || skipped.updatedAt !== workspace.updatedAt.getTime()) && settings.dryRun && terminalCycle) {
+          const mark = readTaskDirectoryDryRunMark(workspace, terminalCycle);
+          if (mark) {
+            skipped = { updatedAt: workspace.updatedAt.getTime(), retryAt: mark.retryAt, issueId: workspace.sourceIssueId };
+            remember(taskDirectoryRowSkips, workspace.id, skipped);
+          }
+        }
         if (skipped && skipped.updatedAt === workspace.updatedAt.getTime() && (skipped.retryAt === null || skipped.retryAt > now().getTime())) {
           if (skipped.retryAt !== null) terminalWorkspaceDeadlines.set(workspace.id, skipped.retryAt);
           return;
@@ -3908,6 +3945,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         else terminalWorkspaceDeadlines.delete(workspace.id);
         if (expiration.expired) taskDirectoryRowSkips.delete(workspace.id);
         else remember(taskDirectoryRowSkips, workspace.id, { updatedAt: workspace.updatedAt.getTime(), retryAt, issueId: workspace.sourceIssueId });
+        if (settings.dryRun && terminalCycle && !expiration.expired) {
+          await recordTaskDirectoryDryRunMark(db, workspace, terminalCycle, now(), retryAt).catch((error: unknown) => {
+            signal?.throwIfAborted();
+            logger.warn({ err: error, executionWorkspaceId: workspace.id }, "task directory dry-run mark was not stored; a restart inspects it again");
+          });
+        }
         logger.info({ event: "execution_workspace.task_directory_retention", executionWorkspaceId: workspace.id,
           companyId: workspace.companyId, sourceIssueId: workspace.sourceIssueId, dryRun: settings.dryRun,
           outcome: expiration.expired ? "removed" : settings.dryRun && expiration.candidate ? "dry_run" : "skipped", ...expiration },
@@ -4058,7 +4101,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           if (dueAt > now().getTime()) {
             terminalWorkspaceDeadlines.set(workspace.id, dueAt);
             result.skippedCooldown += 1;
-          } else await expireTaskDirectory(workspace, new Date(dueAt));
+          } else await expireTaskDirectory(workspace, new Date(dueAt), new Date(dueAt).toISOString());
           continue;
         }
         // Compaction runs once per terminal cycle, after its own delay and
@@ -4255,6 +4298,32 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           ? JSON.stringify([workspace.companyId, workspacePath, workspace.baseRef, workspace.branchName, createdByRuntime])
           : `workspace:${workspace.id}`;
         let inspection = readinessByWorkingTree.get(readinessKey);
+        // A reused answer can only keep the workspace. A workspace that it would
+        // let through to the archive is inspected again below, so every archive
+        // decision still comes from a fresh read.
+        const stampPath = !inspection && workspace.providerType !== "plugin" && !remoteWorkspace && !reopenPending && !deliveryCandidate
+          && workspace.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] === undefined ? workspacePath : null;
+        const stampedAtMs = Date.now();
+        const stampBefore = stampPath ? await gitInspectionStamp(stampPath, workspace.baseRef) : null;
+        const keptInspection = stampPath ? keptGitInspections.get(readinessKey) : undefined;
+        if (keptInspection) {
+          if (stampBefore?.stamp === keptInspection.stamp && (!keptInspection.witness || await gitDirtyWitnessHolds(keptInspection.witness))) {
+            if (keptInspection.timedOutAt !== undefined) {
+              if (now().getTime() - keptInspection.timedOutAt < KEPT_GIT_TIMEOUT_RECHECK_MS) {
+                result.skippedUndelivered += 1;
+                continue;
+              }
+            } else {
+              const reused = await assessDelivery(workspace, keptInspection.git, issueTree, deliveryProof, keptInspection.headSha);
+              if (reused.sourceIssueTerminal && reused.subtreeTerminal && (reused.workspaceDirty
+                || (reused.deliveryState !== "merged_via_pr" && reused.deliveryState !== "merged_by_ancestry"))) {
+                result.skippedUndelivered += 1;
+                continue;
+              }
+            }
+          }
+          keptGitInspections.delete(readinessKey);
+        }
         const inspectionStartedAt = now().getTime();
         if (!inspection) {
           inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
@@ -4265,6 +4334,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (!statusInspectionSucceeded) {
           if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
           if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
+          if (stampPath && stampBefore && git?.repoRoot === stampBefore.root && "statusTimedOut" in inspected && inspected.statusTimedOut
+            && (await gitInspectionStamp(stampPath, workspace.baseRef))?.stamp === stampBefore.stamp) {
+            remember(keptGitInspections, readinessKey, { stamp: stampBefore.stamp, witness: null, timedOutAt: now().getTime() });
+          }
           result.skippedUndelivered += 1;
           continue;
         }
@@ -4298,6 +4371,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
         const keepReason = assessment.workspaceDirty ? "local_data" as const
           : assessment.deliveryState !== "merged_via_pr" && assessment.deliveryState !== "merged_by_ancestry" ? "unmerged" as const : null;
+        if (keepReason && stampPath && stampBefore && git?.repoRoot === stampBefore.root) {
+          // Remember the answer only if nothing it read moved while it was read,
+          // and, for a dirty tree, only with proof that can be checked again.
+          const witness = assessment.workspaceDirty
+            ? await gitDirtyWitness(stampBefore.root, "dirtyEntries" in inspected ? inspected.dirtyEntries : undefined, stampedAtMs) : null;
+          if ((!assessment.workspaceDirty || witness) && (await gitInspectionStamp(stampPath, workspace.baseRef))?.stamp === stampBefore.stamp) {
+            remember(keptGitInspections, readinessKey, { stamp: stampBefore.stamp, git, headSha: assessment.workspaceHeadSha, witness });
+          }
+        }
         if (keepReason && holdFingerprint) {
           const headSha = git?.headSha ?? null;
           const checks = priorHold?.reason === keepReason && priorHold.fingerprint === holdFingerprint && priorHold.headSha === headSha
