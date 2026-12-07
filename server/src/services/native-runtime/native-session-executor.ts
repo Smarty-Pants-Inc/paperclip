@@ -128,6 +128,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials } from "./antigravity-runner-credentials.js";
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
+import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
@@ -189,7 +190,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { lstat, readFile, readdir, readlink } from "node:fs/promises";
+import { lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
@@ -14714,6 +14715,12 @@ const REMOTE_PROVIDER_PACK_PROFILE_DIGESTS = {
   codex:
     QUALIFIED_ACPX_PROFILES.codex.commandDigest,
 } as const;
+/** Smarty seam (pack-declared providers, 11-28): a provider pack whose compatibility declares only pi_rpc. */
+export function isPiRpcOnlyProviderPack(payload: unknown): boolean {
+  const compatibility = payload && typeof payload === "object" ? (payload as { compatibility?: unknown }).compatibility : undefined;
+  return compatibility !== undefined
+    && canonicalJson(compatibility) === canonicalJson({ pi_rpc: (PROVIDER_PACK_COMPATIBILITY as Record<string, unknown>).pi_rpc });
+}
 const REMOTE_PROVIDER_PACK_ARTIFACT_PATHS = {
   grokLauncher: "dist/providers/grok/launcher.cjs",
   nodeCommand: "node_modules/node/bin/node",
@@ -14881,13 +14888,17 @@ function* providerPackIdentityChecks(
     );
   }
   const payload = manifest?.payload;
+  // Smarty seam (pack-declared providers, 11-28 cold-start rows): a pack that declares ONLY pi_rpc carries what a
+  // Pi run uses (Node, lockfile, dist, the Pi runtime) and none of the other harnesses' pins, artifacts or assets.
+  const piRpcOnly = isPiRpcOnlyProviderPack(payload);
   if (
     manifest?.schema !== REMOTE_PROVIDER_PACK_SCHEMA ||
     !payload ||
-    (payload.compatibility !== undefined && canonicalJson(payload.compatibility) !== canonicalJson(PROVIDER_PACK_COMPATIBILITY)) ||
-    canonicalJson(payload.pins) !== canonicalJson(REMOTE_PROVIDER_PACK_PINS) ||
-    canonicalJson(payload.acpxProfileDigests) !==
-      canonicalJson(REMOTE_PROVIDER_PACK_PROFILE_DIGESTS) ||
+    (payload.compatibility !== undefined && !piRpcOnly && canonicalJson(payload.compatibility) !== canonicalJson(PROVIDER_PACK_COMPATIBILITY)) ||
+    canonicalJson(payload.pins) !== canonicalJson(piRpcOnly ? { nodeMinimum: REMOTE_PROVIDER_PACK_PINS.nodeMinimum } : REMOTE_PROVIDER_PACK_PINS) ||
+    (piRpcOnly ? payload.acpxProfileDigests !== undefined || payload.providers !== undefined || payload.candidateProviders !== undefined
+      || payload.bridgeDigest !== undefined || !payload.pi_rpc
+      : canonicalJson(payload.acpxProfileDigests) !== canonicalJson(REMOTE_PROVIDER_PACK_PROFILE_DIGESTS)) ||
     typeof payload.target?.platform !== "string" ||
     typeof payload.target?.architecture !== "string" ||
     !/^[0-9a-f]{40}(?:-dirty)?$/.test(payload.runnerSourceRevision) ||
@@ -14939,6 +14950,10 @@ function* providerPackIdentityChecks(
     ],
   ] as const;
   for (const [label, artifact, expectedPath] of artifactEntries) {
+    if (piRpcOnly && expectedPath !== REMOTE_PROVIDER_PACK_ARTIFACT_PATHS.nodeCommand && expectedPath !== REMOTE_PROVIDER_PACK_ARTIFACT_PATHS.productionLock) {
+      if (artifact !== undefined) throw new Error(`runner_remote_provider_artifact_incompatible: a pi_rpc-only pack carries no ${label}`);
+      continue;
+    }
     const artifactPath = providerPackRelativePath(
       artifact?.path,
       `${label} path`,
@@ -14962,6 +14977,19 @@ function* providerPackIdentityChecks(
       "runner_remote_provider_artifact_incompatible: provider dist tree digest mismatch",
     );
   }
+  // Smarty seam (pack-declared providers): the Pi closure that runs is checked like the other harnesses' assets.
+  if (payload.pi_rpc !== undefined) {
+    const piArtifacts = payload.artifacts as Record<string, { path: string; sha256: string } | undefined> | undefined;
+    for (const [label, entry, kind] of [["Pi runtime", payload.pi_rpc?.runtime, "tree"], ["Pi resources", payload.pi_rpc?.resources, "tree"],
+      ["Pi proxy", piArtifacts?.piProxy, "file"], ["Pi executable", piArtifacts?.piExecutable, "file"], ["Pi RPC command", piArtifacts?.piRpcCommand, "file"]] as const) {
+      if (entry === undefined && kind === "file") continue;
+      const entryPath = providerPackRelativePath(entry?.path, `${label} path`);
+      if (!/^sha256:[a-f0-9]{64}$/.test(entry?.sha256 ?? "")
+        || (verifyControllerFiles && (yield { kind, path: resolve(packRoot, entryPath) }) !== entry!.sha256)) {
+        throw new Error(`runner_remote_provider_artifact_incompatible: ${label} digest mismatch`);
+      }
+    }
+  }
   for (const [inventory, candidates] of [["providers", payload.providers], ["candidateProviders", payload.candidateProviders]] as const) {
     if (candidates === undefined) continue;
     const allowedProviders: readonly string[] = inventory === "providers" ? REMOTE_PROVIDER_PACK_PROVIDERS : REMOTE_PROVIDER_PACK_CANDIDATES;
@@ -14983,6 +15011,7 @@ function* providerPackIdentityChecks(
       }
     }
   }
+  if (piRpcOnly) return structuredClone(manifest);
   const bridgeDigest = `sha256:${createHash("sha256")
     .update(payload.artifacts.opencodeProxy.sha256)
     .update("\n")
@@ -15049,6 +15078,7 @@ export async function stageRemoteRunnerFile(input: {
 }): Promise<void> {
   const runner = input.runner;
   if (runner.syncIn) {
+    const byteSize = (await stat(input.sourcePath)).size;
     await runner.syncIn([
       {
         operationId: `runner-stage-${randomUUID()}`,
@@ -15061,7 +15091,7 @@ export async function stageRemoteRunnerFile(input: {
           },
         ],
       },
-    ]);
+    ], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
     return;
   }
   const bytes = await readFile(input.sourcePath);
@@ -15125,6 +15155,94 @@ async function removeRemoteCheckpointSnapshot(
     .catch(() => undefined);
 }
 
+const compareImmutable = `const fs=require("node:fs"),p=require("node:path"),mask=process.argv[3]==="exact"?4095:511;function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&mask)!==(y.mode&mask))return false;if(x.isDirectory())return y.isDirectory()&&(process.argv[3]!=="exact"||fs.readdirSync(a).length===fs.readdirSync(b).length)&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
+
+// Stay below command-managed-runtime's 96 MiB single-stream base64 ceiling,
+// and the existing directory stager's 64 MiB compressed-archive buffer bound.
+const RUNTIME_BUNDLES_MAX_BASE64_BYTES = 64 * 1024 * 1024;
+
+type RuntimeBundleAsset = { sourcePath: string; targetPath: string; mode: number };
+
+/** Batch the base64 fallback only; native sync-in retains its existing path. */
+export async function stageRemoteRuntimeBundles(input: {
+  target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
+  runner: CommandManagedRuntimeRunner;
+  assets: readonly RuntimeBundleAsset[];
+}): Promise<void> {
+  if (input.runner.syncIn) {
+    for (const asset of input.assets) await stageRemoteRunnerDirectory({ ...input, ...asset, runtimeBundle: true });
+    return;
+  }
+  if (input.assets.length === 0) return;
+  const root = mkdtempSync(join(tmpdir(), "paperclip-runtime-bundles-"));
+  const archivePath = join(root, "bundles.tar.gz");
+  try {
+    // Only these controller-owned index names enter tar's member namespace.
+    // Bundle sources have already been checked for non-file/directory entries.
+    for (const [index, asset] of input.assets.entries()) await symlink(resolve(asset.sourcePath), join(root, String(index)));
+    const archive = async (start: number, end: number) => {
+      // Shared source inodes must not become hard links across index roots:
+      // every bundle is extracted independently into its own sibling directory.
+      await execFileBuffered("tar", ["-h", "--hard-dereference", "--no-xattrs", "-czf", archivePath, "-C", root,
+        ...input.assets.slice(start, end).map((_, index) => String(start + index))], {
+        maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" },
+      });
+      return Math.ceil((await stat(archivePath)).size / 3) * 4;
+    };
+    for (let start = 0; start < input.assets.length;) {
+      let end = input.assets.length;
+      if (await archive(start, end) > RUNTIME_BUNDLES_MAX_BASE64_BYTES) {
+        // Fill each batch with the largest fitting contiguous prefix, rather
+        // than halving into extra round trips. Measure compressed bytes on disk
+        // before ever allocating the base64 command body.
+        let low = start, high = end;
+        while (high - low > 1) {
+          const middle = Math.floor((low + high) / 2);
+          if (await archive(start, middle) <= RUNTIME_BUNDLES_MAX_BASE64_BYTES) low = middle;
+          else high = middle;
+        }
+        if (low === start) throw new Error("runner_remote_runtime_bundle_too_large");
+        end = low;
+        await archive(start, end);
+      }
+      const bytes = await readFile(archivePath);
+      if (Math.ceil(bytes.length / 3) * 4 > RUNTIME_BUNDLES_MAX_BASE64_BYTES) {
+        throw new Error("runner_remote_runtime_bundle_too_large");
+      }
+      const bundles = input.assets.slice(start, end).map((asset, offset) => {
+        const escapedTarget = asset.targetPath.replaceAll("'", "'\\''");
+        const escapedParent = posix.dirname(asset.targetPath).replaceAll("'", "'\\''");
+        const mode = asset.mode.toString(8);
+        // A subshell gives every bundle the same sibling staging/restore trap
+        // as the single-bundle path, even when an earlier bundle succeeded.
+        return `(bundle_target='${escapedTarget}'; ` +
+          `test ! -L "$bundle_target" && mkdir -p "$bundle_target" || exit 1; ` +
+          `staging=$(mktemp -d '${escapedParent}/.paperclip-runtime-bundle.XXXXXX') || exit 1; ` +
+          `trap 'if [ -d "$staging/previous" ] && [ ! -e "$bundle_target" ] && [ ! -L "$bundle_target" ]; then mv "$staging/previous" "$bundle_target"; fi; ` +
+          `if [ -d "$bundle_target" ] && [ ! -L "$bundle_target" ]; then chmod ${mode} "$bundle_target"; fi; ` +
+          `find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
+          `mkdir "$staging/compare" && tar "$@" -xzf "$archive" --strip-components=1 -C "$staging/compare" ${start + offset} && ` +
+          `chmod ${mode} "$staging/compare" || exit 1; ` +
+          `if node -e '${compareImmutable}' "$staging/compare" "$bundle_target" exact; then exit 0; fi; ` +
+          `chmod u+w "$bundle_target" "$staging/compare" && mv -- "$bundle_target" "$staging/previous" && ` +
+          `mv -- "$staging/compare" "$bundle_target" && chmod ${mode} "$bundle_target" || exit 1) || exit 1; `;
+      }).join("");
+      const script =
+        `case "$(tar --version 2>/dev/null)" in *"GNU tar"*) set -- --delay-directory-restore ;; *) set -- ;; esac; ` +
+        `set -- "$@" -p; umask 077; archive=$(mktemp) || exit 1; trap 'rm -f -- "$archive"' EXIT; ` +
+        `base64 -d > "$archive" || exit 1; ` + bundles;
+      const result = await input.runner.execute({ command: "sh", args: ["-c", script],
+        stdin: bytes.toString("base64"), bypassSession: true });
+      if (result.exitCode !== 0 || result.timedOut) {
+        throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
+      }
+      start = end;
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 export async function stageRemoteRunnerDirectory(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -15132,11 +15250,15 @@ export async function stageRemoteRunnerDirectory(input: {
   targetPath: string;
   mode: number;
   excludeEntries?: readonly string[];
+  // Runtime bundles need exact modes for their content digest and replacement
+  // of damaged/extra files, without writing through retained read-only inodes.
+  runtimeBundle?: boolean;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
   if (input.runner.syncIn) {
     let stagingRoot: string | null = null;
     let sourcePath = input.sourcePath;
+    let byteSize = 0; // No extra directory walk solely to estimate a transfer timeout.
     try {
       if (excludeArgs.length > 0) {
         stagingRoot = mkdtempSync(join(tmpdir(), "paperclip-runner-restore-"));
@@ -15148,6 +15270,7 @@ export async function stageRemoteRunnerDirectory(input: {
             env: { ...process.env, COPYFILE_DISABLE: "1" },
           },
         );
+        byteSize = archive.byteLength;
         await execFileBuffered("tar", ["-xzf", "-", "-C", stagingRoot], {
           input: archive,
           maxBuffer: 64 * 1024 * 1024,
@@ -15166,7 +15289,7 @@ export async function stageRemoteRunnerDirectory(input: {
             },
           ],
         },
-      ]);
+      ], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
     } finally {
       if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
     }
@@ -15181,18 +15304,24 @@ export async function stageRemoteRunnerDirectory(input: {
     },
   );
   const escapedTarget = input.targetPath.replaceAll("'", "'\\''");
-  const compareImmutable = `const fs=require("node:fs"),p=require("node:path");function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&511)!==(y.mode&511))return false;if(x.isDirectory())return y.isDirectory()&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
+  const stagingTemplate = input.runtimeBundle ? `'${posix.dirname(input.targetPath).replaceAll("'", "'\\''")}/.paperclip-runtime-bundle.XXXXXX'` : "";
+  const restorePrevious = input.runtimeBundle
+    ? `if [ -d "$staging/previous" ] && [ ! -e "$bundle_target" ] && [ ! -L "$bundle_target" ]; then mv "$staging/previous" "$bundle_target"; fi; ` +
+      `if [ -d "$bundle_target" ] && [ ! -L "$bundle_target" ]; then chmod ${input.mode.toString(8)} "$bundle_target"; fi; ` : "";
   const immutableStage = (input.mode & 0o222) === 0
-    ? `staging=$(mktemp -d) && mkdir "$staging/compare" || exit 1; ` +
-      `trap 'find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
+    ? `bundle_target='${escapedTarget}'; staging=$(mktemp -d ${stagingTemplate}) && mkdir "$staging/compare" || exit 1; ` +
+      `trap '${restorePrevious}find "$staging" -type d -exec chmod u+w {} +; rm -rf -- "$staging"' EXIT; ` +
       `base64 -d > "$staging/archive" && ` +
       `tar "$@" -xzf "$staging/archive" -C "$staging/compare" && ` +
       `chmod ${input.mode.toString(8)} "$staging/compare" || exit 1; ` +
-      `if node -e '${compareImmutable}' "$staging/compare" '${escapedTarget}'; then exit 0; fi; ` +
-      `tar "$@" -xzf "$staging/archive" -C '${escapedTarget}'`
+      `if node -e '${compareImmutable}' "$staging/compare" '${escapedTarget}' ${input.runtimeBundle ? "exact" : ""}; then exit 0; fi; ` +
+      (input.runtimeBundle
+        ? `chmod u+w "$bundle_target" "$staging/compare" && mv -- "$bundle_target" "$staging/previous" && mv -- "$staging/compare" "$bundle_target"`
+        : `tar "$@" -xzf "$staging/archive" -C '${escapedTarget}'`)
     : `base64 -d | tar "$@" -xzf - -C '${escapedTarget}'`;
   const script =
     `case "$(tar --version 2>/dev/null)" in *"GNU tar"*) set -- --delay-directory-restore ;; *) set -- ;; esac; ` +
+    (input.runtimeBundle ? `set -- "$@" -p; ` : "") +
     `umask 077; test ! -L '${escapedTarget}' && mkdir -p '${escapedTarget}' && ` +
     `{ ${immutableStage}; } && chmod ${input.mode.toString(8)} '${escapedTarget}'`;
   const result = await input.runner.execute({
@@ -17616,7 +17745,12 @@ async function createRunnerdBackendWithinSessionClaim(
           ? readBundledRemoteProviderPackManifest(bundledClaudeManifest, remoteClaudeTarget)
           : readBundledRemoteProviderPackManifest();
       }
-      return remoteOpenCodeManifest ?? resolveRemoteProviderPackSource(configuredProviderPackRoot).manifest;
+      if (remoteOpenCodeManifest) return remoteOpenCodeManifest;
+      const selected = resolveRemoteProviderPackSource(configuredProviderPackRoot).manifest;
+      if (isPiRpcOnlyProviderPack(selected.payload) && input.execution.provider.kind !== "pi_rpc") {
+        throw new Error("runner_remote_provider_artifact_incompatible: the selected provider pack declares only pi_rpc");
+      }
+      return selected;
     })();
     return currentProviderPackManifest;
   };
@@ -18690,6 +18824,8 @@ async function createRunnerdBackendWithinSessionClaim(
             caBundleMapping: remoteCaBundleMapping,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
             stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
+            stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true }),
+            stageRuntimeBundles: assets => stageRemoteRuntimeBundles({ target: remoteTarget, runner: remoteCommandRunner, assets }),
             isolatedCodexSkills: input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
               ? { workspaceRoot: remoteTarget.remoteCwd } : undefined,
@@ -19370,6 +19506,8 @@ async function createRunnerdBackendWithinSessionClaim(
                 expectedProviderPackManifest.payload.artifacts.nodeCommand
                   .sha256,
               providerPackAuthorityDigest: expectedProviderPackManifest.digest,
+              // A pi_rpc-only pack (Smarty seam) has no OpenCode / ACPX artifacts to name.
+              ...(isPiRpcOnlyProviderPack(expectedProviderPackManifest.payload) ? {} : {
               opencodeCommand: posix.join(
                 activeRemoteProviderPackRoot,
                 expectedProviderPackManifest.payload.artifacts
@@ -19393,6 +19531,7 @@ async function createRunnerdBackendWithinSessionClaim(
               acpxSidecarSha256:
                 expectedProviderPackManifest.payload.artifacts.acpxSidecar
                   .sha256,
+              }),
             }
           : {}),
         ...(input.execution.provider.kind === "pi_rpc" && expectedProviderPackManifest?.payload.pi_rpc && activeRemoteProviderPackRoot ? {
