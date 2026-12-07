@@ -1164,9 +1164,11 @@ export const issueCommentMetadataSectionSchema = z
   })
   .strict();
 
+const chatDeliverySchema = z.object({ mode: z.enum(["queue", "interrupt"]), targetRunId: z.uuid() }).strict();
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
+    chatDelivery: chatDeliverySchema.optional(),
     chatMessage: z.object({
       sourceTaskId: z.uuid(),
       sourceTaskIdentifier: z.string().min(1).max(80),
@@ -1214,6 +1216,7 @@ export const sendChatMessageSchema = z.object({
 export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optional() }).strict();
 
 export const addIssueCommentSchema = z.object({
+  chatDelivery: chatDeliverySchema.optional(),
   clientRequestId: z.string().uuid().optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
