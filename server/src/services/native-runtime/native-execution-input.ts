@@ -454,18 +454,12 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       if (usesDelta) {
         assignment = "";
         responses = [];
-        if (continuationDecision.promptOnly) {
-          description = "";
-          const ids = new Set(Array.isArray(wake?.commentIds) ? wake.commentIds : []);
-          if (continuation) selectedContinuation = { ...continuation, messages: continuation.messages.filter(message => ids.has(message.id)), humanResponses: [] };
-        } else {
-          const events = JSON.parse(execution.continuationPrompt!) as {
-            messages?: ExecutionContinuationEnvelope["messages"]; humanResponses?: ExecutionContinuationEnvelope["humanResponses"];
-            taskChanges?: { description?: string | null };
-          };
-          description = events.taskChanges?.description ?? "";
-          if (continuation) selectedContinuation = { ...continuation, messages: events.messages ?? [], humanResponses: events.humanResponses ?? [] };
-        }
+        const events = JSON.parse(execution.continuationPrompt!) as {
+          messages?: ExecutionContinuationEnvelope["messages"]; humanResponses?: ExecutionContinuationEnvelope["humanResponses"];
+          taskChanges?: { description?: string | null };
+        };
+        description = events.taskChanges?.description ?? "";
+        if (continuation) selectedContinuation = { ...continuation, messages: events.messages ?? [], humanResponses: events.humanResponses ?? [] };
       }
       return protectedNativePromptCause(description, assignment, selectedContinuation, readState,
         responses, selectedBytes(), JSON.stringify(input.resumedSession ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution)));
