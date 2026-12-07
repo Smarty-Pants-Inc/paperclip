@@ -154,6 +154,8 @@ suite("fresh-continuation fallback", () => {
     return next[0]!;
   }
 
+    { chat: true, enabled: undefined },
+    { name: "chat exact retained binding with fresh-session recovery enabled", refusal: "native_controller_recovery_missing_evidence:retained_sandbox_binding", error: "old failure", chat: true, enabled: true, fresh: true },
   // The five most frequent endings on staging (2026-11-12): each left the task
   // Blocked for a person with no successor run.
   it.each([
