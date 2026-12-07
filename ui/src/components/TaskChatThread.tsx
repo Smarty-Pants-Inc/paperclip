@@ -65,6 +65,7 @@ import {
 import { useNativeRunTranscripts } from "@/components/transcript/useNativeRunTranscripts";
 import { readTranscriptRequest } from "@/components/transcript/read-transcript-request";
 import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
+import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
@@ -72,6 +73,7 @@ import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progr
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { isConversationRecovery, isPersonStoppedRun } from "./ExecutionBlockerNotice";
+import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
 import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
 import {
@@ -120,6 +122,7 @@ import type {
   TaskChatInteractionItem,
   TaskChatItem,
   TaskChatMessageItem,
+  TaskChatMarkerItem,
   TaskChatPlanDocumentItem,
   TaskChatRuntimeRequestDecision,
   TaskChatRuntimeRequestItem,
@@ -625,6 +628,8 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  /** Existing host controls only; explicit server remedies still own visibility. */
+  refusalRemedyControls?: ExecutionRefusalRemedyControls;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
   onRestoreStoppedMessages?: (commentIds: readonly string[]) => Promise<boolean>;
   conversationMode?: boolean;
@@ -898,6 +903,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
     }),
   ).map((run) => run.runId)), [companyId, linkedRuns]);
+  const retryRefusedRunIds = useMemo(() => {
+    const ids = new Set((linkedRuns ?? []).filter(run => isExecutionRetryRefused(null, run.errorCode, run.resultJson)).map(run => run.runId));
+    if (props.interruption?.observedRunId && isExecutionRetryRefused(props.interruption)) ids.add(props.interruption.observedRunId);
+    return ids;
+  }, [linkedRuns, props.interruption]);
+  const newestLinkedRun = linkedRuns?.reduce<(typeof linkedRuns)[number] | undefined>((latest, run) =>
+    !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
+  const retryAllowed = !isExecutionRetryRefused(props.interruption) &&
+    !retryRefusedRunIds.has(props.interruption?.observedRunId ?? newestLinkedRun?.runId ?? "");
   const retryFailedRunHandler =
     isTerminalIssueStatus(issueStatus) ||
     (interactions?.some((interaction) => interaction.status === "pending") &&
@@ -930,7 +944,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ].includes(run.execution?.phase ?? "");
     })
       ? undefined
-      : onRetryFailedRun;
+      : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
   const queryClient = useQueryClient();
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
@@ -1249,6 +1263,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       return [...byId.values()].flatMap((comment) => {
         if (imageReceipts.has(comment.id)) return [];
+        const failure = retryRefusedRunIds.has(props.interruption?.observedRunId ?? "") ? props.interruption?.failure : undefined;
+        if (failure && props.interruption?.observedRunId === nativeFailureNoticeRunId(comment)) return [{
+          ...comment, body: `${failure.title}\n\n${executionFailureDetail(failure, linkedRunMetaById.get(props.interruption.observedRunId ?? "")?.resultJson)}`,
+          presentation: { ...comment.presentation!, title: failure.title, detailsDefaultOpen: true },
+        }];
         if (comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system") return [];
         if (statusRelevance.isHistoricalNotice(comment)) return [];
         if (isRedundantAiRecoveryNotice(comment, interactions)) return [];
@@ -1267,6 +1286,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     },
     [comments, queuedCommentQueue, drawnCommentIds, interactions, linkedRunMetaById, statusRelevance, imageReceipts],
+    [comments, hiddenThreadCommentIds, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
   );
 
   const replyCommentsByRun = useMemo(() => {
@@ -1561,14 +1581,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
   } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  const historyKey = conversationMode && draftKey ? draftKey : issueId;
+  const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
+  const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
   const drawnByRunRef = useRef(new Map<string, TranscriptEntry[]>());
   const selectedTranscriptByRun = useMemo(() => {
     const next = new Map(logTranscriptByRun);
     for (const run of nativeRuns) {
       // A reload must not briefly draw the older source just because its HTTP
       // read won the race. Existing paint still bridges later refresh gaps.
-      if (!hydratedNativeRunIds.has(run.id) ||
-        (!["queued", "scheduled_retry"].includes(run.status) && !hydratedLogRunIds.has(run.id))) {
+      if ((!hydratedNativeRunIds.has(run.id) &&
+        !(historyWaitExpired && isTerminalRunStatus(run.status) && !nativeEventsAreInitiallyHydrating)) ||
+        (!["queued", "scheduled_retry"].includes(run.status) && !hydratedLogRunIds.has(run.id) && logsAreInitiallyHydrating)) {
         next.delete(run.id);
         continue;
       }
@@ -1621,6 +1645,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedLogRunIds,
     terminalHydratedRunIds,
     truncatedRunIds,
+    historyWaitExpired,
+    nativeEventsAreInitiallyHydrating,
+    logsAreInitiallyHydrating,
   ]);
   // Read provenance from the selector's exact array, not from retained paint.
   const selectedNativeRunIds = new Set(nativeRuns.filter(run => {
@@ -1636,8 +1663,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? nativeTranscriptErrorsByRun.has(run.id) && (logTranscriptByRun.get(run.id)?.length ?? 0) === 0
     : Boolean(logErrorsByRun?.has(run.id))
   ).map(run => run.id));
-  const rawTranscriptByRun = useMemo(() => {
+  const drawnCutLogRunIdsRef = useRef(new Set<string>());
+  const { rawTranscriptByRun, cutLogRunIds } = useMemo(() => {
     const next = new Map(selectedTranscriptByRun);
+    const cutLogRunIds = new Set<string>();
     for (const run of transcriptRuns) {
       const selected = next.get(run.id) ?? [];
       const nativeSelected = selected === nativeTranscriptByRun.get(run.id);
@@ -1646,9 +1675,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         : hydratedLogRunIds.has(run.id) && !logErrorsByRun.has(run.id);
       // Only bridge a loading/failed-read gap. The freshness-selected source
       // owns content and placement; never union it with old paint.
-      next.set(run.id, !loaded && drawnByRunRef.current.has(run.id)
+      const retained = !loaded && drawnByRunRef.current.has(run.id);
+      next.set(run.id, retained
         ? drawnByRunRef.current.get(run.id)!
         : run.runtimeMode === "native" ? canonicalTranscript(selected) : selected);
+      // The note follows the drawn source through refresh gaps, just like its words.
+      if (retained ? drawnCutLogRunIdsRef.current.has(run.id) : !nativeSelected && truncatedRunIds.has(run.id)) {
+        cutLogRunIds.add(run.id);
+      }
     }
     return next;
       for (const entry of entries) {
@@ -1658,6 +1692,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         group.push(entry);
         grouped.set(key, group);
       }
+    const rawTranscriptByRun = new Map([...next].map(([id, entries]) => {
+    return { rawTranscriptByRun, cutLogRunIds };
   }, [
     selectedTranscriptByRun,
     transcriptRuns,
@@ -1666,7 +1702,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeTranscriptErrorsByRun,
     hydratedLogRunIds,
     logErrorsByRun,
+    truncatedRunIds,
   ]);
+  // Hydration flags include real initial reads. Do not call an in-flight read
+  // unavailable merely because its reveal budget expired. Once no read is
+  // pending, a terminal run with no usable source needs its own honest note.
+  const unavailableRunIds = useMemo(() => new Set(transcriptRuns.filter(run =>
+    historyWaitExpired && isTerminalRunStatus(run.status) &&
+    !logsAreInitiallyHydrating && !(run.runtimeMode === "native" && nativeEventsAreInitiallyHydrating) &&
+    (!hydratedLogRunIds.has(run.id) || (run.runtimeMode === "native" && !hydratedNativeRunIds.has(run.id))) &&
+    !(hydratedNativeRunIds.has(run.id) && nativeTranscriptByRun.get(run.id)?.length) &&
+    !rawTranscriptByRun.get(run.id)?.length &&
+    !nativeTranscriptErrorsByRun.has(run.id) && !logErrorsByRun.has(run.id),
+  ).map(run => run.id)), [transcriptRuns, historyWaitExpired, logsAreInitiallyHydrating,
+    nativeEventsAreInitiallyHydrating, hydratedLogRunIds, hydratedNativeRunIds,
+    nativeTranscriptByRun, rawTranscriptByRun, nativeTranscriptErrorsByRun, logErrorsByRun]);
   const deliveryPointsByRun = useMemo(() => new Map(runs.map(run => {
     const reads = [activeRun?.id === run.id ? activeRun : undefined,
       liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id)];
@@ -2651,7 +2701,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // heavy assembly memo doesn't recompute on every parent render.
   const hasBrief = Boolean(issueBrief);
 
-  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById } = useMemo(() => {
+  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
     const runnerSegmentsById = new Map<string, ComponentProps<typeof TaskChatRunnerTurn>>();
@@ -2721,6 +2771,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           label: "Part of this run's output is missing.",
         };
         entriesWithFailures.push({ id: item.id, ms: toMs(meta?.startedAt ?? meta?.createdAt), order: 3, item });
+      }
+      if (unavailableRunIds.has(source.id)) {
+        const item: TaskChatMarkerItem = {
+          id: `${source.id}:history-unavailable`, kind: "marker", variant: "interrupted",
+          tone: "neutral", runId: source.id, retryable: false,
+          label: "This run's output couldn't be loaded.",
+        };
+        entriesWithFailures.push({ id: item.id, ms: toMs(meta?.startedAt ?? meta?.createdAt), order: 3, item });
+        // Only the drawn work is unavailable. Keep assembling the empty-output
+        // run's failure/retry, credential notice and other per-run items below.
       }
       const credentialAccess = credentialAccessNotice(meta ? {
         ...meta,
@@ -2905,7 +2965,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           (source.status === "timed_out"
             ? "native_runner_timed_out"
             : "native_runner_process_exited");
-        const label =
+        const failure = retryRefusedRunIds.has(source.id) && props.interruption?.observedRunId === source.id ? props.interruption.failure : undefined;
+        const label = failure?.title ?? (
           code === "native_provider_runtime_missing" && source.status === "failed"
             ? "Runtime missing"
             : code === "native_provider_model_rejected" && source.status === "failed"
@@ -2924,11 +2985,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ? "Run interrupted"
                 : source.status === "timed_out"
                   ? "Run timed out"
-                  : "Run failed";
+                  : "Run failed");
         const responseBoundary = sourceHasNativeResponse
           ? " after returning a final response"
           : "";
-        const detail =
+        const detail = failure ? executionFailureDetail(failure, meta?.resultJson) : (
           source.status === "cancelled"
             ? `The run was cancelled${responseBoundary}.`
             : source.status === "interrupted"
@@ -2953,7 +3014,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ? "Provider output exceeded the safe limit."
                     : source.status === "timed_out"
                       ? `The runner timed out${responseBoundary} (${code}).`
-                      : `The runner stopped${responseBoundary} (${code}).`;
+                      : `The runner stopped${responseBoundary} (${code}).`);
         const id = `${source.id}:failure`;
         const runAgent = meta?.agentId
           ? agentMap?.get(meta.agentId)
@@ -2974,11 +3035,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             tone: source.status === "cancelled" ? "neutral" : "error",
             label,
             detail,
+            retryable: code !== "native_session_cleanup_quarantined" && !diskFullBesideInterruption,
             retryable: !retryRefusedRunIds.has(source.id) && code !== "native_session_cleanup_quarantined" && !diskFullBesideInterruption &&
               !hasRetrySuccessor && !isConversationRecovery(props.interruption, source.status) &&
               !(code === "antigravity_swarm_unavailable" && swarmFailureNeedsAction(meta?.resultJson)),
             ...(credentialAccess ? { credentialAccess, retryable: false } : {}),
-            collapsible: true,
+            collapsible: !failure,
             runId: source.id,
             createdAtIso: finishedAt
               ? new Date(finishedAt).toISOString()
@@ -3000,6 +3062,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (sourceHasLegacyStop && !isUserStop(source.id)) {
         settledRunIds.add(source.id);
         const code = meta?.errorCode ?? "native_runner_process_exited";
+        const failure = retryRefusedRunIds.has(source.id) && props.interruption?.observedRunId === source.id ? props.interruption.failure : undefined;
         const retryDetail = meta?.scheduledRetryAt
           ? "Retry scheduled automatically."
           : canRetryFailedRun
@@ -3011,7 +3074,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.sourceRunId === source.id && interactionTargetsPlanRevision(interaction, planDocument),
         )));
         const aiRequest = interactions?.find((interaction) => interaction.kind === "connection_intent" && interaction.payload.purpose === "ai" && interaction.sourceRunId === source.id);
-        const detail = branchUnavailable
+        const detail = failure ? executionFailureDetail(failure, meta?.resultJson) : (branchUnavailable
           ? "Repair the starting branch below before retrying."
           : restoreFailed
           ? workspaceRestoreMarkerDetail({ result: meta?.resultJson, savedPlan, hasResponse: sourceHasPresentationComment || Boolean(acceptedSummary) })
@@ -3027,7 +3090,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? `Provider output exceeded the safe limit. ${retryDetail}`
             : code.startsWith("workspace_git_scan_")
             ? `Workspace setup failed before the agent started. ${retryDetail}`
-            : `The run failed (${code}). ${retryDetail}`;
+            : `The run failed (${code}). ${retryDetail}`);
         const id = `${source.id}:failure`;
         if (!historical && (!props.interruption || credentialAccess)) entriesWithFailures.push({
           ms: toMs(meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt),
@@ -3037,7 +3100,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             id,
             kind: "marker",
             variant: "interrupted",
-            label: branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped" : "Couldn't finish",
+            label: failure?.title ?? (branchUnavailable ? "Starting branch unavailable" : restoreFailed ? "Workspace restore failed" : aiRequest?.status === "pending" ? "AI connection needed" : isUserStop(source.id) ? "Stopped" : "Couldn't finish"),
             runId: source.status === "cancelled" ? undefined : source.id,
             ...(branchUnavailable || aiRequest?.status === "pending" ? { retryable: false } : {}),
             ...(restoreFailed ? {
@@ -3052,6 +3115,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               retryable: false,
               runHref: `/agents/${encodeURIComponent(meta?.agentId ?? "")}/runs/${encodeURIComponent(source.id)}`,
             } : {}),
+            ...(retryRefusedRunIds.has(source.id) ? { retryable: false } : {}),
             tone: source.status === "cancelled" || aiRequest?.status === "pending" ? "neutral" : "error",
             detail,
           },
@@ -3552,6 +3616,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (notice?.kind === "message" && !retryRefusedRunIds.has(runId)) notice.endStateRunId = runId;
     }
 
+    // Put the bounded-log note before the first drawn work owned by that run,
+    // not at the top of the page or once per steering segment. Keep it outside
+    // folded activity and insert before coalescing so run ownership stays clear.
+    const cutLogNoteRunIds = new Set<string>();
+    const drawnRunIds = new Set(settledTurns.map(turn => turn.sourceRunId));
+    for (let index = 0; index < out.length; index++) {
+      const runId = sourceRunByItemId.get(out[index]!.id);
+      if (!runId || !drawnRunIds.has(runId) || !cutLogRunIds.has(runId) ||
+        !transcriptByRun.get(runId)?.length || cutLogNoteRunIds.has(runId)) continue;
+      out.splice(index++, 0, cutLogNote(runId));
+      cutLogNoteRunIds.add(runId);
+    }
+
     // PAP-362: two runs replying back-to-back (same agent, nothing but the
     // agent's own bubbles between) fold into ONE "Worked" row below the last
     // reply; a user message or interaction keeps them apart.
@@ -3575,6 +3652,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       settledReplyRunIds,
       emptyStoppedRunIds,
       runnerSegmentsById,
+      cutLogNoteRunIds,
     };
   }, [
     orderedEntries,
@@ -3589,6 +3667,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.interruption,
     statusRelevance,
     canRetryFailedRun,
+    retryRefusedRunIds,
     interactions,
     runs,
     runChainIdsById,
@@ -3596,7 +3675,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     liveRun,
     settlingRun,
     transcriptByRun,
+    cutLogRunIds,
     missingOutputRunIds,
+    unavailableRunIds,
     terminalHydratedRunIds,
     linkedRunMetaById,
     lastCommentIdByRun,
@@ -4536,7 +4617,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     state={{ label: "Starting", working: true }}
   /> : inputStatusLine);
 
+  const blockedRetry = !retryAllowed ? undefined : blockedChat && owedMessage ? onTryAgainNoLiveExecutionPath
+  // Only the run named by the projection owns its words, measurement and Stop
+  // evidence. Independently fetched run windows may already contain a newer run;
+  // missing identity must never borrow that run's facts.
+  const blockedNoticeRun = linkedRunMetaById.get(props.interruption?.observedRunId ?? "");
+  // A person-stopped older run must not hide Retry for a later ordinary message.
+  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode presentation={!retryAllowed ? props.interruption : null}
+    observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
+    issueId={issueId ?? undefined}
+  // A non-retryable receipt uses the same full-width explanation/action layout
+  // as the page notice, not the compact summary's single-Retry action slot.
+  const refusedReceiptNotice = noticeOwnedRunId && retryRefusedRunIds.has(noticeOwnedRunId) && props.interruption?.state === "failed" && props.interruption.failure
     ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
+    ? { itemId: failureNoticeIds.get(noticeOwnedRunId), content: <ExecutionBlockerNotice
+        presentation={props.interruption} observedResultJson={linkedRunMetaById.get(noticeOwnedRunId)?.resultJson}
+        canRetry={false} onRetry={() => undefined} issueId={issueId ?? undefined}
+        conversationMode={conversationMode} /> } : undefined;
         conversationMode={conversationMode} /> } : undefined;
 
   const failureNotice = refusedReceiptNotice ?? (blockedChatNotice ? { itemId: blockedNoticeItem?.id, content: blockedChatNotice } : undefined);
@@ -4565,6 +4662,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // buttons render only when the host wired a vote handler.
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
+      if (failedRunId && !retryRefusedRunIds.has(failedRunId) && onRetryFailedRun && !retryAnswered) return <Button type="button" variant="outline" size="xs"
       if (item.author !== "agent" || item.optimistic) return null;
       return (
         <TaskChatBubbleActions
@@ -4584,6 +4682,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       );
     },
     [
+      failureNoticeIds, retryRefusedRunIds, onRetryFailedRun, canRetryFailedRun, liveRun, retryFailedRunId, props.retryPreparing, retryFailedRunHandler,
       onVote,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
@@ -4825,6 +4924,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // It is loading, even after initial hydration, unless the repair read failed.
     if (logCatchingUpRunIds?.has(run.id) && !logErrorsByRun.has(run.id) && !selectedNativeRunIds.has(run.id)) return true;
     if (nativeCatchingUpRunIds?.has(run.id) && !nativeTranscriptErrorsByRun.has(run.id) && selectedNativeRunIds.has(run.id)) return true;
+    if (unavailableRunIds.has(run.id)) return false;
+    if (historyWaitExpired && isTerminalRunStatus(run.status) && rawTranscriptByRun.get(run.id)?.length &&
+      !logsAreInitiallyHydrating && !(run.runtimeMode === "native" && nativeEventsAreInitiallyHydrating)) return false;
+    // A complete native source does not wait forever for an absent alternate
+    // log. Still wait for a real log read before choosing between fresh sources.
+    if (run.runtimeMode === "native" && hydratedNativeRunIds.has(run.id) &&
+      nativeTranscriptByRun.get(run.id)?.length && !logsAreInitiallyHydrating) return false;
     if (slowTranscriptRunIds.has(run.id) || isUserStop(run.id) || nativeTranscriptErrorsByRun.has(run.id) || logErrorsByRun?.has(run.id)) return false;
     // A scheduled retry has not started and has no log to hydrate yet.
     if (run.status === "scheduled_retry") return false;
@@ -4877,7 +4983,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     questionReads.some(read => read.isError) && "referenced questions",
   ].filter(Boolean);
   const historyError = failedHistorySources.length > 0;
-  const historyKey = conversationMode && draftKey ? draftKey : issueId;
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
   const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader);
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader;
@@ -4886,8 +4991,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Detached comment lists retain their immediate content-follow lifecycle.
   const scrollLayoutReady = historyRevealed || (!issueId && (!historyPending || historyWaitExpired));
   useLayoutEffect(() => {
-    if (historyRevealed) drawnByRunRef.current = transcriptByRun;
-  }, [historyRevealed, transcriptByRun]);
+    if (historyRevealed) {
+      drawnByRunRef.current = transcriptByRun;
+      drawnCutLogRunIdsRef.current = cutLogRunIds;
+    }
+  }, [historyRevealed, transcriptByRun, cutLogRunIds]);
   useLayoutEffect(() => {
     if (!historyRevealed) return;
     for (const id of returnedCommentIds) drawnComments.current.ids.delete(id);
@@ -4928,8 +5036,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [historyRevealed, savedHistoryPending, hasBudgetedTranscriptRuns, historyKey, issueId]);
   const historyShellRef = useRef<HTMLDivElement>(null);
   const initialOverflowRef = useRef<{ key: typeof historyKey; overflow: boolean } | null>(null);
-  const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
-  const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
   const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
   const scrollCommentId = scrollTarget?.startsWith("comment-") ? scrollTarget.slice("comment-".length) : null;
   const scrollWaitKey = scrollCommentId ? JSON.stringify([issueId, scrollNavigation.key, scrollNavigation.hash]) : "";
@@ -5130,7 +5236,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderTurn={renderRunnerSegment}
                         executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
                         onTryAgainNoLiveExecutionPath={
-                          issueStatus === "blocked" &&
+                          retryAllowed && issueStatus === "blocked" &&
                           !requiresExecutionReconciliation(
                             props.recoveryAction?.cause,
                           ) &&
@@ -5156,6 +5262,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <>
                               {!tailSegmentSettled && !recoveryOwnsStatus && tailRunId ? (
                                 <div key={tailRunId ? requestCommentByRun.get(tailRunId) ?? tailRunId : latestUserComment?.id} data-testid="task-chat-live-transcript">
+                                  {tailRunId && tailEntries.length > 0 && cutLogRunIds.has(tailRunId) && !cutLogNoteRunIds.has(tailRunId)
+                                    ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!tailUsesRunner ? tailHeader : null}
                                   {tailUsesRunner ? (
