@@ -36,6 +36,8 @@ export function taskChatActivityLabel(items: readonly TaskChatItem[]): string | 
 
 const activityLabels: Readonly<Record<string, string>> = {
   "Starting": "Starting",
+  "Confirming execution": "Working",
+  "Checking recovery": "Working",
   "Queued": "Starting",
   "Waiting to start": "Starting",
   "Preparing run": "Preparing the workspace",
@@ -49,8 +51,6 @@ const activityLabels: Readonly<Record<string, string>> = {
   "Responding": "Writing the answer",
   "Waiting for you": "Waiting for your answer",
   "Waiting for previous run to stop": "Waiting for the previous run to stop",
-  "Confirming execution": "Reconnecting",
-  "Checking recovery": "Reconnecting",
 };
 
 export interface TaskChatLineState {
@@ -82,7 +82,7 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   const label = activityLabel === "Running a tool"
     ? parsedLabel ?? "Using a tool"
     : activityLabel ? normalize(activityLabel)
-    : parsedLabel ?? (execution?.phase === "reconnecting" ? "Reconnecting" : status === "queued" ? "Starting" : "Working");
+    : parsedLabel ?? (status === "queued" ? "Starting" : "Working");
   return { label, working: !label.startsWith("Waiting") };
 }
 

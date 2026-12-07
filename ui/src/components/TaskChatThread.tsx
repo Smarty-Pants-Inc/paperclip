@@ -14,12 +14,11 @@ import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
-import { TaskChatStatusContext, TaskChatStatusLine, taskChatLineState, taskChatTurnStart } from "@/components/task-chat/TaskChatStatusLine";
 import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState } from "@/components/task-chat/TaskChatStatusLine";
 import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
-import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";
+import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -42,9 +41,10 @@ import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
-import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
+import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   cloneElement,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -72,6 +72,7 @@ import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progr
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { isConversationRecovery, isPersonStoppedRun } from "./ExecutionBlockerNotice";
+import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
 import {
   TaskChatTurnStatusIsland,
@@ -96,6 +97,7 @@ import {
   paperclipRunnerAcceptedResponseWake,
   paperclipRunnerTimelineItems,
   prependIssueBrief,
+  providerActivityKey,
   settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
@@ -215,23 +217,139 @@ function cutLogNote(runId: string): TaskChatMarkerItem {
 
 function toMs(value: Date | string | null | undefined): number {
   if (!value) return 0;
-  const ms = new Date(value).getTime();
+  const ms = typeof value === "string" ? Date.parse(value) : value.getTime();
   return Number.isNaN(ms) ? 0 : ms;
 }
 
+// Normalize a source before its first paint, including a reload. Once loaded,
+// the selected source owns text and authored placement, not the previous paint.
 function canonicalTranscript(entries: TranscriptEntry[], preserveEventOrder = true): TranscriptEntry[] {
+  const key = (entry: TranscriptEntry): string | undefined => {
+    if ((entry.kind === "assistant" || entry.kind === "thinking") && entry.itemId) {
       // A later burst updates this authored item; its receipt must not split
       // the prose or reasoning around another item's later updates.
       return `${entry.kind}:${entry.itemId}`;
+    }
+    if ((entry.kind === "tool_call" || entry.kind === "tool_result") && entry.toolUseId) return `${entry.kind}:${entry.toolUseId}`;
+    if (entry.kind === "runtime_request") return `${entry.kind}:${entry.requestId}`;
+    if (entry.kind === "provider_activity") return `${entry.kind}:${providerActivityKey(entry)}`;
+    if (entry.kind === "workspace_change") return `${entry.kind}:${entry.changeSetId}`;
+    if (entry.kind === "workspace_file_reference") return `${entry.kind}:${entry.referenceId}`;
+  };
+  const result = new Map<string, TranscriptEntry>();
+  const hooks = new Map<string, string>();
+  for (const raw of entries) {
+    let entry = raw.firstSeenAt ? { ...raw, ts: raw.firstSeenAt } : raw;
+    // Unidentified records stay distinct, even when their prose is identical.
+    let id = key(entry) ?? `unkeyed:${result.size}`;
+    if (entry.kind === "provider_activity" && entry.family === "hook") {
+      const lifecycle = providerActivityKey(entry, false);
+      const activeId = hooks.get(lifecycle);
+      const active = activeId ? result.get(activeId) : undefined;
+      if (active?.kind === "provider_activity" && active.status === "running" &&
+        (entry.eventType !== "hook.started" || entry.providerEventId === active.providerEventId)) {
+        id = activeId!;
+        entry = { ...entry, providerEventId: active.providerEventId, payload: { ...active.payload, ...entry.payload } };
+      }
+      hooks.set(lifecycle, id);
+    }
+    const first = result.get(id);
+    // These are partial updates, not snapshots. Keep them at their first
+    // authored position and let transcriptToTaskChatItems merge their facts;
+    // last-record-only folding drops omitted ownership, input and detail.
+    if (first && (entry.kind === "tool_call" || (entry.kind === "provider_activity" && entry.family !== "hook" &&
+      entry.eventType !== "context.compacted" && entry.payload.category !== "provider_retry"))) {
+      result.set(`update:${result.size}`, { ...entry, ts: first.ts });
+      continue;
+    }
+    let next = first ? { ...entry, ts: first.ts } : entry;
+    if ((entry.kind === "assistant" || entry.kind === "thinking") && first?.kind === entry.kind) {
       next = { ...next, eventSeq: first.eventSeq, firstSeenAt: first.firstSeenAt ?? first.ts,
         text: entry.delta ? first.text + entry.text : entry.text || first.text,
+        channel: entry.channel === "unknown" ? first.channel : entry.channel,
+        ...(entry.kind === "thinking" && first.kind === "thinking" && first.lifecycle === "completed" ? { lifecycle: "completed" as const } : {}),
+      } as TranscriptEntry;
+    } else if (entry.kind === "tool_result" && first?.kind === "tool_result") {
+      next = { ...entry, ts: first.ts, content: entry.delta ? first.content + entry.content : entry.content || first.content };
+    }
+    result.set(id, next);
+  }
+  return [...result.values()].sort((a, b) =>
     preserveEventOrder && a.eventSeq !== undefined && b.eventSeq !== undefined
+      ? a.eventSeq - b.eventSeq : toMs(a.ts) - toMs(b.ts));
+}
+
+function compareContentVersion(a: TranscriptContentVersion, b: TranscriptContentVersion): number {
+  if (a.scope === b.scope && a.sequence !== undefined && b.sequence !== undefined && a.sequence !== b.sequence) {
+    return a.sequence - b.sequence;
+  }
+  return toMs(a.at) - toMs(b.at) || Number(a.completed) - Number(b.completed);
+}
+
+function latestTranscriptContent(entries: TranscriptEntry[]): TranscriptContentVersion {
+  let latest: TranscriptContentVersion | undefined;
+  for (const entry of entries) {
+    // A later usage/transport/governance receipt cannot make older words newer.
+    if (["init", "system", "stderr", "user", "result", "run_result", "run_terminal"].includes(entry.kind)) continue;
+    const version = entry.contentVersion ?? {
+      at: entry.completedAt ?? entry.firstSeenAt ?? entry.ts,
+      completed: Boolean(entry.completedAt) || (entry.kind === "thinking" && entry.lifecycle === "completed") || entry.kind === "tool_result",
+    };
+    if (!latest || compareContentVersion(version, latest) > 0) latest = version;
+  }
+  return latest ?? { at: "", completed: false };
+}
+
+function transcriptWords(entries: TranscriptEntry[]): string[] {
+  const words: string[] = [];
+  const toolOutputs = new Map<string, string>();
+  for (const entry of canonicalTranscript(entries, false)) {
+    if (entry.kind === "assistant" || entry.kind === "thinking") {
+      words.push(JSON.stringify([entry.kind, entry.itemId, entry.channel, entry.text,
+        entry.kind === "thinking" ? entry.lifecycle === "completed" : undefined]));
+    }
+    if (entry.kind === "tool_result" && entry.toolUseId) toolOutputs.set(entry.toolUseId, entry.content);
+    // The log's provider card and native tool result carry the same output,
+    // despite their intentionally different tool labels/presentation.
+    if (entry.kind === "provider_activity" && entry.family === "tool_execution" &&
+      typeof entry.payload.executionId === "string" && typeof entry.payload.output === "string") {
+      toolOutputs.set(entry.payload.executionId, entry.payload.output);
+    }
+  }
+  return [...words, ...[...toolOutputs].map(([id, output]) => JSON.stringify(["tool_result", id, output]))];
+}
+
+function containsTranscriptWords(candidate: TranscriptEntry[], current: TranscriptEntry[]): boolean {
+  const words = new Map<string, number>();
+  for (const word of transcriptWords(candidate)) words.set(word, (words.get(word) ?? 0) + 1);
+  // A complete source may restore older rows missing from a bounded log read,
+  // but may not replace or lose its words (including identical distinct rows).
+  return transcriptWords(current).every(word => {
+    const count = words.get(word) ?? 0;
+    words.set(word, count - 1);
+    return count > 0;
+  });
+}
+
 // Recovery preserves agent prose (including streamed prefixes), but only
 // tool-result identity: the parsers can format the same output differently.
 function pickerContent(entries: TranscriptEntry[]) {
   const prose: Array<{ kind: "assistant" | "thinking"; text: string }> = [];
+  const toolResults = new Set<string>();
+  for (const entry of canonicalTranscript(entries, false)) {
+    if (entry.kind === "assistant" || entry.kind === "thinking") {
       prose.push({ kind: entry.kind, text: entry.text });
+    }
+    if (entry.kind === "tool_result" && entry.toolUseId) toolResults.add(entry.toolUseId);
+    if (entry.kind === "provider_activity" && entry.family === "tool_execution" &&
+      typeof entry.payload.executionId === "string" && typeof entry.payload.output === "string") {
+      toolResults.add(entry.payload.executionId);
+    }
+  }
   return { prose, toolResults };
+}
+
+function containsPickerContent(candidate: TranscriptEntry[], current: TranscriptEntry[]): boolean {
   const available = pickerContent(candidate);
   const drawn = pickerContent(current);
   if (![...drawn.toolResults].every(id => available.toolResults.has(id))) return false;
@@ -243,6 +361,9 @@ function pickerContent(entries: TranscriptEntry[]) {
     if (index < 0) return false;
     available.prose.splice(index, 1);
     return true;
+  });
+}
+
 function normalizedMessageText(value: string | null | undefined): string {
   return (value ?? "").trim().replace(/\s+/g, " ");
 }
@@ -598,6 +719,18 @@ const HELD_BY_RECOVERY_REASONS = new Set([
   "cleanup_pending", "local_cleanup", "remote_cleanup", "finalizing_saved_result", "execution_owner_active",
 ]);
 
+function sameProjection(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every(key =>
+    Object.prototype.hasOwnProperty.call(right, key) && sameProjection(left[key], right[key]));
+}
+
 const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, footerNotice, footerRetry, onRuntimeRequestDecision }: {
   footerNotice?: ComponentProps<typeof TaskChatRunnerTurn>["footerNotice"];
   footerRetry?: ReactNode;
@@ -606,8 +739,11 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
           header={<TaskChatRunnerHeader hasContent={hasContent} {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
           personStopped={personStopped} footerNotice={footerNotice} footerRetry={footerRetry}
       : <TaskChatRunnerHeader hasContent={hasContent} {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
+  </TaskChatShimmerScope>;
+}, (previous, next) => previous.agentName === next.agentName && previous.agentIcon === next.agentIcon &&
   previous.personStopped === next.personStopped && previous.footerNotice === next.footerNotice && previous.footerRetry === next.footerRetry &&
   previous.onRuntimeRequestDecision === next.onRuntimeRequestDecision &&
+  sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -1234,6 +1370,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return byRun;
   }, [linkedRuns, liveRuns, activeRun]);
+  const requestedMissingComments = useRef("");
+  useEffect(() => {
+    if (!issueId) return;
+    const missing = runs.flatMap(run => {
+      const commentId = requestCommentByRun.get(run.id);
+      return commentId && !commentsById.has(commentId) && !isTerminalRunStatus(run.status) ? [commentId] : [];
+    });
+    const key = `${issueId}:${[...new Set(missing)].sort().join(",")}`;
+    if (requestedMissingComments.current === key) return;
+    requestedMissingComments.current = key;
+    if (missing.length) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }, { cancelRefetch: false });
+  }, [issueId, runs, requestCommentByRun, commentsById, queryClient]);
   const [stoppedRunIds, setStoppedRunIds] = useState(() => new Set<string>());
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null);
   useEffect(() => {
@@ -1267,12 +1415,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     const previousByComment = new Map<string, string>();
+    const humanCommentIds = new Set(comments.filter(comment => comment.authorUserId && !comment.authorAgentId).map(comment => comment.id));
     for (const run of [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))) {
       const commentId = requestCommentByRun.get(run.id);
-      if (!commentId || !comments.some(comment => comment.id === commentId && comment.authorUserId && !comment.authorAgentId)) continue;
+      if (!commentId || !humanCommentIds.has(commentId)) continue;
       if (previousByComment.has(commentId) && !explicitRetries.has(run.id)) predecessors.set(run.id, previousByComment.get(commentId));
       previousByComment.set(commentId, run.id);
     }
+    const failedSteeringRuns = linkedRuns?.filter(candidate =>
+      ["failed", "timed_out", "interrupted"].includes(candidate.status) && candidate.resultJson?.queuedSteeringAcknowledgements);
+      const previous = request && failedSteeringRuns?.findLast(candidate => candidate.runId !== run.id &&
+        Object.prototype.hasOwnProperty.call(candidate.resultJson!.queuedSteeringAcknowledgements, request) &&
+        toMs(candidate.createdAt) < toMs(run.createdAt));
     // A post-card wake can name the same request as the completed run. That
     // is continuation, not a retry: importing its transcript into the new
     // tail would draw its saved reply a second time and remove its old slot.
@@ -1381,82 +1535,74 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     transcriptByRun: nativeTranscriptByRun,
     activityLabelByRun: nativeActivityLabelByRun,
     errorsByRun: nativeTranscriptErrorsByRun,
+    catchingUpRunIds: nativeCatchingUpRunIds,
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
     hydratedRunIds: hydratedNativeRunIds,
     terminalHydratedRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
-  const logRuns = useMemo(() => transcriptRuns.filter((run) =>
-    (!nativeRuns.some((nativeRun) => nativeRun.id === run.id && nativeRun.conversationOnly) ||
-      nativeTranscriptErrorsByRun.has(run.id) ||
-      (hydratedNativeRunIds.has(run.id) && (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0)) && (
-    run.runtimeMode !== "native" ||
-    // Active runs still need the websocket log stream. Only settled native
-    // history can skip the legacy transport when event history is available.
-    run.status === "running" || run.status === "queued" ||
-    // Retain the old source until native history is ready (no blank at the hand-over).
-    !hydratedNativeRunIds.has(run.id) ||
-    nativeTranscriptErrorsByRun.has(run.id) ||
-    (hydratedNativeRunIds?.has(run.id) &&
-      (nativeTranscriptByRun.get(run.id)?.length ?? 0) === 0)
-  )), [transcriptRuns, nativeRuns, nativeTranscriptErrorsByRun, hydratedNativeRunIds, nativeTranscriptByRun]);
+  // Read both durable sources, including settled/compact reloads. Native history
+  // existing is not evidence that its content is as recent as the saved log.
+  const logRuns = transcriptRuns;
+  // Native availability restrains repeat reads, never which hydrated logs the
+  // freshness selector can see. A cold load still compares both durable sources.
+  const settledNativeRunIds = new Set(nativeRuns.filter(run =>
+    isTerminalRunStatus(run.status) && terminalHydratedRunIds.has(run.id) &&
+    !nativeTranscriptErrorsByRun.has(run.id) && !nativeCatchingUpRunIds?.has(run.id) &&
+    (nativeTranscriptByRun.get(run.id)?.length ?? 0) > 0,
+  ).map(run => run.id));
   const {
     transcriptByRun: logTranscriptByRun,
     isInitialHydrating: logsAreInitiallyHydrating,
     hydratedRunIds: hydratedLogRunIds,
     truncatedRunIds,
+    catchingUpRunIds: logCatchingUpRunIds,
+    incompleteRunIds: incompleteLogRunIds,
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
-  } = useLiveRunTranscripts({ runs: logRuns, companyId, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
   const drawnByRunRef = useRef(new Map<string, TranscriptEntry[]>());
-  const fallbackByRunRef = useRef(
-    new Map<string, NonNullable<ReturnType<typeof logTranscriptByRun.get>>>(),
-  );
-  const rawTranscriptByRun = useMemo(() => {
+  const selectedTranscriptByRun = useMemo(() => {
     const next = new Map(logTranscriptByRun);
-    for (const run of transcriptRuns) {
+    for (const run of nativeRuns) {
+      // A reload must not briefly draw the older source just because its HTTP
+      // read won the race. Existing paint still bridges later refresh gaps.
+      if (!hydratedNativeRunIds.has(run.id) ||
+        (!["queued", "scheduled_retry"].includes(run.status) && !hydratedLogRunIds.has(run.id))) {
+        next.delete(run.id);
+        continue;
+      }
       const nativeTranscript = nativeTranscriptByRun.get(run.id) ?? [];
       const logTranscript = logTranscriptByRun.get(run.id) ?? [];
-      // Once native owns the source, later log receipts cannot replace it.
-      // Before that handoff, keep the available log history current.
-      const fallback = nativeTranscript.length === 0 && logTranscript.length > 0
-        ? logTranscript
-        : fallbackByRunRef.current.get(run.id) ?? logTranscript;
-      const reasoningItems = (entries: typeof nativeTranscript) =>
-        paperclipRunnerTimelineItems(transcriptToTaskChatItems(entries, { runId: run.id, running: false }))
-          .filter(item => item.kind === "thinking");
-      const nativeReasoning = new Map(reasoningItems(nativeTranscript).map(item => [item.id, item]));
-      const losesReasoning = reasoningItems(fallback).filter(item => item.lines.some(line => line.trim())).some(item => {
-        const native = nativeReasoning.get(item.id);
-        return !native || native.channel !== item.channel;
-      });
-      // Coverage is rows, identities and channels, never prose or receipt time.
-      const source = nativeTranscript.length > 0 && !losesReasoning
-        ? nativeTranscript
-        : run.runtimeMode === "native" && !hydratedNativeRunIds.has(run.id) && !fallbackByRunRef.current.has(run.id)
-          ? nativeTranscript
-          : fallback;
-      if (source.length > 0) fallbackByRunRef.current.set(run.id, source);
-      next.set(run.id, source);
+      const freshness = compareContentVersion(latestTranscriptContent(nativeTranscript), latestTranscriptContent(logTranscript));
       // Read cursors and output share native sequence numbers. A newer log
       // watermark must not replace that layout, including on settled reloads.
       // A failed native read still permits the durable log fallback below.
-      // A failed native read still permits the durable log fallback below.
       const hasReadLayout = steeringDeliveryPoints(nativeTranscript).byQuestion.size > 0;
       // Derived only from this memo's output after commit (or that output's
+      // retained paint through a read gap); this is the previous drawn source.
       const drawn = drawnByRunRef.current.get(run.id);
-      // Recovery may trail words already shown by the fallback. A newer
-      // native watermark alone is not evidence that it carries those words.
+      // Recovery may trail agent prose or tool results already shown by the
+      // fallback. Tool-result identity matters here, not parser formatting.
       const canReturnToNative = !hasReadLayout || !drawn?.length ||
-        steeringDeliveryPoints(drawn).byQuestion.size > 0 || containsTranscriptWords(nativeTranscript, drawn);
+        steeringDeliveryPoints(drawn).byQuestion.size > 0 || containsPickerContent(nativeTranscript, drawn);
       const ownsReadLayout = hasReadLayout && !nativeTranscriptErrorsByRun.has(run.id);
       if (canReturnToNative && nativeTranscript.length > 0 && (ownsReadLayout || !logTranscript.length || freshness > 0 ||
-      const ownsReadLayout = hasReadLayout && !nativeTranscriptErrorsByRun.has(run.id);
-      if (canReturnToNative && nativeTranscript.length > 0 && (ownsReadLayout || !logTranscript.length || freshness > 0 ||
-    }
-    for (const id of fallbackByRunRef.current.keys()) {
-      if (!transcriptRuns.some((run) => run.id === id))
-        fallbackByRunRef.current.delete(id);
+        (freshness === 0 && (containsTranscriptWords(nativeTranscript, logTranscript) ||
+          // A bounded log can serialize the same tool result differently. At
+          // the same content watermark, complete native history keeps its
+          // chronology instead of replacing it with an already-covered tail.
+          (truncatedRunIds.has(run.id) && hydratedNativeRunIds.has(run.id) &&
+            // A held run can be fully paged without being terminal.
+            (!isTerminalRunStatus(run.status) || terminalHydratedRunIds.has(run.id)) &&
+            !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript))) &&
+          (!nativeTranscriptErrorsByRun.has(run.id) || !containsTranscriptWords(logTranscript, nativeTranscript))) ||
+        // A shared later watermark can hide a growing answer. Prefer native as
+        // soon as it extends the log's words, but not when the log watermark leads.
+        (freshness >= 0 && !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript) &&
+          !containsPickerContent(logTranscript, nativeTranscript)))) {
+        next.set(run.id, nativeTranscript);
+      }
     }
     const overview = overviewRunId ? next.get(overviewRunId) : undefined;
     if (overviewRunId && overview) {
@@ -1468,9 +1614,58 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [
     overviewRunId,
     logTranscriptByRun,
+    nativeRuns,
+    nativeTranscriptByRun,
+    nativeTranscriptErrorsByRun,
+    hydratedNativeRunIds,
+    hydratedLogRunIds,
+    terminalHydratedRunIds,
+    truncatedRunIds,
+  ]);
+  // Read provenance from the selector's exact array, not from retained paint.
+  const selectedNativeRunIds = new Set(nativeRuns.filter(run => {
+    const selected = selectedTranscriptByRun.get(run.id);
+    return selected && selected === nativeTranscriptByRun.get(run.id);
+  }).map(run => run.id));
+  // Missing output belongs to the selected source and to this run, not the
+  // page-wide failed-read state. Complete native history can cover a lost log.
+  const missingOutputRunIds = useMemo(() => new Set(transcriptRuns.filter(run =>
+    incompleteLogRunIds?.has(run.id) && selectedTranscriptByRun.get(run.id) !== nativeTranscriptByRun.get(run.id),
+  ).map(run => run.id)), [transcriptRuns, incompleteLogRunIds, selectedTranscriptByRun, nativeTranscriptByRun]);
+  const transcriptHistoryErrors = new Set(transcriptRuns.filter(run => run.runtimeMode === "native"
+    ? nativeTranscriptErrorsByRun.has(run.id) && (logTranscriptByRun.get(run.id)?.length ?? 0) === 0
+    : Boolean(logErrorsByRun?.has(run.id))
+  ).map(run => run.id));
+  const rawTranscriptByRun = useMemo(() => {
+    const next = new Map(selectedTranscriptByRun);
+    for (const run of transcriptRuns) {
+      const selected = next.get(run.id) ?? [];
+      const nativeSelected = selected === nativeTranscriptByRun.get(run.id);
+      const loaded = nativeSelected
+        ? hydratedNativeRunIds.has(run.id) && !nativeTranscriptErrorsByRun.has(run.id)
+        : hydratedLogRunIds.has(run.id) && !logErrorsByRun.has(run.id);
+      // Only bridge a loading/failed-read gap. The freshness-selected source
+      // owns content and placement; never union it with old paint.
+      next.set(run.id, !loaded && drawnByRunRef.current.has(run.id)
+        ? drawnByRunRef.current.get(run.id)!
+        : run.runtimeMode === "native" ? canonicalTranscript(selected) : selected);
+    }
+    return next;
+      for (const entry of entries) {
+        const key = groupKey(entry);
+        if (!key) continue;
+        const group = grouped.get(key) ?? [];
+        group.push(entry);
+        grouped.set(key, group);
+      }
+  }, [
+    selectedTranscriptByRun,
     transcriptRuns,
     nativeTranscriptByRun,
     hydratedNativeRunIds,
+    nativeTranscriptErrorsByRun,
+    hydratedLogRunIds,
+    logErrorsByRun,
   ]);
   const deliveryPointsByRun = useMemo(() => new Map(runs.map(run => {
     const reads = [activeRun?.id === run.id ? activeRun : undefined,
@@ -2519,6 +2714,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const entries = transcriptByRun.get(source.id) ?? [];
       const meta: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined = linkedRunMetaById.get(source.id) ??
         (openSegments && liveRun ? { ...liveRun, runId: source.id } : undefined);
+      if (missingOutputRunIds.has(source.id)) {
+        const item: TaskChatMarkerItem = {
+          id: `${source.id}:history-missing`, kind: "marker", variant: "interrupted",
+          tone: "neutral", runId: source.id, retryable: false,
+          label: "Part of this run's output is missing.",
+        };
+        entriesWithFailures.push({ id: item.id, ms: toMs(meta?.startedAt ?? meta?.createdAt), order: 3, item });
+      }
       const credentialAccess = credentialAccessNotice(meta ? {
         ...meta,
         agentName: meta.agentName || agentMap?.get(meta.agentId)?.name,
@@ -3393,6 +3596,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     liveRun,
     settlingRun,
     transcriptByRun,
+    missingOutputRunIds,
     terminalHydratedRunIds,
     linkedRunMetaById,
     lastCommentIdByRun,
@@ -3535,7 +3739,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailChainIds = tailRunId ? (runChainIdsById.get(tailRunId) ?? [tailRunId]) : [];
   const tailAllEntries = tailChainIds.filter(id => !coveredAttemptIds.has(id)).flatMap((id) => transcriptByRun.get(id) ?? []);
   const tailActivityUnavailable = Boolean(
-    tailRunId &&
+    tailRunId && tailAllEntries.length === 0 &&
     nativeTranscriptErrorsByRun.has(tailRunId) &&
     (logTranscriptByRun.get(tailRunId)?.length ?? 0) === 0 &&
     !logsAreInitiallyHydrating,
@@ -3587,7 +3791,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A receipt beats the startup grace, but never a terminal state or a named hold.
   const tailProgressLabel = liveRun?.id === tailRunId && !tailEnded && !isTerminalRunStatus(liveRun?.status ?? "") &&
     (!liveExecution || (["working", "reconnecting", "queued"].includes(liveExecution.phase) && !liveExecution.cause))
-    ? nativeActivityLabelByRun.get(tailRunId ?? "") ?? (tailBeforeTurn ? liveRun?.status === "queued" ? "Queued" : "Preparing run…" : undefined)
+    ? (selectedNativeRunIds.has(tailRunId ?? "") && !nativeTranscriptErrorsByRun.has(tailRunId ?? "") ? nativeActivityLabelByRun.get(tailRunId ?? "") : undefined) ?? (tailBeforeTurn ? liveRun?.status === "queued" ? "Queued" : "Preparing run…" : undefined)
     : undefined;
   const tailExecution = tailResuming && !tailBeforeTurn && liveExecution?.phase === "reconnecting"
     ? null : liveExecution;
@@ -3877,6 +4081,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : tailHasFinalResponse || statusLineFinalRef.current === statusLineKey;
   const statusLineFreshTurn = Boolean(statusLineDeferred && !statusLineHeard) ||
     (!statusLineRead && (statusLineFollowup || runnerSubmissionPending) && statusLineItems.length === 0);
+  const statusSocketConnected = useHasCompanyLiveConnection(companyId);
+  const openedStatusSocket = useRef<string | null>(null);
+  if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
+  else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineStartedAt ?? ""}`}
@@ -3885,12 +4093,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
-      activityLabel: statusLineFreshTurn ? undefined : nativeActivityLabelByRun.get(statusLineRun.id) ?? tailPreparationLabel,
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
+        ? nativeActivityLabelByRun.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
-      reconnecting: tailActivityUnavailable,
+      reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
     })}
   /> : null;
 
@@ -4613,6 +4821,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     );
   });
   const pendingTranscriptRuns = initialRuns.filter((run) => {
+    // A successful read can still trail the live stream's sequence watermark.
+    // It is loading, even after initial hydration, unless the repair read failed.
+    if (logCatchingUpRunIds?.has(run.id) && !logErrorsByRun.has(run.id) && !selectedNativeRunIds.has(run.id)) return true;
+    if (nativeCatchingUpRunIds?.has(run.id) && !nativeTranscriptErrorsByRun.has(run.id) && selectedNativeRunIds.has(run.id)) return true;
     if (slowTranscriptRunIds.has(run.id) || isUserStop(run.id) || nativeTranscriptErrorsByRun.has(run.id) || logErrorsByRun?.has(run.id)) return false;
     // A scheduled retry has not started and has no log to hydrate yet.
     if (run.status === "scheduled_retry") return false;
@@ -4623,11 +4835,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         : nativeEventsAreInitiallyHydrating)
     )
       return true;
-    if (
-      run.runtimeMode === "native" &&
-      (nativeTranscriptByRun.get(run.id)?.length ?? 0) > 0
-    )
-      return false;
     return run.status !== "queued" && hydratedLogRunIds
       ? !hydratedLogRunIds.has(run.id)
       : logsAreInitiallyHydrating;
@@ -4635,7 +4842,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const transcriptHistoryPending = pendingTranscriptRuns.length > 0;
   // Only these may stop holding the reveal after the budget. See
   // selectBudgetedTranscriptRuns for the live, steered and settled rules.
-  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns, {
+  // Finished native turns are visible history, not deferrable diagnostics.
+  // Wait for their own records; a newer success must never evict their activity.
+  const budgetedTranscriptRuns = selectBudgetedTranscriptRuns(pendingTranscriptRuns.filter(run =>
+    run.runtimeMode !== "native" || !isTerminalRunStatus(run.status)), {
     compactDeferral: compactTranscriptDeferral,
     hasTimelineAnchors: (run) => ((isNativePaperclipRunnerRun(run)
       ? steeringAnchorsByRun.get(run.id)
@@ -4660,18 +4870,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
   }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
-  const historyError =
-    initialHistoryError ||
-    planError ||
-    runs.some((run) =>
-      run.runtimeMode === "native"
-        ? nativeTranscriptErrorsByRun.has(run.id)
-        : Boolean(logErrorsByRun?.has(run.id)),
-    ) || questionReads.some(read => read.isError);
+  const failedHistorySources = [
+    initialHistoryError && "saved conversation",
+    planError && "plan",
+    transcriptHistoryErrors.size > 0 && `run activity for ${transcriptHistoryErrors.size} ${transcriptHistoryErrors.size === 1 ? "turn" : "turns"}`,
+    questionReads.some(read => read.isError) && "referenced questions",
+  ].filter(Boolean);
+  const historyError = failedHistorySources.length > 0;
   const historyKey = conversationMode && draftKey ? draftKey : issueId;
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(undefined);
   const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader);
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader;
+  // Fetched histories may still be mounting placement portals. Restore/follow
+  // once, in the reveal commit's layout effects, before that commit can paint.
+  // Detached comment lists retain their immediate content-follow lifecycle.
+  const scrollLayoutReady = historyRevealed || (!issueId && (!historyPending || historyWaitExpired));
+  useLayoutEffect(() => {
+    if (historyRevealed) drawnByRunRef.current = transcriptByRun;
+  }, [historyRevealed, transcriptByRun]);
   useLayoutEffect(() => {
     if (!historyRevealed) return;
     for (const id of returnedCommentIds) drawnComments.current.ids.delete(id);
@@ -4711,6 +4927,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => window.clearTimeout(timer);
   }, [historyRevealed, savedHistoryPending, hasBudgetedTranscriptRuns, historyKey, issueId]);
   const historyShellRef = useRef<HTMLDivElement>(null);
+  const initialOverflowRef = useRef<{ key: typeof historyKey; overflow: boolean } | null>(null);
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
   const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
@@ -4751,8 +4968,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const bounds = shell?.getBoundingClientRect();
       const scroller = shell?.querySelector('[data-testid="task-chat-scroller"]');
       const composer = shell?.querySelector('[data-testid="task-chat-composer-dock"]');
+      const viewportHeight = scroller?.clientHeight;
+      const scrollHeight = scroller?.scrollHeight;
+      initialOverflowRef.current = {
+        key: historyKey,
+        overflow: (viewportHeight ?? 0) > 0 && scroller?.scrollTop === 0 && (scrollHeight ?? 0) > (viewportHeight ?? 0),
+      };
       const geometry = JSON.stringify([bounds?.x, bounds?.y, bounds?.width, bounds?.height,
-        scroller?.clientHeight, scroller?.scrollHeight, scroller?.scrollTop, composer?.getBoundingClientRect().height]);
+        viewportHeight, scrollHeight, scroller?.scrollTop, composer?.getBoundingClientRect().height]);
       const fontsPending = document.fonts?.status === "loading" && performance.now() - fontWaitStarted < INITIAL_FONT_REVEAL_TIMEOUT_MS;
       stableFrames = geometry === previousGeometry && !fontsPending ? stableFrames + 1 : 0;
       previousGeometry = geometry;
@@ -4804,7 +5027,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
-      <TaskChatScrollReady.Provider value={(historyRevealed || !historyPending || historyWaitExpired) && !scrollTargetPending}>
+      <TaskChatInitialOverflow.Provider value={Boolean(issueId) && historyRevealed && initialOverflowRef.current?.key === historyKey && initialOverflowRef.current?.overflow === true}>
+      <TaskChatScrollReady.Provider value={scrollLayoutReady && !scrollTargetPending}>
         <TaskChatPresentationProvider
           mode={streamlinedUiEnabled ? "streamlined" : "production"}
         >
@@ -4835,7 +5059,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   role="status"
                   className={cn("absolute inset-x-0 top-0 z-20 mx-auto flex w-full max-w-(--tc-shell-max-w) items-center gap-2 border border-border bg-background px-4 py-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}
                 >
-                  {historyError ? "Some task history could not be loaded." : "Some task history is still loading."}
+                  {historyError ? `Some task history could not be loaded. Missing: ${failedHistorySources.join(", ")}.` : "Some task history is still loading."}
                   {historyError ? (
                     <Button variant="ghost" size="sm" onClick={retryHistory}>
                       Retry
@@ -5026,6 +5250,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           ) : null
                         }
                         contentKey={`${autoFollowContentKey}:${historyRevealed}`}
+                        followKey={localStatusSend?.clientRequestId}
                         className={isMobile ? undefined : "pt-3"}
                       />
                       </RunFileCardsContext.Provider>
@@ -5190,6 +5415,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           </div>
         </TaskChatPresentationProvider>
       </TaskChatScrollReady.Provider>
+      </TaskChatInitialOverflow.Provider>
     </TaskChatExpansionState.Provider>
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>

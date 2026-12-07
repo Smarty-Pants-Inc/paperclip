@@ -113,7 +113,7 @@ export function ComposerRunSettingsPicker({
     return () => query.removeEventListener("change", update);
   }, []);
   const mobile = mobileProp ?? narrow;
-  const mobileViewportStyle = useMobileEntityPickerViewportStyle();
+  const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
   const reasoning = useReasoningDisplay(agent?.adapterType);

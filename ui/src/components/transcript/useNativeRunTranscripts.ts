@@ -1,6 +1,5 @@
 import { TranscriptSequence } from "../../lib/transcript-sequence";
 import { useTranscriptLiveStream } from "../../context/LiveUpdatesProvider";
-import { usePageVisibility } from "../../lib/page-visibility";
 import { liveRunEvent, mergeRunEvents } from "../../lib/live-run-event";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
@@ -39,7 +38,6 @@ function isLive(status: string): boolean {
 
 export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource[], options: { companyId?: string | null; enabled?: boolean } = {}) {
   const queryClient = useContext(QueryClientContext);
-  const { visible } = usePageVisibility();
   const nativeRunsKey = runs
     .filter((run) => run.runtimeMode === "native")
     .map((run) => `${run.id}:${run.status}:${Boolean(run.conversationOnly)}`)
@@ -83,18 +81,26 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     return value;
   };
   const gapPendingRef = useRef(new Set<string>());
+  const [catchingUpRunIds, setCatchingUpRunIds] = useState<ReadonlySet<string>>(new Set());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
   const interruptedReadsRef = useRef(new Set<string>());
   const refreshByRunRef = useRef(new Map<string, (force?: boolean) => void>());
   const previousCompanyRef = useRef(options.companyId);
   const refreshContextRef = useRef<readonly unknown[]>([]);
+  const readLifetimesRef = useRef(new Map<string, {
+    status: string; conversationOnly: boolean; dispose: () => void;
+  }>());
+  useEffect(() => () => {
+    for (const lifetime of readLifetimesRef.current.values()) lifetime.dispose();
+    readLifetimesRef.current.clear();
+  }, []);
   useEffect(() => {
     if (previousCompanyRef.current === options.companyId) return;
     previousCompanyRef.current = options.companyId;
     setEventsByRun(new Map()); setErrorsByRun(new Map()); setHydratedRunIds(new Set()); setHydratedStatusByRun(new Map());
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
-    sequencesRef.current.clear(); gapPendingRef.current.clear(); interruptedReadsRef.current.clear();
+    sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
     const runId = typeof event.payload.runId === "string" ? event.payload.runId : null;
@@ -107,9 +113,19 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const cursor = sequence(runId);
     const envelope = row.payload?.prpEvent;
     const hasTranscriptBody = envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
-    if (!hasTranscriptBody) cursor.requireHistory(row.seq);
-    if (cursor.observe(row.seq) && !gapPendingRef.current.has(runId)) {
-      gapPendingRef.current.add(runId);
+    // Only the publisher can distinguish a stored lifecycle row from a
+    // canonical row whose body was stripped. Unknown/older publishers retain
+    // the history requirement; every row still participates in gap detection.
+    if (!hasTranscriptBody && event.payload.transcriptBody !== false) cursor.requireHistory(row.seq);
+    if (cursor.observe(row.seq)) {
+      if (!gapPendingRef.current.has(runId)) {
+        gapPendingRef.current.add(runId);
+        // A stream watermark ahead of persistence requests catch-up, not an
+        // error. Only a failed read or a completed run's missing history fails.
+        setCatchingUpRunIds(new Set(gapPendingRef.current));
+      }
+      // A new row is fresh evidence: if a short read has finished, retry now
+      // rather than waiting for its fallback timer. In-flight reads coalesce.
       refreshByRunRef.current.get(runId)?.();
     }
     if (!hasTranscriptBody) return;
@@ -122,10 +138,21 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
 
   useEffect(() => {
-    const context = [retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch];
+    const context = [retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient];
     const refreshExisting = context.some((value, index) => value !== refreshContextRef.current[index]);
     refreshContextRef.current = context;
-    if (!visible || options.enabled === false) return;
+    const runsById = new Map(nativeRuns.map(run => [run.id, run]));
+    // Reconcile each run's reader, not the whole effect's shared lifetime.
+    // Adding/removing a sibling or changing its status must not abort this run.
+    for (const [id, lifetime] of readLifetimesRef.current) {
+      const run = runsById.get(id);
+      if (options.enabled === false || refreshExisting || !run
+        || lifetime.status !== run.status || lifetime.conversationOnly !== Boolean(run.conversationOnly)) {
+        lifetime.dispose();
+        readLifetimesRef.current.delete(id);
+      }
+    }
+    if (options.enabled === false) return;
     const changedModes = new Set<string>();
     for (const run of nativeRuns) {
       const mode = Boolean(run.conversationOnly);
@@ -138,10 +165,6 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       }
       conversationOnlyByRunRef.current.set(run.id, mode);
     }
-    let cancelled = false;
-    const controller = new AbortController();
-    const timers = new Map<string, number>();
-    const pendingRefresh = new Set<string>();
     const retainedIds = new Set(nativeRuns.map((run) => run.id));
     for (const id of interruptedReadsRef.current) if (!retainedIds.has(id)) interruptedReadsRef.current.delete(id);
     const retainMap = <T,>(previous: Map<string, T>) => {
@@ -172,115 +195,130 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     for (const map of [persistedEventsByRunRef.current, pendingEventsByRunRef.current]) {
       for (const id of map.keys()) if (!retainedIds.has(id)) map.delete(id);
     }
+    for (const id of gapPendingRef.current) if (!retainedIds.has(id)) gapPendingRef.current.delete(id);
+    setCatchingUpRunIds(previous => previous.size === gapPendingRef.current.size ? previous : new Set(gapPendingRef.current));
 
-    const refreshRun = async (run: NativeRunTranscriptSource) => {
-      if (cancelled || historyReadsRef.current.has(run.id)) return;
-      pendingRefresh.delete(run.id);
-      window.clearTimeout(timers.get(run.id));
-      timers.delete(run.id);
-      historyReadsRef.current.set(run.id, controller.signal);
-      let failed = false;
-      try {
-        const saved = savedHistory.get(run.id);
-        let cursor = cursorByRunRef.current.get(run.id) ?? saved?.cursor ?? 0;
-        const observedBeforeRead = sequence(run.id).observed;
-        const incoming: HeartbeatRunEvent[] = [];
-        for (;;) {
-          const page = await readTranscriptRequest(
-            (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, cursor, EVENT_PAGE_SIZE, { signal }),
-            controller.signal,
-          );
-          if (cancelled) return;
-          const last = page.at(-1);
-          const nextCursor = last ? Math.max(cursor, last.seq) : cursor;
-          incoming.push(...page.filter((event) => event.seq > cursor));
-          if (page.length < EVENT_PAGE_SIZE || nextCursor === cursor) {
-            cursor = nextCursor;
-            break;
-          }
-          cursor = nextCursor;
-        }
-        // Commit this run's cursor with its rows. A slow sibling must neither
-        // hold its readiness hostage nor stall live polling for this run.
-        const coveredCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
-        cursorByRunRef.current.set(run.id, coveredCursor);
-        sequence(run.id).confirm(coveredCursor);
-        failed = sequence(run.id).needsCatchup;
-        if (!failed) gapPendingRef.current.delete(run.id);
-        const pending = pendingEventsByRunRef.current.get(run.id) ?? [];
-        const ready = pending.filter(row => !failed || row.seq <= coveredCursor);
-        pendingEventsByRunRef.current.set(run.id, pending.filter(row => failed && row.seq > coveredCursor));
-        if (incoming.length > 0 || ready.length > 0) setEventsByRun((previous) => {
-          const next = new Map(previous);
-          next.set(run.id, mergeRunEvents(previous.get(run.id) ?? saved?.events ?? [], [...ready, ...incoming]));
-          return next;
-        });
-        const previousEvents = persistedEventsByRunRef.current.get(run.id) ?? [];
-        const persistedEvents = incoming.length ? mergeRunEvents(previousEvents, incoming) : previousEvents;
-        persistedEventsByRunRef.current.set(run.id, persistedEvents);
-        if (!failed && !isLive(run.status) && queryClient && options.companyId) {
-          const key = historyKey(options.companyId, run);
-          queryClient.setQueryData<SavedNativeHistory>(key, {
-            events: persistedEvents,
-            cursor: coveredCursor,
-          });
-        }
-        setErrorsByRun((previous) => {
-          if (!previous.has(run.id)) return previous;
-          const next = new Map(previous);
-          next.delete(run.id);
-          return next;
-        });
-        interruptedReadsRef.current.delete(run.id);
-        setHydratedStatusByRun((previous) => {
-          if (previous.get(run.id) === run.status) return previous;
-          return new Map(previous).set(run.id, run.status);
-        });
-      } catch (error) {
-        if (cancelled) return;
-        failed = true;
-        setErrorsByRun((previous) => {
-          if (previous.has(run.id)) return previous;
-          const next = new Map(previous);
-          next.set(run.id, {
-            message: error instanceof Error ? error.message : "Native run activity could not be loaded",
-            failedAt: new Date().toISOString(),
-          });
-          return next;
-        });
-      }
-      if (historyReadsRef.current.get(run.id) === controller.signal) historyReadsRef.current.delete(run.id);
-      if (cancelled) return;
-      setHydratedRunIds((previous) => previous.has(run.id) ? previous : new Set([...previous, run.id]));
-      if (pendingRefresh.has(run.id)) {
-        void refreshRun(run);
-      } else if ((isLive(run.status) && !stream.healthy) || failed) {
-        const timer = window.setTimeout(() => {
-          timers.delete(run.id);
-          void refreshRun(run);
-        }, EVENT_POLL_INTERVAL_MS);
-        timers.set(run.id, timer);
-      }
-    };
     for (const run of nativeRuns) {
+      if (readLifetimesRef.current.has(run.id)) continue;
+      let cancelled = false;
+      const controller = new AbortController();
+      let timer: number | undefined;
+      let pendingRefresh = false;
+      const refreshRun = async () => {
+        if (cancelled) return;
+        // A row that arrives while a read is in flight may be newer than that
+        // read: re-read right after it instead of waiting for the poll timer.
+        if (historyReadsRef.current.has(run.id)) { pendingRefresh = true; return; }
+        pendingRefresh = false;
+        window.clearTimeout(timer);
+        timer = undefined;
+        historyReadsRef.current.set(run.id, controller.signal);
+        let failed = false;
+        try {
+          const saved = savedHistory.get(run.id);
+          let cursor = cursorByRunRef.current.get(run.id) ?? saved?.cursor ?? 0;
+          const observedBeforeRead = sequence(run.id).observed;
+          const incoming: HeartbeatRunEvent[] = [];
+          for (;;) {
+            const page = await readTranscriptRequest(
+              (signal) => (run.conversationOnly ? heartbeatsApi.conversationEvents : heartbeatsApi.events)(run.id, cursor, EVENT_PAGE_SIZE, { signal }),
+              controller.signal,
+            );
+            if (cancelled) return;
+            const last = page.at(-1);
+            const nextCursor = last ? Math.max(cursor, last.seq) : cursor;
+            incoming.push(...page.filter((event) => event.seq > cursor));
+            if (page.length < EVENT_PAGE_SIZE || nextCursor === cursor) {
+              cursor = nextCursor;
+              break;
+            }
+            cursor = nextCursor;
+          }
+          // Commit this run's cursor with its rows. A slow sibling must neither
+          // hold its readiness hostage nor stall live polling for this run.
+          const coveredCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
+          cursorByRunRef.current.set(run.id, coveredCursor);
+          sequence(run.id).confirm(coveredCursor);
+          failed = sequence(run.id).needsCatchup;
+          if (!failed && gapPendingRef.current.delete(run.id)) setCatchingUpRunIds(new Set(gapPendingRef.current));
+          const pending = pendingEventsByRunRef.current.get(run.id) ?? [];
+          const ready = pending.filter(row => !failed || row.seq <= coveredCursor);
+          pendingEventsByRunRef.current.set(run.id, pending.filter(row => failed && row.seq > coveredCursor));
+          if (incoming.length > 0 || ready.length > 0) setEventsByRun((previous) => {
+            const next = new Map(previous);
+            next.set(run.id, mergeRunEvents(previous.get(run.id) ?? saved?.events ?? [], [...ready, ...incoming]));
+            return next;
+          });
+          const previousEvents = persistedEventsByRunRef.current.get(run.id) ?? [];
+          const persistedEvents = incoming.length ? mergeRunEvents(previousEvents, incoming) : previousEvents;
+          persistedEventsByRunRef.current.set(run.id, persistedEvents);
+          if (!failed && !isLive(run.status) && queryClient && options.companyId) {
+            const key = historyKey(options.companyId, run);
+            queryClient.setQueryData<SavedNativeHistory>(key, {
+              events: persistedEvents,
+              cursor: coveredCursor,
+            });
+          }
+          setErrorsByRun((previous) => {
+            if (failed && !isLive(run.status)) return previous.has(run.id) ? previous : new Map(previous).set(run.id, {
+              message: "Native run history is incomplete", failedAt: new Date().toISOString(),
+            });
+            if (!previous.has(run.id)) return previous;
+            const next = new Map(previous);
+            next.delete(run.id);
+            return next;
+          });
+          interruptedReadsRef.current.delete(run.id);
+          setHydratedStatusByRun((previous) => {
+            if (previous.get(run.id) === run.status) return previous;
+            return new Map(previous).set(run.id, run.status);
+          });
+        } catch (error) {
+          if (cancelled) return;
+          failed = true;
+          setErrorsByRun((previous) => {
+            if (previous.has(run.id)) return previous;
+            const next = new Map(previous);
+            next.set(run.id, {
+              message: error instanceof Error ? error.message : "Native run activity could not be loaded",
+              failedAt: new Date().toISOString(),
+            });
+            return next;
+          });
+        }
+        if (historyReadsRef.current.get(run.id) === controller.signal) historyReadsRef.current.delete(run.id);
+        if (cancelled) return;
+        setHydratedRunIds((previous) => previous.has(run.id) ? previous : new Set([...previous, run.id]));
+        if (pendingRefresh) {
+          void refreshRun();
+        } else if ((isLive(run.status) && !stream.healthy) || failed) {
+          timer = window.setTimeout(() => {
+            timer = undefined;
+            void refreshRun();
+          }, EVENT_POLL_INTERVAL_MS);
+        }
+      };
       refreshByRunRef.current.set(run.id, (force = false) => {
-        if (force) pendingRefresh.add(run.id);
-        void refreshRun(run);
+        if (force) pendingRefresh = true;
+        void refreshRun();
+      });
+      readLifetimesRef.current.set(run.id, {
+        status: run.status, conversationOnly: Boolean(run.conversationOnly),
+        dispose: () => {
+          cancelled = true;
+          refreshByRunRef.current.delete(run.id);
+          controller.abort();
+          if (historyReadsRef.current.get(run.id) === controller.signal) {
+            interruptedReadsRef.current.add(run.id);
+            historyReadsRef.current.delete(run.id);
+          }
+          window.clearTimeout(timer);
+        },
       });
       if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || isLive(run.status)
-        || hydratedStatusByRun.get(run.id) !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun(run);
+        || hydratedStatusByRun.get(run.id) !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun();
     }
-    return () => {
-      cancelled = true;
-      refreshByRunRef.current.clear();
-      controller.abort();
-      for (const [id, signal] of historyReadsRef.current) if (signal === controller.signal) {
-        interruptedReadsRef.current.add(id);
-        historyReadsRef.current.delete(id);
-      }
-      for (const timer of timers.values()) window.clearTimeout(timer);
-    };
-  }, [nativeRuns, retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
+  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
 
   const { transcriptByRun, activityLabelByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();
@@ -309,7 +347,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const availableRunIds = useMemo(() => new Set([...savedHistory.keys(), ...hydratedRunIds]), [savedHistory, hydratedRunIds]);
   const availableTerminalRunIds = useMemo(() => new Set([...savedHistory.keys(), ...terminalHydratedRunIds]), [savedHistory, terminalHydratedRunIds]);
   return {
-    transcriptByRun, activityLabelByRun, errorsByRun, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
+    transcriptByRun, activityLabelByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };
 }

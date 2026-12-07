@@ -169,8 +169,13 @@ export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
 }
+function TaskChatBubbleAnswerIdentity({ item }: { item: TaskChatMessageItem }) {
+  const target = useTaskChatAnswerTarget(item.id);
+  const visible = useTaskChatAnswerIdentity(item.id);
   return !target && visible && item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity
     agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : null;
+}
+
 function TaskChatBubbleContent({
   item,
   animateEntry = true,
@@ -185,8 +190,6 @@ function TaskChatBubbleContent({
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
 }: TaskChatBubbleProps) {
-  const target = useTaskChatAnswerTarget(item.id);
-  const showAnswerIdentity = useTaskChatAnswerIdentity(item.id);
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
@@ -302,7 +305,7 @@ function TaskChatBubbleContent({
         isOwnMessage ? "items-end" : "items-start",
       )}
     >
-      <TaskChatRetainedContent present={Boolean(imageRefs.length || attachmentRefs.length || item.verificationCaveats?.length || item.chatMessage)} />
+      {!isHuman && Boolean(imageRefs.length || attachmentRefs.length || item.verificationCaveats?.length || item.chatMessage) ? <TaskChatRetainedContent /> : null}
       {beforeTurn ? <div className="w-full pb-1">{beforeTurn}</div> : null}
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
@@ -316,15 +319,9 @@ function TaskChatBubbleContent({
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
       ) : null}
-      {!isHuman && item.authorName && !hideAgentIdentity && !target && showAnswerIdentity ? (
-        <TaskChatAgentIdentity
-          agentName={item.authorName}
-          agentIcon={item.agentIcon}
-          agent={item.agent}
-        />
-      ) : null}
+      {!isHuman && item.authorName && !hideAgentIdentity ? <TaskChatBubbleAnswerIdentity item={item} /> : null}
       {bodyText.length > 0 ? (
-        <TaskChatPlacedAnswer itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
+        <TaskChatPlacedAnswer disabled={isHuman} itemId={item.id} atMs={item.authoredAtMs ?? item.atMs ?? (item.createdAtIso ? Date.parse(item.createdAtIso) : undefined)}
           identity={item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : undefined}>
         <div
           data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"

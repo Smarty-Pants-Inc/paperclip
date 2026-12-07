@@ -33,6 +33,8 @@ interface TaskMessageScrollerProps {
   children: ReactNode;
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
+  /** Identifies the reader's latest send; one made near latest is followed. */
+  followKey?: unknown;
   className?: string;
 }
 
@@ -52,7 +54,7 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, className, scrollingHistory }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, followKey, className, scrollingHistory }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
   const initialPositionApplied = useRef(false);
@@ -61,6 +63,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
+  const followedKey = useRef(followKey);
+  const readerBottom = useRef(0);
   const easingRef = useRef(false);
   const clientHeightRef = useRef<number | null>(null);
   const clientWidthRef = useRef<number | null>(null);
@@ -92,7 +96,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const showScrollbarWhileScrolling = useCallback(() => {
     const el = ref.current;
     if (!el) return;
-    el.dataset.scrollActive = "true";
+    if (el.dataset.scrollActive !== "true") el.dataset.scrollActive = "true";
     if (scrollbarIdleTimerRef.current !== null) {
       window.clearTimeout(scrollbarIdleTimerRef.current);
     }
@@ -107,6 +111,16 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     }, idleDelay);
   }, []);
 
+  useLayoutEffect(() => {
+    if (!navigation.initialScrollActive) return;
+    // Scroll events normally arm the idle timer before this frame. Still let
+    // the prearmed thumb expire if layout clamping produced no scroll event.
+    const frame = requestAnimationFrame(() => {
+      if (ref.current?.dataset.scrollActive === "true" && scrollbarIdleTimerRef.current === null) showScrollbarWhileScrolling();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [navigation.initialScrollActive, showScrollbarWhileScrolling]);
+
   const showPill = useCallback(() => {
     setPillPhase("in");
   }, []);
@@ -117,10 +131,10 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     setPillPhase((phase) => (phase === "hidden" ? phase : motionDisabled() ? "hidden" : "out"));
   }, []);
 
-  const isPinned = useCallback(() => {
+  const isPinned = useCallback((threshold = PIN_THRESHOLD_PX) => {
     const el = ref.current;
     if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_THRESHOLD_PX;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
   }, []);
 
   const scrollToBottom = useCallback(() => {
@@ -168,6 +182,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   }, [navigation.key, navigation.hash, navigation.ready]);
 
   const reconcileContent = useCallback(() => {
+    if (!navigation.ready) return;
     const el = ref.current;
     if (!el || el.clientHeight === 0) return;
     // Clicking latest is an explicit follow intent. If content or the composer
@@ -188,14 +203,15 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     rememberAnchor(false);
     previousScrollTop.current = el.scrollTop;
     previousScrollHeight.current = el.scrollHeight;
-  }, [rememberAnchor, scrollToBottom, hidePill]);
+  }, [rememberAnchor, scrollToBottom, hidePill, navigation.ready]);
 
   const handleScroll = useCallback(() => {
-    if (!ref.current?.clientHeight) return;
+    if (!navigation.ready || !ref.current?.clientHeight) return;
     const top = ref.current.scrollTop;
     const moved = top !== previousScrollTop.current;
     const scrollingUp = top < previousScrollTop.current;
     previousScrollTop.current = top;
+    readerBottom.current = top + ref.current.clientHeight;
     if (previousScrollHeight.current > 0 && pinnedRef.current && !scrollingUp && !upwardIntent.current &&
       ref.current.scrollHeight > previousScrollHeight.current) {
       reconcileContent();
@@ -213,7 +229,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       if (pinnedRef.current) hidePill();
       return;
     }
-    const pinned = requestingHistory.current ? false : isPinned();
+    const pinned = !requestingHistory.current && isPinned(scrollingUp || (!moved && !pinnedRef.current) ? 0 : PIN_THRESHOLD_PX);
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
@@ -239,6 +255,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     showScrollbarWhileScrolling,
     requestEarlierHistory,
     reconcileContent,
+    navigation.ready,
   ]);
 
   const handleJumpToLatest = useCallback(() => {
@@ -246,8 +263,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     upwardIntent.current = false;
     const el = ref.current;
     if (!el) return;
-    if (isPinned()) {
-      // Already at (or within threshold of) the bottom: no glide needed.
+    if (isPinned(0)) {
+      // Already at the bottom: no glide needed.
       pinnedRef.current = true;
       hidePill();
       return;
@@ -290,6 +307,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   }, []);
 
   useLayoutEffect(() => {
+    if (!navigation.ready) return;
     const el = ref.current;
     if (!el) return;
     clientHeightRef.current = el.clientHeight;
@@ -304,10 +322,13 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     // grows. Observe the content box too, before the browser paints it.
     for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
-  }, [followViewportResize, hidePill, reconcileContent]);
+  }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
+  // History status can insert or remove a row without changing contentKey.
+  // Reconcile that layout in this commit, before the browser paints it.
   useLayoutEffect(() => {
+    if (!navigation.ready) return;
     const el = ref.current;
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
@@ -326,8 +347,14 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       }
       initialPositionApplied.current = true;
     }
+    if (followKey && followedKey.current !== followKey) {
+      followedKey.current = followKey;
+      // Near latest (measured before it was added), the reader's own send is still followed.
+      if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) pinnedRef.current = true;
+    }
     reconcileContent();
-  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+  }, [contentKey, followKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
+    reconcileContent, navigation.key, navigation.hash, navigation.ready]);
 
   return (
     <div className="relative min-h-0 flex-1">

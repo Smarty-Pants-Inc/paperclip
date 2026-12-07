@@ -12,17 +12,24 @@ function readVisualViewportHeight() {
 }
 
 /** Keeps mobile picker sheets inside the live viewport when a keyboard opens. */
-export function useMobileEntityPickerViewportStyle(): MobileEntityPickerViewportStyle {
-  const [height, setHeight] = useState<number | null>(() =>
-    typeof window === "undefined" ? null : readVisualViewportHeight(),
-  );
+export function useMobileEntityPickerViewportStyle(enabled = true): MobileEntityPickerViewportStyle {
+  const [viewportState, setViewportState] = useState(() => ({
+    enabled,
+    height: enabled && typeof window !== "undefined" ? readVisualViewportHeight() : null,
+  }));
+  // Closed sheets have no viewport-dependent output. Read on opening, during
+  // render, so the first mounted sheet still receives the live keyboard size.
+  if (viewportState.enabled !== enabled) {
+    setViewportState({ enabled, height: enabled ? readVisualViewportHeight() : null });
+  }
+  const height = viewportState.height;
 
   useEffect(() => {
     const viewport = window.visualViewport;
-    if (!viewport) return;
+    if (!enabled || !viewport) return;
     const update = () => {
       const next = readVisualViewportHeight();
-      if (next !== null) setHeight(next);
+      if (next !== null) setViewportState(previous => previous.height === next ? previous : { enabled: true, height: next });
     };
     update();
     viewport.addEventListener("resize", update);
@@ -31,7 +38,7 @@ export function useMobileEntityPickerViewportStyle(): MobileEntityPickerViewport
       viewport.removeEventListener("resize", update);
       viewport.removeEventListener("scroll", update);
     };
-  }, []);
+  }, [enabled]);
 
   return height === null
     ? {}

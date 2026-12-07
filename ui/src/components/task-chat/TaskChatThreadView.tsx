@@ -1,4 +1,3 @@
-import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, taskChatAuthoredAt, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
@@ -104,6 +103,8 @@ interface TaskChatThreadViewProps {
   tail?: ReactNode;
   /** Optional streaming-aware key when `tail` changes without changing `items`. */
   contentKey?: unknown;
+  /** Identifies the reader's latest send, so the scroller brings it into view. */
+  followKey?: unknown;
   className?: string;
   /** When false, render the list without the scroll container (e.g. previews). */
   scroll?: boolean;
@@ -425,6 +426,7 @@ export function TaskChatThreadView({
   retryFailedRunId = null,
   tail,
   contentKey,
+  followKey,
   className,
   scroll = true,
   attachments = EMPTY_ATTACHMENTS,
@@ -608,6 +610,7 @@ export function TaskChatThreadView({
           {header}
         </div>
       ) : null}
+      <TaskChatQuestionOrder items={visibleItems}>
       {history}
       {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
@@ -616,13 +619,14 @@ export function TaskChatThreadView({
           {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
         </TaskChatQuestionGroup>
       </div>)}
+      </TaskChatQuestionOrder>
     </div>
   );
 
   if (!scroll) return body;
 
   return (
-    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} scrollingHistory={scrollingHistory}>
+    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} followKey={followKey} scrollingHistory={scrollingHistory}>
       {body}
     </TaskMessageScroller>
   );

@@ -302,8 +302,8 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
       visibility.mockReturnValue("visible");
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await vi.waitFor(() => expect(sockets).toHaveLength(2));
-    await reactAct(async () => sockets[1]!.onmessage!(new MessageEvent("message", {
+    expect(sockets).toHaveLength(1);
+    await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
       data: JSON.stringify({ id: 2, companyId: "company-1", toastEligible: true, type: "heartbeat.run.status", createdAt: "2026-09-09T18:01:00.000Z", payload }),
     })));
     expect(pushToast).toHaveBeenCalledTimes(1);
@@ -317,13 +317,14 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
       visibility.mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    expect(sockets[0].onmessage).toBeNull();
+    expect(sockets[0].onmessage).toEqual(expect.any(Function));
+    expect(sockets).toHaveLength(1);
     invalidate.mockClear();
     await reactAct(async () => {
       visibility.mockReturnValue("visible");
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    expect(sockets).toHaveLength(1);
     expect(invalidate).toHaveBeenCalledExactlyOnceWith({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
   });
 
