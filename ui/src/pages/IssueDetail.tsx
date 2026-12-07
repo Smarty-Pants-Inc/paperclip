@@ -1356,6 +1356,7 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[]) => Promise<boolean>;
   stopResponsePending?: boolean;
   pauseWorkPending?: boolean;
   pauseWorkScope?: "leaf" | "subtree";
@@ -1493,6 +1494,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onDeleteComment,
   onPauseWorkRun,
   onStopResponse,
+  onRestoreStoppedMessages,
   stopResponsePending,
   pauseWorkPending,
   pauseWorkScope,
@@ -2770,6 +2772,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               if (activeRunQueryEnabled) void refetchActiveRun();
             }}
             composerRef={composerRef}
+            onRestoreStoppedMessages={onRestoreStoppedMessages}
             composerAccessory={<><WorkspaceRetryControl />{composerAccessory}</>}
             threadHeader={
               !classicTaskInterfaceEnabled &&
@@ -3766,7 +3769,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ? shouldTrackIssueActiveRun(issue) && hasActiveRun
     : hasActiveRun;
   const hasLiveRuns = liveRunCount > 0 || resolvedHasActiveRun;
-  const interruptionRunId = issue?.interruption?.observedRunId;
+  const interruptionRunId = issue?.executionBlocker?.workspaceRepairRequired
+    ? issue.executionBlocker.runId ?? issue.interruption?.observedRunId
+    : issue?.interruption?.observedRunId;
   const { data: interruptionRun } = useQuery<RunForIssue[] | RecentIssueRunWindow, Error, RunForIssue | undefined>({
     queryKey: historyExpanded ? queryKeys.issues.runs(issueId ?? "") : recentIssueRunWindowQueryKey(issueId ?? ""),
     enabled: false, // Observe the thread's existing run window; do not add another poll.
@@ -4928,7 +4933,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const stopResponse = useMutation({
     mutationFn: async (runId: string) => {
       const stoppedRun = await heartbeatsApi.cancel(runId);
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
+      // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
     },
     onSettled: () => Promise.all([
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId!) }),
@@ -5885,6 +5891,23 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  // Transfer the whole batch before deleting anything. Only the composer's
+  // durable per-comment receipts authorize deletion; text equality and an old
+  // in-memory acknowledgment are not custody of this message.
+  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[]) => {
+    const comments = [...new Set(commentIds)].flatMap((id) => {
+      const comment = threadComments.find((item) => item.id === id && !item.deletedAt && item.authorUserId === currentUserId);
+      return comment ? [comment] : [];
+    });
+    if (comments.length === 0) return true;
+    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments) ?? []);
+    // Start every acknowledged delete in this turn: do not retain a receipt
+    // across an await during which the person could edit or clear the draft.
+    const deleted = await Promise.all(comments.map((comment) => restoredIds.has(comment.id)
+      ? issuesApi.deleteComment(issueId!, comment.id).then(upsertCommentInCache).then(() => true).catch(() => false)
+      : false));
+    return deleted.every(Boolean);
+  }, [threadComments, issueId, currentUserId, upsertCommentInCache]);
   const deleteComment = useMutation({
     mutationFn: async ({ commentId }: { commentId: string }) =>
       issuesApi.deleteComment(issueId!, commentId),
@@ -8479,15 +8502,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !(failureNoticeRunId && failureNoticeRunId === interruptionRunId && (
-            !issue.executionBlocker?.workspaceRepairRequired && !issue.executionBlocker?.savedMessageCount &&
-            queuedMessageWait?.reason !== "workspace_repair_required" &&
-            issue.interruption?.retryWait?.reason !== "workspace_repair_required" &&
-            issue.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status)
-            || issue.interruption?.state === "failed" && issue.interruption.failure &&
-              isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
-            <TaskStatusBoundary><ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
-              queuedMessageWait={queuedMessageWait}
+          {resolvedDetailTab === "chat" && (
+            <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
               observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
               blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
               hideQuestionReminder={issue.originKind === "onboarding_chat" && (interactionsLoading ||
@@ -9019,6 +9035,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       .mutateAsync({ commentId })
                       .then(() => undefined)
                   }
+                  onRestoreStoppedMessages={restoreStoppedMessages}
                   onStopResponse={canManageTreeControl
                     ? (runId) => stopResponse.mutateAsync(runId)
                     : undefined}

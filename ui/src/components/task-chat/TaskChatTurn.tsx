@@ -54,7 +54,7 @@ export function turnSummaryMetrics(
 /** "✓ Worked · 38s · 3 tools · +34 −3 · 12.3k tokens" (parts omitted when unknown). */
 export function turnSummaryText(summary: TaskChatTurnItem["summary"]): string {
   const metrics = turnSummaryMetrics(summary);
-  const label = summary.failed ? "Stopped" : "Worked";
+  const label = summary.personStopped ? "Stopped" : summary.failed ? "Couldn't finish" : "Worked";
   return metrics ? `${label} · ${metrics}` : label;
 }
 
@@ -98,6 +98,7 @@ function TaskChatTurnContent({
   const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim());
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
+  const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
   const parentRow = !item.settled && item.liveStatus != null;
   // The new Paperclip Runner task surface owns one durable chronological
   // timeline. The Worked/Stopped row is its stable header, so it stays directly
@@ -121,10 +122,6 @@ function TaskChatTurnContent({
               agentIcon={item.agentIcon} agent={item.agent}
             />
           ) : null}
-              ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-              : item.summary.failed
-                ? "Stopped"
-                : "Worked"}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
         {item.items.length > 0 ? (
@@ -233,10 +230,8 @@ function TaskChatTurnContent({
       ) : null}
       <span>
         {item.historical ? "Activity" : item.standaloneHeader && item.summary.durationLabel
-          ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-          : item.summary.failed
-            ? "Stopped"
-            : "Worked"}
+          ? `${settledLabel} ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`
+          : settledLabel}
       </span>
       {!item.standaloneHeader && turnSummaryMetrics(item.summary) ? (
         // Time/tools/tokens is demoted, not deleted (PAP-502): it stays in the

@@ -17,6 +17,13 @@ const recoveryStepText: Record<NonNullable<TaskInterruptionPresentation["recover
   finishing_recovery: "Finishing recovery of saved work",
 };
 
+/** A startup cancellation fence alone also covers budget stops, not just person Stop. */
+export function isPersonStoppedRun(run: { errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined) {
+  const cancellation = run?.resultJson?.cancellation as { source?: string; initiator?: { type?: string } } | undefined;
+  return Boolean(run?.resultJson?.personStop ||
+    (cancellation?.source === "operator" && cancellation.initiator?.type === "user"));
+}
+
 /** Ordinary working/resolved projections are not recovery ownership. */
 export function isConversationRecovery(presentation: TaskInterruptionPresentation | null | undefined, observedStatus?: string) {
   return presentation?.responsibility === "system" && ["working", "retry_scheduled", "failed"].includes(presentation.state)
@@ -52,7 +59,7 @@ function hasDecisiveStartupFact(presentation?: TaskInterruptionPresentation | nu
 }
 
 export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers }: {
-export function ExecutionBlockerNotice({ presentation, observedStatus, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers }: {
+export function ExecutionBlockerNotice({ presentation, observedStatus, observedResultJson, observedErrorCode, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers }: {
   const retainSlowStatus = props.takingLonger && hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait)
     && (!stopped || repair && !(props.blocker?.savedMessageCount))
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
@@ -70,6 +77,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   /** Answer-footer layout only; server facts and capability gates are unchanged. */
   compact?: boolean;
   observedStatus?: string;
+  observedResultJson?: Record<string, unknown> | null;
+  observedErrorCode?: string | null;
   companyId?: string;
   blockers?: IssueRelationIssueSummary[];
   hideQuestionReminder?: boolean;
@@ -87,6 +96,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Repair already has a visible branch during Retry. Keep its pending label;
   // only the slow-status placeholder needs to yield to that server fact.
   if (hasDecisiveStartupFact(presentation, blocker, queuedMessageWait)) takingLonger = false;
+  if (isPersonStoppedRun({ resultJson: observedResultJson, errorCode: observedErrorCode })) return null;
   const recovery = isConversationRecovery(presentation,
     className={cn(compact ? "flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground" : "flex flex-col items-start gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center", className)}>
     <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1 whitespace-pre-line break-words"}><span className={compact ? "font-medium text-foreground" : "block font-medium text-foreground"}>{presentation.failure.title}</span>{compact ? " " : null}{presentation.observedRunId ? executionFailureDetail(presentation.failure, observedResultJson) : presentation.failure.detail}</span>

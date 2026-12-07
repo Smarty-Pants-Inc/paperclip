@@ -77,6 +77,7 @@ function RunnerTurnStatus({
   continuedAfterSteering = false,
   waitingLabel,
   working = false,
+  personStopped = false,
 }: {
   runId?: string | null;
   status: string;
@@ -85,6 +86,7 @@ function RunnerTurnStatus({
   continuedAfterSteering?: boolean;
   waitingLabel?: string | null;
   working?: boolean;
+  personStopped?: boolean;
 }) {
   const shimmer = useTaskChatShimmer("working");
   const terminal = isTerminalRunStatus(status);
@@ -102,7 +104,7 @@ function RunnerTurnStatus({
   const elapsed = formatCompactDuration(elapsedMs);
 
   const failed = terminalStatusFailed(status);
-  const label = waitingLabel ?? (terminal ? (failed ? "Stopped" : "Worked") : "Working");
+  const label = waitingLabel ?? (terminal ? (personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked") : "Working");
   const suffix = waitingLabel || clockInDock ? "" : terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
@@ -150,6 +152,7 @@ function runnerStartupLabel(status: string, stage: RunStartupStage | null, sessi
 interface RunnerHeaderProps {
   /** The identity is not a placeholder for work that has not produced content. */
   hasContent?: boolean;
+  personStopped?: boolean;
   runId?: string | null;
   agentName?: string | null;
   agentIcon?: string | null;
@@ -169,8 +172,6 @@ function runnerWaitingLabel({ runId, status, execution, preparationLabel }: Runn
   if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) return execution.label;
   if (preparationLabel) return preparationLabel === "Starting…" && waitingToStart ? WAITING_TO_START_LABEL : preparationLabel;
   if (execution && execution.phase !== "working") return execution.label;
-  if (!runId && preparationLabel) return preparationLabel;
-  return waitingToStart ? WAITING_TO_START_LABEL : null;
   return status === "queued" && runId ? "Queued" : waitingToStart ? WAITING_TO_START_LABEL : status === "queued" ? "Starting…" : null;
 }
 
@@ -197,7 +198,6 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   if (!props.hasContent) return feedback;
   return <TaskChatAnswerIdentity>
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-      continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} working={props.working === true} />}
     {feedback}
   </TaskChatAnswerIdentity>;
 }
@@ -355,7 +355,8 @@ export function TaskChatRunnerTurn({
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
     omitProgressRepeatedByResponse(timelineItems, response?.text),
-    !terminal,
+    !terminal && status !== "stopping",
+    Boolean(final),
   ));
 
   const renderRow = (row: (typeof timelineRows)[number]) => <div
@@ -442,14 +443,14 @@ export function TaskChatRunnerTurn({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  // The answer's seal is independent of the next tool/answer or run terminal.
-  // Recovery notices retain their one owner after the remaining work.
+  // A person's Stop has one run ending, even if the provider seals its answer
+  // and later reports success. Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} /> : null;
-  const footer = (terminal || pendingWait) && (failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
+        runId={runId} startedAtMs={startedAtMs} endingOwnedByRun={personStopped} /> : null;
+  const footer = (terminal || pendingWait) && (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice) ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
-    state={pendingWait ?? (status === "succeeded" && !waitingForContinuation && finishedAtMs == null
+    state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
       ? "" : answerEndState({ duration, failed, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
@@ -497,7 +498,6 @@ export function TaskChatRunnerTurn({
       data-testid="task-chat-runner-turn"
       data-phase={status === "queued" ? "startup" : undefined}
     >
-      {!final && currentActivityItems.length === 0 && !(status === "queued" && runId && (waitingLabel || agentQueueWaitFor({ status, execution })))
       <TaskChatPlacedGroup
         header={hasContent || dockRunId === undefined ? header ?? (showHeader ? <TaskChatRunnerHeader hasContent={hasContent} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
           status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}

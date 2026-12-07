@@ -25,6 +25,9 @@ import {
   loadDraft,
   loadDraftAttachments,
   saveDraft,
+  saveRestoredDraft,
+  restoreStoppedCommentDrafts,
+  discardStoppedCommentDrafts,
   saveDraftAttachments,
   loadDraftSubmission,
   replayableRequest,
@@ -490,6 +493,19 @@ export function TaskChatComposer({
       requestOwner: pending.requestOwner,
     });
   }
+    restoreStoppedMessages: (comments) => {
+      if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
+      if (!restored) return [];
+      changeBody(restored.body);
+      requestAnimationFrame(() => editorRef.current?.focus());
+      return restored.commentIds;
+    },
+      const next = bodyRef.current.includes(submittedBody) ? bodyRef.current : bodyRef.current ? `${bodyRef.current}\n\n${submittedBody}` : submittedBody;
+      changeBody(next);
+      // Written at once (not after the debounce), and kept past the tab, before the caller deletes the message.
+      if (draftKey) { saveDraft(draftKey, next); saveRestoredDraft(draftKey, next); }
+      return !draftKey || loadDraft(draftKey).includes(submittedBody);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
@@ -857,10 +873,9 @@ export function TaskChatComposer({
   // clear its error state, so both hold submission until resolved or removed.
   const showStop =
     !queuedEdit &&
-    !submitting &&
     body.trim().length === 0 &&
-    attachments.length === 0 &&
-    Boolean(onStop || stopControl.stopping);
+    draftAttachments.length === 0 &&
+    Boolean(onStop);
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -1543,7 +1558,11 @@ export function TaskChatComposer({
             <MarkdownEditor
               ref={editorRef}
               value={body}
-              onChange={changeBody}
+              onChange={(value) => {
+                if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
+                  discardStoppedCommentDrafts(draftKey);
+                changeBody(value);
+              }}
               placeholder={
                 disabled
                   ? (disabledReason ?? "Composer disabled")
@@ -1790,6 +1809,25 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
+            {!showStop && !queuedEdit && onStop ? (
+              <button
+                type="button"
+                onClick={() => void stopControl.stop()}
+                disabled={disabled || stopControl.stopping}
+                title={stopControl.stopping ? "Stopping…" : "Stop response"}
+                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
+                aria-busy={stopControl.stopping}
+                className="flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                data-testid="task-chat-composer-stop"
+                data-slot="icon-button"
+              >
+                {stopControl.stopping ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Square className="h-4 w-4 fill-current" aria-hidden />
+                )}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}
@@ -1843,7 +1881,7 @@ export function TaskChatComposer({
               }
               data-slot="icon-button"
             >
-              {submitting || (showStop && stopControl.stopping) ? (
+              {(showStop ? stopControl.stopping : submitting) ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
               ) : showStop ? (
                 <Square className="h-4 w-4 fill-current" aria-hidden />

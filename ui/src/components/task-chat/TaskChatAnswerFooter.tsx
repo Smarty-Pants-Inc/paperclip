@@ -121,10 +121,11 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting 
 }
 
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, endingOwnedByRun = false }: {
   answer: TaskChatMessageItem;
   runId?: string | null;
   startedAtMs: number | null;
+  endingOwnedByRun?: boolean;
 }) {
   // A terminal run is not this answer's seal. Only its own completion or
   // durable saved final releases the line; an unknown start gives no number.
@@ -134,7 +135,7 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs }: {
   const sealed = duration != null && end != null && Number.isFinite(end);
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
-    {sealed ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+    {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
       placedWithAnswer state={answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
