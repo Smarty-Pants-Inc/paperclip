@@ -1793,6 +1793,8 @@ export async function finalizeNativeRun(input: {
       hasQueuedChatRequest: terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
         && await hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }),
       failureRetryCount: executionFailureRetryCount(run),
+      // Only the task's current owner may turn its own failed continuation
+      // into a blocker; the committer rechecks that under the issue lock.
       failedTurnContinuationUsed: terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
         && await isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id),
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
