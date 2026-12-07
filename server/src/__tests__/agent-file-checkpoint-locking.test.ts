@@ -176,7 +176,7 @@ describe("agent file checkpoint locking", () => {
     await fs.rm(path.join(path.dirname(root), "file-sync", "durable-generation"), { force: true });
     const { result, statements } = await recordStatements(() => copies.checkpointWarm({ companyId, runId: copy.runId }));
     expect(result?.state).toBe("warm_saved");
-    expect(statements.some(statement => /for update/i.test(statement))).toBe(true);
+    expect(statements.some(statement => /for (no key )?update/i.test(statement))).toBe(true);
     expect(await fs.readFile(path.join(path.dirname(root), "file-sync", "durable-generation"), "utf8")).toBe((await head()).generation);
   });
 
