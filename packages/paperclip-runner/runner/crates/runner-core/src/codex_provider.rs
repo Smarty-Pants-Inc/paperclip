@@ -754,6 +754,8 @@ pub enum CodexProviderEvent {
         completion_reconciles_exit: bool,
         process_generation: u64,
         completed_turn_process_generation: Option<u64>,
+        /// Diagnostic: the Unix signal that ended the provider, when one did.
+        signal: Option<i32>,
     },
 }
 
@@ -922,6 +924,8 @@ pub struct CodexProvider {
     /// The latest stdout receive returned nothing because its own timeout
     /// passed, not because stdout closed or the reader disconnected.
     last_receive_timed_out: bool,
+    /// Diagnostic only: when the provider last wrote a stdout line.
+    last_stdout_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]
@@ -1380,6 +1384,7 @@ impl CodexProvider {
             }),
             permission_profile,
             exit_drain: None,
+            last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
         };
@@ -2478,6 +2483,7 @@ impl CodexProvider {
                 }
                 continue;
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line)?;
             if self
@@ -2843,6 +2849,25 @@ impl CodexProvider {
         }))
     }
 
+    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
+    /// The provider's own stderr buffer is the one this provider fills; after an
+    /// exit, read the lines still queued (bounded wait, ends at stderr close).
+    pub(crate) fn recent_stderr_tail(&mut self) -> String {
+        self.drain_provider_diagnostics(Duration::from_millis(200));
+        let joined = self.stderr_tail.snapshot().lines.join("\n");
+        let mut start = joined.len().saturating_sub(4096);
+        while !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        joined[start..].to_owned()
+    }
+
+    /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
+    pub(crate) fn last_output_age_ms(&self) -> Option<u64> {
+        self.last_stdout_at
+            .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
     fn exit_event(&self, exit: ProcessExitFact, drain_timed_out: bool) -> CodexProviderEvent {
         // A recorded terminal remains authoritative even if its reusable
         // process later fails. Only a completion from this exact generation
@@ -2858,6 +2883,7 @@ impl CodexProvider {
                 .is_some_and(|authority| authority.process_generation == self.process_generation);
         CodexProviderEvent::Exited {
             exit_code: exit.exit_code,
+            signal: exit.signal,
             success: !self.quarantined
                 && !drain_timed_out
                 && exit.success
@@ -2966,7 +2992,11 @@ impl CodexProvider {
                         method: "configWarning".to_owned(),
                         params: json!({
                             "code": "provider_stdout_drain_timeout",
-                            "message": "Provider exited before stdout was fully drained within shutdown grace; the session cannot be safely reused.",
+                            "message": format!(
+                                "Provider exited before stdout was fully drained within shutdown grace; the session cannot be safely reused. Exit code {}, signal {}.",
+                                exit.exit_code.map_or("none".to_owned(), |code| code.to_string()),
+                                exit.signal.map_or("none".to_owned(), |signal| signal.to_string()),
+                            ),
                         }),
                     }));
                 }
@@ -2992,6 +3022,7 @@ impl CodexProvider {
                 .try_wait()?
                 .map(|exit| CodexProviderEvent::Exited {
                     exit_code: exit.exit_code,
+                    signal: exit.signal,
                     success: false,
                     completed_turn_authoritative: false,
                     completed_turn_observed_by_process: false,
@@ -3021,6 +3052,7 @@ impl CodexProvider {
                     Ok(None)
                 };
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line).map_err(|error| {
                 if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
@@ -3807,6 +3839,7 @@ impl CodexProvider {
             let Some(line) = self.process.receive_stdout_line(wait)? else {
                 break;
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line)?;
             let bytes = json_size(&message, "buffered Codex provider message")?;
@@ -4081,6 +4114,7 @@ impl CodexProvider {
                     message,
                 )));
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line).map_err(|error| {
                 if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {

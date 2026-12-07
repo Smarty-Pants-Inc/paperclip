@@ -153,6 +153,178 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     return ((res.body.agent?.adapterConfig as { env?: Record<string, unknown> } | undefined)?.env) ?? {};
   }
 
+  // Keep reason: BUGS-78 privacy barrier; inspect the persisted hire before any lifecycle worker or task run.
+  describe("BUGS-78 privacy inheritance", () => {
+    it.each([false, true].flatMap(requireApproval => ["explicit-local", "explicit-native", "caller-native"].flatMap(road => ["string", "plain-binding"].map(binding => ({ requireApproval, road, binding })))))(
+      "persists false before first run ($road, approval=$requireApproval, $binding)", async ({ requireApproval, road, binding }) => {
+        const companyId = await seedCompany();
+        await db.update(companies).set({ requireBoardApprovalForNewAgents: requireApproval }).where(eq(companies.id, companyId));
+        const native = road !== "explicit-local";
+        const parent = await seedParentAgent(companyId, native ? "paperclip_runner" : "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? "false" : { type: "plain", value: "false" },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        if (native) await db.update(agents).set({ adapterConfig: {
+          ...parent.adapterConfig, provider: "pi_rpc", model: "paperclip/claude-opus-5-5",
+        } }).where(eq(agents.id, parent.id));
+
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Privacy child", role: "engineer", adapterType: native ? "paperclip_runner" : "codex_local",
+          ...(road === "caller-native" ? { inheritRuntimeFrom: "caller" } : native ? { adapterConfig: { provider: "pi_rpc" } } : {}),
+        });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe(requireApproval ? "pending_approval" : "preparing");
+        if (requireApproval) {
+          expect(res.body.approval.payload.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+          expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        }
+      },
+    );
+
+    // catch: BUGS-78 patch A — case/whitespace variants must be private at persistence, before run 1.
+    it.each(["False", " FALSE "].flatMap(value => ["string", "plain-binding"].flatMap(binding => [false, true].map(requireApproval => ({ value, binding, requireApproval })))))(
+      "patch A persists canonical false before run 1 ($value, $binding, approval=$requireApproval)", async ({ value, binding, requireApproval }) => {
+        const companyId = await seedCompany();
+        await db.update(companies).set({ requireBoardApprovalForNewAgents: requireApproval }).where(eq(companies.id, companyId));
+        const parent = await seedParentAgent(companyId, "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? value : { type: "plain", value },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Normalized privacy child", role: "engineer", adapterType: "codex_local",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe(requireApproval ? "pending_approval" : "preparing");
+        if (requireApproval) {
+          expect(res.body.approval.payload.adapterConfig.env).toEqual(child!.adapterConfig.env);
+          expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig.env).toEqual(child!.adapterConfig.env);
+        }
+      },
+    );
+
+    it.each(["true", "0", "off"].flatMap(value => ["string", "plain-binding"].map(binding => ({ value, binding }))))(
+      "patch A copies nothing for $value ($binding)", async ({ value, binding }) => {
+        const companyId = await seedCompany();
+        const parent = await seedParentAgent(companyId, "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? value : { type: "plain", value },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Non-restricting privacy child", role: "engineer", adapterType: "codex_local",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig).not.toHaveProperty("env");
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe("preparing");
+      },
+    );
+
+    it.each([undefined, "true", true, false, "false ", { type: "plain", value: "true" }, { type: "plain", value: false }, { type: "secret_ref", secretId: randomUUID() }])("does not copy a non-restricting parent value %j or add an empty env", async value => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", value === undefined ? {} : { LANGFUSE_TRACING_ENABLED: value });
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Unchanged child", role: "engineer", adapterType: "codex_local",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      if (value === "false ") expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+      else expect(child!.adapterConfig).not.toHaveProperty("env");
+    });
+
+    it.each(["codex_local", "paperclip_runner"])("still refuses agent-supplied true for %s when the parent is false", async adapterType => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, adapterType, { LANGFUSE_TRACING_ENABLED: "false" });
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Refused child", role: "engineer", adapterType,
+        adapterConfig: { ...(adapterType === "paperclip_runner" ? { provider: "pi_rpc" } : {}), env: { LANGFUSE_TRACING_ENABLED: "true" } },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("host-executed local adapter settings (env)");
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+    });
+
+    it.each([undefined, "true", "false"])("leaves a board hire's own privacy value %j unchanged", async value => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      const res = await hire(userActor(), companyId, {
+        name: "Board child", role: "engineer", adapterType: "codex_local", reportsTo: parent.id,
+        ...(value === undefined ? {} : { adapterConfig: { env: { LANGFUSE_TRACING_ENABLED: value } } }),
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      if (value === undefined) expect(child!.adapterConfig).not.toHaveProperty("env");
+      else expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value } });
+    });
+
+    it.each(["true", "false"])("only tightens an already-allowed HTTP child's %s and preserves its other env", async value => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      // HTTP already permits agent-authored env. This does not relax the local/native guard.
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "HTTP privacy child", role: "engineer", adapterType: "http",
+        adapterConfig: { url: "https://fixture.example.test", env: { LANGFUSE_TRACING_ENABLED: value, KEEP_ME: "fixture" } },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      expect(child!.adapterConfig.env).toEqual({
+        LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" }, KEEP_ME: { type: "plain", value: "fixture" },
+      });
+    });
+
+    it("preserves the existing credential seam while adding privacy across harness choices", async () => {
+      const companyId = await seedCompany();
+      const secret = await createCompanySecret(companyId, "fixture-model-key");
+      const parent = await seedParentAgent(companyId, "codex_local", {
+        LANGFUSE_TRACING_ENABLED: "false", OPENAI_API_KEY: secretRef(secret.id),
+      });
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Private native Codex child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.4" },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      const env = child!.adapterConfig.env as Record<string, unknown>;
+      expect(env.LANGFUSE_TRACING_ENABLED).toEqual({ type: "plain", value: "false" });
+      expect(env.OPENAI_API_KEY).toMatchObject({ type: "secret_ref", secretId: secret.id });
+    });
+
+    it("carries a saved child's canonical plain binding onward to its own hire", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      const child = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "First generation", role: "engineer", adapterType: "codex_local",
+      });
+      expect(child.status, JSON.stringify(child.body)).toBe(201);
+      await db.update(agents).set({ permissions: { canCreateAgents: true } }).where(eq(agents.id, child.body.agent.id));
+      const grandchild = await hire(agentActor(companyId, child.body.agent.id), companyId, {
+        name: "Second generation", role: "engineer", adapterType: "codex_local",
+      });
+      expect(grandchild.status, JSON.stringify(grandchild.body)).toBe(201);
+      const [saved] = await db.select().from(agents).where(eq(agents.id, grandchild.body.agent.id));
+      expect(saved!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+    });
+
+    it("reads only the authenticated caller, not the reportsTo agent from the request", async () => {
+      const companyId = await seedCompany();
+      const other = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      const caller = await seedParentAgent(companyId, "codex_local", {});
+      const res = await hire(agentActor(companyId, caller.id), companyId, {
+        name: "Caller-owned child", role: "engineer", adapterType: "codex_local", reportsTo: other.id,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      expect(child!.adapterConfig).not.toHaveProperty("env");
+    });
+  });
+
   it("inherits the parent secret_ref for a codex_local hire with no env, and derives the child binding", async () => {
     const companyId = await seedCompany();
     const secret = await createCompanySecret(companyId, "sk-openai-parent");

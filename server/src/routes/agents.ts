@@ -20,7 +20,9 @@ import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCom
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
-import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createAgentLifecycle, requestAgentHireInTransaction, scheduleAgentLifecycle } from "../services/agent-lifecycle.js";
+import { withAccountingTransaction } from "../services/accounting-transaction.js";
+import { INHERITABLE_PRIVACY_ENV_KEYS, plainValue, isPrivacyFalse } from "../lib/inheritable-privacy-env.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -2485,6 +2487,32 @@ export function agentRoutes(
     };
   }
 
+  // Server-owned privacy inheritance is deliberately separate from credential
+  // inheritance: it crosses harness/connection choices, but only tightens privacy.
+  // Read and lock the authenticated parent's config in the child's write transaction.
+  async function applyHiringAgentPrivacyInheritance(
+    tx: Db,
+    req: Request,
+    companyId: string,
+    adapterConfig: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (req.actor.type !== "agent" || !req.actor.agentId) return adapterConfig;
+    const [parent] = await tx.select({ adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
+      .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId))).for("share");
+    if (!parent) throw forbidden("The caller agent is not in this company");
+    const parentEnv = asRecord(parent.adapterConfig.env);
+    if (!parentEnv) return adapterConfig;
+    // Persistence canonicalizes strings as plain bindings. Only inherit a
+    // restrictive plain value; never resolve a secret reference or coerce a boolean.
+    const existingEnv = asRecord(adapterConfig.env);
+    const keys = INHERITABLE_PRIVACY_ENV_KEYS.filter(key =>
+      isPrivacyFalse(parentEnv[key]) && plainValue(existingEnv?.[key]) !== "false");
+    if (!keys.length) return adapterConfig;
+    return { ...adapterConfig, env: {
+      ...(existingEnv ?? {}), ...Object.fromEntries(keys.map(key => [key, "false"])),
+    } };
+  }
+
   function applyCreateDefaultsByAdapterType(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown>,
@@ -4851,7 +4879,22 @@ export function agentRoutes(
         await assertCloudTrialInferenceEligible(db, companyId);
       }
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
-      const createdAgent = await svcLifecycle.requestHire(
+      // Both native caller-runtime and explicit hires converge here, after the
+      // untrusted env guards. Board hires retain their existing lifecycle path.
+      const requestHire: typeof svcLifecycle.requestHire = req.actor.type === "agent"
+        ? async (targetCompanyId, data, options) => {
+          const agent = await withAccountingTransaction(db, targetCompanyId, async (tx, publications) => {
+            const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, data.adapterConfig ?? {});
+            if (adapterConfig !== data.adapterConfig) {
+              configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, data.defaultEnvironmentId));
+            }
+            return requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
+          });
+          scheduleAgentLifecycle(db, agent.id);
+          return agent;
+        }
+        : svcLifecycle.requestHire;
+      const createdAgent = await requestHire(
         companyId,
         {
           id: hiredAgentId,
@@ -7374,15 +7417,24 @@ export function agentRoutes(
   });
 
   router.get("/companies/:companyId/provider-traces", async (req, res) => {
-    assertInstanceAdmin(req);
+    if (req.actor.type !== "agent") assertInstanceAdmin(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    if (req.actor.type === "agent" && !(await assertRunTelemetryReadAllowed(req, res, companyId))) return;
     const runIds = String(req.query.runIds ?? "")
       .split(",")
       .map((value) => value.trim())
       .filter(Boolean)
       .slice(0, 100);
-    const traces = await providerTraces.listMetadataForRuns(companyId, runIds);
+    let readableRunIds = runIds;
+    if (req.actor.type === "agent") {
+      const decisions = await Promise.all(runIds.map(async (runId) => {
+        const run = await heartbeat.getRunReadAccess(runId);
+        return run?.companyId === companyId && await actorCanReadRun(req, run);
+      }));
+      readableRunIds = runIds.filter((_, index) => decisions[index]);
+    }
+    const traces = await providerTraces.listMetadataForRuns(companyId, readableRunIds);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -7756,7 +7808,7 @@ export function agentRoutes(
   });
 
   router.get("/heartbeat-runs/:runId/provider-trace", async (req, res) => {
-    assertInstanceAdmin(req);
+    if (req.actor.type !== "agent") assertInstanceAdmin(req);
     const runId = readHeartbeatRunId(req);
     const run = await getAccessibleResource(
       req,
@@ -7765,11 +7817,16 @@ export function agentRoutes(
       "Heartbeat run not found",
     );
     if (!run) return;
+    if (req.actor.type === "agent") {
+      if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
+      if (!(await assertRunReadAllowed(req, res, run))) return;
+    }
     const inspection = await providerTraces.inspect(run.id, run.companyId);
     await logActivity(db, {
       companyId: run.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "local-admin",
+      actorType: req.actor.type === "agent" ? "agent" : "user",
+      actorId: req.actor.type === "agent" ? getActorInfo(req).actorId : req.actor.userId ?? "local-admin",
+      ...(req.actor.type === "agent" ? { agentId: req.actor.agentId } : {}),
       action: "provider_trace.redacted_viewed",
       entityType: "heartbeat_run",
       entityId: run.id,

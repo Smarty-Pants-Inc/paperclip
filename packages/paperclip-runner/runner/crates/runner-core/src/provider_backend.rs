@@ -5894,6 +5894,7 @@ impl CodexCommandExecutor {
                 }
                 CodexProviderEvent::Exited {
                     exit_code,
+                    signal,
                     success,
                     completed_turn_authoritative,
                     completed_turn_observed_by_process,
@@ -5903,12 +5904,36 @@ impl CodexCommandExecutor {
                 } => {
                     self.save_unsaved_frame_state()?;
                     self.record_saved_trace_interpretations();
+                    let last_output_age_ms = self
+                        .provider
+                        .as_ref()
+                        .and_then(|provider| provider.last_output_age_ms());
+                    let stderr_tail = self
+                        .provider
+                        .as_mut()
+                        .map(|provider| provider.recent_stderr_tail());
                     self.provider = None;
                     if !success {
                         let state = self
                             .state
                             .as_mut()
                             .expect("Codex state remains available while polling");
+                        // Diagnostic only: session.failed does not reach the run's
+                        // events, so record the process exit where it does. A
+                        // regular, non-fatal push: it never changes the runner's flow.
+                        let _ = state.push_event(NormalizedProviderEvent {
+                            event_type: "harness.diagnostic".to_owned(),
+                            priority: EventPriority::P0,
+                            payload: json!({
+                                "provider": state.config.provider,
+                                "code": "provider_process_exited",
+                                "exitCode": exit_code,
+                                "signal": signal,
+                                "lastOutputAgeMs": last_output_age_ms,
+                                "stderrTail": stderr_tail,
+                                "processGeneration": process_generation,
+                            }),
+                        });
                         // The durable terminal remains the run outcome. Use the
                         // provider's generation correlation only to decide
                         // whether this separate session exit belongs to that
@@ -5931,6 +5956,7 @@ impl CodexCommandExecutor {
                                 "provider": state.config.provider,
                                 "code": "provider_exited",
                                 "exitCode": exit_code,
+                                "signal": signal,
                                 "expected": success,
                                 "previousTurnCompleted": completed_turn_authoritative,
                                 "completedByExitedProcess": completed_turn_observed_by_process,

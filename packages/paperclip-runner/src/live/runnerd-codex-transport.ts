@@ -125,6 +125,13 @@ const MAX_NOTIFICATION_COUNT = 2_048;
 const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
+export const ADOPTED_RUNNER_POLL_MS = (() => {
+  const value = Number(process.env.PAPERCLIP_ADOPTED_RUNNER_POLL_MS);
+  return Number.isInteger(value) && value >= 250 && value <= 60_000 ? value : 250;
+})();
+const TRACE_CORRELATION_RETRY_MS = 250;
+// Debug correlation must never keep a warm transport polling indefinitely.
+const TRACE_CORRELATION_MAX_AGE_MS = 30_000;
 const RUNNER_CLIENT_VERSION = "0.3.0";
 const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
@@ -2226,12 +2233,13 @@ function appServerThreadGoal(
 }
 
 type PendingTraceRehydration = {
+  enqueuedAt: number;
   sourceEventId: string;
   eventType: string;
   visibleNotificationCount: number;
 };
 
-type PendingDriverTraceInterpretation = CodexTraceInterpretation;
+type PendingDriverTraceInterpretation = CodexTraceInterpretation & { enqueuedAt: number };
 
 function appendRunnerdRehydrationTrace(
   index: RunnerdTraceFrameIndex,
@@ -2240,14 +2248,10 @@ function appendRunnerdRehydrationTrace(
   eventType: string,
   visibleNotificationCount: number,
   debugSequence: number,
-): "written" | "retry" | "not_applicable" {
+): "written" | "retry" | "write_retry" | "not_applicable" {
   if (!tracePath) return "not_applicable";
-  if (!existsSync(tracePath)) return "retry";
   try {
-    const { frameId, nativeChannelSettled } = index.locate(
-      tracePath,
-      sourceEventId,
-    );
+    const { frameId, nativeChannelSettled } = index.lookup(sourceEventId);
     if (frameId === null)
       return nativeChannelSettled ? "not_applicable" : "retry";
     appendFileSync(
@@ -2291,23 +2295,19 @@ function appendRunnerdRehydrationTrace(
     return "written";
   } catch {
     // Debug delivery is deliberately outside run authority and never fails it.
-    return "retry";
+    return "write_retry";
   }
 }
 
 function appendCodexDriverInterpretationTrace(
   index: RunnerdTraceFrameIndex,
   tracePath: string | undefined,
-  input: PendingDriverTraceInterpretation,
+  input: CodexTraceInterpretation,
   debugSequence: number,
-): "written" | "retry" | "not_applicable" {
+): "written" | "retry" | "write_retry" | "not_applicable" {
   if (!tracePath) return "not_applicable";
-  if (!existsSync(tracePath)) return "retry";
   try {
-    const { frameId, nativeChannelSettled } = index.locate(
-      tracePath,
-      input.sourceEventId,
-    );
+    const { frameId, nativeChannelSettled } = index.lookup(input.sourceEventId);
     if (frameId === null) {
       return nativeChannelSettled ? "not_applicable" : "retry";
     }
@@ -2348,7 +2348,7 @@ function appendCodexDriverInterpretationTrace(
     return "written";
   } catch {
     // Debug delivery is deliberately outside run authority and never fails it.
-    return "retry";
+    return "write_retry";
   }
 }
 
@@ -4188,6 +4188,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pumpActive = false;
   #pumpWake: NodeJS.Immediate | null = null;
   #pumpRetry: NodeJS.Timeout | null = null;
+  #pumpRetryMs = 0;
   #stopFollowingCore: (() => void) | null = null;
   #eventSourceSeq = 0;
   #eventIdentity: DurableRecoveryIdentity | null = null;
@@ -4365,6 +4366,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #controlPlaneQuiesces = new Set<() => void>();
   #nextTraceDebugSequence = 1;
   #traceRehydrationSpoolOverflow = false;
+  #traceRehydrationUnmatched = false;
+  #traceCorrelationsDirty = false;
+  #nextTraceRefreshAt = 0;
+  #traceRefreshSourceSeq = -1;
   readonly #traceFrameIndex = new RunnerdTraceFrameIndex();
   /** Clock of the startup, recovery, or turn-start admission in progress, if any. */
   #admissionClock: RunnerStallLedger | null = null;
@@ -5489,24 +5494,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   recordTraceInterpretation(input: CodexTraceInterpretation): void {
     const tracePath = this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH;
-    if (!tracePath) return;
-    const traceResult = appendCodexDriverInterpretationTrace(
-      this.#traceFrameIndex,
-      tracePath,
-      input,
-      this.#nextTraceDebugSequence,
-    );
-    if (traceResult === "written") {
-      this.#nextTraceDebugSequence += 1;
-    } else if (
-      traceResult === "retry" &&
-      this.#pendingDriverTraceInterpretations.length < 4_096
-    ) {
-      this.#pendingDriverTraceInterpretations.push(structuredClone(input));
-      this.#retryPumpWhile(true);
-    } else if (traceResult === "retry") {
-      this.#traceRehydrationSpoolOverflow = true;
-    }
+    if (!tracePath || (this.options.provider === "pi_rpc" && !this.#traceFrameIndex.nativeChannelCaptured)) return;
+    // Driver ingress can follow a native append after the last delivery pass.
+    // Always resolve against that pass's fresh index, never its cached prefix.
+    if (this.#pendingDriverTraceInterpretations.length < 4_096) {
+      this.#pendingDriverTraceInterpretations.push({ ...structuredClone(input), enqueuedAt: Date.now() });
+      this.#traceCorrelationsDirty = true;
+      this.#nextTraceRefreshAt = 0;
+      this.#wakePump();
+    } else this.#traceRehydrationSpoolOverflow = true;
   }
 
   processInfo(): CodexTransportProcessInfo {
@@ -6079,10 +6075,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#diagnostic(`runner shutdown failed: ${String(error)}`);
       }
     }
-    this.#flushPendingTraceRehydrations();
+    this.#flushPendingTraceRehydrations(false, true);
     const tracePath = this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH;
     if (tracePath) {
       const incomplete =
+        this.#traceRehydrationUnmatched ||
         this.#traceRehydrationSpoolOverflow ||
         this.#pendingTraceRehydrations.length > 0 ||
         this.#pendingDriverTraceInterpretations.length > 0;
@@ -8516,6 +8513,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       remaining === "held" ||
         this.#pendingTraceRehydrations.length > 0 ||
         this.#pendingDriverTraceInterpretations.length > 0,
+      remaining === "held" ? PUMP_HELD_RETRY_MS : TRACE_CORRELATION_RETRY_MS,
     );
   }
 
@@ -8533,8 +8531,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity)
     )
       return "none";
-    this.#flushPendingTraceRehydrations();
     const events = core.store.state.committedEvents;
+    const traceSourceSeq = events.at(-1)?.sourceSeq ?? 0;
+    // A held event is not new ingress on every 5ms retry. Only newly committed
+    // events bypass the trace-only cadence; visible delivery itself stays eager.
+    this.#flushPendingTraceRehydrations(traceSourceSeq !== this.#traceRefreshSourceSeq);
+    this.#traceRefreshSourceSeq = traceSourceSeq;
     for (;;) {
       const deferredEvent =
         !this.#recoveryTurnBindingPending &&
@@ -8901,8 +8903,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             : {}),
         });
       }
-      if (this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH) {
+      if (this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH &&
+        (this.options.provider !== "pi_rpc" || this.#traceFrameIndex.nativeChannelCaptured)) {
         const pending = {
+          enqueuedAt: Date.now(),
           sourceEventId: event.sourceEventId,
           eventType: event.eventType,
           visibleNotificationCount: notifications.length,
@@ -8915,15 +8919,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           pending.visibleNotificationCount,
           this.#nextTraceDebugSequence,
         );
-        if (traceResult === "written") {
-          this.#nextTraceDebugSequence += 1;
-        } else if (
-          traceResult === "retry" &&
-          this.#pendingTraceRehydrations.length < 4_096
-        ) {
-          this.#pendingTraceRehydrations.push(pending);
-        } else if (traceResult === "retry") {
-          this.#traceRehydrationSpoolOverflow = true;
+        if (traceResult === "written") this.#nextTraceDebugSequence += 1;
+        else if (traceResult === "retry" || traceResult === "write_retry") {
+          if (this.#pendingTraceRehydrations.length < 4_096) {
+            this.#pendingTraceRehydrations.push(pending);
+            this.#traceCorrelationsDirty = true;
+          } else this.#traceRehydrationSpoolOverflow = true;
         }
       }
       // The strict Codex driver must bind the provider turn from the response
@@ -9073,9 +9074,50 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#diagnostic(`confirmed adopted provider identity against ${source}`);
   }
 
-  #flushPendingTraceRehydrations(): void {
+  #flushPendingTraceRehydrations(refreshForDelivery = false, closing = false): void {
     const tracePath = this.options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH;
-    if (!tracePath) return;
+    // Pi writes its own raw/driver trace, not the runner's native channel.
+    // Unread bytes (or our own interpretations) must never opt it into scans,
+    // including the synchronous close-time backlog drain below.
+    if (!tracePath || (this.options.provider === "pi_rpc" && !this.#traceFrameIndex.nativeChannelCaptured)) return;
+    if (!refreshForDelivery && this.#pendingTraceRehydrations.length === 0 && this.#pendingDriverTraceInterpretations.length === 0) return;
+    const now = Date.now();
+    if (!closing && !refreshForDelivery && now < this.#nextTraceRefreshAt) return;
+    // Throttle attempts too: a missing/unreadable file must not stat every held pass.
+    this.#nextTraceRefreshAt = now + TRACE_CORRELATION_RETRY_MS;
+    let refreshed = false;
+    try {
+      // One bounded refresh per live pass. At close, keep the incremental cursor
+      // and finish an already-arrived suffix while each read makes progress.
+      let unreadBytes = Infinity;
+      for (;;) {
+        refreshed = this.#traceFrameIndex.refresh(tracePath) || refreshed || this.#traceCorrelationsDirty;
+        const remaining = this.#traceFrameIndex.unreadBytes;
+        if (!closing || remaining === 0 || remaining >= unreadBytes) break;
+        unreadBytes = remaining;
+      }
+      this.#traceCorrelationsDirty = false;
+    } catch {
+      // Missing/unreadable files still expire, but never use their stale index.
+      refreshed = false;
+    }
+    // pi_rpc normally captures no native channel. A captured channel, not the
+    // provider's name alone, decides whether native correlations are applicable.
+    if (this.options.provider === "pi_rpc" && !this.#traceFrameIndex.nativeChannelCaptured) {
+      this.#pendingTraceRehydrations = [];
+      this.#pendingDriverTraceInterpretations = [];
+      return;
+    }
+    const unexpired = (pending: { enqueuedAt: number }) => {
+      if (now - pending.enqueuedAt < TRACE_CORRELATION_MAX_AGE_MS || (refreshed && this.#traceFrameIndex.unreadBytes > 0)) return true;
+      this.#traceRehydrationUnmatched = true;
+      return false;
+    };
+    if (!refreshed) {
+      this.#pendingTraceRehydrations = this.#pendingTraceRehydrations.filter(unexpired);
+      this.#pendingDriverTraceInterpretations = this.#pendingDriverTraceInterpretations.filter(unexpired);
+      return;
+    }
     const retry: PendingTraceRehydration[] = [];
     for (const pending of this.#pendingTraceRehydrations) {
       const traceResult = appendRunnerdRehydrationTrace(
@@ -9087,9 +9129,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#nextTraceDebugSequence,
       );
       if (traceResult === "written") this.#nextTraceDebugSequence += 1;
-      else if (traceResult === "retry") retry.push(pending);
+      else if (traceResult === "retry" || traceResult === "write_retry") {
+        retry.push(pending);
+        if (traceResult === "write_retry") this.#traceCorrelationsDirty = true;
+      }
     }
-    this.#pendingTraceRehydrations = retry;
+    this.#pendingTraceRehydrations = retry.filter(unexpired);
 
     const driverRetry: PendingDriverTraceInterpretation[] = [];
     for (const pending of this.#pendingDriverTraceInterpretations) {
@@ -9100,9 +9145,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#nextTraceDebugSequence,
       );
       if (traceResult === "written") this.#nextTraceDebugSequence += 1;
-      else if (traceResult === "retry") driverRetry.push(pending);
+      else if (traceResult === "retry" || traceResult === "write_retry") {
+        driverRetry.push(pending);
+        if (traceResult === "write_retry") this.#traceCorrelationsDirty = true;
+      }
     }
-    this.#pendingDriverTraceInterpretations = driverRetry;
+    this.#pendingDriverTraceInterpretations = driverRetry.filter(unexpired);
   }
 
   #pumpEventsSafely(): void {
@@ -9149,9 +9197,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
   }
 
-  #retryPumpWhile(held: boolean): void {
+  #retryPumpWhile(held: boolean, retryMs = PUMP_HELD_RETRY_MS): void {
     if (held && this.#pumpActive) {
-      this.#pumpRetry ??= setInterval(() => this.#pumpEventsSafely(), PUMP_HELD_RETRY_MS);
+      if (this.#pumpRetry !== null && this.#pumpRetryMs !== retryMs) {
+        clearInterval(this.#pumpRetry);
+        this.#pumpRetry = null;
+      }
+      this.#pumpRetryMs = retryMs;
+      this.#pumpRetry ??= setInterval(() => this.#pumpEventsSafely(), retryMs);
     } else if (this.#pumpRetry !== null) {
       clearInterval(this.#pumpRetry);
       this.#pumpRetry = null;
@@ -9235,7 +9288,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .finally(() => {
           checking = false;
         });
-    }, 250);
+    }, ADOPTED_RUNNER_POLL_MS);
     this.#adoptedRunnerMonitor.unref?.();
   }
 

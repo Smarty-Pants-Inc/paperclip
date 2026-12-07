@@ -934,6 +934,8 @@ pub struct SupervisedProcess {
     output: Receiver<ProcessOutput>,
     stdout_closed: Cell<bool>,
     stdout_failed: Cell<bool>,
+    /// Diagnostic only: the provider's most recent stderr lines (bounded).
+    recent_stderr: RefCell<VecDeque<String>>,
     process_group_id: u32,
     shutdown_grace: Duration,
     finished: bool,
@@ -1165,6 +1167,7 @@ impl SupervisedProcess {
             output,
             stdout_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
+            recent_stderr: RefCell::new(VecDeque::new()),
             process_group_id,
             shutdown_grace,
             finished: false,
@@ -1236,6 +1239,24 @@ impl SupervisedProcess {
         self.shutdown_grace
     }
 
+    /// Diagnostic only: keep the last 40 stderr lines (each capped at 512 bytes).
+    fn keep_recent_stderr(&self, line: String) {
+        let mut recent = self.recent_stderr.borrow_mut();
+        if recent.len() >= 40 {
+            recent.pop_front();
+        }
+        let mut end = line.len().min(512);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        recent.push_back(line[..end].to_owned());
+    }
+
+    /// Diagnostic only: the most recent stderr lines seen while reading stdout.
+    pub(crate) fn recent_stderr(&self) -> Vec<String> {
+        self.recent_stderr.borrow().iter().cloned().collect()
+    }
+
     pub fn receive_stdout_line(
         &self,
         timeout: Duration,
@@ -1248,7 +1269,8 @@ impl SupervisedProcess {
             }
             match self.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                Ok(ProcessOutput::Stderr(_)) | Ok(ProcessOutput::StderrClosed) => {}
+                Ok(ProcessOutput::Stderr(line)) => self.keep_recent_stderr(line),
+                Ok(ProcessOutput::StderrClosed) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
                     return Err(LocalRunnerError::invalid(message));
                 }

@@ -102,7 +102,7 @@ import {
   NATIVE_CONTINUITY_STATE_ENTRIES, NATIVE_SESSION_ROOT_HELD_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
-import { createRunPreparationTiming } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunControllerPhases } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
@@ -11299,6 +11299,8 @@ async function executePaperclipNativeSessionWithinScope(
   } finally {
     const current = nativeRunRecoveryFlushers.get(runId);
     if (current !== undefined && current !== priorFlush) nativeRunRecoveryFlushers.delete(runId);
+    // Controller timings this attempt did not write must not reach a later one.
+    drainRunControllerPhases(runId);
   }
 }
 
@@ -11329,7 +11331,29 @@ async function executePaperclipNativeSessionAttempt(
     : null;
   const stagedRestart = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await verifyStagedAttachmentRestart(input) : null;
-  const timeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
+  const timeControllerPhase = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
+  // Controller steps of 50 ms or more reach the run log by name
+  // (`native.controller.<step>`), like the preparation phases: written in the
+  // background once the trace exists, after each step and before it finishes.
+  let controllerTimingTrace: NativeRunTrace | undefined;
+  let taskPrepareEndedAtMs: number | undefined;
+  const flushControllerTimings = async (): Promise<void> => {
+    if (!controllerTimingTrace) return;
+    try {
+      for (const phase of drainRunControllerPhases(input.execution.binding.runId)) {
+        await controllerTimingTrace.record({
+          name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
+          parentName: taskPrepareEndedAtMs === undefined || phase.endedAtMs <= taskPrepareEndedAtMs
+            ? "task.prepare" : "task.provider_session",
+          ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
+        }, { deferRunLog: true });
+      }
+    } catch {
+      // Timing is diagnostic-only and must never change controller control flow.
+    }
+  };
+  const timeController: typeof timeControllerPhase = (phase, work) =>
+    timeControllerPhase(phase, work).finally(flushControllerTimings);
   const target = input.runnerExecutionTarget;
   const portableTarget = target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask ? target : undefined;
   const companyId = input.execution.binding.companyId;
@@ -11410,6 +11434,7 @@ async function executePaperclipNativeSessionAttempt(
     parentName: "task.provider_session",
     startedAtMs: preparationStarts.preparationStartedAtMs,
   });
+  controllerTimingTrace = trace;
   const environmentSpans = preparationSpans.filter(
     (span) =>
       span.name === "environment.acquire" ||
@@ -11922,8 +11947,12 @@ async function executePaperclipNativeSessionAttempt(
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) input = await prepareAfterClaim();
     claimedStartupContext?.assertOpen();
+    await flushControllerTimings();
+    taskPrepareEndedAtMs = Date.now();
     await trace.end(taskPrepareScope);
   } catch (error) {
+    await flushControllerTimings();
+    taskPrepareEndedAtMs = Date.now();
     await trace.end(taskPrepareScope, { outcome: "failed" });
     await trace.finish("failed");
     // No provider turn started under this fresh claim. Leaving it held makes
@@ -13647,6 +13676,7 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await flushControllerTimings();
         await trace.finish("ok");
         throw error;
       }
@@ -14310,6 +14340,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (taskSettleScope)
           await trace.end(taskSettleScope, { outcome: "failed" });
+        await flushControllerTimings();
         await trace.finish("failed");
       });
       throw error;
@@ -14601,6 +14632,7 @@ async function executePaperclipNativeSessionAttempt(
         terminal.runTerminalState === "succeeded" ? "ok" : "failed",
     });
   }
+  await flushControllerTimings();
   await trace.finish(
     terminal.runTerminalState === "succeeded" ? "ok" : "failed",
   );
@@ -15915,7 +15947,10 @@ async function readRemoteRunnerProviderState(input: {
 }
 
 const REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS = 20_000;
-const REMOTE_RUNNER_PROCESS_POLL_MS = 1_000;
+export const REMOTE_RUNNER_PROCESS_POLL_MS = (() => {
+  const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS);
+  return Number.isInteger(value) && value >= 250 && value <= 60_000 ? value : 1_000;
+})();
 
 // Linux boot identity plus start ticks identifies a process generation across
 // PID reuse. exec preserves both the launch shell's PID and its start ticks.
@@ -18289,6 +18324,7 @@ async function createRunnerdBackendWithinSessionClaim(
         execution: input.execution,
       });
     } catch (error) {
+      logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       throw remoteProviderStateUnreadable(error);
     }
     // Only the in-place resume hands an ambiguous turn start to the restored
