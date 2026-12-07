@@ -1031,7 +1031,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
 
   it("a newer successful run on the exact session blocks an old refusal", async () => {
     const f = await seed(), sessionId = randomUUID();
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/model", fixtureSessionId: sessionId } })
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous", model: "fixture/model", fixtureSessionId: sessionId } })
       .where(eq(agents.id, f.agentId));
     await execute(f);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, nativeSessionId: sessionId,
@@ -1412,7 +1412,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   });
 
   it.each([
-    ["pi_rpc", undefined, true], ["pi_rpc", "paperclip", false],
+    ["pi_rpc", "continuous", true], ["pi_rpc", undefined, false],
     ["codex", undefined, false], ["codex", "continuous", true],
   ])("does not replay comments already carried by full continuation in whole mode (%s, %s)", async (provider, sessionContinuity, whole) => {
     const f = await seed();
@@ -1432,7 +1432,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
 
   it("excludes the current wake and all coalesced comments from dispatched fresh history", async () => {
     const f = await seed();
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "model-a" } }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous", model: "model-a" } }).where(eq(agents.id, f.agentId));
     const ids = [randomUUID(), randomUUID(), randomUUID()];
     await db.insert(issueComments).values(ids.map((id, i) => ({ id, companyId: f.companyId, issueId: f.issueId,
       authorUserId: f.userId, body: ["EARLIER HISTORY", "QUEUED CURRENT REQUEST", "LATEST CURRENT REQUEST"][i],

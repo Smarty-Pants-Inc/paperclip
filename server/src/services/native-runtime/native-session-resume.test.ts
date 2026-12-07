@@ -1645,7 +1645,7 @@ describe("rebindNativeSessionCheckpoint", () => {
   it.each(["instructions", "mcp", "skills"])("workspace continuation still checks current Pi context (%s)", key => {
     const prior = execution(previousRunId), current = execution(currentRunId, "/workspace-next");
     for (const value of [prior, current]) {
-      value.provider = { kind: "pi_rpc", model: "provider/model" };
+      value.provider = { kind: "pi_rpc", model: "provider/model", sessionContinuity: "continuous" };
       value.session.driverKind = "pi_rpc";
     }
     const source = previousRun({ nativeExecutionInput: prior });
@@ -1676,7 +1676,7 @@ describe("rebindNativeSessionCheckpoint", () => {
       if (key === "connectionInstructions") current.runtimeContext.connectionInstructions = { text: "Changed account policy", digest: "e".repeat(64) };
       current.runtimeContext.aggregateDigest = key === "aggregateDigest" ? "c".repeat(64) : canonicalNativeRuntimeContextDigest(current.runtimeContext);
       const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution: () => current });
-      const retain = sessionContinuity !== "paperclip" && (key === "instructions" || key === "prompt" || key === "promptDigest" || key === "skills");
+      const retain = sessionContinuity === "continuous" && (key === "instructions" || key === "prompt" || key === "promptDigest" || key === "skills");
       expect(result.normalizedSessionId === normalizedSessionId).toBe(retain);
       expect(!!result.checkpoint).toBe(retain);
       const wrongOwner = structuredClone(current);
@@ -1687,7 +1687,7 @@ describe("rebindNativeSessionCheckpoint", () => {
 
   it.each([
     { provider: "pi_rpc", sessionContinuity: "continuous", retain: true },
-    { provider: "pi_rpc", sessionContinuity: undefined, retain: true },
+    { provider: "pi_rpc", sessionContinuity: undefined, retain: false },
     { provider: "pi_rpc", sessionContinuity: "paperclip", retain: false },
     { provider: "codex", sessionContinuity: "continuous", retain: false },
   ] as const)("rebinds a changed skill version without silently rotating $provider/$sessionContinuity: $retain", ({ provider, sessionContinuity, retain }) => {
@@ -1768,7 +1768,7 @@ describe("rebindNativeSessionCheckpoint", () => {
     const priorExecution: NativeExecutionInput = execution(previousRunId);
     priorExecution.provider = { kind: "pi_rpc", model: "fixture/model-a",
       ...(conversation ? { conversationMode: true } : {}),
-      ...(continuous ? {} : { sessionContinuity: "paperclip" }), piRpcThinkingLevel: "low" };
+      sessionContinuity: continuous ? "continuous" : "paperclip", piRpcThinkingLevel: "low" };
     priorExecution.session.driverKind = "pi_rpc";
     const currentExecution = { ...execution(currentRunId), session: { ...priorExecution.session },
       provider: { ...priorExecution.provider,
