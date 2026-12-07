@@ -245,7 +245,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       checkpoint.activeTurnId !== null || checkpoint.pendingRuntimeRequests?.length !== 0) return deny("checkpoint_unsettled");
   const control = input.readControlState();
   // A finalized Pi conversation has a server terminal but may lack a Runner terminal.
-  const completedPiConversation = previous.provider.kind === "pi_rpc" && previous.provider.conversationMode === true;
+  const completedPiConversation = previous.provider?.kind === "pi_rpc" && previous.provider.conversationMode === true;
   if (!isSettledRemoteWarmControlState(control, identity, completedPiConversation)) return deny("journal_unsettled");
   const assertPriorStopped = async () => {
     const persistedRecovery = readNativeControllerRecovery(prior.run.runnerProfileJson?.nativeControllerRecovery,
