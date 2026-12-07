@@ -112,7 +112,7 @@ import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, pars
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
-import { issueService, type IssueTaskSearchRow } from "../issues.js";
+import { awaitIssueCreateTurn, issueService, type IssueTaskSearchRow } from "../issues.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -3290,6 +3290,7 @@ export class PaperclipRunnerToolAuthority {
     };
     return this.db.transaction(async tx => {
       if (operationId === "create_task") {
+        await awaitIssueCreateTurn(this.db, tx, this.binding.companyId);
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("share");
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${this.binding.companyId}`}, 0))`);
       }

@@ -304,6 +304,16 @@ export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE = 5;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE = 5;
 const ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE = 500;
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
+
+/** A create that opens its own transaction waits its turn here, before it takes
+ * the company row. One create at a time then holds that row FOR SHARE, so a
+ * company writer (a pause, an accounting write) gets it between creates. `owner`
+ * is what the transaction was opened on: inside another transaction this does
+ * nothing, because a caller that already holds locks must not queue behind one. */
+export async function awaitIssueCreateTurn(owner: object, tx: Pick<Db, "execute">, companyId: string): Promise<void> {
+  if ("nestedIndex" in owner) return;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-create:${companyId}`}, 0))`);
+}
 const MAX_CHILD_COMPLETION_SUMMARIES = 20;
 const CHILD_COMPLETION_SUMMARY_BODY_MAX_CHARS = 500;
 // Non-human author sentinels that agents post under. These ARE eligible for
@@ -11353,7 +11363,7 @@ export function issueService(db: Db) {
       };
       let insertedNewIssue = false;
       const created = dbOrTx === db
-        ? await db.transaction(persist)
+        ? await db.transaction(async (tx) => { await awaitIssueCreateTurn(db, tx, companyId); return persist(tx); })
         : await persist(dbOrTx as DbTransaction);
       // Deduplicated returns are existing rows; only a fresh insert reports an adjustment.
       return withParentAdjustment(created, insertedNewIssue ? parentAdjustment : null);

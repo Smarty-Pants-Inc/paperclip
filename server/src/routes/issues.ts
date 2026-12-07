@@ -351,6 +351,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
+  awaitIssueCreateTurn,
   type IssuePostCommitAction,
 } from "../services/issues.js";
 import {
@@ -13380,6 +13381,7 @@ export function issueRoutes(
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
+        await awaitIssueCreateTurn(db, tx, companyId);
         const created = await svc.create(companyId, data, tx);
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
