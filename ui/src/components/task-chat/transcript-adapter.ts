@@ -582,7 +582,6 @@ function providerActivityItem(
   entry: Extract<TranscriptEntry, { kind: "provider_activity" }>,
   runId: string,
   index: number,
-  runHref?: string,
 ): TaskChatProviderActivityItem {
   const details: TaskChatProtocolDetail[] = [];
   for (const key of PROVIDER_DETAIL_KEYS[entry.family]) {
@@ -689,7 +688,7 @@ function providerActivityItem(
 
   const rawOutput =
     entry.family === "tool_execution"
-      ? (typeof entry.payload.output === "string" ? entry.payload.output : undefined)
+      ? stringValue(entry.payload.output)
       : entry.family === "plan_proposal"
         ? stringValue(entry.payload.markdown)
         : undefined;
@@ -722,8 +721,6 @@ function providerActivityItem(
       ? rawOutput.slice(0, entry.family === "plan_proposal" ? 60_000 : PROTOCOL_OUTPUT_MAX)
       : undefined,
     outputTruncated,
-    outputRunHref: entry.eventType === "tool.execution.completed" && entry.payload.name === "bash"
-      && entry.payload.transport === "process" && (rawOutput?.length ?? 0) > PROTOCOL_OUTPUT_MAX ? runHref : undefined,
     transcriptIndex: index,
     startedAt: entry.ts,
     startedAtMs: Date.parse(entry.ts),
@@ -834,7 +831,6 @@ function formatToolResultDetail(content: unknown): string | undefined {
 
 interface TranscriptAdapterOptions {
   runId: string;
-  runHref?: string;
   agentName?: string;
   /** True while the run is still in flight (drives streaming cursors). */
   running: boolean;
@@ -911,7 +907,7 @@ function applyToolDetail(tool: TaskChatToolItem, detail: NonNullable<Extract<Tra
 
 export function transcriptToTaskChatItems(
   entries: readonly TranscriptEntry[],
-  { runId, runHref, agentName, running }: TranscriptAdapterOptions,
+  { runId, agentName, running }: TranscriptAdapterOptions,
 ): TaskChatItem[] {
   const items: TaskChatItem[] = [];
   const toolIndexById = new Map<string, number>();
@@ -1226,7 +1222,7 @@ export function transcriptToTaskChatItems(
             .includes(String(entry.payload.category)))) break;
         // Each retry keeps its own position, so work between two retries in
         // one turn cannot make the later retry look recovered.
-        const item = providerActivityItem(entry, runId, i, runHref);
+        const item = providerActivityItem(entry, runId, i);
         const key = entry.family === "hook" ? `provider:${providerActivityKey(entry, false)}` : item.id;
         const existingIndex = protocolIndexByKey.get(key);
         const previous = existingIndex == null ? undefined : items[existingIndex];

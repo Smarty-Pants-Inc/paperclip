@@ -2802,10 +2802,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       } : undefined, currentUserId, userLabelMap);
       const historical = statusRelevance.isHistoricalRun(source.id);
       const acceptedSummary = acceptedSemanticResultSummary(meta?.resultJson);
-      const runHref = meta?.agentId ? `/agents/${encodeURIComponent(meta.agentId)}/runs/${encodeURIComponent(source.id)}` : undefined;
       const parsedSource = transcriptToTaskChatItems(entries, {
         runId: source.id,
-        runHref,
         agentName: meta?.agentName,
         running: false,
       });
@@ -3275,7 +3273,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const parsedSegments = embedTaskHandoffsAtCreateBoundaries(segments.map((segment, index) =>
         reconcileSegmentRuntimeRequests(transcriptToTaskChatItems(segment.entries, {
           runId: source.id,
-          runHref,
           agentName: meta?.agentName,
           // A tool belongs to its call's segment, not the latest input. Only
           // its own result (or the run ending) settles that lifecycle.
@@ -4029,10 +4026,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   });
   const tailAgentName =
     liveRun?.agentName ?? linkedRunMetaById.get(tailRunId ?? "")?.agentName;
-  const tailRunAgentId = (liveRun?.id === tailRunId ? liveRun?.agentId : undefined)
-    ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
-  const tailAgentId = liveRun?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId
-    ?? submissionAgentId ?? issueAssigneeAgentId;
+  const tailAgentId =
+    liveRun?.agentId ??
+    linkedRunMetaById.get(tailRunId ?? "")?.agentId ??
+    submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
   const visibleTailAgentIcon = tailAgent?.icon ?? null;
@@ -4042,10 +4039,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const runtimeRequests = runtimeRequestSegmentContext(tailEntries, {
         runId: tailRunId, agentName: tailAgentName, running: tailStreaming,
       });
-      const runHref = tailRunAgentId ? `/agents/${encodeURIComponent(tailRunAgentId)}/runs/${encodeURIComponent(tailRunId)}` : undefined;
       const parsed = reconcileSegmentRuntimeRequests(transcriptToTaskChatItems(tailEntries, {
         runId: tailRunId,
-        runHref,
         agentName: tailAgentName,
         running: tailStreaming,
       }), tailEntries, runtimeRequests, tailStreaming);
@@ -4055,7 +4050,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ));
       const cardSegments = embedTaskHandoffsAtCreateBoundaries(
         tailSegments.map((segment, index) => index === tailSegmentIndex || !paperclipRunnerTail
-          ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, runHref, running: false })),
+          ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, running: false })),
         taskHandoffItems.filter(item => item.handoff.sourceRunId === tailRunId),
         creationHistory.current.anchors,
       );
@@ -4070,7 +4065,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       tailRunId,
       tailSegmentKey,
       tailContentKey,
-      tailRunAgentId,
       coveredAttemptIds,
       runnerSegmentsById,
       tailStreaming,

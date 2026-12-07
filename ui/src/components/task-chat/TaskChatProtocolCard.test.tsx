@@ -447,20 +447,6 @@ describe("TaskChatProtocolCard", () => {
       ).not.toBeNull();
       expect(container.textContent, family).toContain(`Visible ${family}`);
     }
-
-    const runHref = "/agents/coder/runs/run-1";
-    for (const output of ["all eight lines\n", "line\n".repeat(6_000) + "LAST\n"]) {
-      const [item] = transcriptToTaskChatItems([{
-        kind: "provider_activity", family: "tool_execution", eventType: "tool.execution.completed",
-        title: "Bash", summary: "bash", status: "completed", ts: "2026-08-21T12:00:00.000Z",
-        payload: { name: "bash", transport: "process", output },
-      }], { runId: "run-1", runHref, running: false });
-      renderCard(root, item as TaskChatProtocolItem);
-      expect(container.querySelector("pre")?.textContent).toBe(output.slice(0, 8192));
-      const link = container.querySelector(`a[href="${runHref}"]`);
-      expect(link?.textContent ?? null).toBe(output.length > 8192 ? "Open saved output" : null);
-      expect(container.textContent?.includes("Output preview")).toBe(output.length > 8192);
-    }
   });
 
   it("says when a change set counts more files than it lists", () => {
