@@ -13583,6 +13583,9 @@ export function issueService(db: Db) {
         authorizationReason?: string | null;
         /** Server-only final assistant response, never a tool/progress comment. */
         completionReply?: boolean;
+        /** Server-only plugin ingress: another agent's authored input, not the
+         * conversation agent's assistant output. Interaction ACLs still apply. */
+        allowConversationAgentInput?: boolean;
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;

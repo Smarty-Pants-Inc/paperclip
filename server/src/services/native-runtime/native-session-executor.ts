@@ -403,9 +403,29 @@ import {
   carriesSettledPredecessorSession,
 } from "./native-restart-recovery.js";
 
+import { observeHeldNativeConfiguration, readHeldNativeTurnWork } from "./held-native-turn.js";
+
 type ActiveNativeSession = {
   session: NativeSession;
+  providerKind: NativeProviderKind;
   cancelRequested: boolean;
+  /** A continuous Pi final was published, with no later provider work or steer. */
+  heldIdle?: boolean;
+  holdActivityVersion?: number;
+  holdPendingItems?: Set<string>;
+  holdCloseRequested?: boolean;
+  /** Once dispatched, an interrupt's uncertain outcome must never cause a resend. */
+  holdInterruptSent?: boolean;
+  holdIdlePublicationVersion?: number;
+  /** Latched until this exact attachment reaches a genuinely idle publication. */
+  holdEndPending?: boolean;
+  /** Close at next idle, without fencing the completion offer's steering door. */
+  holdCloseIntent?: boolean;
+  holdSteeredInputs?: Map<string, { preparing: number; dispatched: boolean }>;
+  refreshHeldTurnWork?: () => Promise<boolean>;
+  /** The release owner offers live completions before it fences new steering. */
+  offerHeldCompletion?: () => Promise<boolean>;
+  holdCompletionOffering?: boolean;
   admissionAbort?: AbortController;
   cancellationSettled?: Promise<void>;
   restartDetach?: Promise<void>;
@@ -10149,6 +10169,11 @@ export async function getNativeSessionSteeringState(
   const active = activeNativeSessions.get(runId);
   if (!active)
     return { disposition: "temporarily_unavailable", activeTurnId: null };
+  await active.refreshHeldTurnWork?.();
+  if (active.holdEndPending || active.holdCloseRequested) {
+    reconcileHeldTurn(runId, active);
+    return { disposition: "temporarily_unavailable", activeTurnId: null };
+  }
   const capabilities = await active.session.capabilities();
   if (!capabilities.steering || !active.session.steer) {
     return { disposition: "unsupported", activeTurnId: null };
@@ -10170,6 +10195,50 @@ function clearSteeringDeliveries(runId: string) {
     if (key.startsWith(`${runId}:`)) steeringDeliveries.delete(key);
 }
 
+/** One release owner for preparation failures, definitive refusals and committed answers.
+ * Preparations sharing a correlation cannot release each other's dispatched debt. */
+function releaseHeldSteeringInput(active: ActiveNativeSession, id: string, phase: "preparation" | "delivery") {
+  const reservation = active.holdSteeredInputs?.get(id);
+  if (!reservation) return;
+  if (phase === "preparation") reservation.preparing--;
+  else reservation.dispatched = false;
+  if (!reservation.preparing && !reservation.dispatched) active.holdSteeredInputs!.delete(id);
+}
+
+function reconcileHeldTurn(runId: string, active: ActiveNativeSession) {
+  void active.refreshHeldTurnWork?.().then(() => {
+    if (activeNativeSessions.get(runId) === active && (active.holdEndPending || active.holdCloseIntent)) return closeHeldNativeTurn(runId);
+  }).catch(error => logger.warn({ error, runId }, "could not reconcile held turn"));
+}
+
+// The separate paperclip-pi-driver package's src/drivers/pi/pi-rpc-driver.ts steer() emits the prefix.
+// Keep its three legacy phrases for one release while installed packs roll forward.
+const PI_STEER_NOT_DELIVERED = {
+  prefix: "pi_steer_not_delivered",
+  legacy: ["stale or inactive turn", "a person's Stop is ending this turn", "raced the turn end; not delivered"],
+} as const;
+
+/** Pi releases dispatched debt only for explicit non-delivery; other providers keep stock classification. */
+function rejectedTurnControl(active: ActiveNativeSession, error: unknown): "steering_stale_turn" | "steering_rejected" | "steering_unsupported" | null {
+  if (active.providerKind !== "pi_rpc") {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/stale|terminal|active turn/i.test(message)) return "steering_stale_turn";
+    if (/unsupported|unavailable|capability/i.test(message)) return "steering_unsupported";
+    return "steering_rejected";
+  }
+  const value = record(error);
+  const detail = error instanceof Error && typeof error.message === "string" ? error.message : typeof error === "string" ? error : "";
+  let envelope = "runnerCommandResult" in value ? record(value.runnerCommandResult) : null;
+  const wire = detail.match(/PRP command turn\.(?:steer|interrupt) failed:\s*(\{.*)$/s);
+  if (!envelope && wire) try { envelope = record(JSON.parse(wire[1])); } catch { return null; }
+  const result = envelope && ("result" in envelope ? record(envelope.result) : envelope);
+  const message = result ? result.message : detail;
+  if (typeof message !== "string" || (result ? result.code !== "command_execution_failed"
+    : /timeout|timed out|deadline|transport|disconnect|connection|indeterminate/i.test(message))) return null;
+  if (message.includes(PI_STEER_NOT_DELIVERED.legacy[0])) return "steering_stale_turn";
+  return message.includes(PI_STEER_NOT_DELIVERED.prefix) || PI_STEER_NOT_DELIVERED.legacy.slice(1).some(phrase => message.includes(phrase)) ? "steering_rejected" : null;
+}
+
 /** Dispatches a true same-turn steering message and resolves only after ack. */
 export async function steerNativeSession(input: {
   runId: string;
@@ -10185,36 +10254,58 @@ export async function steerNativeSession(input: {
       "The active native session is not attached.",
     );
   }
-  const capabilities = await active.session.capabilities();
-  if (!capabilities.steering || !active.session.steer) {
-    throw new NativeSessionSteeringError(
-      "steering_unsupported",
-      "This provider does not support same-turn steering.",
-    );
+  if (active.holdEndPending || active.holdCloseRequested) {
+    throw new NativeSessionSteeringError("steering_stale_turn", "This held turn is closing. Your message stays queued for the next run.");
   }
-  const snapshot = await active.session.snapshot();
-  const turnId = snapshot.activeTurnId ?? null;
-  if (!turnId) {
-    throw new NativeSessionSteeringError(
-      "steering_stale_turn",
-      "The target turn is no longer active.",
-    );
-  }
-
-  const deliveryKey = `${input.runId}:${input.correlationId}`;
-  let delivery = steeringDeliveries.get(deliveryKey);
-  if (!delivery) {
-    delivery = active.session
-      .steer({
-        turnId,
-        message: { role: "user", text: input.message },
-        correlationId: input.correlationId,
-      })
-      .then(() => ({ turnId }));
-    steeringDeliveries.set(deliveryKey, delivery);
-    void delivery.catch(() => {
-      steeringDeliveries.delete(deliveryKey);
-    });
+  // Reserve work before any asynchronous capability/snapshot reads. An old
+  // published final must not make a newly delivered follow-up look idle.
+  const idleBeforeReservation = active.heldIdle || (active.holdIdlePublicationVersion !== undefined &&
+    active.holdIdlePublicationVersion === active.holdActivityVersion);
+  active.heldIdle = false;
+  active.holdActivityVersion = (active.holdActivityVersion ?? 0) + 1;
+  // Reservation bookkeeping is not provider activity; preserve the last idle
+  // certificate across overlapping preparations. Real item activity invalidates it.
+  if (idleBeforeReservation) active.holdIdlePublicationVersion = active.holdActivityVersion;
+  const reservations = active.holdSteeredInputs ??= new Map();
+  const reservation = reservations.get(input.correlationId) ?? { preparing: 0, dispatched: false };
+  reservation.preparing++;
+  reservations.set(input.correlationId, reservation);
+  const closingTurn = () => new NativeSessionSteeringError("steering_stale_turn", "This held turn is closing. Your message stays queued for the next run.");
+  let delivery: Promise<{ turnId: string }>;
+  try {
+    await active.refreshHeldTurnWork?.();
+    if (active.holdEndPending || active.holdCloseRequested) throw closingTurn();
+    const capabilities = await active.session.capabilities();
+    if (!capabilities.steering || !active.session.steer) {
+      throw new NativeSessionSteeringError("steering_unsupported", "This provider does not support same-turn steering.");
+    }
+    const snapshot = await active.session.snapshot();
+    const turnId = snapshot.activeTurnId ?? null;
+    if (!turnId) throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
+    // A close can commit while either provider read is awaiting; never dispatch past it.
+    await active.refreshHeldTurnWork?.();
+    if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested) throw closingTurn();
+    const deliveryKey = `${input.runId}:${input.correlationId}`;
+    const cached = steeringDeliveries.get(deliveryKey);
+    if (cached) delivery = cached;
+    else {
+      reservation.dispatched = true; // Protect the provider-ACK -> durable ACK gap.
+      delivery = Promise.resolve().then(() => active.session.steer!({
+        turnId, message: { role: "user", text: input.message }, correlationId: input.correlationId,
+      })).then(() => ({ turnId }));
+      steeringDeliveries.set(deliveryKey, delivery);
+      void delivery.catch(error => {
+        if (!rejectedTurnControl(active, error)) return; // An uncertain Pi ACK still owes its answer.
+        if (steeringDeliveries.get(deliveryKey) === delivery) steeringDeliveries.delete(deliveryKey);
+        releaseHeldSteeringInput(active, input.correlationId, "delivery");
+        reconcileHeldTurn(input.runId, active);
+      });
+    }
+  } finally {
+    // Includes the first authority SELECT, capability/snapshot errors and fences:
+    // none dispatched this preparation. Recovery never needs an unrelated final.
+    releaseHeldSteeringInput(active, input.correlationId, "preparation");
+    reconcileHeldTurn(input.runId, active);
   }
   // The route still serializes queue mutations on the task until acknowledgement.
   // Reconciliation can acquire that task lock after success or a timeout; never
@@ -10241,38 +10332,79 @@ export async function steerNativeSession(input: {
     return acknowledged;
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (/stale|terminal|active turn/i.test(message)) {
-      throw new NativeSessionSteeringError(
-        "steering_stale_turn",
-        "The target turn is no longer active.",
-      );
-    }
-    if (/unsupported|unavailable|capability/i.test(message)) {
-      throw new NativeSessionSteeringError(
-        "steering_unsupported",
-        "This provider does not support same-turn steering.",
-      );
-    }
-    throw new NativeSessionSteeringError(
-      "steering_rejected",
-      "The provider rejected the steering message.",
-    );
+    const code = rejectedTurnControl(active, error);
+    if (!code) throw new NativeSessionSteeringError("steering_timeout", "Steering outcome is uncertain. Your message stays queued pending acknowledgement.");
+    throw new NativeSessionSteeringError(code, code === "steering_stale_turn" ? "The target turn is no longer active." : code === "steering_unsupported" ? "This provider does not support same-turn steering." : "The provider rejected the steering message.");
   } finally {
     if (timeout) clearTimeout(timeout);
   }
 }
 
+/** Shared close-at-next-idle door: committed answers, not an ACK or an old final,
+ * release the hold. No personStop state or cancel/requeue machinery. */
+export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
+  const active = activeNativeSessions.get(runId);
+  if (!active || active.cancelRequested || active.holdCloseRequested || active.holdCompletionOffering) return false;
+  // Latch intent before I/O, separately from the steering fence. A real offer
+  // may defer close until its answer; cleanup-only success must not lose close.
+  // Configuration/reset intents already latched by 0447 retain their fence.
+  active.holdCloseIntent = true;
+  active.holdCompletionOffering = true;
+  try {
+    await active.refreshHeldTurnWork?.();
+    if (!active.holdEndPending) {
+      const offered = await active.offerHeldCompletion?.();
+      // The return value also includes cleanup/already-terminal wakes. Only
+      // an offer with actual unanswered work is reason to defer the fence.
+      if (offered && await active.refreshHeldTurnWork?.() && !active.holdEndPending) return false;
+    }
+  } catch (error) {
+    // Keep the intent and fall through to the fenced, fresh authority read.
+    // A transient offer/read failure needs no unrelated final or manual retry;
+    // the durable wake remains owed to the ordinary release path.
+    logger.warn({ error, runId }, "held completion offer deferred to release");
+  } finally { active.holdCompletionOffering = false; }
+  if (activeNativeSessions.get(runId) !== active || active.cancelRequested || active.holdCloseRequested) return false;
+  active.holdEndPending = true;
+  active.holdCloseRequested = true;
+  try {
+    const pending = await active.refreshHeldTurnWork?.();
+    if (pending || !active.heldIdle) return false;
+    const outcome = await interruptNativeTurn({ runId, reason: "person_stop", onlyIfHeldIdle: true });
+    return Boolean(outcome && outcome !== "no_turn");
+  } finally {
+    if (!active.holdInterruptSent) active.holdCloseRequested = false;
+  }
+}
+
 /** A person's Stop ends the live turn only: the stock turn interrupt, never cancel (seam 0233). */
-export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number }): Promise<{ turnId: string } | "no_turn" | null> {
+export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean }): Promise<{ turnId: string } | "no_turn" | null> {
   const active = activeNativeSessions.get(input.runId);
   if (!active || active.cancelRequested || !active.session.interrupt) return active ? null : "no_turn";
-  const turnId = (await active.session.snapshot()).activeTurnId ?? null;
+  const activityVersion = active.holdActivityVersion;
+  const snapshot = await active.session.snapshot();
+  const turnId = snapshot.activeTurnId ?? null;
   if (!turnId) return "no_turn";
+  const pendingSteering = input.onlyIfHeldIdle && await active.refreshHeldTurnWork?.();
+  // The outer PRP turn remains open during the driver's hold. Check logical
+  // work again after snapshot, not merely whether that outer turn exists.
+  if (input.onlyIfHeldIdle && (activeNativeSessions.get(input.runId) !== active ||
+      !active.heldIdle || active.holdActivityVersion !== activityVersion || pendingSteering || active.cancelRequested ||
+      active.holdPendingItems?.size || snapshot.pendingRuntimeRequests?.length)) return "no_turn";
+  if (input.onlyIfHeldIdle) {
+    if (active.holdInterruptSent) return "no_turn";
+    active.holdInterruptSent = true;
+  }
   let timeout: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
-      active.session.interrupt({ turnId, reason: input.reason }),
+      Promise.resolve().then(() => active.session.interrupt!({ turnId, reason: input.reason })).catch(error => {
+        if (input.onlyIfHeldIdle && active.providerKind === "pi_rpc" && rejectedTurnControl(active, error)) {
+          active.holdInterruptSent = false;
+          active.holdCloseRequested = false;
+        }
+        throw error;
+      }),
       new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => reject(new Error("native_turn_interrupt_timeout")), input.timeoutMs ?? 10_000);
       }),
@@ -12317,6 +12449,34 @@ async function executePaperclipNativeSessionAttempt(
         }
       },
       onCommittedEvent: async (event, cursor) => {
+        const active = input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true
+          ? activeNativeSessions.get(input.execution.binding.runId) : undefined;
+        if (active && (event.eventType === "turn.started" || event.eventType === "item.started" || event.eventType === "item.delta")) {
+          active.heldIdle = false;
+          active.holdActivityVersion = (active.holdActivityVersion ?? 0) + 1;
+        }
+        if (active && event.itemId) {
+          if (event.eventType === "item.started") (active.holdPendingItems ??= new Set()).add(event.itemId);
+          if (event.eventType === "item.completed") active.holdPendingItems?.delete(event.itemId);
+        }
+        const activityVersion = active?.holdActivityVersion;
+        const published = await publishContinuousNativeReply({ db: input.db, execution: input.execution, event, cursor });
+        const pendingSteering = published && active ? await active.refreshHeldTurnWork?.() : false;
+        if (published && active && !active.holdPendingItems?.size && active.holdActivityVersion === activityVersion) {
+          active.holdIdlePublicationVersion = activityVersion;
+        }
+        if (published && active && !pendingSteering && !active.holdPendingItems?.size && activeNativeSessions.get(input.execution.binding.runId) === active &&
+            active.holdActivityVersion === activityVersion && input.execution.provider.kind === "pi_rpc" &&
+            input.execution.provider.conversationMode === true) {
+          active.heldIdle = true;
+          if (active.holdEndPending || active.holdCloseIntent) void closeHeldNativeTurn(input.execution.binding.runId).catch(error =>
+            logger.warn({ error, runId: input.execution.binding.runId }, "could not close latched held turn"));
+          // Do not join a provider command from its event-persistence callback.
+          // The same check also runs after enqueue, covering both arrival orders.
+          void import("../../modules/wake-queue/index.js").then(({ closeConversationResetHold }) =>
+            closeConversationResetHold(input.db, input.execution.binding)).catch(error =>
+              logger.warn({ error, runId: input.execution.binding.runId }, "could not close reset hold"));
+        }
         if (event.eventType === "run.result.proposed") {
           const at = Date.now();
           await trace.record({name:"completion.tool_accepted",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
@@ -12635,7 +12795,10 @@ async function executePaperclipNativeSessionAttempt(
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
   let releaseGoalController: (() => void) | null = null;
+  let releaseHeldConfigurationObserver: (() => void) | undefined;
   const releaseRegisteredGoalController = () => {
+    releaseHeldConfigurationObserver?.();
+    releaseHeldConfigurationObserver = undefined;
     // The controller is assigned from the asynchronous onSession callback.
     // Keep release idempotent without relying on TypeScript's synchronous
     // control-flow model for that callback assignment.
@@ -13535,8 +13698,27 @@ async function executePaperclipNativeSessionAttempt(
                 }
               }
               if (session) {
-                const active: ActiveNativeSession = { session, cancelRequested: false, admissionAbort: new AbortController() };
+                const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController() };
                 activeNativeSessions.set(input.execution.binding.runId, active);
+                if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true) {
+                  active.offerHeldCompletion = async () => {
+                    const { offerHeldChatCompletions } = await import("../chat-completion-delivery.js");
+                    return offerHeldChatCompletions(input.db, input.execution.binding);
+                  };
+                  active.refreshHeldTurnWork = async () => {
+                    const work = await readHeldNativeTurnWork(input.db, input.execution.binding);
+                    if (!work) return true;
+                    if (work.endRequested) active.holdEndPending = true;
+                    for (const id of work.answered) releaseHeldSteeringInput(active, id, "delivery");
+                    const pending = work.unanswered || Boolean(active.holdSteeredInputs?.size);
+                    if (pending) active.heldIdle = false;
+                    else if (active.holdIdlePublicationVersion !== undefined && active.holdIdlePublicationVersion === active.holdActivityVersion && !active.holdPendingItems?.size) active.heldIdle = true;
+                    return pending;
+                  };
+                  const reconcile = () => reconcileHeldTurn(input.execution.binding.runId, active);
+                  releaseHeldConfigurationObserver = observeHeldNativeConfiguration(input.db, input.execution.binding, reconcile);
+                  reconcile(); // Includes changes committed before attachment or a controller replacement.
+                }
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 const stopBeforeProviderTurn = startup?.stopRequested === true && startup.sessionPublished !== true
                   && startup.providerWorkMayPrecede !== true;
@@ -14572,6 +14754,7 @@ async function executePaperclipNativeSessionAttempt(
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {
+    releaseHeldConfigurationObserver?.();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.

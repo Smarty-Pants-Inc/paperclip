@@ -22,7 +22,23 @@ import { publishContinuousNativeReply } from "./native-continuous-reply.js";
 import { answeredContinuousHeldRun, readContinuousSessionInput } from "./continuous-session-input.js";
 import { requeueContinuousUnanswered } from "./native-continuous-unanswered.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { deliverConversationComments } from "../agent-conversations.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
 
+const heldSteering = vi.hoisted(() => ({ available: false, reject: false, sent: [] as string[], ack: undefined as Promise<void> | undefined,
+  onSend: undefined as ((commentId: string) => Promise<void>) | undefined }));
+vi.mock("./native-session-executor.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./native-session-executor.js")>();
+  return { ...actual,
+    getNativeSessionSteeringState: async () => ({ disposition: heldSteering.available ? "available" : "temporarily_unavailable", activeTurnId: heldSteering.available ? "held-turn" : null }),
+    steerNativeSession: async (input: { correlationId: string }) => {
+      if (heldSteering.reject) throw new actual.NativeSessionSteeringError("steering_stale_turn", "This held turn is closing. Your message stays queued for the next run.");
+      await heldSteering.onSend?.(input.correlationId);
+      heldSteering.sent.push(input.correlationId); await heldSteering.ack; return { turnId: "held-turn" };
+    },
+  };
+});
 const runLogReads = vi.hoisted(() => [] as unknown[]);
 const presentationAuthorization = vi.hoisted(() => ({ override: null as string | null }));
 vi.mock("../chat-run-publications.js", async (importOriginal) => {
@@ -115,6 +131,556 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(wake.finishedAt).not.toBeNull();
   });
 
+  it("hold seam v2: a fenced steering race preserves the wake for an answered next run at the new level", async () => {
+    const { createQueuedCommentSteeringAdapter, readBoardQueuedComments } = await import("../../modules/wake-queue/adapters/queued-comment-board-postgres.js");
+    const { createSteerQueuedComment } = await import("../../modules/wake-queue/application/queued-comment-use-cases.js");
+    const { agentService } = await import("../agents.js");
+    const steeringFlag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    heldSteering.available = true; heldSteering.reject = true; heldSteering.sent = [];
+    let queued!: { id: string; commentId: string };
+    const { getServerAdapter, registerServerAdapter } = await import("../../adapters/index.js");
+    const nativeMode = await import("./runtime-mode.js");
+    const savedAdapter = getServerAdapter("paperclip_runner");
+    let heartbeat: ReturnType<typeof import("../heartbeat.js").heartbeatService> | undefined;
+    let worker: ReturnType<NonNullable<typeof heartbeat>["registerDeferredReceiptWork"]> | undefined;
+    let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
+    let restoreMode: (() => void) | undefined;
+    try {
+      const f = await fixture(true, { beforeFinalize: async scope => {
+        await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, scope.issueId));
+        const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+        const [comment] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
+          authorType: "user", authorUserId: opening.authorUserId, body: "Use the new level on the next run" }).returning();
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: scope.agentId,
+          source: "on_demand", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+          requestedByActorType: "user", requestedByActorId: opening.authorUserId,
+          payload: { issueId: scope.issueId, _paperclipWakeContext: { wakeReason: "issue_commented", wakeCommentIds: [comment.id] } } }).returning();
+        queued = { id: wake.id, commentId: comment.id };
+        const actor = { actorType: "agent" as const, actorId: scope.agentId, agentId: scope.agentId, runId: scope.runId, agentApiKeyId: null };
+        const before = await readBoardQueuedComments({ executor: db, issue, activeRun: run, actor });
+        await agentService(db).update(scope.agentId, { adapterConfig: {
+          provider: "pi_rpc", sessionContinuity: "continuous", piRpcThinkingLevel: "high",
+        } });
+        // Eligibility was read before the commit; the actual delivery now refuses.
+        const steer = createSteerQueuedComment(createQueuedCommentSteeringAdapter(db));
+        await expect(steer({ issue, actor, queueId: wake.id, commentId: comment.id, targetRunId: run.id, revision: before.revision }))
+          .rejects.toMatchObject({ code: "steering_stale_turn", message: expect.stringContaining("stays queued for the next run") });
+        const [pending] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+        expect(pending).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: wake.payload });
+        const visible = await readBoardQueuedComments({ executor: db, issue, activeRun: run, actor });
+        expect(visible.entries.map(entry => entry.comment.id)).toEqual([comment.id]);
+        expect(visible.state).toBe("deferred");
+        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+        expect(saved.resultJson?.heldNativeConfigurationEnd).toBe(true);
+        expect(saved.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
+        expect(heldSteering.sent).toEqual([]);
+      } });
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: f.userId,
+        principalType: "user", status: "active", membershipRole: "member" });
+      // The fixture commits finalization without the executor's release callback.
+      await db.update(issues).set({ responsibleUserId: f.userId, executionRunId: null }).where(eq(issues.id, f.issueId));
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+      const dispatched: string[] = [];
+      registerServerAdapter({ ...savedAdapter, execute: async input => {
+        dispatched.push(input.runId);
+        expect(input.context.wakeCommentIds).toContain(queued.commentId);
+        expect(input.config.piRpcThinkingLevel).toBe("high");
+        await issueService(db).addComment(f.issueId, "The queued message was answered with the new level.", { agentId: f.agentId, runId: input.runId });
+        return { exitCode: 0, signal: null, timedOut: false, resultJson: {}, summary: "Queued message answered" };
+      } });
+      const mode = vi.spyOn(nativeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({ kind: "legacy",
+        reason: "persisted_legacy_selection", resolverVersion: nativeMode.NATIVE_RUNTIME_PROFILE_RESOLVER_VERSION });
+      restoreMode = () => mode.mockRestore();
+      heartbeat = (await import("../heartbeat.js")).heartbeatService(db);
+      const errors: unknown[] = [];
+      coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true, onError: error => errors.push(error) });
+      worker = heartbeat.registerDeferredReceiptWork(coordinator, () => true);
+      await worker.ready;
+      await vi.waitFor(async () => {
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queued.id));
+        expect(wake, JSON.stringify({ errors, dispatched })).toMatchObject({ status: "completed", runId: dispatched[0] });
+        expect(wake.runId).not.toBe(f.runId);
+      }, { timeout: 8_000 });
+      await heartbeat.drainActiveRunExecutions();
+      const replies = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
+        eq(issueComments.createdByRunId, dispatched[0]), eq(issueComments.body, "The queued message was answered with the new level.")));
+      expect(replies).toHaveLength(1);
+      expect(dispatched).toHaveLength(1);
+    } finally {
+      worker?.stop(); await coordinator?.stop();
+      await heartbeat?.drainActiveRunExecutions();
+      restoreMode?.(); registerServerAdapter(savedAdapter);
+      heldSteering.available = false; heldSteering.reject = false;
+      if (steeringFlag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = steeringFlag;
+    }
+  });
+
+  it("plugin agent comment commits, steers into the held chat, and is answered once without tray residue", async () => {
+    const { buildHostServices } = await import("../plugin-host-services.js");
+    const { readBoardQueuedComments } = await import("../../modules/wake-queue/adapters/queued-comment-board-postgres.js");
+    const flag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    const bridgeIds = process.env.PAPERCLIP_CONVERSATION_INPUT_PLUGIN_IDS;
+    process.env.PAPERCLIP_CONVERSATION_INPUT_PLUGIN_IDS = "plugin-record-id";
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    heldSteering.available = true; heldSteering.sent = [];
+    const observer = createDb(external ?? database!.connectionString);
+    let commitObservedAtDelivery = false;
+    try {
+      await fixture(true, { beforeFinalize: async scope => {
+        await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+        const [sender] = await db.insert(agents).values({ companyId: scope.companyId, name: "Bridge author", adapterType: "process" }).returning();
+        await expect(issueService(db).addComment(scope.issueId, "Untrusted assistant output", { agentId: sender.id }))
+          .rejects.toThrow("Only this conversation's agent can post agent messages");
+        const [chat] = await db.select().from(issues).where(eq(issues.id, scope.issueId));
+        const userId = chat.conversationUserId!;
+        await db.insert(companyMemberships).values({ companyId: scope.companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+        const { attentionService } = await import("../attention.js");
+        const personAttention = () => attentionService(db).list(scope.companyId, { userId, view: "mine",
+          actor: { type: "board", source: "session", userId, companyIds: [scope.companyId], isInstanceAdmin: false } });
+        expect((await personAttention()).items).toEqual([]);
+        const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }) } as never,
+          undefined, { heartbeatRuntimeEnv: {} });
+        const unrelated = buildHostServices(db, "unrelated-plugin-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }) } as never,
+          undefined, { heartbeatRuntimeEnv: {} });
+        await expect(unrelated.issues.createComment({ companyId: scope.companyId, issueId: scope.issueId,
+          authorAgentId: sender.id, body: "Unapproved plugin input" })).rejects.toThrow("Only this conversation's agent");
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, scope.agentId))).toEqual([]);
+        expect(heldSteering.sent).toEqual([]);
+        heldSteering.onSend = async commentId => {
+          // An independent PostgreSQL connection can see neither an uncommitted
+          // comment nor admission wake. This runs INSIDE the delivery callback.
+          expect((await observer.select().from(issueComments).where(eq(issueComments.id, commentId)))[0].authorAgentId).toBe(sender.id);
+          const wakes = await observer.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, scope.agentId));
+          expect(wakes).toEqual([expect.objectContaining({ status: "deferred_issue_execution", requestedByActorId: sender.id })]);
+          expect(JSON.stringify(wakes[0].payload)).toContain(commentId);
+          commitObservedAtDelivery = true;
+        };
+        const comment = await services.issues.createComment({ companyId: scope.companyId, issueId: scope.issueId,
+          authorAgentId: sender.id, body: "Bridge agent asks for a held reply" });
+        // Separate root-DB reads prove both authored comment and admission are
+        // committed, not visible only inside a comment/admission transaction.
+        expect((await db.select().from(issueComments).where(eq(issueComments.id, comment.id)))[0].authorAgentId).toBe(sender.id);
+        expect(heldSteering.sent).toEqual([comment.id]);
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, scope.agentId));
+        expect(wake).toMatchObject({ status: "cancelled", requestedByActorType: "agent", requestedByActorId: sender.id });
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        expect(run.resultJson?.queuedSteeringAcknowledgements).toMatchObject({ [comment.id]: { status: "acknowledged" } });
+        const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          sourceEventId: "plugin-held-answer", itemId: "plugin-held-answer", payload: { kind: "agentMessage", channel: "final",
+            text: "Bridge held reply answered once.", answers: [comment.id] } };
+        const execution = { binding: scope, provider: { kind: "pi_rpc" as const } };
+        await publishContinuousNativeReply({ db, execution, event, cursor: 171 });
+        await publishContinuousNativeReply({ db, execution, event, cursor: 171 });
+        const replies = await db.select().from(issueComments).where(and(eq(issueComments.issueId, scope.issueId), eq(issueComments.body, event.payload.text)));
+        expect(replies).toHaveLength(1);
+        const [issue] = await db.select().from(issues).where(eq(issues.id, scope.issueId));
+        const board = await readBoardQueuedComments({ executor: db, issue, activeRun: run,
+          actor: { actorType: "agent", actorId: sender.id, agentId: sender.id, runId: null, agentApiKeyId: null } });
+        expect(board.entries).toEqual([]);
+        const personTray = await personAttention();
+        expect(personTray.items).toEqual([]);
+        expect((await personAttention()).items).toEqual([]); // Fresh read, not cached sender queue state.
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, scope.agentId))).toHaveLength(1);
+        process.stdout.write(`PLUGIN_HELD ${JSON.stringify({ runId: scope.runId, commentId: comment.id, wakeId: wake.id,
+          wakeStatus: wake.status, replies: replies.map(reply => reply.id), tray: board.entries, personTray: personTray.items,
+          sent: heldSteering.sent, commitObservedAtDelivery })}\n`);
+      } });
+    } finally {
+      heldSteering.onSend = undefined;
+      heldSteering.available = false;
+      await observer.$client.end();
+      if (bridgeIds === undefined) delete process.env.PAPERCLIP_CONVERSATION_INPUT_PLUGIN_IDS;
+      else process.env.PAPERCLIP_CONVERSATION_INPUT_PLUGIN_IDS = bridgeIds;
+      if (flag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = flag;
+    }
+  });
+
+  it.each(["drain", "reset", "non-pi", "paperclip", "unavailable", "agent", "other-agent", "mixed", "flag-off", "issue_children_completed", "execution_review_requested", "issue_completed", "system", "notice", "fresh"])("consumes deferred messages only at a steerable continuous final (%s)", async scenario => {
+    const shouldDrain = scenario === "drain" || scenario === "other-agent" || scenario === "mixed";
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const wakeIds = [randomUUID(), randomUUID()];
+    heldSteering.sent = [];
+    const steeringFlag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    heldSteering.available = scenario !== "unavailable";
+    if (scenario === "flag-off") process.env.PAPERCLIP_AGENT_CHAT_STEERING = "false";
+    try {
+      const f = await fixture(true, { beforeFinalize: async scope => {
+        const provider = scenario === "non-pi" ? "codex" : "pi_rpc";
+        await db.update(agents).set({ adapterConfig: { provider, sessionContinuity: scenario === "paperclip" ? "paperclip" : "continuous" } }).where(eq(agents.id, scope.agentId));
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+        const fromAgent = !["drain", "reset", "mixed"].includes(scenario);
+        const [sender] = await db.insert(agents).values({ companyId: scope.companyId, name: "Agent A", adapterType: "process" }).returning();
+        await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+          authorType: scenario === "system" ? "system" as const : fromAgent || (scenario === "mixed" && index === 1) ? "agent" as const : "user" as const,
+          authorUserId: fromAgent || (scenario === "mixed" && index === 1) ? null : opening.authorUserId,
+          authorAgentId: fromAgent || (scenario === "mixed" && index === 1) ? scenario === "agent" ? scope.agentId : sender.id : null,
+          ...(scenario === "notice" ? { metadata: { version: 1 as const, sections: [], authorizationReason: "allow_chat_run_presentation" } } : {}),
+          body: scenario === "reset" && index === 0 ? "/new" : `Queued question ${index}` })));
+        await db.insert(agentWakeupRequests).values(wakeIds.map((id, index) => ({ id, companyId: scope.companyId, agentId: scope.agentId,
+          source: "on_demand", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user",
+          requestedByActorId: opening.authorUserId, requestedAt: new Date(1000 + index),
+          payload: { issueId: scope.issueId, _paperclipWakeContext: { wakeReason: ["issue_children_completed", "execution_review_requested", "issue_completed"].includes(scenario) ? scenario : "issue_commented",
+            forceFreshSession: scenario === "fresh", wakeCommentIds: index === 0 ? ids.slice(0, 2) : ids.slice(2) } } })));
+        const execution = { binding: scope, provider: { kind: provider as "pi_rpc" | "codex" } };
+        const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          sourceEventId: "drain-final", itemId: "drain:m1:b0", payload: { kind: "agentMessage", channel: "final", text: "Opening answer." } };
+        const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
+        await Promise.all([publishContinuousNativeReply({ db, execution, event, cursor: 171 }), publishContinuousNativeReply({ db, execution, event, cursor: 171 }),
+          ...(scenario === "mixed" ? [steerCommittedQueuedComment(db, { ...scope, commentId: ids[1] })] : [])]);
+        const wakes = await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.id} in (${sql.join(wakeIds.map(id => sql`${id}`), sql`, `)})`);
+        expect(wakes.map(wake => wake.status)).toEqual(wakeIds.map(() => shouldDrain ? "cancelled" : "deferred_issue_execution"));
+        expect(heldSteering.sent).toEqual(shouldDrain ? ids : []);
+        if (shouldDrain) {
+          const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+          expect(Object.keys(saved.resultJson!.queuedSteeringAcknowledgements as object).sort()).toEqual([...ids].sort());
+          // A new message admitted while held must first consume an older head.
+          const lateIds = [randomUUID(), randomUUID()];
+          await db.insert(issueComments).values(lateIds.map(id => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+            authorType: "user" as const, authorUserId: opening.authorUserId, body: "A later held message" })));
+          await db.insert(agentWakeupRequests).values(lateIds.map((id, index) => ({ companyId: scope.companyId, agentId: scope.agentId,
+            source: "on_demand", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedAt: new Date(2000 + index),
+            payload: { issueId: scope.issueId, _paperclipWakeContext: { wakeReason: "issue_commented", wakeCommentIds: [id] } } })));
+          await deliverConversationComments(db, { id: scope.issueId, companyId: scope.companyId, conversationAgentId: scope.agentId }, async () => null);
+          expect(heldSteering.sent).toEqual([...ids, ...lateIds]);
+        }
+      } });
+      // End-of-run finalization/recovery cannot promote a wake already consumed by normal steering.
+      const before = [...heldSteering.sent];
+      await finalizeNativeRun({ db, runId: f.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
+      await requeueContinuousUnanswered(db, { id: f.runId, companyId: f.companyId });
+      expect(heldSteering.sent).toEqual(before);
+      if (shouldDrain) expect(await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")))).toEqual([]);
+    } finally {
+      heldSteering.available = false;
+      if (steeringFlag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = steeringFlag;
+    }
+  });
+
+  it.each(["turn.started", "turn.accepted"] as const)("drains a cold-start deferred person wake at committed %s, not again at the final", async eventType => {
+    const commentId = randomUUID(), wakeId = randomUUID();
+    const steeringFlag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    heldSteering.sent = [];
+    heldSteering.available = false;
+    try {
+      await fixture(true, { beforeFinalize: async scope => {
+        await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+        await db.insert(issueComments).values({ id: commentId, companyId: scope.companyId, issueId: scope.issueId,
+          authorType: "user", authorUserId: opening.authorUserId, body: "Sent while Starting…" });
+        await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: scope.companyId, agentId: scope.agentId,
+          source: "on_demand", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+          requestedByActorType: "user", requestedByActorId: opening.authorUserId,
+          payload: { issueId: scope.issueId, _paperclipWakeContext: { wakeReason: "issue_commented", wakeCommentIds: [commentId] } } });
+        const execution = { binding: scope, provider: { kind: "pi_rpc" as const } };
+        const port = new PaperclipControlPlanePort(db, { ...scope, sessionId: run.nativeSessionId!,
+          sourceInstanceId: run.runnerInstanceId!, controlPlaneSourceInstanceId: "cold-start-control",
+          completionContractId: run.completionContractId!, completionContractSha256: run.completionContractSha256! }, {
+          onCommittedEvent: async (event, cursor) => { await publishContinuousNativeReply({ db, execution, event, cursor }); },
+          onDuplicateEvent: async (event, cursor) => { await publishContinuousNativeReply({ db, execution, event, cursor }); },
+        });
+        const event: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1,
+          sourceEventId: `${run.runnerInstanceId}:cold-start`, sourceInstanceId: run.runnerInstanceId!, sourceSeq: 1,
+          sourceKind: "runner", runId: scope.runId, normalizedSessionId: run.nativeSessionId!, turnId: "held-turn",
+          eventType, priority: 0, emittedAt: new Date().toISOString(), payload: {} };
+        // Admission during startup cannot send before the provider owns a turn.
+        await deliverConversationComments(db, { id: scope.issueId, companyId: scope.companyId, conversationAgentId: scope.agentId }, async () => null);
+        expect(heldSteering.sent).toEqual([]);
+        expect(run.resultJson?.continuousReplies).toBeUndefined();
+        heldSteering.available = true;
+        let acknowledge!: () => void;
+        heldSteering.ack = new Promise<void>(resolve => { acknowledge = resolve; });
+        const started = port.appendEvent(event);
+        try {
+          // Ingestion must return and accept a later event even while steering
+          // waits for the provider. A replay must not send the queued head twice.
+          await expect(Promise.race([started.then(receipt => receipt.disposition),
+            new Promise(resolve => setTimeout(() => resolve("blocked_by_steering"), 1000))])).resolves.toBe("committed");
+          await vi.waitFor(() => expect(heldSteering.sent).toEqual([commentId]));
+          expect((await port.appendEvent(event)).disposition).toBe("duplicate");
+          expect((await port.appendEvent({ ...event, eventType: "item.started", sourceSeq: 2,
+            sourceEventId: `${run.runnerInstanceId}:after-start`, itemId: "cold-final:m1:b0" })).disposition).toBe("committed");
+        } finally {
+          acknowledge();
+          await started;
+          heldSteering.ack = undefined;
+        }
+        await vi.waitFor(async () => {
+          const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+          const [steered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+          expect(wake.status).toBe("cancelled");
+          expect(steered.resultJson?.queuedSteeringAcknowledgements).toMatchObject({ [commentId]: { status: "acknowledged" } });
+          expect(steered.resultJson?.continuousReplies).toBeUndefined();
+        });
+        await port.appendEvent({ ...event, eventType: "item.completed", sourceSeq: 3,
+          sourceEventId: `${run.runnerInstanceId}:cold-final`, itemId: "cold-final:m1:b0",
+          payload: { kind: "agentMessage", channel: "final", text: "Opening answer including your startup message." } });
+        expect(heldSteering.sent).toEqual([commentId]);
+        const [answered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        expect(answered.resultJson?.continuousReplies).toMatchObject({ "cold-final:m1:b0": { questionCommentIds: [opening.id, commentId] } });
+      } });
+    } finally {
+      heldSteering.available = false;
+      if (steeringFlag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = steeringFlag;
+    }
+  });
+
+  // RFL 0462 exact probes: real PostgreSQL claims, board selection and publication.
+  async function seamInputs(scope: { companyId: string; issueId: string; runId: string; agentId: string }) {
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+    const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+    const queueComment = async (body: string, agent = false) => {
+      const [comment] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
+        authorType: agent ? "agent" : "user", authorUserId: agent ? null : opening.authorUserId,
+        authorAgentId: agent ? scope.agentId : null, body }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: scope.agentId,
+        source: "on_demand", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: opening.authorUserId,
+        payload: { issueId: scope.issueId, _paperclipWakeContext: { wakeReason: "issue_commented", wakeCommentIds: [comment.id] } } }).returning();
+      return { comment, wake };
+    };
+    const c = await queueComment("C: also check production");
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId: scope.companyId, issueId: scope.issueId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: scope.runId, createdByAgentId: scope.agentId,
+      resolvedByUserId: opening.authorUserId, resolvedAt: new Date(), title: "Choose environment",
+      payload: { version: 1, questions: [{ id: "env", prompt: "Which environment?", selectionMode: "single", required: true,
+        options: [{ id: "production", label: "Production" }] }] },
+      result: { version: 1, answers: [{ questionId: "env", optionIds: ["production"] }] } }).returning();
+    const [cardWake] = await db.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: scope.agentId,
+      source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: opening.authorUserId,
+      payload: { issueId: scope.issueId, mutation: "interaction", interactionId: card.id, interactionStatus: "answered" } }).returning();
+    const input = await claimFirstTurnQueuedInput(db, scope);
+    expect(input).toContain(c.comment.id); expect(input).toContain(card.id);
+    const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId)))[0];
+    const wakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, scope.companyId));
+    const board = async () => {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, scope.issueId));
+      return readBoardQueuedComments({ executor: db, issue, activeRun: await readRun(),
+        actor: { actorType: "user", actorId: opening.authorUserId!, agentId: null, runId: null, agentApiKeyId: null } });
+    };
+    const publish = async (itemId: string, answers: string[], cursor = 180) => publishContinuousNativeReply({ db, cursor,
+      execution: { binding: scope, provider: { kind: "pi_rpc" } }, event: { eventType: "item.completed", runId: scope.runId,
+        normalizedSessionId: run.nativeSessionId!, sourceEventId: itemId, itemId,
+        payload: { kind: "agentMessage", channel: "final", text: `Reply ${itemId}`, answers } } });
+    return { run, opening, c, card, cardWake, input, queueComment, readRun, wakes, board, publish };
+  }
+
+  it.each(["empty", "other", "opening-first"] as const)("0462 RFL: retains submitted-input aliases until actually answered (%s first final)", async mode => {
+    heldSteering.available = false;
+    await fixture(true, { beforeFinalize: async scope => {
+      const s = await seamInputs(scope);
+      const other = await s.queueComment("Unrelated question");
+      if (mode !== "opening-first") {
+        await s.publish("rfl-F1", mode === "empty" ? [] : [other.comment.id]);
+        const first = (await s.readRun()).resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+        expect(first["rfl-F1"].questionCommentIds).toEqual(mode === "empty" ? [] : [other.comment.id]);
+        expect((await s.wakes()).filter(w => [s.c.wake.id, s.cardWake.id].includes(w.id)).map(w => w.status))
+          .toEqual(["deferred_issue_execution", "deferred_issue_execution"]);
+        // Claimed but unanswered input stays hidden, not consumed.
+        expect((await s.board()).entries.map(e => e.comment.id)).not.toContain(s.card.id);
+      }
+      await s.publish("rfl-F2", [s.opening.id], 181);
+      const saved = await s.readRun();
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(replies["rfl-F2"].questionCommentIds).toEqual([s.opening.id, s.c.comment.id, s.card.id]);
+      expect((await s.wakes()).filter(w => [s.c.wake.id, s.cardWake.id].includes(w.id)).every(w => w.status === "cancelled" && w.finishedAt)).toBe(true);
+      await s.publish("rfl-F2", [s.opening.id], 181); // Event replay creates no second comment.
+      await s.publish("rfl-F3", [s.opening.id], 182); // Already answered IDs are never reassigned.
+      const after = (await s.readRun()).resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(after["rfl-F3"].questionCommentIds).toEqual([]);
+      expect((await comments(scope.runId)).map(c => c.body).sort()).toEqual(mode === "opening-first"
+        ? ["Reply rfl-F2", "Reply rfl-F3"] : ["Reply rfl-F1", "Reply rfl-F2", "Reply rfl-F3"]);
+      console.info("0462_RFL_ALIAS", JSON.stringify({ mode, runId: scope.runId, replies: after,
+        wakes: (await s.wakes()).map(w => ({ id: w.id, status: w.status })) }));
+    } });
+  });
+
+  it.each(["before-acceptance", "after-acceptance", "after-final-ingest"] as const)("0462 RFL: finalization recovers a failed sealed turn without losing its card (%s)", async stage => {
+    heldSteering.available = false;
+    let s!: Awaited<ReturnType<typeof seamInputs>>;
+    const f = await fixture(true, { failed: true, succeed: false, beforeFinalize: async scope => {
+      s = await seamInputs(scope);
+      if (stage !== "before-acceptance") await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId,
+        runId: scope.runId, agentId: scope.agentId, seq: 171, eventType: "turn.accepted", payload: {} });
+      if (stage === "after-final-ingest") for (const [index, answers] of [[], [s.opening.id]].entries()) {
+        // Ingestion committed; publication never ran. The normal finalizer must
+        // recover both finals before release, not infer consumption from claim.
+        await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId,
+          seq: 172 + index, eventType: "item.completed", payload: { prpEvent: { runId: scope.runId,
+            normalizedSessionId: s.run.nativeSessionId, sourceEventId: `crash-F${index}`, itemId: `crash-F${index}`,
+            payload: { kind: "agentMessage", channel: "final", text: `Recovered F${index}`, answers } } } });
+      }
+      expect(await comments(scope.runId)).toHaveLength(0);
+      expect((await s.wakes()).every(w => w.status === "deferred_issue_execution")).toBe(true);
+    } });
+    // Use the production terminal projection, not a manual status update.
+    await finalizeNativeRun({ db, runId: f.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    expect((await s.readRun()).status).toBe("failed");
+    const answered = stage === "after-final-ingest";
+    const recoveredWakes = await s.wakes();
+    const sealedWakes = recoveredWakes.filter(w => [s.c.wake.id, s.cardWake.id].includes(w.id));
+    expect(sealedWakes).toHaveLength(2);
+    expect(sealedWakes.every(w => w.status === (answered ? "cancelled" : "deferred_issue_execution"))).toBe(true);
+    expect(recoveredWakes.some(w => w.status === "queued" && w.payload?.retryCause === "native_run_failed")).toBe(!answered);
+    if (answered) {
+      for (let replay = 0; replay < 2; replay++) await recoverCommittedNativeChatResponse(db, f.input);
+      expect((await comments(f.runId)).map(c => c.body).sort()).toEqual(["Recovered F0", "Recovered F1"]);
+      expect((await s.readRun()).resultJson?.continuousReplies).toMatchObject({ "crash-F0": { questionCommentIds: [] },
+        "crash-F1": { questionCommentIds: [s.opening.id, s.c.comment.id, s.card.id] } });
+    }
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
+      nativeSessionId: randomUUID(), runtimeMode: "native", status: "running", responsibleUserId: f.userId,
+      retryOfRunId: f.runId, contextSnapshot: (await s.readRun()).contextSnapshot });
+    await db.update(issues).set({ executionRunId: nextRunId }).where(eq(issues.id, f.issueId));
+    const nextInput = await claimFirstTurnQueuedInput(db, { ...f.input, agentId: f.agentId, runId: nextRunId });
+    if (answered) expect(nextInput).toBeNull();
+    else { expect(nextInput).toContain(s.card.id); expect(nextInput).toContain('"optionIds": ['); }
+    console.info("0462_RFL_RECOVERY", JSON.stringify({ stage, runId: f.runId, nextRunId, nextInput,
+      wakes: (await s.wakes()).map(w => ({ id: w.id, status: w.status })) }));
+  });
+
+  it("0462 RFL: mixed claimed C plus unclaimed agent A cannot hide later person P from board or drain", async () => {
+    const flag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    heldSteering.available = true; heldSteering.sent = [];
+    try {
+      await fixture(true, { beforeFinalize: async scope => {
+        const s = await seamInputs(scope);
+        const a = await s.queueComment("A: automated report", true);
+        await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, a.wake.id));
+        await db.update(agentWakeupRequests).set({ requestedAt: new Date(1000), payload: { issueId: scope.issueId,
+          _paperclipWakeContext: { wakeReason: "issue_commented", wakeCommentIds: [s.c.comment.id, a.comment.id] } } })
+          .where(eq(agentWakeupRequests.id, s.c.wake.id));
+        await s.queueComment("A2: later automated report", true);
+        const p = await s.queueComment("P: later human question");
+        expect((await s.board()).entries.map(e => e.comment.id)).toEqual([p.comment.id]);
+        await drainContinuousPersonMessages(db, scope, { beforeFirstReply: true });
+        expect(heldSteering.sent).toEqual([p.comment.id]);
+        await drainContinuousPersonMessages(db, scope, { beforeFirstReply: true });
+        expect(heldSteering.sent).toEqual([p.comment.id]);
+        expect((await s.board()).entries.map(e => e.comment.id)).toEqual([a.comment.id]);
+        console.info("0462_RFL_SELECTOR", JSON.stringify({ runId: scope.runId, claimedC: s.c.comment.id,
+          agentA: a.comment.id, personP: p.comment.id, steers: heldSteering.sent }));
+      } });
+    } finally {
+      heldSteering.available = false;
+      if (flag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = flag;
+    }
+  });
+
+  it.each(["comment-before", "card-before", "card-after", "comment-before-card-after", "card-before-card-after", "comment-window", "card-window"] as const)("seals pending held-conversation input into the submitted turn (%s)", async scenario => {
+    const steeringFlag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    heldSteering.available = true; heldSteering.sent = [];
+    try {
+      await fixture(true, { beforeFinalize: async scope => {
+        await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+        const queue = async (card = !scenario.startsWith("comment")) => {
+          const id = randomUUID();
+          if (card) await db.insert(issueThreadInteractions).values({ id, companyId: scope.companyId, issueId: scope.issueId,
+            kind: "ask_user_questions", status: "answered", createdByAgentId: scope.agentId, sourceRunId: scope.runId,
+            resolvedByUserId: opening.authorUserId, resolvedAt: new Date(), title: "Which environment?",
+            payload: { version: 1, questions: [{ id: "environment", prompt: "Which environment?", selectionMode: "single", required: true,
+              options: [{ id: "production", label: "Production" }] }] },
+            result: { version: 1, answers: [{ questionId: "environment", optionIds: ["production"] }] } });
+          else await db.insert(issueComments).values({ id, companyId: scope.companyId, issueId: scope.issueId,
+            authorType: "user", authorUserId: opening.authorUserId, body: "Also check production before replying." });
+          const [wake] = await db.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: scope.agentId,
+            source: "on_demand", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+            requestedByActorType: "user", requestedByActorId: opening.authorUserId,
+            payload: { issueId: scope.issueId, ...(card ? { mutation: "interaction", interactionId: id, interactionStatus: "answered" } : {}),
+              _paperclipWakeContext: { wakeReason: "issue_commented", ...(card ? {} : { wakeCommentIds: [id] }) } } }).returning();
+          return { id, wakeId: wake.id };
+        };
+        const inWindow = scenario.endsWith("-window");
+        const before = scenario !== "card-after" && !inWindow;
+        let pending = before ? await queue() : undefined;
+        const input = await claimFirstTurnQueuedInput(db, scope);
+        if (before) { expect(input).toContain(pending!.id); expect(input).toContain("production"); }
+        else expect(input).toBeNull();
+        if (inWindow) {
+          // RFL race concern: commit AFTER the seal but BEFORE turn.submitted.
+          // This is intentionally later steering, not part of the submitted text.
+          pending = await queue();
+          expect(await claimFirstTurnQueuedInput(db, scope)).toBe(input);
+          const events = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, scope.runId),
+            eq(heartbeatRunEvents.eventType, "turn.submitted")));
+          expect(events).toEqual([]);
+          const [issue] = await db.select().from(issues).where(eq(issues.id, scope.issueId));
+          const [sealedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+          const board = await readBoardQueuedComments({ executor: db, issue, activeRun: sealedRun,
+            actor: { actorType: "user", actorId: opening.authorUserId!, agentId: null, runId: null, agentApiKeyId: null } });
+          expect(board.entries.map(e => e.comment.id)).toEqual([pending.id]);
+        }
+        await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId,
+          seq: 171, eventType: "turn.submitted", payload: {} });
+        if (!before && !inWindow) pending = await queue();
+        const late = before && scenario.endsWith("card-after") ? await queue(true) : undefined;
+        if (before) {
+          // A restart reuses the sealed input, never the newly queued answer.
+          expect(await claimFirstTurnQueuedInput(db, scope)).toBe(input);
+          if (late) expect(input).not.toContain(late.id);
+        }
+        // The committed provider-start hook must not steer input already sealed,
+        // nor let its receipt hide an answer that arrived after submission.
+        await drainContinuousPersonMessages(db, { ...scope }, { beforeFirstReply: true });
+        const steers = late ? [late.id] : before ? [] : [pending!.id];
+        expect(heldSteering.sent).toEqual(steers);
+        await publishContinuousNativeReply({ db, execution: { binding: scope, provider: { kind: "pi_rpc" } }, cursor: 172,
+          event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+            sourceEventId: `sealed-${scenario}`, itemId: `sealed-${scenario}`, payload: { kind: "agentMessage", channel: "final",
+              text: "Production checked.", answers: [opening.id] } } });
+        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        expect(saved.resultJson?.continuousReplies).toMatchObject({ [`sealed-${scenario}`]: {
+          questionCommentIds: before ? [opening.id, pending!.id] : [opening.id],
+        } });
+        const savedReplies = await comments(scope.runId);
+        expect(savedReplies).toHaveLength(1);
+        expect(heldSteering.sent).toEqual(steers);
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending!.wakeId));
+        expect(wake.status).toBe("cancelled");
+        expect(wake.finishedAt).not.toBeNull();
+        if (inWindow) {
+          // The opening final must not claim the early follow-up. Its own exact
+          // answer settles once, without a second delivery, even on event replay.
+          const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+            sourceEventId: `window-${scenario}`, itemId: `window-${scenario}`, payload: { kind: "agentMessage", channel: "final",
+              text: "Follow-up answered.", answers: [pending!.id] } };
+          for (let replay = 0; replay < 2; replay++) await publishContinuousNativeReply({ db,
+            execution: { binding: scope, provider: { kind: "pi_rpc" } }, cursor: 173, event });
+          const [answered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+          expect(answered.resultJson?.continuousReplies).toMatchObject({ [`window-${scenario}`]: { questionCommentIds: [pending!.id] } });
+          expect(await comments(scope.runId)).toHaveLength(2);
+          expect(heldSteering.sent).toEqual([pending!.id]);
+        }
+        console.info("FIRST_TURN_SEAM_ROW", JSON.stringify({ scenario, runId: scope.runId, inputId: pending!.id,
+          lateInputId: late?.id, firstTurnInput: input, wakeStatus: wake.status, savedReplies: savedReplies.length,
+          steers: heldSteering.sent, replies: saved.resultJson?.continuousReplies }));
+      } });
+    } finally {
+      heldSteering.available = false;
+      if (steeringFlag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = steeringFlag;
+    }
+  });
+
   it("requeues a person-stopped run without deadlocking native event persistence's issue FK", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Stop lock compatibility", issuePrefix: companyId.slice(0, 8) });
@@ -176,10 +742,18 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     }
   });
 
+      const [personRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const outbox = await completion(scope);
+      await db.update(heartbeatRuns).set({ contextSnapshot: personRun.contextSnapshot }).where(eq(heartbeatRuns.id, scope.runId));
+          sourceEventId: `held-final-${index}`, itemId: `hire-turn:m${index}:b0`, payload: { kind: "agentMessage", channel: "final", text: index < 3 ? "Same answer." : "Last answer.", ...(index === 1 ? {} : { answers: index === 3 ? [outbox.deliveryId] : [] }) } };
+        console.info("completion-attribution-row", { itemId: event.itemId, answers: event.payload.answers ?? "missing", delivery: await outbox.delivery() });
+        if (index < 3) expect(await outbox.delivery(), "a person's unrelated answer must not consume the completion report").toMatchObject({ status: "queued", responseCommentId: null });
+      expect(await outbox.delivery()).toMatchObject({ status: "delivered", targetRunId: scope.runId, attempts: 0,
+        responseCommentId: (await comments(scope.runId)).find(c => c.body === "Last answer.")!.id });
   const comments = (runId: string) => db.select().from(issueComments).where(eq(issueComments.createdByRunId, runId));
   const issue = async (issueId: string) => (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
 
-  async function completion(f: Awaited<ReturnType<typeof fixture>>) {
+  async function completion(f: { companyId: string; issueId: string; runId: string; agentId: string }) {
     const taskId = randomUUID(), deliveryId = randomUUID();
     await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
     await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Completed review", status: "done", statusVersion: 2 });

@@ -1,4 +1,16 @@
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
+import * as continuousReply from "./native-continuous-reply.js";
+import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
+import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
+import { instanceSettingsService } from "../instance-settings.js";
+const heldCompletionOffers = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("../chat-completion-delivery.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../chat-completion-delivery.js")>(),
+  offerHeldChatCompletions: heldCompletionOffers.invoke,
+}));
+import * as resetWakeQueue from "../../modules/wake-queue/index.js";
+import { closeHeldNativeTurn } from "./native-session-executor.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
@@ -30,7 +42,7 @@ import { registerRunStartHandover } from "../run-start-handover.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { PgDialect } from "drizzle-orm/pg-core";
-import type { SQL } from "drizzle-orm";
+import { eq, type SQL } from "drizzle-orm";
 import {
   access,
   chmod,
@@ -56,6 +68,14 @@ import { basename, dirname, join, posix, relative } from "node:path";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import {
   activityLog,
+  agents,
+  authUsers,
+  companies,
+  createDb,
+  chatCompletionDeliveries,
+  chatTaskHandoffs,
+  agentWakeupRequests,
+  issueComments,
   budgetReservations,
   heartbeatRuns,
   environmentLeases,
@@ -11886,14 +11906,17 @@ describe("native session same-turn steering", () => {
   const capabilities = vi.fn();
   const snapshot = vi.fn();
   const steer = vi.fn();
+  const interrupt = vi.fn();
 
   beforeEach(() => {
     state.release = null;
+    heldCompletionOffers.invoke.mockReset().mockResolvedValue(false);
     capabilities.mockReset().mockResolvedValue({ steering: true });
     snapshot.mockReset().mockResolvedValue({ activeTurnId: "provider-turn-1" });
     steer.mockReset().mockResolvedValue(undefined);
+    interrupt.mockReset().mockResolvedValue(undefined);
     state.execute.mockReset().mockImplementation(async (options) => {
-      options.onSession?.({ capabilities, snapshot, steer, cancel: vi.fn() });
+      options.onSession?.({ capabilities, snapshot, steer, interrupt, cancel: vi.fn() });
       await new Promise<void>((resolve) => {
         state.release = resolve;
       });
@@ -11912,15 +11935,546 @@ describe("native session same-turn steering", () => {
     });
   });
 
-  async function startActiveSession() {
+  async function startActiveSession(input = execution, db = leaseDb(input)) {
     const running = executePaperclipNativeSession({
-      db: leaseDb(),
-      execution,
+      db,
+      execution: input,
       runnerInstanceId: "runner",
     });
     await vi.waitFor(() => expect(state.release).toBeTypeOf("function"));
     return { running };
   }
+
+  describe.skipIf(!recoveryPostgresSupport.supported)("completion hold-release PostgreSQL row", () => {
+    let pg: Awaited<ReturnType<typeof startRecoveryPostgres>>, db: Db;
+    beforeAll(async () => {
+      pg = await startRecoveryPostgres("completion-hold-release-"); db = createDb(pg.connectionString);
+      await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
+    }, 60_000);
+    afterAll(async () => { await pg?.cleanup(); });
+
+    // catch: fencing a held turn before offering its pending completion report
+    // Real release owner + real live-delivery SQL; only the provider and outer
+    // execution lifecycle are doubled. Completion attribution uses real PG too.
+    it.each(["continuous", "legacy"] as const)("offers before fencing the held turn (%s)", async mode => {
+      const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+      const sessionId = randomUUID(), taskId = randomUUID(), userId = randomUUID(), wakeId = randomUUID();
+      const scope = { companyId, agentId, issueId, runId };
+      await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companies).values({ id: companyId, name: "Hold release", issuePrefix: companyId.slice(0, 8) });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Lead", status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } });
+      await db.insert(issues).values([{ id: issueId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
+        conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" },
+        { id: taskId, companyId, title: "Completed subtask", identifier: `TASK-${taskId.slice(0, 8)}`, status: "done" }]);
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId,
+        status: "running", runtimeMode: "native", contextSnapshot: { issueId, conversationSessionGeneration: 0 } });
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+      await db.insert(chatTaskHandoffs).values({ companyId, taskId, conversationId: issueId, agentId, sessionGeneration: 0 });
+      // Admission races the delivery worker after it acquired its JS-timestamp lease.
+      const [delivery] = await db.insert(chatCompletionDeliveries).values({ companyId, taskId, statusVersion: 0, nextAttemptAt: new Date(Date.now() + 60_000) }).returning();
+      await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "automation", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+        idempotencyKey: `chat-completion:${delivery.id}:0`, payload: { issueId, _paperclipWakeContext: { issueId, wakeReason: "chat_task_completed", conversationSessionGeneration: 0, chatCompletionDeliveryIds: [delivery.id] } } });
+      const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+        priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: sessionId,
+        eventType: "item.completed", runId, itemId: "opening", sourceEventId: "opening",
+        payload: { kind: "agentMessage", channel: "final", text: "Your question is answered.", ...(mode === "continuous" ? { answers: [] } : {}) } };
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 170, eventType: final.eventType, payload: { prpEvent: final } });
+      const publish = continuousReply.publishContinuousNativeReply;
+      await publish({ db, execution: { binding: scope, provider: { kind: "pi_rpc" } }, event: final, cursor: 170 });
+      vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+      vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+      const completions = await vi.importActual<typeof import("../chat-completion-delivery.js")>("../chat-completion-delivery.js");
+      heldCompletionOffers.invoke.mockImplementation((_db, offeredScope) => completions.offerHeldChatCompletions(db, offeredScope));
+      const result: Record<string, unknown> = {};
+      const piExecution = { ...execution, binding: scope, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+        session: { ...execution.session, driverKind: "pi_rpc", normalizedSessionId: sessionId } } as NativeExecutionInputV1;
+      const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+      try {
+        await accountingEvents.committed!(final);
+        const closed = await closeHeldNativeTurn(runId);
+        console.info("A-release-offer", { mode, closed, offerCalls: heldCompletionOffers.invoke.mock.calls.length,
+          offers: await Promise.all(heldCompletionOffers.invoke.mock.results.map(r => r.value)),
+          steering: await getNativeSessionSteeringState(runId),
+          outbox: await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery.id)) });
+        expect(closed).toBe(mode === "legacy");
+        expect(interrupt).toHaveBeenCalledTimes(mode === "legacy" ? 1 : 0);
+        expect(steer).toHaveBeenCalledTimes(mode === "continuous" ? 1 : 0);
+        if (mode === "continuous") {
+          expect(steer).toHaveBeenCalledWith(expect.objectContaining({ correlationId: delivery.id }));
+          const answer = { ...final, itemId: "completion-report", sourceEventId: "completion-report",
+            payload: { ...final.payload, text: `Finished: [TASK-${taskId.slice(0, 8)}](/issues/${taskId}).`, answers: [delivery.id] } };
+          await publish({ db, execution: { binding: scope, provider: { kind: "pi_rpc" } }, event: answer, cursor: 171 });
+          await publish({ db, execution: { binding: scope, provider: { kind: "pi_rpc" } }, event: answer, cursor: 171 });
+          const [outbox] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery.id));
+          const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+          expect(outbox).toMatchObject({ status: "delivered", targetRunId: runId, attempts: 0 });
+          expect(wake).toMatchObject({ status: "coalesced", runId });
+          const reports = await db.select().from(issueComments).where(eq(issueComments.id, outbox.responseCommentId!));
+          expect(reports).toMatchObject([{ createdByRunId: runId, body: answer.payload.text }]);
+        }
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => userId,
+          getRoutineEnv: async () => ({ routineId: null, env: {}, responsibleUserId: null }), resolveSessionBeforeForWakeup: async () => sessionId }),
+          recovery: { escalateStrandedAssignedIssue: vi.fn(), escalateStrandedRecoveryIssueInPlace: vi.fn() } as never });
+        const released = await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+        expect(released.outcome.kind === "promoted").toBe(mode === "legacy");
+        console.info("A-completion-release-row", { mode, ...scope, wakeId, deliveryId: delivery.id, outcome: released.outcome.kind,
+          runs: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).map(r => r.id) });
+      } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+    });
+  });
+
+  // catch: concurrent close requests losing the single release owner while completion I/O yields
+  it.each(["offered", "cleanup-only", "configuration-during-offer"] as const)("keeps one release owner while completion I/O yields (%s)", async mode => {
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    let release!: () => void;
+    const offered = new Promise<boolean>(resolve => { release = () => resolve(true); });
+    heldCompletionOffers.invoke.mockReturnValue(offered);
+    try {
+      await accountingEvents.committed!({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+        priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+        eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+        payload: { kind: "agentMessage", channel: "final", text: "Opening done" } });
+      const closing = closeHeldNativeTurn(execution.binding.runId);
+      await vi.waitFor(() => expect(heldCompletionOffers.invoke).toHaveBeenCalledOnce());
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+      expect(interrupt).not.toHaveBeenCalled();
+      if (mode === "configuration-during-offer") {
+        result.heldNativeConfigurationEnd = true;
+        await getNativeSessionSteeringState(execution.binding.runId);
+      }
+      if (mode === "offered") await steerNativeSession({ runId: execution.binding.runId, message: "Report this completion", correlationId: "offered-report" });
+      release();
+      expect(await closing).toBe(mode !== "offered");
+      expect(interrupt).toHaveBeenCalledTimes(mode !== "offered" ? 1 : 0);
+      if (mode === "offered") {
+        expect(await getNativeSessionSteeringState(execution.binding.runId)).toMatchObject({ disposition: "available" });
+        result.continuousReplies = { report: { questionCommentIds: ["offered-report"], commentId: "published-report" } };
+        await accountingEvents.committed!({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 2,
+          priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+          eventType: "item.completed", runId: execution.binding.runId, itemId: "report", sourceEventId: "report",
+          payload: { kind: "agentMessage", channel: "final", text: "Report done", answers: ["offered-report"] } });
+        await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+      }
+    } finally { release(); state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  // catch: a transient read or offer exception losing close intent until another final arrives
+  it.each(["read", "offer"])("retains close intent after a transient %s exception without another final", async failure => {
+    const heldWork = await import("./held-native-turn.js");
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, {}));
+    try {
+      await accountingEvents.committed!({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+        priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+        eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+        payload: { kind: "agentMessage", channel: "final", text: "Opening done" } });
+      if (failure === "read") vi.spyOn(heldWork, "readHeldNativeTurnWork").mockRejectedValueOnce(new Error("transient close read"));
+      else heldCompletionOffers.invoke.mockRejectedValueOnce(new Error("transient close offer"));
+      // No second close request, final, steering read, or timer may be needed.
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(true);
+      expect(interrupt).toHaveBeenCalledOnce();
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["held", "working", "steered", "question", "pending-tool"])("closes a reset hold only when idle: %s", async mode => {
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockImplementation(async input => input.event.eventType === "item.completed" ? true : undefined);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution);
+    try {
+      expect(interrupt).not.toHaveBeenCalled(); // Before an answer, never interrupt work.
+      const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+        priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+        eventType: "item.completed", runId: execution.binding.runId, itemId: "answer", sourceEventId: "answer",
+        payload: { kind: "agentMessage", channel: "final", text: "Done." } };
+      const work: PrpEvent = { ...final, eventType: "item.started", itemId: "tool", sourceEventId: "work", payload: { kind: "toolCall" } };
+      if (mode === "pending-tool") await accountingEvents.committed!(work);
+      await accountingEvents.committed!(final);
+      if (mode === "working") await accountingEvents.committed!(work);
+      if (mode === "steered") await steerNativeSession({ runId: execution.binding.runId, message: "More work", correlationId: "next" });
+      if (mode === "question") snapshot.mockResolvedValue({ activeTurnId: "provider-turn-1", pendingRuntimeRequests: [{ requestId: "question" }] });
+      const results = await Promise.all([closeHeldNativeTurn(execution.binding.runId), closeHeldNativeTurn(execution.binding.runId)]);
+      expect(results).toEqual(mode === "held" ? [true, false] : [false, false]);
+      expect(interrupt).toHaveBeenCalledTimes(mode === "held" ? 1 : 0);
+      if (mode === "held") {
+        expect(interrupt).toHaveBeenCalledWith({ turnId: "provider-turn-1", reason: "person_stop" });
+        await expect(steerNativeSession({ runId: execution.binding.runId, message: "Late", correlationId: "late" }))
+          .rejects.toMatchObject({ code: "steering_stale_turn" });
+      }
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  // An ACK is pending until continuousReplies attributes a committed answer.
+  it.each(["same-controller", "reattached"])("hold seam: ACK then /new preserves the answer: %s", async controller => {
+    const result: Record<string, unknown> = { queuedSteeringAcknowledgements: {
+      m3: { status: "acknowledged", acknowledgedAt: "2026-11-24T19:21:33Z" },
+    }, continuousReplies: {} };
+    const closeReset = resetWakeQueue.closeConversationResetHold;
+    const resetWake = { id: "reset-wake", status: "deferred_issue_execution", payload: {
+      issueId: execution.binding.issueId, _paperclipWakeContext: { wakeCommentIds: ["reset-comment"] },
+    } };
+    const resetDb = { select: () => ({ from: (table: unknown) => {
+      const rows = table === issues ? [{ issue: { conversationAgentId: execution.binding.agentId,
+        conversationState: "active" }, runId: execution.binding.runId }]
+        : table === agentWakeupRequests ? [resetWake]
+        : table === issueComments ? [{ id: "reset-comment", authorType: "user", body: "/new" }] : [];
+      const query = { innerJoin: () => query, where: () => query, limit: () => query,
+        orderBy: () => query, then: Promise.resolve(rows).then.bind(Promise.resolve(rows)) };
+      return query;
+    } }) } as unknown as Db;
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    const final = (id: string): PrpEvent => ({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: id, sourceEventId: id,
+      payload: { kind: "agentMessage", channel: "final", text: id === "m2-answer" ? "7" : "10" } });
+    try {
+      if (controller === "same-controller") await steerNativeSession({ runId: execution.binding.runId, message: "M3", correlationId: "m3" });
+      expect(await closeReset(resetDb, execution.binding)).toBe(false);
+      expect(resetWake.status).toBe("deferred_issue_execution");
+      result.continuousReplies = { earlier: { questionCommentIds: ["m2"], commentId: "published-7" } };
+      await accountingEvents.committed!(final("m2-answer"));
+      expect(await closeReset(resetDb, execution.binding)).toBe(false);
+      expect(interrupt).not.toHaveBeenCalled();
+      await expect(steerNativeSession({ runId: execution.binding.runId, message: "Queued for next run", correlationId: "m4" }))
+        .rejects.toMatchObject({ code: "steering_stale_turn" });
+      result.continuousReplies = { earlier: { questionCommentIds: ["m2"] }, answer: { questionCommentIds: ["m3"], commentId: "published-10" } };
+      await accountingEvents.committed!(final("m3-answer"));
+      await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["/new", "configuration"])("hold seam: pre-dispatch read failure releases debt and recovers %s", async door => {
+    const heldWork = await import("./held-native-turn.js");
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+      payload: { kind: "agentMessage", channel: "final", text: "Opening done" } };
+    try {
+      await accountingEvents.committed!(final);
+      const transient = vi.spyOn(heldWork, "readHeldNativeTurnWork").mockRejectedValueOnce(new Error("transient authority read failed"));
+      const preparation = steerNativeSession({ runId: execution.binding.runId, message: "Still queued", correlationId: "transient-read" }).catch(error => error);
+      if (door === "configuration") result.heldNativeConfigurationEnd = true;
+      // Latch while that first preparation is failing. Its finally must recover
+      // the idle certificate and close without another final or caller retry.
+      const closing = closeHeldNativeTurn(execution.binding.runId);
+      expect((await preparation).message).toBe("transient authority read failed");
+      await closing;
+      await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+      expect(steer).not.toHaveBeenCalled();
+      transient.mockRestore();
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["/new", "configuration"])("hold seam: sustained read failure recovers the latched %s on retry without another final", async door => {
+    const heldWork = await import("./held-native-turn.js");
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+      payload: { kind: "agentMessage", channel: "final", text: "Opening done" } };
+    try {
+      await accountingEvents.committed!(final);
+      const read = vi.spyOn(heldWork, "readHeldNativeTurnWork").mockRejectedValue(new Error("authority read failed"));
+      await expect(steerNativeSession({ runId: execution.binding.runId, message: "Still queued", correlationId: "read-failed" }))
+        .rejects.toThrow("authority read failed");
+      if (door === "configuration") result.heldNativeConfigurationEnd = true;
+      await expect(closeHeldNativeTurn(execution.binding.runId)).rejects.toThrow("authority read failed");
+      expect(steer).not.toHaveBeenCalled();
+      expect(interrupt).not.toHaveBeenCalled();
+      read.mockRestore(); // Recovery must not depend on another final or eligibility read.
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(true);
+      expect(interrupt).toHaveBeenCalledOnce();
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it("hold seam: a failed duplicate preparation cannot release an ACKed delivery", async () => {
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+      payload: { kind: "agentMessage", channel: "final", text: "Opening done" } };
+    try {
+      await accountingEvents.committed!(final);
+      await steerNativeSession({ runId: execution.binding.runId, message: "Owed answer", correlationId: "shared" });
+      capabilities.mockRejectedValueOnce(new Error("capability read failed"));
+      await expect(steerNativeSession({ runId: execution.binding.runId, message: "Owed answer", correlationId: "shared" }))
+        .rejects.toThrow("capability read failed");
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+      await accountingEvents.committed!(final);
+      expect(interrupt).not.toHaveBeenCalled();
+      result.continuousReplies = { answer: { questionCommentIds: ["shared"], commentId: "committed-answer" } };
+      await accountingEvents.committed!({ ...final, itemId: "shared-answer" });
+      await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+      expect(steer).toHaveBeenCalledOnce();
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["distinct", "shared"])("hold seam: overlapping pre-dispatch fences release one reservation owner: %s", async correlation => {
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+      payload: { kind: "agentMessage", channel: "final", text: "Opening done" } };
+    const reads: Array<() => void> = [];
+    try {
+      await accountingEvents.committed!(final);
+      capabilities.mockImplementation(() => new Promise(resolve => reads.push(() => resolve({ steering: true }))));
+      const first = steerNativeSession({ runId: execution.binding.runId, message: "First", correlationId: "first" }).catch(error => error);
+      const second = steerNativeSession({ runId: execution.binding.runId, message: "Second", correlationId: correlation === "shared" ? "first" : "second" }).catch(error => error);
+      await vi.waitFor(() => expect(reads).toHaveLength(2));
+      result.heldNativeConfigurationEnd = true;
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+      reads[1]!(); reads[0]!();
+      expect((await first).code).toBe("steering_stale_turn");
+      expect((await second).code).toBe("steering_stale_turn");
+      expect(steer).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+    } finally { for (const resolve of reads) resolve(); state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["idle", "working", "pending-tool", "question"])("hold seam: configuration close uses the idle-only door: %s", async mode => {
+    const { installDatabaseWorkSignals, publishDatabaseWorkSettled } = await import("@paperclipai/db/work-signals");
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const result: Record<string, unknown> = {};
+    const raw = leaseDb(piExecution, {}, result, updates);
+    const transact = raw.transaction.bind(raw);
+    raw.transaction = ((operation: (tx: Db) => Promise<unknown>) => transact(async tx => {
+      const connected = Object.assign(Object.create(tx), { execute: async () => [{ xid: "1" }] });
+      return operation(connected);
+    })) as unknown as Db["transaction"];
+    const db = installDatabaseWorkSignals(raw);
+    const { running } = await startActiveSession(piExecution, db);
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "answer", sourceEventId: "answer",
+      payload: { kind: "agentMessage", channel: "final", text: "Done." } };
+    try {
+      if (mode === "idle") await accountingEvents.committed!(final);
+      if (mode === "pending-tool") await accountingEvents.committed!({ ...final, eventType: "item.started", itemId: "tool" });
+      if (mode === "question") snapshot.mockResolvedValue({ activeTurnId: "provider-turn-1", pendingRuntimeRequests: [{ requestId: "q" }] });
+      // The actual DB commit boundary delivers a scoped, content-changing config/instruction invalidation.
+      await db.transaction(async tx => {
+        publishDatabaseWorkSettled(tx, "native-held-configuration", JSON.stringify({ companyId: "another-company", agentId: execution.binding.agentId }));
+      });
+      expect(interrupt).not.toHaveBeenCalled();
+      await db.transaction(async tx => {
+        result.heldNativeConfigurationEnd = true;
+        publishDatabaseWorkSettled(tx, "native-held-configuration", JSON.stringify(execution.binding));
+        expect(interrupt).not.toHaveBeenCalled();
+      });
+      if (mode !== "idle") {
+        expect(interrupt).not.toHaveBeenCalled();
+        await expect(steerNativeSession({ runId: execution.binding.runId, message: "leave durable wake queued", correlationId: "next-config" }))
+          .rejects.toMatchObject({ code: "steering_stale_turn" });
+        if (mode === "pending-tool") await accountingEvents.committed!({ ...final, itemId: "tool" });
+        snapshot.mockResolvedValue({ activeTurnId: "provider-turn-1" });
+        await accountingEvents.committed!(final);
+      }
+      await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+      expect(interrupt).toHaveBeenCalledWith({ turnId: "provider-turn-1", reason: "person_stop" });
+      expect(updates.some(update => "personStop" in update.values || "nativeCancellation" in (update.values.resultJson as object ?? {}))).toBe(false);
+      await db.transaction(async tx => publishDatabaseWorkSettled(tx, "native-held-configuration", JSON.stringify(execution.binding)));
+      expect(interrupt).toHaveBeenCalledOnce();
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["eligibility", "snapshot"])("hold seam: a lost config signal discovered during %s cannot strand an idle hold", async when => {
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    try {
+      await accountingEvents.committed!({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+        priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+        eventType: "item.completed", runId: execution.binding.runId, itemId: "opening", sourceEventId: "opening",
+        payload: { kind: "agentMessage", channel: "final", text: "Opening done" } });
+      if (when === "eligibility") result.heldNativeConfigurationEnd = true;
+      else snapshot.mockImplementationOnce(async () => {
+        result.heldNativeConfigurationEnd = true;
+        return { activeTurnId: "provider-turn-1" };
+      });
+      await expect(steerNativeSession({ runId: execution.binding.runId, message: "new config only", correlationId: "queued-next" }))
+        .rejects.toMatchObject({ code: "steering_stale_turn" });
+      expect(steer).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+    } finally { state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  async function wrappedControlFailure(error: Error, operation: "steer" | "interrupt" = "steer") {
+    const { FakeCodexTransport, makeDriver, WORKSPACE } = await import(new URL("../../../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.test-support.ts", import.meta.url).href);
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({ runId: "wrapped-control", normalizedSessionId: "wrapped-control", workingDirectory: WORKSPACE });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Start." } });
+    transport.rejectMethods.set(`turn/${operation}`, error);
+    try { return await (operation === "steer" ? session.steer!({ turnId, message: { role: "user", text: "Follow-up" } }) : session.interrupt!({ turnId })).catch((failure: Error) => failure); }
+    finally { await session.close({ reason: "fixture complete" }); }
+  }
+
+  it.each(["rejected", "sync-rejected", "prp-failed", "turn-end-not-delivered", "working-final-then-rejected", "timeout-then-rejected", "uncertain-transport", "uncertain-deadline", "uncertain-follow-up-deadline", "uncertain-indeterminate", "uncertain-prp-unknown", "uncertain-typed-indeterminate", "uncertain-typed-unknown", "uncertain-typed-deadline", "uncertain-typed-array", "uncertain-typed-deadline-capability", "uncertain-deadline-capability", "uncertain-typed-indeterminate-capability", "uncertain-indeterminate-capability", "uncertain-typed-malformed", "uncertain-typed-unsupported-text", "typed-stale", "typed-stop", "uncertain-typed-unsupported", "wrapped-stale", "wrapped-stop", "wrapped-raced", "timeout-then-deadline", "timeout-then-ACK", "prefixed", "prefixed-stale", "prefixed-typed", "uncertain-typed-prefixed-indeterminate"])("hold seam v2: config after a steer outcome: %s", async outcome => {
+    const result: Record<string, unknown> = {};
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution, leaseDb(piExecution, {}, result));
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "answer", sourceEventId: "answer",
+      payload: { kind: "agentMessage", channel: "final", text: "Done." } };
+    let resolve!: () => void, reject!: (error: Error) => void;
+    steer.mockReturnValue(new Promise<void>((yes, no) => { resolve = yes; reject = no; }));
+    const immediateRejection = ["rejected", "sync-rejected", "prp-failed", "turn-end-not-delivered", "typed-stale", "typed-stop", "wrapped-stale", "wrapped-stop", "wrapped-raced", "prefixed", "prefixed-stale", "prefixed-typed"].includes(outcome);
+    const uncertain = outcome.startsWith("uncertain-") || outcome === "timeout-then-deadline";
+    const notDelivered = "a person's Stop is ending this turn";
+    if (outcome === "prefixed") steer.mockRejectedValue(new Error("pi_steer_not_delivered: refusal wording changed"));
+    if (outcome === "prefixed-stale") steer.mockRejectedValue(new Error("pi_steer_not_delivered: Pi steering refers to a stale or inactive turn"));
+    if (outcome === "prefixed-typed" || outcome === "uncertain-typed-prefixed-indeterminate") steer.mockRejectedValue(await wrappedControlFailure(Object.defineProperty(new Error("Provider request failed"), "runnerCommandResult", {
+      value: { result: { code: outcome === "prefixed-typed" ? "command_execution_failed" : "execution_indeterminate", message: "pi_steer_not_delivered: refusal wording changed" } },
+    })));
+    if (outcome === "rejected") steer.mockRejectedValue(new Error(notDelivered));
+    if (outcome === "sync-rejected") steer.mockImplementation(() => { throw new Error(notDelivered); });
+    if (outcome === "prp-failed") steer.mockRejectedValue(new Error('PRP command turn.steer failed: {"result":{"code":"command_execution_failed","message":"turn.steer named a stale or inactive turn"},"status":"failed"}'));
+    if (outcome === "turn-end-not-delivered") steer.mockRejectedValue(new Error("steering raced the turn end; not delivered"));
+    if (outcome === "uncertain-transport") steer.mockRejectedValue(new Error("provider_transport_failed: connection closed"));
+    if (outcome === "uncertain-deadline") steer.mockRejectedValue(new Error("Pi steer deadline exceeded"));
+    if (outcome === "uncertain-follow-up-deadline") steer.mockRejectedValue(new Error("Pi follow_up deadline exceeded"));
+    if (outcome === "uncertain-indeterminate") steer.mockRejectedValue(new Error('PRP command turn.steer failed: {"result":{"code":"execution_indeterminate","message":"runner recovered after journaling this command; it will not execute twice"},"status":"failed"}'));
+    if (outcome === "uncertain-prp-unknown") steer.mockRejectedValue(new Error('PRP command turn.steer failed: {"result":{"code":"command_execution_failed","message":"Provider request failed"},"status":"failed"}'));
+    if (outcome === "uncertain-deadline-capability") steer.mockRejectedValue(new Error("Pi steer deadline exceeded while checking capability"));
+    if (outcome === "uncertain-indeterminate-capability") steer.mockRejectedValue(await wrappedControlFailure(new Error('PRP command turn.steer failed: {"result":{"code":"execution_indeterminate","message":"unsupported capability"},"status":"failed"}')));
+    if (outcome.startsWith("wrapped-")) steer.mockRejectedValue(await wrappedControlFailure(new Error(outcome === "wrapped-stale" ? "turn.steer named a stale or inactive turn" : outcome === "wrapped-stop" ? notDelivered : "steering raced the turn end; not delivered")));
+    const typed = outcome.includes("typed-") && outcome !== "uncertain-typed-prefixed-indeterminate" ? {
+      code: outcome.includes("indeterminate") ? "execution_indeterminate" : outcome === "uncertain-typed-unknown" ? "unknown_failure" : outcome === "uncertain-typed-deadline" ? "deadline" : outcome === "uncertain-typed-malformed" ? null : "command_execution_failed",
+      message: outcome === "uncertain-typed-array" ? ["stale or inactive turn", "unsupported capability"] : outcome === "uncertain-typed-deadline-capability" ? "Pi steer deadline exceeded while checking capability" : ["typed-stale", "uncertain-typed-malformed", "uncertain-typed-indeterminate", "uncertain-typed-deadline", "uncertain-typed-unknown"].includes(outcome) ? "turn.steer named a stale or inactive turn" : outcome === "typed-stop" ? notDelivered : "unsupported capability failed",
+    } : null;
+    if (typed) steer.mockRejectedValue(await wrappedControlFailure(Object.defineProperty(new Error("unsupported capability failed"), "runnerCommandResult", {
+      value: outcome === "typed-stale" || outcome === "uncertain-typed-unsupported" ? typed : { commandType: "turn.steer", status: "failed", result: typed }, enumerable: false,
+    })));
+    if (outcome === "uncertain-typed-unsupported-text") steer.mockRejectedValue(await wrappedControlFailure(new Error("unsupported capability failed")));
+    if (outcome === "timeout-then-deadline") vi.useFakeTimers();
+    try {
+      if (outcome !== "working-final-then-rejected") await accountingEvents.committed!(final);
+      const delivered = steerNativeSession({ runId: execution.binding.runId, message: "Follow-up", correlationId: "v2-follow-up", timeoutMs: outcome === "timeout-then-deadline" ? 10_000 : 5 })
+        .catch(error => error);
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledOnce());
+      if (outcome === "timeout-then-deadline") await vi.advanceTimersByTimeAsync(10_001);
+      const error = await delivered;
+      if (outcome === "timeout-then-deadline") {
+        reject(new Error('PRP command turn.steer failed: {"result":{"code":"command_execution_failed","message":"Pi steer deadline exceeded"},"status":"failed"}'));
+        await Promise.resolve();
+        vi.useRealTimers();
+      }
+      if (uncertain) {
+        const retried = await steerNativeSession({ runId: execution.binding.runId, message: "Follow-up", correlationId: "v2-follow-up", timeoutMs: 5 })
+          .catch(error => error);
+        expect(steer).toHaveBeenCalledOnce(); // The uncertain delivery stays cached, never redispatched.
+        expect(retried).toMatchObject({ code: "steering_timeout", message: "Steering outcome is uncertain. Your message stays queued pending acknowledgement." });
+      }
+      expect(error.code).toBe(outcome === "prp-failed" || outcome === "typed-stale" || outcome === "wrapped-stale" || outcome === "prefixed-stale" ? "steering_stale_turn" : immediateRejection ? "steering_rejected" : "steering_timeout");
+      result.heldNativeConfigurationEnd = true;
+      await getNativeSessionSteeringState(execution.binding.runId);
+      if (outcome === "working-final-then-rejected") {
+        await accountingEvents.committed!(final);
+        expect(interrupt).not.toHaveBeenCalled();
+        reject(new Error(notDelivered));
+      }
+      if (outcome === "timeout-then-rejected") reject(new Error(notDelivered));
+      if (outcome === "timeout-then-ACK") {
+        resolve();
+        await Promise.resolve();
+        await accountingEvents.committed!(final); // Unattributed earlier final is not its answer.
+        expect(interrupt).not.toHaveBeenCalled();
+        result.continuousReplies = { answer: { questionCommentIds: ["v2-follow-up"], commentId: "published-answer" } };
+        await accountingEvents.committed!(final);
+      }
+      if (uncertain) {
+        expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+        expect(interrupt).not.toHaveBeenCalled();
+      } else await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+    } finally { vi.useRealTimers(); resolve(); state.release?.(); await running; vi.restoreAllMocks(); }
+  });
+
+  it.each(["uncertain", "uncertain-provider", "definitive", "definitive-stale", "definitive-raced", "definitive-prefixed", "late-definitive"])("hold seam v2: interrupt outcome: %s", async outcome => {
+    vi.spyOn(continuousReply, "publishContinuousNativeReply").mockResolvedValue(true);
+    vi.spyOn(resetWakeQueue, "closeConversationResetHold").mockResolvedValue(false);
+    const piExecution = { ...execution, provider: { kind: "pi_rpc", model: "openai/gpt-5", conversationMode: true },
+      session: { ...execution.session, driverKind: "pi_rpc" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(piExecution);
+    const final: PrpEvent = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceSeq: 1,
+      priority: 0, emittedAt: new Date().toISOString(), sourceInstanceId: "runner", normalizedSessionId: "session-native-cancel",
+      eventType: "item.completed", runId: execution.binding.runId, itemId: "answer", sourceEventId: "answer",
+      payload: { kind: "agentMessage", channel: "final", text: "Done." } };
+    let finish!: () => void, refuse!: (error: Error) => void;
+    interrupt.mockReturnValue(new Promise<void>((resolve, reject) => { finish = resolve; refuse = reject; }));
+    const refusal = await wrappedControlFailure(outcome === "uncertain-provider"
+      ? Object.defineProperty(new Error("Provider request failed"), "runnerCommandResult", { value: { result: { code: "command_execution_failed", message: "Provider request failed" } } })
+      : new Error(outcome === "definitive-prefixed" ? "pi_steer_not_delivered: refusal wording changed" : outcome === "definitive-stale" ? "turn.interrupt named a stale or inactive turn" : outcome === "definitive-raced" ? "steering raced the turn end; not delivered" : "a person's Stop is ending this turn"), "interrupt") as Error;
+    try {
+      await accountingEvents.committed!(final);
+      vi.useFakeTimers();
+      const closing = closeHeldNativeTurn(execution.binding.runId).catch(error => error);
+      if (outcome.startsWith("definitive") || outcome === "uncertain-provider") refuse(refusal);
+      await vi.advanceTimersByTimeAsync(10_001);
+      expect(await closing).toMatchObject({ message: outcome.startsWith("definitive") || outcome === "uncertain-provider" ? refusal.message : "native_turn_interrupt_timeout" });
+      if (outcome === "late-definitive") { refuse(refusal); await Promise.resolve(); await Promise.resolve(); }
+      if (!outcome.startsWith("uncertain")) {
+        interrupt.mockResolvedValue(undefined);
+        expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(true);
+        expect(interrupt).toHaveBeenCalledTimes(2);
+        return;
+      }
+      interrupt.mockResolvedValue(undefined);
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+      await accountingEvents.committed!(final);
+      expect(interrupt).toHaveBeenCalledOnce();
+      finish();
+      await Promise.resolve();
+      expect(await closeHeldNativeTurn(execution.binding.runId)).toBe(false);
+    } finally { vi.useRealTimers(); finish?.(); state.release?.(); await running; vi.restoreAllMocks(); }
+  });
 
   it("correlates the queued comment with the active provider turn acknowledgement", async () => {
     const { running } = await startActiveSession();
@@ -11961,7 +12515,7 @@ describe("native session same-turn steering", () => {
     },
     {
       label: "provider rejection",
-      prepare: () => steer.mockRejectedValue(new Error("request rejected")),
+      prepare: () => steer.mockRejectedValue(new Error("a person's Stop is ending this turn")),
       code: "steering_rejected",
     },
   ])("keeps $label retryable with a stable code", async ({ prepare, code }) => {
@@ -11978,6 +12532,29 @@ describe("native session same-turn steering", () => {
 
     state.release?.();
     await running;
+  });
+
+  it.each(["codex", "opencode", "acpx"].flatMap(provider => [
+    { label: "rejection", detail: "Provider rejected the steering message", code: "steering_rejected" },
+    { label: "unsupported", detail: "unsupported capability", code: "steering_unsupported" },
+    { label: "stale", detail: "target turn is stale", code: "steering_stale_turn" },
+    { label: "unknown", detail: "Provider request failed", code: "steering_rejected" },
+    { label: "deadline", detail: "Provider deadline exceeded", code: "steering_rejected" },
+    { label: "transport", detail: "transport connection closed", code: "steering_rejected" },
+    { label: "indeterminate", detail: 'PRP command turn.steer failed: {"result":{"code":"execution_indeterminate","message":"not executed twice"},"status":"failed"}', code: "steering_rejected" },
+  ].map(row => ({ ...row, provider }))))("stock $provider steering keeps $label classification and permits retry", async ({ provider, detail, code }) => {
+    const failure = await wrappedControlFailure(new Error(detail));
+    steer.mockRejectedValueOnce(failure);
+    const stockExecution = { ...execution, provider: provider === "acpx"
+      ? { kind: "acpx", agent: "claude", model: "fixture-model" }
+      : { kind: provider, model: "fixture-model" } } as NativeExecutionInputV1;
+    const { running } = await startActiveSession(stockExecution);
+    const input = { runId: execution.binding.runId, message: "Follow-up", correlationId: "stock-retry" };
+    try {
+      await expect(steerNativeSession(input)).rejects.toMatchObject({ code });
+      await expect(steerNativeSession(input)).resolves.toEqual({ turnId: "provider-turn-1" });
+      expect(steer).toHaveBeenCalledTimes(2);
+    } finally { state.release?.(); await running; }
   });
 
   it("bounds the provider acknowledgement wait", async () => {

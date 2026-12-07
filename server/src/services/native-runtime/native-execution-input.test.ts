@@ -561,6 +561,18 @@ describe("native execution input external-chat framing", () => {
 });
 
 
+    const c = shape(3, 100), body = "n".repeat(480000);
+      expect(error).toMatchObject({ promptCause: { kind: "newest_message", bytes: 480000 } });
+    c.completedActions![0]!.result = { body: "r".repeat(460000) };
+    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(480000);
+      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 480028,
+    c.messages[1]!.body = "READ_IN_THIS_GENERATION " + "x".repeat(480000);
+    const c = shape(32, 193000);
+      result: { ok: true, data: { id: "saved", body: "w".repeat(415000) } } });
+          name: "Source", title: "Saved source", url: "https://example.test/source", body: "l".repeat(430000) } },
+      { runId: "old-run", receiptId: "candidate", operationId: "POST /api/issues/{id}/comments", result: { ...result, padding: "x".repeat(420000) } },
+      result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(480000) }, error: "validation" } }];
+    const c = shape(30, 500000, 2);
 describe("follow-up context size", () => {
   it("keeps old messages out of resume deltas while retaining scoped human answers", () => {
     const message = (id: string, body: string) => ({
