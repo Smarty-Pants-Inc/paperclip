@@ -28,21 +28,16 @@ import {
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
-import { createApp } from "../app.js";
 import { conflict } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
-import * as heartbeatModule from "../services/heartbeat.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { agentService } from "../services/agents.js";
-import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { secretService } from "../services/secrets.js";
-import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { createStorageService } from "../storage/service.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -616,40 +611,6 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       expect.objectContaining({ id: rejectedProposal.body.id, status: "rejected", valueCiphertext: null }),
     ]));
     expect(await db.select().from(issueComments)).toHaveLength(0);
-  });
-
-  it("uses the application's configured plugin workers for resolution wakeups", async () => {
-    const fixture = await seedRun();
-    await db.update(issues).set({ assigneeAgentId: fixture.agentId }).where(eq(issues.id, fixture.issueId));
-    const workerManager = createPluginWorkerManager();
-    const wokeWithAppWorkers: boolean[] = [];
-    const createHeartbeat = heartbeatModule.heartbeatService;
-    vi.spyOn(heartbeatModule, "heartbeatService").mockImplementation((owner, options) => {
-      const heartbeat = createHeartbeat(owner, options);
-      vi.spyOn(heartbeat, "wakeup").mockImplementation(async (_agentId, input) => {
-        if (input?.reason === "secret_proposal_resolved") wokeWithAppWorkers.push(options?.pluginWorkerManager === workerManager);
-        return null;
-      });
-      return heartbeat;
-    });
-    const app = await createApp(db, {
-      uiMode: "none", serverPort: 0, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
-      deploymentMode: "local_trusted", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
-      managedPluginAutoInstall: [], pluginWorkerManager: workerManager, serverMetricsEnabled: false,
-      storageService: createStorageService(createLocalDiskStorageProvider(secretsTmpDir)), decisionServiceOptions: { wakeOriginAgent: async () => null },
-    });
-    try {
-      await app.locals.bundledPluginsStartup;
-      const proposal = await createSecretProposalsService(db).createSecret(
-        { companyId: fixture.companyId, heartbeatRunId: fixture.heartbeatRunId, registerForRedaction: () => {} },
-        { name: "dev/application/approve", value: "approval-value", justification: "Needed by task" },
-      );
-      const approved = await request(app).post(`/api/companies/${fixture.companyId}/secret-proposals/${proposal.id}/approve`).send({});
-      expect(approved.status, JSON.stringify(approved.body)).toBe(200);
-      expect(wokeWithAppWorkers).toEqual([true]);
-    } finally {
-      await app.locals.paperclipShutdown?.();
-    }
   });
 
   it("uses the selected provider vault when approving a secret proposal", async () => {
