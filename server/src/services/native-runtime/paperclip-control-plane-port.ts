@@ -6,11 +6,12 @@ import { applyNativeAcceptedOutcome, deriveNativeAcceptedOutcome, NATIVE_ACCEPTE
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
-import { and, asc, eq, gt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
+  issueComments,
   issues,
   nativeRunFinalizations,
   nativeRunResults,
@@ -36,6 +37,10 @@ import {
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
   type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
+import { logger } from "../../middleware/logger.js";
+import { createFreshSessionStartNotice } from "./fresh-session-start.js";
+import { insertIssueComment } from "../issue-comment-writes.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
@@ -498,6 +503,83 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
     const persisted = await appendHeartbeatRunEvent(this.#db, input);
+    if (event.eventType === "session.started") {
+      const freshStart = createFreshSessionStartNotice(this.#db, this.#binding);
+      try {
+        let publication: ActivityPublication | null = null;
+        // The receipt has committed. Marker failure must never roll it back or fail the run.
+        await this.#db.transaction(async (tx) => {
+        const [issue] = await tx.select().from(issues).where(and(eq(issues.id, this.#binding.issueId),
+          eq(issues.companyId, this.#binding.companyId))).for("no key update");
+        const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.#binding.runId));
+        freshStart.observe(run);
+        if (freshStart.mayWrite(persisted) && issue && run && this.#matchesPersistedBinding(run)
+          && issue.assigneeAgentId === this.#binding.agentId
+          && (!issue.conversationAgentId || (issue.conversationAgentId === this.#binding.agentId
+            && record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration))) {
+          // A queued/failed run or a deleted task-session pointer proves nothing.
+          // Only another run's durable provider receipt in this generation counts.
+          const [prior] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+            .innerJoin(heartbeatRunEvents, and(eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+              eq(heartbeatRunEvents.companyId, issue.companyId), eq(heartbeatRunEvents.agentId, run.agentId),
+              sql`${heartbeatRunEvents.eventType} in ('session.started', 'session.resumed')`,
+              sql`${heartbeatRunEvents.sourceEventId} is not null`))
+            .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, run.agentId),
+              eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
+              sql`${heartbeatRuns.id} <> ${run.id}`,
+              issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.conversationSessionGeneration)}` : undefined)).limit(1);
+          await freshStart.write(tx, issue, run, prior, async () => {
+          // Keep soft-deleted markers in the dedupe set: deletion is not a retry.
+          const [marker] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+            sql`${issueComments.conversationSessionGeneration} is not null`,
+            sql`${issueComments.presentation}->>'kind' = 'system_notice'`,
+            sql`${issueComments.metadata}->>'sourceRunId' = ${run.id}`)).limit(1);
+          if (prior && !marker) {
+            const context = record(run.contextSnapshot);
+            const wakeIds = [...new Set([...queuedCommentIdsFromRunContext(context),
+              ...[context.wakeCommentId, context.commentId].filter((id): id is string => typeof id === "string" && id.length > 0)])];
+            const [wake] = wakeIds.length ? await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
+              .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+                inArray(issueComments.id, wakeIds)))
+              .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1) : [];
+            let markerAt = run.createdAt;
+            if (wake) {
+              const [previous] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
+                .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
+                .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+                  eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, run.agentId),
+                  eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
+                  lt(heartbeatRuns.createdAt, run.createdAt)))
+                .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
+              // Strict millisecond gaps avoid depending on the thread's UUID tie-breaker.
+              markerAt = new Date(Math.max(wake.createdAt.getTime() - 1,
+                previous ? previous.createdAt.getTime() + 1 : -Infinity));
+            }
+            const [comment] = await insertIssueComment(tx, {
+              companyId: issue.companyId, issueId: issue.id, authorType: "system",
+              authorAgentId: null, authorUserId: null, createdByRunId: null,
+              conversationSessionGeneration: issue.conversationSessionGeneration,
+              body: "New session · Earlier messages and files are still available.",
+              presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
+              metadata: { version: 1, sourceRunId: run.id, sections: [] }, createdAt: markerAt,
+            });
+            publication = (await persistActivity(tx as unknown as Db, {
+              companyId: issue.companyId, actorType: "system", actorId: "conversation",
+              action: "issue.conversation_session_started", entityType: "issue", entityId: issue.id, runId: run.id,
+              details: { automatic: true, source: "session.started", generation: issue.conversationSessionGeneration,
+                commentId: comment!.id, sourceRunId: run.id },
+            })).publication;
+          }
+          }, (value) => { publication = value; });
+        }
+        this.#assertActive(options);
+        });
+        if (publication) publishActivity(publication);
+      } catch (err) {
+        await freshStart.warn(err);
+      }
+    }
     const committedAtMs = Date.now();
     this.#assertActive(options);
     const persistenceEndedAt = persistenceStartedAt + performance.now() - persistenceClock;

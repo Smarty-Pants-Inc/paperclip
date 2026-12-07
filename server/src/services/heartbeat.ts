@@ -3708,6 +3708,7 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            configFreshness: configFreshnessResultMetadata,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },

@@ -1,4 +1,5 @@
 import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
+import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -124,6 +125,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    configFreshness?: Record<string, unknown>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -1028,6 +1030,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
     }));
     await beforeNativeRuntimeSelection?.(run.id);
+    const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
       const lockedRun = await measureRunPhase("runtime_selection.row_lock", () => tx
         .select()
@@ -1067,7 +1070,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
-      await measureRunPhase("runtime_selection.run_write", () => tx
+      freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
+      const [selectionWrite] = await measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
         .update(heartbeatRuns)
         .set({
           runtimeMode: "native",
@@ -1170,7 +1174,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             lockedRun.nativePhaseUpdatedAt ?? new Date(),
           updatedAt: new Date(),
         })
-        .where(eq(heartbeatRuns.id, run.id)));
+        .where(eq(heartbeatRuns.id, run.id)).returning(fields)));
+      freshSelection.recordedAt(selectionWrite!);
       await measureRunPhase("runtime_selection.finalization_write", () => tx
         .insert(nativeRunFinalizations)
         .values({
@@ -1183,6 +1188,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       return true;
     });
     if (!nativeSelected) return { selected: false };
+    freshSelection.dispatch();
     stopControllerLease();
     if (nativeExecution?.provider.kind !== "cursor_cloud" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
     nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
