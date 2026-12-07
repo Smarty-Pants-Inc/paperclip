@@ -194,7 +194,7 @@ describe("continuous Pi per-key session compatibility", () => {
   it.each(["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant", "env"])(
     "exempts only the next-turn %s key in continuous Pi, including issue overrides", async key => {
       for (const [provider, sessionContinuity, continues] of [
-        ["pi_rpc", "continuous", true], ["pi_rpc", undefined, true],
+        ["pi_rpc", "continuous", true], ["pi_rpc", undefined, false],
         ["pi_rpc", "paperclip", false], ["codex", "continuous", false],
       ] as const) {
         const config = { ...baseInput.effectiveAdapterConfig, provider, sessionContinuity };
@@ -233,7 +233,7 @@ describe("continuous Pi per-key session compatibility", () => {
     ["a removed list", undefined],
   ])("exempts the AI connection's model list in continuous Pi only: %s", async (_label, models) => {
     for (const [provider, sessionContinuity, continues] of [
-      ["pi_rpc", "continuous", true], ["pi_rpc", undefined, true],
+      ["pi_rpc", "continuous", true], ["pi_rpc", undefined, false],
       ["pi_rpc", "paperclip", false], ["codex", "continuous", false],
     ] as const) {
       const saved = await routedMetadata(provider, sessionContinuity, routing);
