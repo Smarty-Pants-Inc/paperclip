@@ -77,7 +77,7 @@ export async function resolveGitHubAppCredential(db: Db, connection: Connection,
   if (repositories.some(repo => repo.split("/")[0] !== installation.account!.login!.toLowerCase()))
     throw unprocessable("The GitHub App installation does not match the selected repositories");
   const minted = await githubBotRequest<{ token?: string; expires_at?: string }>(fetch, jwt, `/app/installations/${config.installationId}/access_tokens`, {
-    method: "POST", body: { ...(installation.repository_selection === "all" ? {} : { repositories: repositories.map(repo => repo.split("/")[1]) }), permissions },
+    method: "POST", body: { repositories: repositories.map(repo => repo.split("/")[1]), permissions },
   });
   const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? "") };
   if (!credential.token.trim() || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= Date.now() + margin)

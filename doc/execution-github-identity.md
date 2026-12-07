@@ -46,6 +46,11 @@ new repository or to clone the fork. `--help` still runs. Without a managed
 credential, `gh` runs these commands unchanged. This guidance is not a
 security boundary: any command that receives the token can call the GitHub API.
 
+A Custom GitHub App connection's token reaches only the repositories listed on
+that connection. An operator adds the new repository or fork to that list
+after it exists (GitHub issues no token for a list that names a missing
+repository) and before the first authenticated push or clone.
+
 A `git` command that never uses the network does not ask the broker. The launcher reads past the global options, such as `-C` and `-c`, and checks the subcommand against a short list (for example `status`, `diff`, `diff-files`, `write-tree`, `log`, `rev-parse`, `add`, `config`, `branch`, `checkout`). This includes the index comparison and tree writing used by workspace snapshots. An unknown subcommand or option still asks. `commit` and `var` still ask, because the managed author comes from the broker answer. The launcher keeps no broker answer between invocations and never writes a credential to a file.
 
 GitHub credential capture reads the current task, project, and retained trust
