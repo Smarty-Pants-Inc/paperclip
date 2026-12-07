@@ -46,7 +46,10 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
-    input: sql<{ id: string; createdAt: string } | null>`(select jsonb_build_object('id', person.id, 'createdAt', person.created_at)
+    input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
+      'id', person.id, 'createdAt', person.created_at,
+      'awaitingFirstWake', person.client_request_id is not null and not exists (select 1 from agent_wakeup_requests w
+        where w.company_id = person.company_id and w.idempotency_key = 'conversation-comment:' || person.id::text))
       from (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
@@ -84,5 +87,5 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     sql`${issues.conversationAgentId} is not null`, sql`${issues.status} not in ('done', 'cancelled')`,
   ));
   return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id,
-    createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner }]] : []));
+    createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
