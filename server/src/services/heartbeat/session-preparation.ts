@@ -1,13 +1,14 @@
 import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, desc, eq, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRunEvents, heartbeatRuns, issues, type Db, type agents, type agentTaskSessions, type projects } from "@paperclipai/db";
-import type { AiConnectionBinding, AiRuntimeConnectionBinding, ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { isUuidLike, type AiConnectionBinding, type AiRuntimeConnectionBinding, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { prepareContinuousManagedAiPersonCarry } from "./continuous-person-carry.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { decideNativeContinuation, isWarmRecoveryRefusal, resolveSessionContinuity, sessionCannotContinue } from "../native-runtime/continued-session.js";
+import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { issueService } from "../issues.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -247,13 +248,30 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     sessionConfigMetadata.version, wakeSessionResetReason);
   // Independent carries, ordered: workspace-only first, then person-only proof.
   const personCarry = await prepareContinuousManagedAiPersonCarry(db, input, sessionConfigMetadataInput, sessionConfigFreshness);
+  const freshRecoveryRequest = continuousPi && issueRef != null && context.forceFreshSession === true &&
+    context.explicitFreshSession !== true && context.conversationReset !== true &&
+    (context.source === "execution.reconciled" || context.wakeReason === "issue_recovery_action_restored");
+  const chatRecovery = freshRecoveryRequest && await isChatTask(db, agent.companyId, issueRef.id);
+  let stalledChatRecoveryResetRequired = false;
+  if (freshRecoveryRequest && chatRecovery && agent.adapterType === "paperclip_runner" &&
+      context.source === "execution.reconciled" && context.wakeReason === "issue_recovery_action_restored") {
+    // Use the reconciled predecessor, not the latest run or the saved session's last run.
+    const retryOfRunId = readNonEmptyString(context.retryOfRunId)?.trim();
+    if (retryOfRunId && isUuidLike(retryOfRunId)) {
+      const [source] = await db.select({ error: heartbeatRuns.error, resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, retryOfRunId), eq(heartbeatRuns.status, "failed"),
+          eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
+          sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueRef.id}::uuid`,
+        )).limit(1);
+      stalledChatRecoveryResetRequired = currentRunFailureText(source)?.trim() ===
+        "native_controller_recovery_missing_evidence:runner_not_settled";
+    }
+  }
   let warmRecoveryResetRequired = false;
   let warmRecoveryRetainSessionId: string | null = null;
   let warmRecoveryReplacementSessionId: string | null = null;
-  if (continuousPi && issueRef && context.forceFreshSession === true &&
-      context.explicitFreshSession !== true && context.conversationReset !== true &&
-      (context.source === "execution.reconciled" || context.wakeReason === "issue_recovery_action_restored") &&
-      !(await isChatTask(db, agent.companyId, issueRef.id))) {
+  if (freshRecoveryRequest && !chatRecovery) {
     // The first fresh attempt can fail BEFORE publishing a task-session
     // pointer. Keep the bound on its durable run, not that lagging/empty pointer
     // or a recovery action (which stock may replace on every retry).
@@ -375,9 +393,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   let resetTaskSession =
     context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
-  if (context.wakeReason !== "issue_recovery_action_restored" && decideNativeContinuation({
+  if (decideNativeContinuation({
     provider: runtimeConfig.provider, sessionContinuity: runtimeConfig.sessionContinuity, hasSession: taskSession != null || warmRecoveryRetainSessionId != null, wakeReset: true,
-    resetRequired: warmRecoveryResetRequired || context.explicitFreshSession === true || context.conversationReset === true ||
+    resetRequired: stalledChatRecoveryResetRequired || warmRecoveryResetRequired || context.explicitFreshSession === true || context.conversationReset === true ||
       (context.workspaceSelectionChanged === true && (agent.adapterType !== "paperclip_runner" || runtimeConfig.provider !== "pi_rpc")) ||
       hasRequiredSmartyConfigReset(continuableConfigChange, taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
         sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
