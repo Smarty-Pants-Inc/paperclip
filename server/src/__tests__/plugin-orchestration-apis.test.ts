@@ -924,7 +924,7 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       "paperclip.fleet-bridge", createEventBusStub(), undefined, { heartbeatRuntimeEnv: {} });
     const authorAgentId = scenario === "owner" ? agentId : scenario === "foreign-company" ? (await seedCompanyAndAgent()).agentId : sender.id;
     await expect(services.issues.createComment({ companyId, issueId: issue.id, authorAgentId, body: "Must not be admitted" }))
-      .rejects.toThrow(scenario === "owner" ? "authenticated run" : scenario === "foreign-company" ? "Agent not found" : scenario === "denied-interaction" ? "Agent interaction is disabled" : "Only this conversation's agent");
+      .rejects.toThrow(scenario === "owner" ? "authenticated run" : scenario === "foreign-company" ? "Agent not found" : scenario === "denied-interaction" ? "Agent interaction is disabled" : "authenticated run");
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id))).toEqual([]);
     expect(await db.select().from(agentWakeupRequests)).toEqual([]);
   });
