@@ -315,7 +315,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     if (Buffer.byteLength(body) > RUNNER_API_MAX_BYTES) throw badRequest("API request exceeds the transfer limit");
     headers.set("Content-Type", contentType);
   }
-  let response: Response;
+  let response: Response | undefined;
   let bytes: Buffer;
   let captured: Awaited<ReturnType<typeof captureRunnerApiResponse>> | undefined;
   let settleCapture: ((completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>) | undefined;
@@ -353,6 +353,11 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     }
   } catch (error) {
     await disposeCapture(!(error instanceof RunnerApiResponseCleanupError));
+    if (response && error instanceof RunnerApiResponseLimitError && error.code === "api_response_capture_busy" && !["GET", "HEAD", "OPTIONS"].includes(operation.method)) {
+      const uncertain = response.status >= 500 || response.status === 408 || (response.status >= 300 && response.status < 400);
+      return { ok: response.ok, status: response.status, operationId: operation.operationId, responseCaptureError: error.code,
+        ...(uncertain ? { outcome: "unknown" } : {}), guidance: "The response body was not captured. Do not repeat the mutation to retrieve it; inspect current state if the outcome is unclear." };
+    }
     return { ok: false, status: null, operationId: operation.operationId,
       error: error instanceof RunnerApiResponseLimitError ? error.code : "api_transport_failure",
       ...(error instanceof RunnerApiResponseLimitError ? { message: error.message, maxResponseBytes: RUNNER_API_RESPONSE_MAX_BYTES } : {}),
