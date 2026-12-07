@@ -183,6 +183,7 @@ vi.mock("../../context/EditorAutocompleteContext", () => ({
       },
     ],
   }),
+  useTaskMentionPicker: () => ({ open: false, setOpen: () => {}, status: null, setStatus: () => {} }),
 }));
 
 let container: HTMLDivElement;
