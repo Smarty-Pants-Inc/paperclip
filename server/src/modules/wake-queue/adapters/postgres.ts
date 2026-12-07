@@ -1,6 +1,6 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
-import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
+import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -1365,20 +1365,24 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         };
         await lockIssue();
         const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
-          updateWait({ requestId, agentId, condition, publications }) {
-            return writeDeferredExecutionWait(tx as unknown as Db, {
+          async updateWait({ requestId, agentId, condition, publications }) {
+            const saved = await writeDeferredExecutionWait(tx as unknown as Db, {
               companyId, issueId, agentId, requestId,
             }, condition, { replace: true, publications });
+            if (saved) await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
+            return saved;
           },
           async insertDeferred(request) {
             await notifyDeferredExecutionWork(tx, { companyId });
             await tx.insert(agentWakeupRequests).values({ ...request, companyId, status: DEFERRED_WAKE_STATUS });
+            await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
           async recordWait({ request, condition, nextAction, coalesce }) {
             await recordExecutionWait(tx as unknown as Db, {
               issueId, condition, coalesce,
               request: { ...request, companyId, reason: "execution_reconciliation_required", error: nextAction },
             });
+            await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
         return evaluate(tx, {
@@ -1763,8 +1767,8 @@ export function createFreshIssueRunStore(
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {
       const inCompany = eq(agentWakeupRequests.companyId, companyId);
       const primaryReceipt = and(inCompany, eq(agentWakeupRequests.id, wakeId));
-      await tx.update(agentWakeupRequests).set({ runId, updatedAt: new Date() })
-        .where(primaryReceipt);
+      const [primary] = await tx.update(agentWakeupRequests).set({ runId, updatedAt: new Date() })
+        .where(primaryReceipt).returning({ issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'` });
       if (failedChatRetryReceiptId) {
         await tx.update(agentWakeupRequests).set({
           status: "coalesced", runId, finishedAt: new Date(), updatedAt: new Date(),
@@ -1777,6 +1781,7 @@ export function createFreshIssueRunStore(
         }).where(and(inCompany, inArray(agentWakeupRequests.id, adopted.wakeIds)));
         await tx.update(agentWakeupRequests).set({ payload: adopted.payload }).where(primaryReceipt);
       }
+      if (primary?.issueId) await upsertParkedAgentMessageNotice(tx, { companyId, issueId: primary.issueId });
     },
   };
 }
