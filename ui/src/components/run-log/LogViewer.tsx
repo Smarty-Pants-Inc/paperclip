@@ -42,7 +42,12 @@ import {
 } from "./RunDetails";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
-export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType: string }) {
+export function LogViewer({ run, adapterType, runPath, savedOutputId }: {
+  run: HeartbeatRun;
+  adapterType: string;
+  runPath?: string;
+  savedOutputId?: string | null;
+}) {
   const { visible } = usePageVisibility();
   const connection = useConnectivityStore();
   const [events, setEvents] = useState<HeartbeatRunEvent[]>([]);
@@ -386,8 +391,9 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       appendLogContent(result.content, result.nextOffset === undefined);
       const next = result.nextOffset ?? offset + new TextEncoder().encode(result.content).byteLength;
       setLogOffset(next);
-      setHasMoreLog(!wasLiveRef.current && result.nextOffset !== undefined && !!result.content);
-      if (pendingLogRefresh.current || (wasLiveRef.current && result.nextOffset !== undefined && !!result.content && next > offset)) {
+      const more = result.nextOffset !== undefined && !!result.content && next > offset;
+      setHasMoreLog(!wasLiveRef.current && more);
+      if (pendingLogRefresh.current || (wasLiveRef.current && more)) {
         pendingLogRefresh.current = false;
         queueMicrotask(() => persistedLog.refetch());
       }
@@ -436,6 +442,17 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     () => buildTranscript(logLines, adapter, { censorUsernameInLogs }),
     [adapter, censorUsernameInLogs, logLines, parserTick],
   );
+  // A cold link uses the same cursor and partial-record buffer as Load more log.
+  const savedOutputFound = !!savedOutputId && transcript.some(entry => entry.kind === "provider_activity"
+    && entry.eventType === "tool.execution.completed" && entry.payload.name === "bash"
+    && entry.payload.transport === "process" && entry.payload.executionId === savedOutputId);
+  const { refetch: readNextLogPage } = persistedLog;
+  useEffect(() => {
+    if (visible && hasMoreLog && !loadingMoreLog && !logError && savedOutputId && !savedOutputFound) {
+      readNextLogPage();
+    }
+  }, [visible, hasMoreLog, loadingMoreLog, logError, savedOutputId, savedOutputFound, readNextLogPage]);
+
   const toolDecisionLookup = useQuery({
     queryKey: queryKeys.tools.runDecisions(run.companyId, run.id),
     queryFn: () => toolsApi.getRunDecisionLookup(run.companyId, run.id),
@@ -531,7 +548,8 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
           entries={transcript}
           toolDecisions={toolDecisionLookup.data?.decisions ?? []}
           mode={transcriptMode}
-          savedOutputId={new URLSearchParams(globalThis.location?.search).get("output")}
+          savedOutputId={savedOutputId}
+          runPath={runPath}
           streaming={isLive}
           limit={isLive ? LIVE_TRANSCRIPT_RENDER_LIMIT : undefined}
           emptyMessage={run.logRef ? "Waiting for transcript..." : "No persisted transcript for this run."}
