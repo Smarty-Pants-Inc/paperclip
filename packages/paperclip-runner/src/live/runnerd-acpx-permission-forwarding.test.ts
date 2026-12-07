@@ -28,6 +28,7 @@ vi.mock("../control-plane/durable-prp-control-plane.js", async (importOriginal) 
         this.readers.add(reader);
         return () => { this.readers.delete(reader); };
       }
+      onRunnerExitCommitted() { return () => {}; }
       constructor(options: { identity: DurableRecoveryIdentity }) {
         this.store = { state: { identity: options.identity, committedEvents: [], commands: [] } };
         peer.current = this;
