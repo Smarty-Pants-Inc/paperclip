@@ -120,6 +120,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await buildNativeSessionHandoff({ db, companyId: randomUUID(), issueId, agentId, before: new Date(20_000) })).toBeNull();
     expect(await buildNativeSessionHandoff({ db, companyId, issueId, agentId: randomUUID(), before: new Date(20_000) })).toBeNull();
   });
+  it("counts messages beyond the fetch cap as messages in a tight handoff", async () => {
+    const [task] = await db.insert(issues).values({ companyId, title: "Many messages", assigneeAgentId: agentId }).returning();
+    await db.insert(issueComments).values(Array.from({ length: 12 }, (_, i) => ({ companyId, issueId: task.id,
+      body: `Message ${i}`, authorUserId: "user", createdAt: new Date(1_000 + i * 1_000) })));
+    expect(await buildNativeSessionHandoff({ db, companyId, issueId: task.id, agentId, before: new Date(20_000), maxBytes: 512 }))
+      .toContain("At least 12 messages and 0 supporting entries omitted.");
+  });
+
   it("honors the exact wake-comment cutoff when building a fresh replay", async () => {
     const result = await buildNativeSessionHandoff({ db, companyId, issueId, agentId, before: new Date(20_000), throughCommentId: requestId });
     expect(result).toContain("Build a GitHub PR review bot");

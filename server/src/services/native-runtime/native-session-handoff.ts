@@ -23,11 +23,11 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
 
 /** Deterministic background, never a substitute for the current authorized wake. */
 export function renderNativeSessionHandoff(input: {
-  issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number; maxBytes?: number;
+  issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number; omittedMessages?: number; maxBytes?: number;
 }): string {
   const maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES;
   const cutForRoom = () => {
-    const messages = input.entries.filter(isConversationEntry).length;
+    const messages = (input.omittedMessages ?? 0) + input.entries.filter(isConversationEntry).length;
     const support = input.omittedEntriesAtLeast + input.entries.filter(entry => !isConversationEntry(entry)).length;
     const note = `Fresh session handoff cut for room. At least ${messages} messages and ${support} supporting entries omitted. Retrieve scoped task history as needed.`;
     if (commandTextBytes(note) > maxBytes) throw new NativeTurnPromptExceedsCommandBoundError({ kind: "command", bytes: commandTextBytes(note), measure: "handoff_note", remedies: nativePromptRefusalRemedies("command") });
@@ -35,7 +35,7 @@ export function renderNativeSessionHandoff(input: {
   };
   if (maxBytes < 2_000) return cutForRoom();
   const entries: HandoffEntry[] = [];
-  let omittedMessages = 0;
+  let omittedMessages = input.omittedMessages ?? 0;
   let omittedSupport = input.omittedEntriesAtLeast;
   let truncated = omittedMessages + omittedSupport > 0;
   const render = (packetEntries = entries) => [
@@ -208,7 +208,8 @@ export async function buildNativeSessionHandoff(input: {
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "run_summary" });
   }
   if (!entries.length) return null;
-  const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
+  const omittedMessages = Number(recent.length > LIMIT) + Number(replies.length > 4);
+  const omittedEntriesAtLeast = Number(decisions.length > 8) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
   // or the current plan.
@@ -217,5 +218,5 @@ export async function buildNativeSessionHandoff(input: {
     .filter((entry): entry is HandoffEntry => entry !== undefined);
   const prioritized = [...new Set([...priority, ...entries])];
   const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, prioritized);
-  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: redacted, omittedEntriesAtLeast, maxBytes: input.maxBytes });
+  return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null, entries: redacted, omittedEntriesAtLeast, omittedMessages, maxBytes: input.maxBytes });
 }
