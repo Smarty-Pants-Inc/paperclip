@@ -207,7 +207,7 @@ export function ComposerRunSettingsPicker({
   }, [agentId]);
 
   const chooseAssignee = (value: string) => {
-    if (value !== assigneeValue) {
+    if (value !== assigneeValue || value === "") {
       onAssigneeChange(value);
       onSettingsChange(null);
     }
