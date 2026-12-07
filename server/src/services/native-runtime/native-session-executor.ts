@@ -16079,10 +16079,13 @@ function* providerPackIdentityChecks(
   // Smarty seam (pack-declared providers, 11-28 cold-start rows): a pack that declares ONLY pi_rpc carries what a
   // Pi run uses (Node, lockfile, dist, the Pi runtime) and none of the other harnesses' pins, artifacts or assets.
   const piRpcOnly = isPiRpcOnlyProviderPack(payload);
+  // Only a pack that serves pi_rpc must carry the pi_rpc compatibility key; a stock pack is compared without it.
+  const { pi_rpc: _piRpc, ...stockCompatibility } = PROVIDER_PACK_COMPATIBILITY as Record<string, unknown>;
+  const packCompatibility = payload?.pi_rpc || (payload?.compatibility as Record<string, unknown> | undefined)?.pi_rpc ? PROVIDER_PACK_COMPATIBILITY : stockCompatibility;
   if (
     manifest?.schema !== REMOTE_PROVIDER_PACK_SCHEMA ||
     !payload ||
-    (payload.compatibility !== undefined && !piRpcOnly && canonicalJson(payload.compatibility) !== canonicalJson(PROVIDER_PACK_COMPATIBILITY)) ||
+    (payload.compatibility !== undefined && !piRpcOnly && canonicalJson(payload.compatibility) !== canonicalJson(packCompatibility)) ||
     canonicalJson(payload.pins) !== canonicalJson(piRpcOnly ? { nodeMinimum: REMOTE_PROVIDER_PACK_PINS.nodeMinimum } : REMOTE_PROVIDER_PACK_PINS) ||
     (piRpcOnly ? payload.acpxProfileDigests !== undefined || payload.providers !== undefined || payload.candidateProviders !== undefined
       || payload.bridgeDigest !== undefined || !payload.pi_rpc
