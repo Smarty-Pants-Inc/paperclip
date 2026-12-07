@@ -138,7 +138,7 @@ async function createApp() {
     };
     next();
   });
-  app.use("/api", issueRoutes({ transaction: async (effect: (tx: unknown) => unknown) => effect({}) } as any, {} as any));
+  app.use("/api", issueRoutes({ transaction: async (effect: (tx: unknown) => unknown) => effect({ execute: async () => [] }) } as any, {} as any));
   app.use(errorHandler);
   return app;
 }
