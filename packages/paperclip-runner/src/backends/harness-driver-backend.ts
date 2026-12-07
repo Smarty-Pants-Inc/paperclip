@@ -503,6 +503,7 @@ class HarnessNativeSession implements NativeSession {
 
   async attachRun(input: {
     identity: OpenNativeSessionInput["identity"];
+    dynamicTools?: readonly Readonly<Record<string, unknown>>[];
     currentRunGrant?: NativeRunRuntimeGrant;
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }): Promise<void> {
@@ -521,6 +522,7 @@ class HarnessNativeSession implements NativeSession {
     }
     try {
       await this.#session.attachRun({ runId: input.identity.runId,
+        ...(input.dynamicTools !== undefined ? { dynamicTools: structuredClone(input.dynamicTools) } : {}),
         ...(input.currentRunGrant ? { currentRunGrant: structuredClone(input.currentRunGrant) } : {}),
         ...(input.completionContract ? { completionContract: structuredClone(input.completionContract) } : {}),
       });
