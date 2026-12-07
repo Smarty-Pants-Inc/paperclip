@@ -82,7 +82,7 @@ export function supportsManagedNativeWarmSession(
   profile: WarmProviderSelection,
   attribution: { provider: string; method: string } | undefined,
 ): boolean {
-  return profile.backend === "codex_app_server" ||
+  return profile.backend === "codex_app_server" || profile.backend === "pi_rpc" || // TEST build only
     (profile.backend === "acpx_runtime" && profile.acpxAgent === "copilot" &&
       attribution?.provider === "github" && attribution.method === "api_key");
 }
