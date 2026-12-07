@@ -96,6 +96,26 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
       .toContainEqual({ body });
   });
 
+  it.each(["send_chat_message", "create_task"] as const)("commits %s and a run admission of its agent that meet on the same task", async tool => {
+    const f = await fixture(), held = Promise.withResolvers<number>(), go = Promise.withResolvers<void>();
+    await send(f); // the chat exists, so the next message goes straight to its task locks
+    // Run admission's row locks, in its order (run-dispatch/adapters/postgres.ts): the company, the agent, then the task.
+    const admission = server.db.transaction(async tx => {
+      await tx.execute(sql`select id from companies where id = ${f.companyId} for share`);
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, f.agentId)).for("share");
+      held.resolve((await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0].pid);
+      await go.promise;
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+    });
+    const pid = await held.promise;
+    const call = tool === "create_task"
+      ? f.authority.execute({ tool, arguments: { idempotencyKey: "admission-overlap", title: "Created beside an admission", status: "backlog" }, callId: randomUUID() })
+      : sendAgentChatMessage(server.db, f, { body: "Sent beside an admission", idempotencyKey: "admission-overlap" });
+    const outcomes = Promise.allSettled([call, admission]);
+    try { await waitForBlockedBy(pid); } finally { go.resolve(); }
+    expect((await outcomes).map(o => o.status === "rejected" ? o.reason?.cause?.code ?? o.reason?.code ?? String(o.reason) : o.status)).toEqual(["fulfilled", "fulfilled"]);
+  });
+
   it("serializes a rename with proactive chat creation and retains the current title", async () => {
     const f = await fixture();
     const reached = Promise.withResolvers<number>(), resume = Promise.withResolvers<void>();

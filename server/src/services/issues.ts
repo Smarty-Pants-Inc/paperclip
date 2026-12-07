@@ -303,13 +303,11 @@ export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE = 5;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE = 5;
 const ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE = 500;
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
-
 /** A create that opens its own transaction (`owner` is not itself a transaction) waits its turn here before
  * it shares the company row, so a company writer such as a pause gets that row between creates. */
 export async function awaitIssueCreateTurn(owner: object, tx: Pick<Db, "execute">, companyId: string): Promise<void> {
   if (!("nestedIndex" in owner)) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-create:${companyId}`}, 0))`);
 }
-
 /** A create no longer writes companies.issue_counter. Before a task is deleted, raise that floor to its number, so the number is not reused. */
 export async function keepIssueNumberOf(db: Pick<Db, "execute">, issueId: string): Promise<void> {
   await db.execute(sql`update ${companies} set issue_counter = ${issues.issueNumber} from ${issues}
@@ -11132,18 +11130,9 @@ export function issueService(db: Db) {
         if (!issueData.conversationAgentId) {
           // Self-correcting counter: use MAX(issue_number) + 1 if the counter
           // has drifted below the actual max, preventing identifier collisions.
-          const [maxRow] = await tx
-            .select({
-              maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
-            })
-            .from(issues)
-            .where(eq(issues.companyId, companyId));
-          const currentMax = maxRow?.maxNum ?? 0;
-
-          // Read under the privacy lock, not written: run admission locks and reads this company row.
           const [company] = await tx
             .select({
-              issueCounter: sql<number>`greatest(${companies.issueCounter}, ${currentMax}) + 1`,
+              issueCounter: sql<number>`greatest(${companies.issueCounter}, (select coalesce(max(${issues.issueNumber}), 0) from ${issues} where ${issues.companyId} = ${companyId})) + 1`,
               issuePrefix: companies.issuePrefix,
             })
             .from(companies)

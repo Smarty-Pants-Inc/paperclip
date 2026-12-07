@@ -3321,7 +3321,7 @@ async function collectMergePlan(input: {
   ] = await Promise.all([
     input.targetDb
       .select({
-        issueCounter: sql<number>`greatest(${companies.issueCounter}, (select coalesce(max(${issues.issueNumber}), 0) from ${issues} where ${issues.companyId} = ${companies.id}))`,
+        issueCounter: sql<number>`greatest(${companies.issueCounter}, (select coalesce(max(${issues.issueNumber}), 0) from ${issues} where ${issues.companyId} = ${companyId}))`,
       })
       .from(companies)
       .where(eq(companies.id, companyId))
@@ -3828,6 +3828,7 @@ async function applyMergePlan(input: {
 
     let nextIssueNumber = 0;
     if (issueInserts.length > 0) {
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update"); // wait for open creates here, so the update below sees their numbers
       const [companyRow] = await tx
         .update(companies)
         .set({ issueCounter: sql`greatest(${companies.issueCounter}, (select coalesce(max(${issues.issueNumber}), 0) from ${issues} where ${issues.companyId} = ${companyId})) + ${issueInserts.length}` })
