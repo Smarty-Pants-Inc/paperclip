@@ -475,7 +475,9 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     await server.db.update(issueComments).set({ body }).where(eq(issueComments.id, receipt.commentId));
     const expected = `Latest reply: ${values.map(() => REDACTED_EVENT_VALUE).join(" / ")}`;
     const preview = "Latest reply: REDACTED / REDACTED / REDACTED";
-    expect(await registry.redactForIssueNotification(f.companyId, receipt.conversationId, body)).toBe(expected);
+    expect(await registry.redactForChatPreview(f.companyId, receipt.conversationId, body)).toBe(expected);
+    // The task notification keeps upstream's bound: every run of the task counts.
+    await expect(registry.redactForIssueNotification(f.companyId, receipt.conversationId, body)).rejects.toThrow("budget exceeded");
     expect(await registry.redactForIssue(f.companyId, receipt.conversationId, body)).toBe(expected);
     expect(await withConversationReadState(server.db, f.companyId, f.responsibleUserId!, [{ id: receipt.conversationId }]))
       .toMatchObject([{ latestMessagePreview: preview, unreadMessageCount: 1 }]);
@@ -497,7 +499,7 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     const values = Array.from({ length: 65 }, (_, index) => `budget-secret-${String(index).padStart(3, "0")}`);
     for (const value of values) await registry.register(f.companyId, runId, value);
     await server.db.update(issueComments).set({ body: values[0] }).where(eq(issueComments.id, receipt.commentId));
-    await expect(registry.redactForIssueNotification(f.companyId, receipt.conversationId, values[0])).rejects.toThrow("budget exceeded");
+    await expect(registry.redactForChatPreview(f.companyId, receipt.conversationId, values[0])).rejects.toThrow("budget exceeded");
     expect(await withConversationReadState(server.db, f.companyId, f.responsibleUserId!, [{ id: receipt.conversationId }]))
       .toMatchObject([{ latestMessagePreview: null, unreadMessageCount: 1 }]);
     const cookie = await server.humanSession(f.responsibleUserId!);
