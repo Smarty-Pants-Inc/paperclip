@@ -1140,10 +1140,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         resultJson: sql<Record<string, unknown>>`jsonb_build_object(
           'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete'
         )`,
+        issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
       }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
       ));
-      await requeueContinuousUnanswered(db, run);
+      if (isUuidLike(source?.issueId)) await requeueContinuousUnanswered(db, run);
       const sourceHandoff = await pendingCaseHandoffForRun(db, run.id, run.companyId);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
