@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - fix-line
   schedule:
     # Retry refreshes held by the release-age gate once their versions are old enough.
     - cron: "23 6 * * *"
