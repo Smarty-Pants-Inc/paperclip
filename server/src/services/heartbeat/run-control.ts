@@ -1,5 +1,6 @@
 import { interruptManualPauseTurn } from "../pause-turn-before-cancel.js";
 import { requeueContinuousUnanswered } from "../native-runtime/native-continuous-unanswered.js";
+import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -1486,9 +1487,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             eq(heartbeatRunEvents.companyId, current.companyId), eq(heartbeatRunEvents.runId, runId),
             eq(heartbeatRunEvents.eventType, "run.terminal"), isNotNull(heartbeatRunEvents.sourceEventId),
             sql`${heartbeatRunEvents.payload}#>>'{prpEvent,sourceKind}' = 'control_plane'`,
-            sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,runTerminalState}' = 'succeeded'`,
+            nativeTerminalEventSucceededSql(heartbeatRunEvents.payload),
           )).limit(1);
-          if (current.status === "succeeded" || current.resultJson?.prpRunTerminalState === "succeeded" || terminal) { completionWon = true; return true; }
+          if (current.status === "succeeded" || nativeRunSavedSucceeded(current.resultJson) || terminal) { completionWon = true; return true; }
         }
         if (options.cancellationRequestId) {
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,
