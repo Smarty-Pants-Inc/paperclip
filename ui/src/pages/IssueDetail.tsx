@@ -75,7 +75,8 @@ import {
   usePublishSharedQueryData,
   useSharedPollingQuery,
 } from "@/hooks/useSharedPolling";
-import { ApiError } from "../api/client";
+import { api, ApiError } from "../api/client";
+import { pluginsApi } from "../api/plugins";
 import { issuesApi } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
@@ -1347,6 +1348,7 @@ type IssueDetailChatTabProps = {
   mentions: MentionOption[];
   conversationMode?: boolean;
   composerPause?: TaskComposerPause | null;
+  composerAvailability?: { available: boolean; reason?: string };
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1497,6 +1499,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   mentions,
   conversationMode,
   composerPause,
+  composerAvailability,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -2332,9 +2335,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // Retain committed rows independently of queue/history refresh order.
   const paintedComments = useRef({ issueId, rows: [] as IssueDetailComment[] });
   if (paintedComments.current.issueId !== issueId) paintedComments.current = { issueId, rows: [] };
-  // One placement projection. A queue record is transport state, not a request
-  // to wait: this composer offers Send, not Wait. Ordinary human sends belong
-  // in the thread; interaction queues retain their existing tray controls.
   // Keep transport entries for auto-steer, without letting either child infer
   // placement from clientStatus. Only this owner retains committed thread rows.
   const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds } = useMemo(() => {
@@ -2350,20 +2350,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
-    // The tray is part of THIS person's composer, never an agent/bridge inbox.
-    const hiddenQueuedCommentIds = new Set(queueEntries.filter(entry =>
-      entry.comment.authorType !== "user" || !currentUserId || entry.comment.authorUserId !== currentUserId).map(entry => entry.comment.id));
+    const hiddenQueuedCommentIds = new Set<string>();
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
-    const interactionIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
-      // Send ownership is a property of the message, not its viewer or whether
-      // this mount has painted it. Identical queue/history snapshots must give
-      // the same thread after reload and in another person's tab.
-      const sent = (comment.authorType === "user" &&
-        !interactionIds.has(comment.id) && !comment.id.startsWith("interaction-response:")) ||
-        deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
+      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
       if (sent) { sentCommentIds.add(comment.id); hiddenQueuedCommentIds.add(comment.id); }
       if (discardedQueuedCommentIds.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!sent && queuedIds.has(comment.id)) ||
@@ -2390,7 +2382,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     } : null;
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedCommentIds,
-    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, currentUserId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
+    consumedQueuedCommentIds, startingCommentIds, localInterruptPlacements, retainedSubmissionId, classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
@@ -2876,7 +2868,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            composerDisabledReason={composerDisabledReason}
+            showComposer={!composerAvailability || composerAvailability.available === true}
+            composerDisabledReason={composerAvailability?.reason ?? composerDisabledReason}
             composerHint={composerHint}
             onVote={onVote}
             onAdd={onAdd}
@@ -4298,6 +4291,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
   const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled);
+  const availability = useQuery({ queryKey: ["agent-chat-composer-availability", currentUserId, issue?.conversationAgentId] as const, enabled: !!issue?.conversationAgentId, staleTime: 0,
+    queryFn: async ({ queryKey: [, , recipient] }) => {
+      const paths = (await pluginsApi.list()).flatMap(plugin => (plugin.status === "disabled" ? [] : plugin.manifestJson?.apiRoutes ?? [])
+        .filter(route => route.routeKey === "agent-chat.composer-availability").map(route => `/plugins/${encodeURIComponent(plugin.id)}/api${route.path.replace(":entityId", encodeURIComponent(recipient ?? ""))}`));
+      return (await Promise.all(paths.map(path => api.get<{ available: boolean; reason?: string }>(path, { cache: "no-store" })))).find(answer => answer.available !== true) ?? { available: true };
+    },
+  });
   const revealedPluginPanels = useRef(new Set<string>());
   const openedPluginPanelKeys = useRef(new Set<string>());
   const dismissedPluginPanelKeys = useRef(new Set<string>());
@@ -9051,6 +9051,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
+                  composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : null}
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
