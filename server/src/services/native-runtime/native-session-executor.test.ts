@@ -12916,7 +12916,7 @@ describe("native session same-turn steering", () => {
       { source: "instance default", delivery: "queued", busy: false },
       { source: "agent env", delivery: "queued", busy: true },
       { source: "instance default", delivery: "queued", busy: true },
-    ] as const)("v11/v12 $source save preserves $delivery person input and the Pi session, answered exactly once (busy=$busy)", async ({ source, delivery, busy }) => {
+    ] as const)("v11/v12 $source save preserves $delivery person input; the Pi session is kept inside one environment and fresh after a move (busy=$busy)", async ({ source, delivery, busy }) => {
       const { agentService } = await import("../agents.js");
       const { secretService } = await import("../secrets.js");
       const { companyMemberships, environments, agentTaskSessions } = await import("@paperclipai/db");
@@ -13058,6 +13058,8 @@ describe("native session same-turn steering", () => {
           expect(prepared.configuredTaskEnvironment.CONTEXT_NOTE).toBe("current");
           const retained = (await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, savedSession.id)))[0];
           const resumed = await sessionPreparation(prepared.resolvedConfig, selectedEnvironments[1] ?? null, retained);
+          // The instance default now names another environment: a move starts a fresh session, as upstream does.
+          if (source === "instance default") { expect(resumed.resetTaskSession).toBe(true); expect(resumed.taskSessionForRun).toBeNull(); return; }
           expect(resumed.resetTaskSession).toBe(false);
           expect(resumed.taskSessionForRun?.id).toBe(savedSession.id);
           expect(resumed.previousSessionParams?.sessionId).toBe(sessionId);
