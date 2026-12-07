@@ -81,7 +81,7 @@ export async function prepareContinuousManagedAiPersonCarry(
   await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'managedAiPersonCarry' - 'managedAiPersonCarryBoundary'` })
     .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, run.id)));
   if (!policy || agent.adapterType !== "paperclip_runner" || config.runtimeConfig.provider !== "pi_rpc" ||
-      (config.runtimeConfig.sessionContinuity != null && config.runtimeConfig.sessionContinuity !== "continuous") ||
+      config.runtimeConfig.sessionContinuity !== "continuous" ||
       !runtime || runtime.attribution.mode !== "shared" || !task.issueRef || !policy.users.includes(runtime.attribution.responsibleUserId ?? "")) return none;
   const rootAgentId = await runtimeFence(db, input, policy);
   if (!rootAgentId) return none;
