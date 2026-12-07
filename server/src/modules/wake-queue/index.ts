@@ -45,7 +45,8 @@ export type {
 export { createAutomaticGoalCommentSteering } from "./application/automatic-goal-comment-steering.js";
 export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry } from "./domain/context.js";
-export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment } from "./domain/policy.js";
+export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
+export { createQueuedCommentSteeringAdapter, createSteerQueuedComment, readBoardQueuedComments };
 export type {
   IssueSnapshot,
   RunSnapshot,

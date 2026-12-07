@@ -7206,7 +7206,7 @@ describe("executeNativeSession recovery", () => {
       reason: 'Error: PRP command run.attach failed: {"result":{"code":"command_execution_failed","message":"Provider request failed"}}',
       providerFailure: { schema: "paperclip.provider-failure.v1" as const, provider: "pi_rpc", phase: "startup" as const,
         category: "unknown" as const, retryability: "unknown" as const, providerCode: "process_signal:SIGSEGV",
-        message: "pi_startup_refused: Pi exited unexpectedly (SIGSEGV); model set 'paperclip/claude-haiku-5-5', routed as 'anthropic/claude-haiku-5-5'" } };
+        message: "pi_startup_refused: Pi exited unexpectedly (SIGSEGV); model set 'paperclip/claude-haiku-5-5', routed as 'anthropic/claude-haiku-5-5'" } } satisfies NativeSessionRecoveryResult;
     const replacementAttempted = new Error("replacement attempted");
     const run = async (repeatedProviderCrash: boolean, failed: NativeSessionRecoveryResult = crash) => {
       const openSession = vi.fn();

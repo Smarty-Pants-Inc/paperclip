@@ -11,7 +11,8 @@ import { setup, json } from "./agent-chat.shared";
  * CSS pixels are logical points here: touch Chromium, deviceScaleFactor=3.
  * No real iPhone, WebKit, iOS keyboard, VoiceOver, or larger-text qualification.
  */
-test.use({ video: "on", actionTimeout: 10_000 });
+// Opt in where Playwright's ffmpeg is provisioned; screenshots are unconditional.
+test.use({ video: process.env.PAPERCLIP_PHONE_CHAT_INPUT_VIDEO === "1" ? "on" : "off", actionTimeout: 10_000 });
 const phones = [
   { width: 375, height: 812 },
   { width: 393, height: 852 },

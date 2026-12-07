@@ -188,6 +188,7 @@ import { issuesApi } from "@/api/issues";
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
+import { retryTransientOnly } from "@/lib/query-client";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
@@ -903,7 +904,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         throw error;
       }
     }, signal),
-    enabled: Boolean(issueId), staleTime: Infinity, retry: false,
+    enabled: Boolean(issueId), staleTime: Infinity, retry: retryTransientOnly(0),
   })) });
   const joinedQuestions = questionReads.map(read => read.data).filter((comment): comment is NonNullable<typeof comment> =>
     Boolean(comment && comment.issueId === issueId));
@@ -2679,7 +2680,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? task.issueId : null;
       },
       enabled: Boolean(companyId),
-      retry: false,
+      retry: retryTransientOnly(0),
       retryOnMount: false,
       // Deletion is permanent; activity bursts and remounts must not repeat this read.
       staleTime: Infinity,

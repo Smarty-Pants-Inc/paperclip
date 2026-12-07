@@ -18,6 +18,7 @@ const { useQueryMock, logMock, buildTranscriptMock } = vi.hoisted(() => ({
 
 vi.mock("@tanstack/react-query", () => ({
   useQuery: useQueryMock,
+  CancelledError: class CancelledError extends Error {},
 }));
 
 vi.mock("../../api/instanceSettings", () => ({
