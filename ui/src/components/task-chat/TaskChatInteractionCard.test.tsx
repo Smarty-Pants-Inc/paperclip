@@ -1322,7 +1322,7 @@ describe("TaskChatInteractionCard", () => {
       type: "issue_attachment", attachmentId: "immutable-file", assetId: "asset", sha256: "hash", href,
     } } });
     flushSync(() => root.render(<TooltipProvider><ThemeProvider><TaskChatInteractionCard item={interactionItem(interaction)} presentation="takeover" onAcceptInteraction={() => undefined} /></ThemeProvider></TooltipProvider>));
-    expect(container.querySelector('a[href="/api/attachments/immutable-file/content"]')?.getAttribute("target")).toBe("_blank");
+    expect(container.querySelector(`a[href="/issues/${interaction.issueId}#interaction-${interaction.id}&attachment=immutable-file"]`)?.getAttribute("target")).toBeNull();
   });
 
   it("opens the bound output revision from a compact review item", () => {
