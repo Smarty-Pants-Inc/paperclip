@@ -18,6 +18,7 @@ import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { agentDirectoryBaselineDigest, agentDirectoryProbeProgram, observeLocalAgentDirectory } from "./agent-directory-probe.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { cachedAgentFileManifest, captureAgentFileCheckpoint, checkpointBaseline, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
+import { readManagedAgentFileWriteEpoch } from "./agent-file-durability.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { logger } from "../middleware/logger.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
@@ -275,23 +276,21 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       } finally { clearTimeout(deadline); }
     };
     const { snapshot, storageWarning } = await (async () => {
-      // The agent-row lock excludes every canonical writer. Hold it only for two
-      // short transactions, never across the copy: the first authorizes and
-      // restores the canonical files, the second proves the finished copy equal
-      // to the canonical files at an instant when no writer was active.
-      const canonical = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) => root);
+      // Managed writes invalidate the epoch under the agent-row lock. Checking
+      // it around the unlocked copy detects managed writes, not out-of-band edits.
+      const { canonical, epoch } = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) => ({
+        canonical: root, epoch: await readManagedAgentFileWriteEpoch(root, { createIfMissing: true }),
+      }));
       const copied = await copyCanonical(canonical).catch(error => {
         // A concurrent writer can make an unlocked copy fail. The deadline cannot.
         if (cancellation.signal.aborted) throw error;
         return null;
       });
       if (copied && await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) =>
-        // A manifest that cannot be taken proves nothing: copy under the lock.
-        cachedAgentFileManifest(root).then(manifest => directorySnapshotSha256(checkpointSnapshot(manifest)) === directorySnapshotSha256(copied.snapshot), () => false))) return copied;
-      // A canonical writer ran during the copy, so the copy may mix two states.
-      // Only then copy again under the lock, as every preparation did before.
+        root === canonical && epoch !== null && (await readManagedAgentFileWriteEpoch(root)) === epoch)) return copied;
+      // A failed copy or an unconfirmed epoch requires the locked copy.
       await filesystemWork?.catch(() => undefined);
-      logger.info({ companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "Agent files changed during preparation; copying under the agent lock");
+      logger.info({ companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "Could not verify agent files stayed unchanged during preparation; copying under the agent lock");
       return store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, root) => {
         const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
         // End renewal and the transaction at the deadline, not after fs.cp drains.
