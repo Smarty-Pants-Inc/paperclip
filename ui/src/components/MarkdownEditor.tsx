@@ -61,6 +61,7 @@ import {
 import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
+import { unescapeProsePunctuation } from "../lib/punctuation-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
@@ -188,15 +189,16 @@ function prepareMarkdownForEditor(value: string): string {
 
 /**
  * Convert markdown exported by MDXEditor back into the form this product
- * stores. Inverse of the rewrites `prepareMarkdownForEditor` applies, so the
- * stored value never carries the editor's transport escaping — these fields
- * feed agent prompts and must stay in the clean, human-authored form.
+ * stores. Strip transport escapes where safe: stored text also feeds agent prompts.
  */
 function toStoredMarkdown(markdown: string): string {
   const withTrailingSpaces = restoreTrailingMarkdownSpaces(markdown);
   // Unescape underscores and `=` first, on the exporter's exact text: removing `\<`
   // or `\>` can turn following lines into HTML or blockquotes and move code ranges.
-  return unescapeAngleBracketEscapes(unescapeBlockquoteMarkers(unescapeEqualsSigns(unescapeIntrawordUnderscores(withTrailingSpaces))));
+  const restored = unescapeAngleBracketEscapes(unescapeBlockquoteMarkers(unescapeEqualsSigns(unescapeIntrawordUnderscores(withTrailingSpaces))));
+  // Compare punctuation in its final context: `\* item` must not become a list
+  // inside a blockquote that only appeared when `\>` was restored.
+  return unescapeProsePunctuation(restored);
 }
 
 function escapeRegExp(value: string): string {
