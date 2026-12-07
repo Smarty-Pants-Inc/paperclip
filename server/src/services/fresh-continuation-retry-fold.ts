@@ -21,11 +21,11 @@ export async function isChatTask(tx: Pick<Db, "select">, companyId: string, issu
   return Boolean(chat);
 }
 
-/** A person's Retry of a non-chat task whose session can never be resumed starts a new session. */
-export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyId: string; issueId: string; sourceRunId: string }) {
+/** A person's Retry of a task whose session can never be resumed starts a new session. */
+export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyId: string; sourceRunId: string }) {
   const [source] = await tx.select({ error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId)));
-  return sessionCannotContinue(source) && !(await isChatTask(tx, input.companyId, input.issueId));
+  return sessionCannotContinue(source);
 }
 
 /** A Retry is not a new question. Carry the source's still-owed question into
@@ -74,7 +74,7 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
   // A person's folded Retry starts a new session; carry that to the continuation that answers it.
   const personRetry = waiting.some(wake => retries.includes(wake.id) &&
     !(wake.payload as { taskRetry?: { initiatedBy?: unknown } } | null)?.taskRetry?.initiatedBy);
-  if (personRetry && await retryStartsFresh(tx, { ...input, sourceRunId: input.sourceRunId })) await tx.update(heartbeatRuns)
+  if (personRetry && await retryStartsFresh(tx, { companyId: input.companyId, sourceRunId: input.sourceRunId })) await tx.update(heartbeatRuns)
     .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || '{"explicitFreshSession":true}'::jsonb` })
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")));
   const { readTaskRetryIntent } = await import("./task-retry.js");

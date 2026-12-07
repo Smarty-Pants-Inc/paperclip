@@ -2975,7 +2975,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!retry.initiatedBy) personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId };
       enrichedContextSnapshot.forceFreshSession = true;
       // A continuous session otherwise keeps a binding that can never be resumed.
-      if (!retry.initiatedBy && issueId && await retryStartsFresh(db, { companyId: receipt.companyId, issueId, sourceRunId: retry.sourceRunId })) {
+      if (!retry.initiatedBy && issueId && await retryStartsFresh(db, { companyId: receipt.companyId, sourceRunId: retry.sourceRunId })) {
         enrichedContextSnapshot.explicitFreshSession = true;
       }
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;

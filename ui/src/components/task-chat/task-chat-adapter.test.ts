@@ -332,11 +332,17 @@ describe("commentsToTaskChatItems", () => {
     ] as unknown as IssueChatComment[]);
     expect(items.find(item => item.id === "fresh-workspace")).toMatchObject({ kind: "marker",
       detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace." });
-    expect(items.find(item => item.id === "later-session")).toMatchObject({ kind: "marker", detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
-    const ordinary = commentsToTaskChatItems([marker("ordinary", "2026-11-27T11:44:00Z")] as unknown as IssueChatComment[]);
-    expect(ordinary[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+    expect(items.find(item => item.id === "later-session")).toMatchObject({ kind: "marker", detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
+    const ordinary = commentsToTaskChatItems([{
+      id: "ordinary",
+      authorType: "user",
+      body: "/new",
+      conversationSessionGeneration: 1,
+      createdAt: "2026-11-27T11:44:00Z",
+    }] as unknown as IssueChatComment[]);
+    expect(ordinary[0]).toMatchObject({ detail: "Earlier messages and files are still available." });
     const deleted = commentsToTaskChatItems([marker("ordinary", "2026-11-27T11:44:00Z"), { ...lost, deletedAt: lost.createdAt }] as unknown as IssueChatComment[]);
-    expect(deleted[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+    expect(deleted[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
   });
 
   it.each(["allocation_ownership_ambiguous", "source_unavailable", "historical_source_missing"] as const)(
@@ -379,11 +385,11 @@ describe("commentsToTaskChatItems", () => {
       expect(items.find(item => item.id === "fresh")).toMatchObject({ kind: "marker",
         detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace." });
       for (const id of ["previous", "later"]) expect(items.find(item => item.id === id)).toMatchObject({
-        detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+        detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
     }
     // A not-yet-published marker must not transfer the warning backwards.
     expect(commentsToTaskChatItems([previous, lost] as unknown as IssueChatComment[])[0]).toMatchObject({
-      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
   });
 
   it("does not qualify an unrelated session hours after recovery failed to start", () => {
@@ -393,7 +399,7 @@ describe("commentsToTaskChatItems", () => {
       body: "New session · Earlier messages and files are still available.", conversationSessionGeneration: 1 };
     const items = commentsToTaskChatItems([lost, later] as unknown as IssueChatComment[]);
     expect(items.find(item => item.id === "unrelated")).toMatchObject({
-      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here." });
   });
 
   it("keeps an agent comment with message presentation as an agent bubble", () => {
