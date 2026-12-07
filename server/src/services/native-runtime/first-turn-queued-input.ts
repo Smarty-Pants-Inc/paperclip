@@ -207,7 +207,7 @@ function renderWholeFirstTurnQueuedInput(messages: readonly QueuedMessage[], val
   return text;
 }
 
-function selectFirstTurnQueuedInput(messages: readonly QueuedMessage[], validate?: ValidateFirstTurnInput) {
+function selectFirstTurnQueuedInput(messages: readonly QueuedMessage[], validate?: ValidateFirstTurnInput, deferOnSizeRefusal = false) {
   let text: string | null = null, count = 0;
   // No queued input needs no pre-seal bound. The final command is still guarded.
   for (let end = 1; end <= messages.length; end++) {
@@ -217,11 +217,14 @@ function selectFirstTurnQueuedInput(messages: readonly QueuedMessage[], validate
       text = candidate;
       count = end;
     } catch (error) {
-      // A large later message must not stall earlier whole messages. Only a
-      // first message that cannot fit refuses; every unselected ID stays owed.
-      if (count === 0 && error instanceof NativeTurnPromptExceedsCommandBoundError && error.promptCause?.kind === "queued_input" && messages[0]?.kind === "interaction")
-        throw new NativeTurnPromptExceedsCommandBoundError({ kind: "human_response", bytes: Buffer.byteLength(messages[0].body), remedies: nativePromptRefusalRemedies("human_response") });
-      if (count === 0 || !(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+      if (!(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+      // Every unselected ID stays owed. On guarded ordinary startup, even
+      // the first queued message must not refuse the ask it would join.
+      if (count === 0 && !deferOnSizeRefusal) {
+        if (error.promptCause?.kind === "queued_input" && messages[0]?.kind === "interaction")
+          throw new NativeTurnPromptExceedsCommandBoundError({ kind: "human_response", bytes: Buffer.byteLength(messages[0].body), remedies: nativePromptRefusalRemedies("human_response") });
+        throw error;
+      }
       break;
     }
   }
@@ -354,14 +357,16 @@ export async function claimFirstTurnQueuedInput(
     if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
     const takenInteractions = interactions.filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     const candidates = await redact([...taken, ...takenInteractions]);
+    const finalGuardInstalled = options.finalGuardInstalled === true;
     const validate: ValidateFirstTurnInput = text => {
-      const result = validateTurnInput?.(text);
-      // Only a positive signal from the backend that installed the final
-      // command guard permits whole-message admission without an estimate.
-      // Measured refusals still throw; the renderer still enforces its limit.
-      return result === false && options.finalGuardInstalled !== true ? false : undefined;
+      // Handbacks have no independent delivery route. Under the guard, skip
+      // the estimate, but keep the renderer's whole-message limit.
+      if (finalGuardInstalled && handback) return;
+      // An unknown combined command must not put an ordinary ask at risk.
+      if (!validateTurnInput) return finalGuardInstalled ? false : undefined;
+      return validateTurnInput(text);
     };
-    const { text, messages: selected } = selectFirstTurnQueuedInput(candidates, validate);
+    const { text, messages: selected } = selectFirstTurnQueuedInput(candidates, validate, finalGuardInstalled && !handback);
     if (candidates.length > 0 && text === null) {
       // An ordinary deferred wake keeps its independent next-run delivery.
       // Do not seal an empty receipt: no queued input was admitted or claimed.

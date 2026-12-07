@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
+import { nativeInputRevision, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
 import { eq } from "drizzle-orm";
 import { companies } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
@@ -12,6 +12,7 @@ import { getConversationConfirmationContext } from "../conversation-confirmation
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
+import { currentInputRevision } from "../native-input-refusal.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
@@ -32,7 +33,7 @@ type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecutionContext"]>>>;
 
 export interface HeartbeatTaskContextInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runtimeModeResolvedAt">>;
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> & Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
   task: {
     issueRef: Pick<IssueContext,
@@ -142,6 +143,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     delete context.paperclipSkillTest;
   }
   delete context.nativeContinuationReadState;
+  const isNativeRunner = agent.adapterType === "paperclip_runner" && !(run.runtimeMode === "legacy" && run.runtimeModeResolvedAt);
+  const nativeProjection: { revision?: NativeInputRevision; deferredCommentIds: string[] } = { deferredCommentIds: [] };
   const executionContinuation =
     issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
       ? await buildExecutionContinuation({
@@ -157,13 +160,17 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           summary: safeContinuationSummary?.body ?? null,
           exposeLowTrustRaw,
           ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
+          ...(isNativeRunner ? { onNativeTurnProjection: projection => { Object.assign(nativeProjection, projection); } } : {}),
         })
       : null;
   context.executionContinuation = executionContinuation;
   // Server-owned canonical revisions, before provider/review projections.
   // Always replace caller context; no message body goes into the fingerprint.
-  context.nativeInputRevision = agent.adapterType === "paperclip_runner" && issueRef && executionContinuation
-    ? nativeInputRevision(issueRef, executionContinuation.messages) : undefined;
+  context.nativeInputRevision = agent.adapterType === "paperclip_runner" && issueRef
+    ? nativeProjection.revision ?? (executionContinuation
+      ? nativeInputRevision(issueRef, executionContinuation.messages)
+      : await currentInputRevision(db, { companyId: agent.companyId, issueId: issueRef.id }))
+    : undefined;
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
     companyId: agent.companyId,
@@ -557,5 +564,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+    nativeDeferredCommentIds: nativeProjection.deferredCommentIds };
 }

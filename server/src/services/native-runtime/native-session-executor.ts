@@ -312,8 +312,8 @@ import {
 } from "./current-wake-comments.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { assertNativeFreshFallbackCoverage } from "./native-execution-input.js";
-import { assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, guardNativeTurnCommands, nativePromptCauseFromError, NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, observeNativeTurnBudgetSession, withNativeTurnOverflow, type NativeQueuedTurnAdditions } from "./native-turn-budget.js";
-import { fitNativeTurnHistory } from "./native-turn-history.js";
+import { assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, nativeQueuedTurnUpperBound, guardNativeTurnCommands, nativePromptCauseFromError, NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_COMMAND_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, observeNativeTurnBudgetSession, withNativeTurnOverflow, type NativeQueuedTurnAdditions } from "./native-turn-budget.js";
+import { fitNativeTurnHistory, nativeTurnHistoryCanFitQueue } from "./native-turn-history.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
@@ -13670,12 +13670,18 @@ async function executePaperclipNativeSessionAttempt(
           let turnAttachmentPrompt = "", turnHandoff = "";
           let turnQueuedInput: string | null | undefined;
           let freshReplacement = false;
+          // The preview and final reducer must use the same retry input as Runner.
+          const turnExecution = runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
+            ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
+            : runnerExecution;
+          const historyFit = (queuedInput: string | null, overflowBytes: number) => ({
+            execution: turnExecution, wakePayload: input.wakePayload, handoff: turnHandoff, overflowBytes,
+            attachmentPrompt: turnAttachmentPrompt, queuedInput,
+            resumedSession: !freshReplacement && Boolean(persistedWarmSession || existingWarmSession),
+          });
           return withNativeTurnOverflow(input.execution.binding.runId, () => turnQueuedInput !== undefined,
-            (payload, fits, overflowBytes) => fitNativeTurnHistory(payload, fits, {
-              execution: runnerExecution, wakePayload: input.wakePayload, handoff: turnHandoff, overflowBytes,
-              attachmentPrompt: turnAttachmentPrompt, queuedInput: turnQueuedInput ?? null,
-              resumedSession: Boolean(persistedWarmSession && !freshReplacement),
-            }), async () => executeNativeSession({
+            (payload, fits, overflowBytes) => fitNativeTurnHistory(payload, fits, historyFit(turnQueuedInput ?? null, overflowBytes)),
+            () => executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
@@ -13725,26 +13731,32 @@ async function executePaperclipNativeSessionAttempt(
                 return reserved;
               });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
-              // On a guarded backend, measure the composed turn after the whole queued text joins it.
+              // Seal only the fitting prefix. Optional history may make room
+              // only if the ask would need that reduction without any queue.
               const finalGuardInstalled = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true;
               return turnQueuedInput = await claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
-                if (queuedInput === null || finalGuardInstalled) return;
-                const selectedEnvelope = persistedWarmSession && !freshReplacement
-                  ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : buildNativeModelEnvelope(runnerExecution);
+                if (queuedInput === null) return;
+                const preview = historyFit(queuedInput, 0);
+                const selectedEnvelope = preview.resumedSession
+                  ? buildNativeModelEnvelope(turnExecution, { resumedSession: true }) : buildNativeModelEnvelope(turnExecution);
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
-                return assertNativeQueuedTurnBound(selectedEnvelope, queuedInput, {
+                const additions = {
                   ...stockAdditions,
                   attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
                   constraints: turnBudgetBackend?.preparedTaskConstraints,
-                  skillInvocation: runnerExecution.provider.kind === "codex",
-                  workingDirectory: stockAdditions?.workingDirectory ?? persistedWarmSession?.workingDirectory ?? runnerExecution.workspace.cwd,
-                  ...(runnerExecution.provider.kind === "codex" && "reasoningEffort" in runnerExecution.provider
-                    ? { effort: runnerExecution.provider.reasoningEffort } : {}),
-                  // Other providers/legacy task-wrapping sessions have no
-                  // measured composition contract here. Whole queued claims
-                  // without an estimate require the positive final-guard signal above.
-                  unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(runnerExecution.provider.kind, runnerExecution.schema, stockAdditions),
-                });
+                  skillInvocation: turnExecution.provider.kind === "codex",
+                  workingDirectory: stockAdditions?.workingDirectory ?? persistedWarmSession?.workingDirectory ?? turnExecution.workspace.cwd,
+                  ...(turnExecution.provider.kind === "codex" && "reasoningEffort" in turnExecution.provider
+                    ? { effort: turnExecution.provider.reasoningEffort } : {}),
+                  unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(turnExecution.provider.kind, turnExecution.schema, stockAdditions),
+                };
+                if (finalGuardInstalled) {
+                  const overflowBytes = nativeQueuedTurnUpperBound(selectedEnvelope, queuedInput, additions) - NATIVE_TURN_COMMAND_MAX_BYTES;
+                  if (!Number.isFinite(overflowBytes)) return false;
+                  if (overflowBytes <= 0 || nativeTurnHistoryCanFitQueue(selectedEnvelope, { ...preview, overflowBytes })) return;
+                  return false;
+                }
+                return assertNativeQueuedTurnBound(selectedEnvelope, queuedInput, additions);
               }, { finalGuardInstalled }).catch((error) => {
                 if (error instanceof NativeTurnPromptExceedsCommandBoundError) throw error;
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
@@ -13776,11 +13788,7 @@ async function executePaperclipNativeSessionAttempt(
               crashPoint("native.process_start.after_requested_before_spawn", { fail: () => Object.assign(
                 new Error("spawn paperclip-runnerd EAGAIN"), { code: "EAGAIN", syscall: "spawn paperclip-runnerd" }) });
             },
-            // Resolve the actual state source before Runner parses/copies the
-            // input. A recovered provider ID alone does not prove turn coverage.
-            input: runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
-              ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
-              : runnerExecution,
+            input: turnExecution,
             startup: executionContext && (!usesPluginTask || executionContext.pluginSupported) ? executionContext : undefined,
             remoteCleanupScope: remoteCleanupLease ? remoteLeaseCleanupScope(remoteCleanupLease) : undefined,
             retainedRunnerReattachment: input.restartRecovery?.kind === "reattach_remote_runner"

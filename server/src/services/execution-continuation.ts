@@ -14,14 +14,14 @@ import {
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
-import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
-import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
-import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
+import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { nativeInputRevision, type NativeContinuationReadState, type NativeInputRevision } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
@@ -245,6 +245,8 @@ export async function buildExecutionContinuation(input: {
   prospectiveTaskStatus?: "todo";
   /** Native-only preparation metadata, never serialized into the model prompt. */
   onNativeReadState?: (state: NativeContinuationReadState) => void;
+  /** Opt in only for an admitted native dispatch. Keep canonical revision and deferred IDs outside the prompt. */
+  onNativeTurnProjection?: (projection: { revision: NativeInputRevision; deferredCommentIds: string[] }) => void;
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -358,7 +360,7 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  const canonicalMessages = rows.map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
@@ -380,6 +382,31 @@ export async function buildExecutionContinuation(input: {
         ? { freshSessionMarker: true as const } : {}),
     };
   });
+  const deferredCommentIds = new Set<string>();
+  if (input.runId && input.onNativeTurnProjection) {
+    // The deferred wake owns these messages until the first-turn seal or a
+    // later admission. Check after the comment read so a wake already queued
+    // when we loaded its body cannot slip into the base turn as task history.
+    const deferredWakes = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    ));
+    const queued = new Set(deferredWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+    const admitted = new Set(queuedCommentIdsFromRunContext(input.context));
+    if (!admitted.size) {
+      const wakeCommentId = string(input.context.wakeCommentId);
+      const commentId = wakeCommentId?.trim() ? wakeCommentId : string(input.context.commentId);
+      if (commentId) admitted.add(commentId);
+    }
+    // Explicit continuation authority is checked below against the original rows.
+    const explicitCommentId = explicitUserSource ? string(explicitContinuation.commentId) : null;
+    if (explicitCommentId) admitted.add(explicitCommentId);
+    const commentIds = canonicalMessages.filter(({ id }) => queued.has(id) && !admitted.has(id)).map(({ id }) => id);
+    const delivered = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: input.agentId, commentIds });
+    for (const id of commentIds) if (!delivered.has(id)) deferredCommentIds.add(id);
+  }
+  const messages = deferredCommentIds.size ? canonicalMessages.filter(({ id }) => !deferredCommentIds.has(id)) : canonicalMessages;
   const previousRun = input.previousContextRunId
     ? (
         await db
@@ -698,6 +725,10 @@ export async function buildExecutionContinuation(input: {
   const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
   const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
     ? retriedCandidate : null;
+  if (input.runId) input.onNativeTurnProjection?.({
+    revision: nativeInputRevision(issue, canonicalMessages),
+    deferredCommentIds: [...deferredCommentIds],
+  });
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),

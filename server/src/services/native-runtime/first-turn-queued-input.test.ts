@@ -264,40 +264,57 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     else expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
   });
 
-  it.each([false, true])("admits whole unmeasured queued input only with a final guard and preserves failed delivery (handback %s)", async handback => {
-    const f = await seed(), body = "Whole guarded queued input", id = await queueMessage(f, body);
+  it.each([false, true])("defers guarded unmeasured ordinary input but skips the estimate for handback (handback %s)", async handback => {
+    const f = await seed(), body = "Whole guarded queued input", id = await queueMessage(f, body), ids = [id];
     if (handback) {
       const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
       await db.update(agentWakeupRequests).set({ payload: { ...wake.payload, preDispatchInputOnly: true } }).where(eq(agentWakeupRequests.id, wake.id));
+    } else {
+      ids.push(await queueMessage(f, "A later queued message"));
     }
-    const text = await claimFirstTurnQueuedInput(db, binding(f, f.runId),
-      unmeasuredValidator("pi_rpc", "paperclip.native-execution-input.v10", undefined), { finalGuardInstalled: true });
-    expect(text).toContain(body);
-    expect([...firstTurnClaimedCommentIds(await readRun(f.runId))]).toEqual([id]);
-    expect(() => assertNativeTurnCommandBound("turn.start", { text, attachments: "a".repeat(600000) })).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
-    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
-    expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
-    expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, [id])).toEqual([id]);
+    const validate = unmeasuredValidator("pi_rpc", "paperclip.native-execution-input.v10", undefined);
+    let estimated = false;
+    const text = await claimFirstTurnQueuedInput(db, binding(f, f.runId), candidate => {
+      estimated = true;
+      return validate(candidate);
+    }, { finalGuardInstalled: true });
+    expect(estimated).toBe(!handback);
+    const run = await readRun(f.runId);
+    expect([...firstTurnClaimedCommentIds(run)]).toEqual(handback ? [id] : []);
+    if (handback) {
+      expect(text).toContain(body);
+      expect(() => assertNativeTurnCommandBound("turn.start", { text, attachments: "a".repeat(600000) })).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    } else {
+      expect(text).toBeNull();
+      expect(readFirstTurnQueuedInputReceipt(run)).toBeNull();
+      expect(() => assertNativeTurnCommandBound("turn.start", { text: "request" })).not.toThrow();
+      await accept(f, f.runId);
+    }
+    expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: ids })]).toEqual([]);
+    expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, ids)).toEqual(ids);
   });
 
-  it.each([false, true])("keeps the whole-message limit on a guarded unmeasured backend (handback %s)", async handback => {
+  it.each([false, true])("defers ordinary input over the whole-message limit but refuses handback (handback %s)", async handback => {
     const f = await seed(), body = "a".repeat(150000), id = await queueMessage(f, body);
     if (handback) {
       const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
       await db.update(agentWakeupRequests).set({ payload: { ...wake.payload, preDispatchInputOnly: true } }).where(eq(agentWakeupRequests.id, wake.id));
     }
-    await expect(claimFirstTurnQueuedInput(db, binding(f, f.runId),
-      unmeasuredValidator("pi_rpc", "paperclip.native-execution-input.v10", undefined), { finalGuardInstalled: true }))
-      .rejects.toMatchObject({ promptCause: { kind: "queued_input" } });
+    const claim = claimFirstTurnQueuedInput(db, binding(f, f.runId), text => assertNativeQueuedTurnBound(
+      { task: { prompt: "request" } }, text, { workingDirectory: "/workspace" }), { finalGuardInstalled: true });
+    if (handback) await expect(claim).rejects.toMatchObject({ promptCause: { kind: "queued_input" } });
+    else await expect(claim).resolves.toBeNull();
     expect(readFirstTurnQueuedInputReceipt(await readRun(f.runId))).toBeNull();
     expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
   });
 
-  it("keeps exact whole-message prefix receipts and acceptance-only consumption under the guarded fallback", async () => {
-    const f = await seed(), bodies = [0, 1, 2].map(index => `WHOLE ${index} ` + '"'.repeat(10000)), ids: string[] = [];
+  it("keeps exact whole-message prefix receipts and acceptance-only consumption under the guarded command budget", async () => {
+    const f = await seed(), bodies = [0, 1, 2].map(index => `WHOLE ${index} ` + '"'.repeat(7500)), ids: string[] = [];
     for (const body of bodies) ids.push(await queueMessage(f, body));
-    const text = await claimFirstTurnQueuedInput(db, binding(f, f.runId),
-      unmeasuredValidator("pi_rpc", "paperclip.native-execution-input.v10", undefined), { finalGuardInstalled: true });
+    // All three fit in 96 KiB, but only two fit the combined 500,000-byte command budget.
+    const text = await claimFirstTurnQueuedInput(db, binding(f, f.runId), candidate => assertNativeQueuedTurnBound(
+      { task: { prompt: "request" } }, candidate, { attachmentPrompt: "a".repeat(420000) }), { finalGuardInstalled: true });
     expect(text).toContain(bodies[0]); expect(text).toContain(bodies[1]); expect(text).not.toContain("WHOLE 2");
     expect([...firstTurnClaimedCommentIds(await readRun(f.runId))]).toEqual(ids.slice(0, 2));
     expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: ids })]).toEqual([]);
@@ -306,13 +323,16 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, ids)).toEqual([ids[2]]);
   });
 
-  it("does not override a measured refusal even with the final guard installed", async () => {
-    const f = await seed(), id = await queueMessage(f, "whole words ".repeat(1000));
+  it("leaves the whole queue owed when the first message cannot fit the guarded command", async () => {
+    const f = await seed(), attachmentPrompt = "a".repeat(490000);
+    const ids = [await queueMessage(f, "whole words ".repeat(1000)), await queueMessage(f, "A short later message")];
     await expect(claimFirstTurnQueuedInput(db, binding(f, f.runId), text => assertNativeQueuedTurnBound(
-      { task: { prompt: "request" } }, text, { attachmentPrompt: "a".repeat(490000) }), { finalGuardInstalled: true }))
-      .rejects.toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND });
+      { task: { prompt: "request" } }, text, { attachmentPrompt }), { finalGuardInstalled: true })).resolves.toBeNull();
     expect(readFirstTurnQueuedInputReceipt(await readRun(f.runId))).toBeNull();
-    expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: [id] })]).toEqual([]);
+    expect(() => assertNativeTurnCommandBound("turn.start", { text: `request\n\n${attachmentPrompt}` })).not.toThrow();
+    await accept(f, f.runId);
+    expect([...await deliveredQueuedCommentIds(db, { ...f, commentIds: ids })]).toEqual([]);
+    expect(await undeliveredLegacyUserCommentIds(db, f.companyId, f.issueId, f.agentId, ids)).toEqual(ids);
   });
 
   it.each([undefined, false])("refuses an unmeasured Pi handback without a positive final guard signal (%s)", async finalGuardInstalled => {

@@ -1,7 +1,7 @@
 import { normalizePaperclipWakePayload, renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { buildNativeModelEnvelope, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { shortenNativeSessionHandoff } from "./native-session-handoff.js";
-import { commandTextBytes, shortenNativeReceiptResult } from "./native-turn-budget.js";
+import { commandTextBytes, NATIVE_TURN_COMMAND_MAX_BYTES, shortenNativeReceiptResult } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -92,11 +92,32 @@ function shrinkEvidence(prompt: string, wakePayload: unknown, binding: NativeExe
   return prompt.slice(0, offset) + shortened + prompt.slice(offset + block.length);
 }
 
-/** An overflow-only fallback for the ordinary JSON model envelope; never edit its sources. */
-export function fitNativeTurnHistory(payload: Record<string, unknown>, fits: (candidate: Record<string, unknown>) => boolean, input: {
+type TurnHistoryFit = {
   execution: NativeExecutionInput; wakePayload: unknown; handoff: string; attachmentPrompt: string;
   queuedInput: string | null; resumedSession: boolean; overflowBytes: number;
-}): Record<string, unknown> | undefined {
+};
+
+function composePrompt(handoff: string, prompt: string, attachment: string, queuedInput: string | null) {
+  const supplemental = [attachment, queuedInput].filter(Boolean).join("\n\n");
+  return `${handoff ? `${handoff}\n\n` : ""}${prompt}${supplemental ? `\n\n${supplemental}` : ""}`;
+}
+
+/** Preview only. Never shorten history just to make room for a queued message. */
+export function nativeTurnHistoryCanFitQueue(base: ReturnType<typeof buildNativeModelEnvelope>, input: TurnHistoryFit): boolean {
+  if (!("task" in base)) return false;
+  const handoff = input.resumedSession ? "" : input.handoff;
+  const render = (queuedInput: string | null) => JSON.stringify({ ...base, task: { ...base.task,
+    prompt: composePrompt(handoff, base.task.prompt, input.attachmentPrompt, queuedInput) } });
+  const bytes = (text: string) => Buffer.byteLength(JSON.stringify(text), "utf8");
+  // The encoded ask alone must overflow even before any command-shell fields.
+  if (bytes(render(null)) <= NATIVE_TURN_COMMAND_MAX_BYTES) return false;
+  const text = render(input.queuedInput);
+  const target = bytes(text) - input.overflowBytes;
+  return !!fitNativeTurnHistory({ text }, candidate => typeof candidate.text === "string" && bytes(candidate.text) <= target, input);
+}
+
+/** An overflow-only fallback for the ordinary JSON model envelope; never edit its sources. */
+export function fitNativeTurnHistory(payload: Record<string, unknown>, fits: (candidate: Record<string, unknown>) => boolean, input: TurnHistoryFit): Record<string, unknown> | undefined {
   const { execution, resumedSession, overflowBytes } = input;
   if (typeof payload.text !== "string" || !Number.isSafeInteger(overflowBytes) || overflowBytes <= 0) return;
   const base = resumedSession ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution);
@@ -113,8 +134,7 @@ export function fitNativeTurnHistory(payload: Record<string, unknown>, fits: (ca
   // Match the exact ordinary prompt with the additions Runner loaded. Other
   // fields (such as resolved paths and constraints) are carried unchanged.
   const handoff = resumedSession ? "" : input.handoff;
-  const supplemental = [input.attachmentPrompt, input.queuedInput].filter(Boolean).join("\n\n");
-  const compose = (history: string, prompt: string) => `${history ? `${history}\n\n` : ""}${prompt}${supplemental ? `\n\n${supplemental}` : ""}`;
+  const compose = (history: string, prompt: string) => composePrompt(history, prompt, input.attachmentPrompt, input.queuedInput);
   if (envelope.schema !== base.schema || task.identifier !== base.task.identifier || task.title !== base.task.title
     || task.prompt !== compose(handoff, base.task.prompt)) return;
 

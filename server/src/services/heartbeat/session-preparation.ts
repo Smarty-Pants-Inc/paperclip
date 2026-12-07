@@ -49,6 +49,7 @@ export interface HeartbeatSessionPreparationInput {
     taskProjectContext: Pick<typeof projects.$inferSelect, "env"> | null;
     workspaceProjectContext: Pick<typeof projects.$inferSelect, "updatedAt"> | null;
     wakeCommentId: string | null;
+    nativeDeferredCommentIds?: readonly string[];
     acceptedPlanContinuationWake: boolean;
     acceptedPlanWakeRoutingDecision: unknown;
   };
@@ -410,7 +411,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     continuation: context.executionContinuation as ExecutionContinuationEnvelope | undefined,
     mode: resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous" ? "whole" : "bounded",
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
-    excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
+    excludeCommentIds: [...new Set([...(input.task.nativeDeferredCommentIds ?? []), ...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
   }) : undefined;
