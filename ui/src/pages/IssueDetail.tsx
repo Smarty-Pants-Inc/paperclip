@@ -75,7 +75,8 @@ import {
   usePublishSharedQueryData,
   useSharedPollingQuery,
 } from "@/hooks/useSharedPolling";
-import { ApiError } from "../api/client";
+import { api, ApiError } from "../api/client";
+import { pluginsApi } from "../api/plugins";
 import { issuesApi } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
@@ -1347,6 +1348,7 @@ type IssueDetailChatTabProps = {
   mentions: MentionOption[];
   conversationMode?: boolean;
   composerPause?: TaskComposerPause | null;
+  composerAvailability?: { available: boolean; reason?: string };
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1497,6 +1499,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   mentions,
   conversationMode,
   composerPause,
+  composerAvailability,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -2876,7 +2879,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            composerDisabledReason={composerDisabledReason}
+            showComposer={!composerAvailability || composerAvailability.available === true}
+            composerDisabledReason={composerAvailability?.reason ?? composerDisabledReason}
             composerHint={composerHint}
             onVote={onVote}
             onAdd={onAdd}
@@ -4298,6 +4302,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
   const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled);
+  const availability = useQuery({ queryKey: ["agent-chat-composer-availability", currentUserId, issue?.conversationAgentId] as const, enabled: !!issue?.conversationAgentId, staleTime: 0,
+    queryFn: async ({ queryKey: [, , recipient], signal }) => {
+      const paths = (await pluginsApi.list()).flatMap(plugin => (plugin.status === "disabled" ? [] : plugin.manifestJson?.apiRoutes ?? [])
+        .filter(route => route.routeKey === "agent-chat.composer-availability").map(route => `/plugins/${encodeURIComponent(plugin.id)}/api${route.path.replace(":entityId", encodeURIComponent(recipient ?? ""))}`));
+      return (await Promise.all(paths.map(path => api.get<{ available: boolean; reason?: string }>(path, { signal, cache: "no-store" })))).find(answer => answer.available !== true) ?? { available: true };
+    },
+  });
   const revealedPluginPanels = useRef(new Set<string>());
   const openedPluginPanelKeys = useRef(new Set<string>());
   const dismissedPluginPanelKeys = useRef(new Set<string>());
@@ -9051,6 +9062,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
+                  composerAvailability={!issue.conversationAgentId ? undefined : availability.failureCount ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat ? "Agent Chat is disabled in Experimental settings." : treeControlStateError ? "Couldn’t check whether this task is paused. Refresh to try again." : null}
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
