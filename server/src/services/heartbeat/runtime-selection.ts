@@ -1,3 +1,4 @@
+import { resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -169,6 +170,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeExecution: NativeExecutionInput | null;
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
+  workspaceContinuationSource?: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
@@ -340,6 +342,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     authorityCwd: sshAuthority?.location?.remoteCwd ?? null,
   });
   let nativeExecution: NativeExecutionInput | null = null;
+  let workspaceContinuationSource: NativeExecutionInput | undefined;
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -644,6 +647,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeResumeCheckpoint = rebindNativeSessionCheckpoint({
           previousRun: previousNativeRun,
           currentExecution: nativeExecution,
+          sessionContinuity: parseObject(agent.adapterConfig).sessionContinuity,
           executionTargetKind: executionTarget?.kind ?? "local",
         });
       }
@@ -953,6 +957,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
+        sessionContinuity: parseObject(agent.adapterConfig).sessionContinuity,
         executionTargetKind: executionTarget?.kind ?? "local",
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
@@ -967,13 +972,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeRunnerInstanceId = randomUUID();
       }
       nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
-    }
-    // Missing/incompatible checkpoints normally rotate here. An automatic
-    // recovery that already tried fresh must not silently spend another session
-    // (and another whole hand-over) through that stock fallback. Keep saved state
-    // and let the existing bounded recovery policy handle this named refusal.
-    if (input.session.warmRecoveryRetainSessionId && nativeSessionId !== input.session.warmRecoveryRetainSessionId) {
-      throw new NativeProviderStateIncompatibleError("warm_recovery_fresh_session_already_attempted");
     }
     if (nativeResumeCheckpoint && previousNativeRun && nativeExecution.provider.kind === "pi_rpc" &&
       resolveSessionContinuity("pi_rpc", parseObject(agent.adapterConfig).sessionContinuity) === "continuous" &&
@@ -1241,5 +1239,5 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, workspaceContinuationSource, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
