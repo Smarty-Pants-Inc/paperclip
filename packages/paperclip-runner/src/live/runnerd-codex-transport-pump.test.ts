@@ -169,9 +169,17 @@ async function openTraceTransport(tracePath: string, provider: "codex" | "pi_rpc
   // a real pre-fake-clock retry interval into that writer's correlation queue.
   const environment: Record<string, string> = {};
   const session = await openTransport("file", undefined, environment, provider);
+  // PROBE2 (do not merge): how far the session's own start-up events had come at each step.
+  const lastSeq = () => session.core.store.state.committedEvents.at(-1)?.sourceSeq ?? 0;
+  const seqAtOpen = lastSeq();
   await nextTask();
   environment.PAPERCLIP_PROVIDER_TRACE_PATH = tracePath;
-  return session;
+  const seqAtPathSet = lastSeq();
+  const probe2 = (where: string, extra: Record<string, unknown> = {}) => console.log("PROBE2 pump " + JSON.stringify({ where,
+    fakeTimers: vi.isFakeTimers() ? vi.getTimerCount() : "real clock", seqAtOpen, seqAtPathSet, seqNow: lastSeq(),
+    eventsAfterPathSet: session.core.store.state.committedEvents.filter(event => event.sourceSeq > seqAtPathSet).map(event => event.eventType),
+    statsOfTraceFile: vi.mocked(statSync).mock.calls.filter(([path]) => path === tracePath).length, ...extra }));
+  return Object.assign(session, { probe2 });
 }
 
 describe("native trace correlation retry lifetime", () => {
@@ -184,6 +192,7 @@ describe("native trace correlation retry lifetime", () => {
     try {
       await nextTask();
       await writeFile(tracePath, "");
+      session.probe2("case 1, before the fake clock");
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
       vi.mocked(statSync).mockClear();
       const traceStats = () => vi.mocked(statSync).mock.calls.filter(([path]) => path === tracePath).length;
@@ -191,12 +200,19 @@ describe("native trace correlation retry lifetime", () => {
       // Ingress must not perform a stat for every item either.
       expect(traceStats()).toBe(0);
       await nextTask();
+      session.probe2("case 1, after the first pass (the line that fails on Boat)");
       expect(traceStats()).toBeLessThanOrEqual(1);
       expect(vi.getTimerCount()).toBe(1);
       const before = traceStats();
       await vi.advanceTimersByTimeAsync(1_000);
       expect(traceStats() - before).toBeLessThanOrEqual(4);
       await vi.advanceTimersByTimeAsync(29_000);
+      session.probe2("case 1, 30 s after the items were queued (the line that failed on GitHub)");
+      if (vi.getTimerCount() !== 0) {
+        const at = Date.now();
+        await vi.advanceTimersToNextTimerAsync();
+        session.probe2("case 1, after stepping to the next timer", { nextTimerAfterMs: Date.now() - at });
+      }
       expect(vi.getTimerCount()).toBe(0);
       const retired = traceStats();
       await vi.advanceTimersByTimeAsync(1_000);
@@ -222,8 +238,10 @@ describe("native trace correlation retry lifetime", () => {
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
       session.transport.recordTraceInterpretation!(pendingInterpretation("late-native-frame"));
       await nextTask();
+      session.probe2("case 2, after the first pass");
       await appendFile(tracePath, `${JSON.stringify({ kind: "interpretation", frameId: 987, emittedEventIds: ["late-native-frame"] })}\n`);
       await vi.advanceTimersByTimeAsync(250);
+      session.probe2("case 2, before the rehydration file is read");
       const entries = (await readFile(`${tracePath}.rehydration`, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
       expect(entries).toContainEqual(expect.objectContaining({ sourceEventId: "late-native-frame", frameId: 987, stage: "typescript_codex_driver_normalization" }));
       expect(vi.getTimerCount()).toBe(0);
@@ -272,6 +290,7 @@ describe("native trace correlation retry lifetime", () => {
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
       session.transport.recordTraceInterpretation!(pendingInterpretation("near-deadline"));
       await nextTask();
+      session.probe2("case 3, after the first pass");
       await vi.advanceTimersByTimeAsync(29_500);
       const frame = JSON.stringify({ kind: "interpretation", frameId: 123, emittedEventIds: ["near-deadline"] });
       await appendFile(tracePath, frame.slice(0, -1));

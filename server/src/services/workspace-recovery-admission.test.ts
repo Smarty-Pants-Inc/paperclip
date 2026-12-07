@@ -1516,6 +1516,16 @@ describe("automatic retained workspace recovery", () => {
       expect(last.createdAt.getTime()).toBeGreaterThan((await run(f.runId)).finishedAt!.getTime());
       ids.push(last.id); admitted = await enqueue(last);
     }
+    // PROBE2 (do not merge): what the person's new comment became, with the content of each execution wait.
+    if (admitted?.status !== "queued") console.log("PROBE2 queued-wake-after-stop " + JSON.stringify({ kind, admitted: admitted ?? null,
+      commentIdsInOrder: ids,
+      wakes: (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, original.agentId))))
+        .map(wake => ({ id: wake.id, status: wake.status, reason: wake.reason, runId: wake.runId, requestedBy: [wake.requestedByActorType, wake.requestedByActorId],
+          commentId: wake.payload?.commentId ?? null, executionWait: wake.payload?.executionWait ?? null })),
+      recoveryActions: (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
+        .map(action => ({ id: action.id, kind: action.kind, status: action.status, cause: action.cause, outcome: action.outcome, ownerType: action.ownerType,
+          evidenceRunId: action.evidence?.runId ?? null })),
+      stoppedRunId: f.runId }));
     expect(admitted?.status).toBe("queued");
     const current = await run(admitted!.id);
     const [claimedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, current.wakeupRequestId!));

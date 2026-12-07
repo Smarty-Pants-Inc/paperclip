@@ -4273,6 +4273,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
+            // PROBE2 (do not merge): a wake is saved behind an execution hold: which hold, which wait, from which line.
+            console.log("PROBE2 defer-blocked " + JSON.stringify({ issueId: issue.id, commentId: wakeCommentId ?? null,
+              requestedBy: [opts.requestedByActorType ?? null, opts.requestedByActorId ?? null], reason,
+              hold: { recoveryActionId: executionBlocker.recoveryActionId, cause: executionBlocker.cause, nextAction: String(executionBlocker.nextAction).slice(0, 160) },
+              wait: continuationWait,
+              from: String(new Error().stack).split("\n").slice(2, 5).map(line => line.trim().replace(/^at /, "").replace(/\(?file:\/\/\S*\/server\/src\//, "(")) }));
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             return recovery.defer({
@@ -4334,6 +4340,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (continuationToDeliver)
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
           const busyRecovery = await recovery.checkBusyAdmission();
+          // PROBE2 (do not merge): the busy-admission answer for a person's comment, and the hold it was checked against.
+          if (wakeCommentId) console.log("PROBE2 busy-admission " + JSON.stringify({ issueId: issue.id, commentId: wakeCommentId,
+            requestedBy: [opts.requestedByActorType ?? null, opts.requestedByActorId ?? null], kind: busyRecovery.kind, wait: busyRecovery.wait ?? null,
+            hold: executionBlocker ? { recoveryActionId: executionBlocker.recoveryActionId, runId: executionBlocker.runId, cause: executionBlocker.cause } : null,
+            ownsReconstruction: ownsReconstructionContinuation, queuedCommentInterruptId: opts.queuedCommentInterruptId ?? null,
+            queuedCommentRequestId: opts.queuedCommentRequestId ?? null, systemWake }));
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
             // A hold left by an unfinished run never refuses an ordinary
