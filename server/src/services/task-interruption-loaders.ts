@@ -21,6 +21,7 @@ import {
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
+import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
@@ -128,6 +129,7 @@ export async function loadLatestInterruptionRuns(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
+    "nativeTurnPromptRefusalCause" jsonb,
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
@@ -173,6 +175,7 @@ export async function loadLatestInterruptionRuns(
       errorCode: heartbeatRuns.errorCode,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
+      failedStage: failedRunStage(), previousSessionUnconfirmed: previousSessionUnconfirmed(),
       // The model this run asked the provider for; configuration, not provider text.
       // Saved fields only, so quarantines written by earlier releases read the same.
       completedTurnCleanup: sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
@@ -214,6 +217,7 @@ export async function loadLatestInterruptionRuns(
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
+        'nativeTurnPromptRefusalCause', ${rjCol("nativeTurnPromptRefusalCause")},
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),

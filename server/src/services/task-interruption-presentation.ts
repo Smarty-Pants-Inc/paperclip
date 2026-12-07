@@ -1,9 +1,10 @@
+import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
-import { and, desc, eq, inArray, isNull, not, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
@@ -13,6 +14,10 @@ import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPrese
 import { captureTaskInterruptionFailure } from "../sentry.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
+import { conversationOwedInputs } from "./conversation-owed-input.js";
+import { classifiedRunFailure } from "./recovery/stranded-notice.js";
+import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
+import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
@@ -888,6 +893,8 @@ export async function taskInterruptionPresentations(
           if (!presentation || !blocker || blocker.canRetry) continue;
           presentation.canRetry = false;
           delete presentation.retryAction;
+          delete presentation.unansweredCommentId;
+          delete presentation.failure;
           if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
             presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
         }

@@ -223,6 +223,11 @@ export function activityService(db: Db) {
           ${heartbeatRuns.resultJson} -> 'costUsd'
         ),
         'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
+        'personStop', ${heartbeatRuns.resultJson} -> 'personStop',
+        'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
+          and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
+          and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'
+          then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,
         'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
         'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
         'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',

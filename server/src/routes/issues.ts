@@ -10590,46 +10590,11 @@ export function issueRoutes(
   });
 
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {
-    // An agent holding a board user's tasks:retry grant presses Retry as that
-    // person, so the person's gates apply, within a per-task daily cap.
-    let agentRetry: { companyId: string; agentId: string; runId: string } | null = null;
-    if (req.actor.type === "agent" && req.actor.agentId && req.actor.companyId) {
-      const { agentOwnsRun, agentTaskRetryActor } = await import("../services/agent-task-retry.js");
-      const grantor = await agentTaskRetryActor(db, { companyId: req.actor.companyId, agentId: req.actor.agentId,
-        runId: req.actor.runId });
-      if (grantor) {
-        // The agent's own limits apply first: scoped keys never use the grant,
-        // the run must be the agent's, and the agent's own issue:read and
-        // issue:mutate checks (trust boundary, company policy, interaction
-        // rules, and responsible-user ceiling) must pass. The grant lifts only
-        // the board-only gate and task-assignee ownership rule.
-        if (req.actor.keyScope && req.actor.keyScope.kind !== "standard")
-          throw forbidden("Scoped credentials cannot use the Retry grant");
-        const runId = requireAgentRunId(req, res);
-        if (!runId) return;
-        if (!(await agentOwnsRun(db, { companyId: req.actor.companyId, agentId: req.actor.agentId, runId })))
-          throw forbidden("Run does not belong to this agent");
-        const own = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
-        if (!own || !(await assertIssueReadAllowed(req, res, own))) return;
-        const ownWrite = await decideIssueAccess(req, own, "issue:mutate");
-        if (!ownWrite.allowed)
-          throw forbidden(ownWrite.explanation, authorizationDeniedDetails(ownWrite));
-        agentRetry = { companyId: req.actor.companyId, agentId: req.actor.agentId, runId };
-        req.actor = grantor;
-      }
-    }
     assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    if (agentRetry && issue.companyId !== agentRetry.companyId) throw notFound("Issue not found");
     const decision = await decideIssueAccess(req, issue, "issue:mutate");
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
-    if (agentRetry) {
-      if (issue.conversationAgentId) throw forbidden("Only the conversation owner can retry a chat run");
-      const { recordAgentTaskRetry } = await import("../services/agent-task-retry.js");
-      await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry, grantedByUserId: req.actor.userId!,
-        idempotencyKey: req.body.idempotencyKey });
-    }
     if (issue.conversationAgentId) {
       if (!req.actor.userId || req.actor.userId !== issue.conversationUserId)
         throw forbidden("Only the conversation owner can retry a chat run");
@@ -15593,6 +15558,27 @@ export function issueRoutes(
               rawChannelPatch,
             )
           : null;
+      const modelAssigneeId = normalizedAssigneeAgentId === undefined
+        ? existing.assigneeAgentId : normalizedAssigneeAgentId;
+      let endPiHeldTurn = false;
+      if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
+        const modelAgent = await agentsSvc.getById(modelAssigneeId);
+        if (modelAgent?.companyId === existing.companyId) {
+          updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
+          await validatePiGatewayModelSelection(db, modelAgent,
+            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides);
+          if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
+            let previous = existing.assigneeAdapterOverrides;
+            // Invalid old rows must remain repairable with a qualified pick.
+            try { previous = normalizePiIssueModelSelection(modelAgent, previous); } catch { /* compare the invalid old value */ }
+            const selection = (overrides: unknown) => {
+              const config = projectPaperclipRunnerTaskConfig("pi_rpc", modelAgent.adapterConfig, parseObject(parseObject(overrides).adapterConfig));
+              return JSON.stringify([config.model ?? null, piRpcThinking(config)]);
+            };
+            endPiHeldTurn = selection(previous) !== selection(updateFields.assigneeAdapterOverrides);
+          }
+        }
+      }
       if (commentBody && req.actor.type === "agent") {
         await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId,
           operation: "comment", issueId: existing.id, texts: [commentBody] });
@@ -16774,6 +16760,7 @@ export function issueRoutes(
         agentCommentUpdate ||
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
+        endPiHeldTurn ||
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
@@ -16798,6 +16785,9 @@ export function issueRoutes(
               return null;
             const updated = await updateIssue(tx);
             if (!updated) return null;
+            if (endPiHeldTurn) await requestHeldNativeConfigurationEnd(tx as unknown as Db, {
+              companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id,
+            });
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.
@@ -18733,6 +18723,10 @@ export function issueRoutes(
       if (issue.conversationAgentId) throw conflict("Conversation messages are processed in order at turn boundaries");
       const decision = await decideIssueAccess(req, issue, "issue:comment");
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      // Seam 0251: a run a person is stopping takes no new steer (the 0233 mark is set before its interrupt).
+      // The message stays queued and its own wake answers it after the Stop.
+      const [stopping] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, req.body.targetRunId)).limit(1);
+      if ((stopping?.result as { personStop?: unknown } | null)?.personStop) throw conflict("This run is being stopped; the message is answered after it stops");
       const actor = getActorInfo(req);
       const { queue, turnId, duplicate } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({

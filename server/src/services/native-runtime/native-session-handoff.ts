@@ -4,8 +4,9 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
-import { fastResponseHistoryBody } from "@paperclipai/shared";
-import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { fastResponseHistoryBody, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { modelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { nativeFinalReplyKey } from "../heartbeat-run-summary.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -22,7 +23,7 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
 export function renderNativeSessionHandoff(input: {
   issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number;
 }): string {
-  const entries: ModelFacingObject[] = [];
+  const entries: HandoffEntry[] = [];
   let omitted = input.omittedEntriesAtLeast;
   let truncated = omitted > 0;
   const render = () => [
@@ -38,7 +39,8 @@ export function renderNativeSessionHandoff(input: {
     const { id, ...modelEntry } = modelFacingObject(entry);
     const retrievable = entry.kind !== "run_summary" && entry.kind !== "agent_reply";
     const entryTruncated = entry.truncated === true || clipped;
-    entries.push({ ...(retrievable ? { id } : {}), ...modelEntry, body, truncated: entryTruncated });
+    // Upstream hides run ids from the model (modelFacingObject); kind and body stay, which is all the cut logic below reads.
+    entries.push({ ...(retrievable ? { id } : {}), ...modelEntry, body, truncated: entryTruncated } as unknown as HandoffEntry);
     truncated ||= entryTruncated;
     // Leave space for the final omission count, including multi-byte Unicode.
     if (Buffer.byteLength(render(), "utf8") > NATIVE_HANDOFF_MAX_BYTES - 128) {

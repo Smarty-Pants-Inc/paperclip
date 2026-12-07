@@ -968,6 +968,22 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
     }
+    // Missing/incompatible checkpoints normally rotate here. An automatic
+    // recovery that already tried fresh must not silently spend another session
+    // (and another whole hand-over) through that stock fallback. Keep saved state
+    // and let the existing bounded recovery policy handle this named refusal.
+    if (input.session.warmRecoveryRetainSessionId && nativeSessionId !== input.session.warmRecoveryRetainSessionId) {
+      throw new NativeProviderStateIncompatibleError("warm_recovery_fresh_session_already_attempted");
+    }
+    if (nativeResumeCheckpoint && previousNativeRun && nativeExecution.provider.kind === "pi_rpc" &&
+      resolveSessionContinuity("pi_rpc", parseObject(agent.adapterConfig).sessionContinuity) === "continuous" &&
+      (executionTarget?.kind ?? "local") === "local") {
+      const previous = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
+      if (JSON.stringify(previous.workspace) !== JSON.stringify(nativeExecution.workspace) ||
+        (previous.binding.executionWorkspaceId !== nativeExecution.binding.executionWorkspaceId &&
+          (previous.binding.executionWorkspaceId !== previous.binding.runId || nativeExecution.binding.executionWorkspaceId !== nativeExecution.binding.runId)))
+        workspaceContinuationSource = previous;
+    }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }

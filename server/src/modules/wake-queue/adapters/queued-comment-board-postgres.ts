@@ -17,7 +17,7 @@ import {
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
-import { getNativeSessionSteeringState } from "../../../services/native-runtime/native-session-executor.js";
+import { closeHeldNativeTurn, getNativeSessionSteeringState } from "../../../services/native-runtime/native-session-executor.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -241,7 +241,7 @@ export async function readBoardQueuedComments(input: {
   });
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
-    const entry = response ? queuedInteractionEntry(response, input.actor) : null;
+    const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
     queue.entries = entry ? [entry] : [];
   } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
     // A starting run (a booting sandbox, say) cannot be steered yet, but its

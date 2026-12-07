@@ -236,6 +236,7 @@ export async function claimFirstTurnQueuedInput(
       id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
       runtimeMode: heartbeatRuns.runtimeMode, responsibleUserId: heartbeatRuns.responsibleUserId,
       contextSnapshot: heartbeatRuns.contextSnapshot,
+      resultJson: heartbeatRuns.resultJson,
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
@@ -246,14 +247,30 @@ export async function claimFirstTurnQueuedInput(
       return render(await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
         commentIds: receipt.commentIds, excludeDelivered: false }));
     }
-    // Only the run that holds the task takes its queue. Conversations keep
-    // their own turn-boundary contract.
-    // A swarm run's instruction is only its recorded request; nothing joins it.
-    const joining = !issue || issue.conversationAgentId || issue.executionRunId !== run.id || isAntigravitySwarmRun(run)
-      ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run));
-    const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
-    const taken = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-      commentIds, excludeDelivered: true });
+    // Conversation input pending at this seal is part of the submitted user
+    // message too. Only later arrivals belong to the live-turn steer path.
+    // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
+    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
+    const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run) &&
+      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true &&
+      (wake.payload?.preDispatchInputOnly !== true || !issue?.conversationAgentId ||
+        record(wake.payload?._paperclipWakeContext).conversationSessionGeneration === issue.conversationSessionGeneration));
+    // Passive pre-dispatch receipts join the next admitted turn; ordinary
+    // conversation input retains its existing first-turn and interaction rules.
+    const handback = joining.some(wake => wake.payload?.preDispatchInputOnly === true);
+    const ownInput = new Set([
+      ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
+      record(run.contextSnapshot).wakeCommentId,
+    ]);
+    const interactions: Array<QueuedMessage & { wakeId: string }> = [];
+    if (ownsIssue) for (const wake of wakes) {
+      const response = await readFirstTurnInteraction(tx as unknown as Db, binding, wake, run.responsibleUserId);
+      if (response) interactions.push({ ...response, wakeId: wake.id });
+    }
+    const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
+    const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
+    const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
+      commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     const text = await render(taken);
@@ -359,13 +376,14 @@ export async function firstTurnQueuedCommentIds(
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
+    conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId,
   }).from(heartbeatRuns)
     .leftJoin(issues, and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
-    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt,
+    contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {

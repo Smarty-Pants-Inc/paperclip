@@ -42,6 +42,7 @@ import { reserveRunBudget } from "../../../services/budget-reservations.js";
 import { budgetService, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
 import { costService } from "../../../services/costs.js";
 import { refreshIssueContinuationSummary } from "../../../services/issue-continuation-summary.js";
+import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent } from "../../../services/heartbeat/execution-configuration-fence.js";
 
 // Proves the DB-to-facts mapping this adapter owns for each state the two
 // run-dispatch gates decide on. `application/use-cases.test.ts` and

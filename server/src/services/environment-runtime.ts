@@ -1,4 +1,5 @@
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
+import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
@@ -25,7 +26,7 @@ import {
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
-import { createOwnedSandbox, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
+import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
@@ -45,7 +46,7 @@ import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRe
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import type {
@@ -2449,6 +2450,12 @@ function createSandboxEnvironmentDriver(
 
     async releaseRunLease(input) {
       if (input.status === "expired" && input.lease.leasePolicy === "reuse_by_environment") {
+        // Expiry of borrowed ownership is not expiry of the predecessor's box.
+        // Persist stop-only intent so even a direct driver caller cannot destroy it.
+        if (await isBorrowedReusableSandboxLease(db, input.lease)) {
+          const pending = await prepareSandboxStopAndRetain(db, input.lease);
+          return pending ? toEnvironmentLeaseSnapshot(pending) : null;
+        }
         return await destroyReusableSandboxLease({
           environment: input.environment,
           lease: input.lease,
@@ -4223,8 +4230,33 @@ export function environmentRuntimeService(
         assertCompanyBinding: input.assertCompanyBinding,
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
+      }).catch(async error => {
+        if (input.heartbeatRunId) {
+          // A late on-demand create may have a provider handle but no attached
+          // lease: materialize its existing cleanup custody, then use stop-only.
+          await queueCancelledSandboxCreationStops(db, input.companyId, input.heartbeatRunId);
+          const [cancelled] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.id, input.heartbeatRunId), eq(heartbeatRuns.companyId, input.companyId),
+            eq(heartbeatRuns.status, "cancelled"),
+          ));
+          if (cancelled) await this.releaseRunLeases(input.heartbeatRunId, "expired", undefined, "stop_and_retain", true);
+        }
+        throw error;
       });
 
+      if (input.heartbeatRunId) {
+        const [cancelled] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, input.heartbeatRunId), eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.status, "cancelled"),
+        )).limit(1);
+        if (cancelled) {
+          // Stop may finish while provider resume is still in flight. Do not
+          // publish a fresh active owner after its cancellation already settled.
+          await this.releaseRunLeases(input.heartbeatRunId, "expired", undefined,
+            await isBorrowedReusableSandboxLease(db, lease) ? "stop_and_retain" : "destroy", true);
+          throw new Error("Environment acquisition completed after run cancellation");
+        }
+      }
       return {
         environment: input.environment,
         lease,
@@ -4259,8 +4291,11 @@ export function environmentRuntimeService(
       // error through `onLeaseReleaseError` for its log path. Keep the order
       // serial.
       const released: EnvironmentRuntimeLeaseRecord[] = [];
+      const requestedDisposition = providerResourceDisposition;
       for (let leaseRow of leaseRows) {
         try {
+          const borrowed = status === "expired" && await isBorrowedReusableSandboxLease(db, leaseRow);
+          const providerResourceDisposition = borrowed ? "stop_and_retain" : requestedDisposition;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
           if (!(await allowLegacyShutdownWorkspaceCleanup(db, leaseRow, new Date(), {

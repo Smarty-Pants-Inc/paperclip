@@ -1,3 +1,4 @@
+import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isWorkspaceGitOperationInProgress, workspaceSaveRestCause } from "./native-workspace-failure.js";
@@ -71,6 +72,7 @@ import { classifyNativeEvidence } from "./evidence-classifier.js";
 import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/paperclip-runner";
 import {
   arbitrateNativeStatus,
+  NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   supersedeHandedOffDecision,
   supersedeStaleOwnerCompletion,
@@ -1284,7 +1286,7 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
-        const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson);
+        const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const responseInput = {
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
@@ -1956,6 +1958,25 @@ export async function finalizeNativeRun(input: {
             : effect.kind === "record_finalization_error" ? { ...effect, nextAction: error.message } : effect) };
       }
     }
+    // Seam 0237 (+0269): the comment ids our Pi driver handed back at a person's Stop arrive as the runner's provider notice
+    // (category pi_stop_returned_input, details returnedCommentIds) and ride the run's personStop mark (the page restores them).
+    const returned = record(run.resultJson?.personStop).requestedAt === undefined ? [] : await input.db.select({ payload: heartbeatRunEvents.payload })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
+        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,category}' = 'pi_stop_returned_input'`));
+    const returnedDetails = returned.flatMap(event => {
+      const details = record(record(record(event.payload).prpEvent).payload).details;
+      return Array.isArray(details) ? details : [];
+    });
+    const returnedIds = (Array.isArray(returnedDetails) ? returnedDetails : []).filter(detail => record(detail).name === "returnedCommentIds")
+      .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim()).filter(id => id.length > 0);
+    if (returnedIds.length) await settleProviderReturnedStopInput(input.db, run, returnedIds);
+    if (record(run.resultJson?.personStop).requestedAt !== undefined && authoritativeIssue.status === "in_progress"
+    // A person's Stop (0236) or manual agent pause ends the turn, never the task.
+    if ((record(savedStop?.personStop).requestedAt !== undefined || record(savedStop?.pauseTurnStop).requestedAt !== undefined)
+      && authoritativeIssue.status === "in_progress"
+      && ["done", "in_review"].includes(proposedDecision.statusAction))
+      proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     const decision = conversationNativeDecision({
       conversation: isConversation(authoritativeIssue), terminalState,

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
 import { and, eq, isNull } from "drizzle-orm";
 import { companies, issueThreadInteractions } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";

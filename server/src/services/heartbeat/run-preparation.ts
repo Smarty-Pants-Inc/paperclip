@@ -2491,13 +2491,14 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.min(
+    const allowedBodyChars = Math.max(0, Math.min(
       maxCommentChars,
       remainingBodyChars,
-    );
+    ));
+    // Ours (group 21): a turn that must carry the whole new message is never cut here.
     if (
-      selectedComments.length >= maxComments ||
-      allowedBodyChars <= 0
+      !input.retainFullCommentBodies &&
+      (selectedComments.length >= maxComments || allowedBodyChars <= 0)
     ) {
       truncated = true;
       cutExistingIds.push(row.id);
@@ -2822,9 +2823,27 @@ export async function buildPaperclipWakePayload(input: {
     issueId,
     contextSnapshot: input.contextSnapshot,
   });
+  const nativeStatusRetry = input.contextSnapshot.source === "native_status_decision" &&
+    input.contextSnapshot.statusDecisionSource === "native_status_decision" && input.contextSnapshot.nativeStatusRetry
+    ? parseObject(input.contextSnapshot.nativeStatusRetry) : null;
+  const retryDelta = parseObject(parseObject(input.contextSnapshot.executionContinuation).resumeDelta);
+  const retryPersonIds = nativeStatusRetry && Array.isArray(retryDelta.messages)
+    ? [...new Set(retryDelta.messages.flatMap(message => {
+      const entry = parseObject(message);
+      const id = readNonEmptyString(entry.id);
+      return entry.authorType === "user" && id ? [id] : [];
+    }))] : [];
+  // Status wakes need not name a comment, and continuation deltas omit file
+  // descriptors. Check unseen person input too before offering plain text.
+  const [retryAttachment] = issueId && retryPersonIds.length
+    ? await input.db.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
+      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
+      inArray(issueAttachments.issueCommentId, retryPersonIds),
+    )).limit(1) : [];
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
+    ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     executionContinuation: input.contextSnapshot.executionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,

@@ -69,6 +69,9 @@ export async function hasCommittedNativeResponseWakeWait(
     )
     .limit(1);
   if (!wait?.runStartedAt) return false;
+    // Seam 0247: a message a person's Stop returned to his box is not unanswered either, even before a browser restores it.
+    .concat(((wait.runResult as { personStop?: { returned?: unknown } } | null)?.personStop?.returned as string[] | undefined) ?? [])
+    .filter(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id)));
   const [unanswered] = await db
     .select({ id: issueComments.id })
     .from(issueComments)

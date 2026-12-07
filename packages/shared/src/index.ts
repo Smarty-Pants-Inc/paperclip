@@ -1435,6 +1435,7 @@ export type {
   HeartbeatRunEvent,
   HeartbeatRunStatusPhase,
   HeartbeatRunStartupStageEvent,
+  RunModel,
   ProviderTraceDebugRequest,
   ProviderTraceDirection,
   ProviderTraceDisposition,

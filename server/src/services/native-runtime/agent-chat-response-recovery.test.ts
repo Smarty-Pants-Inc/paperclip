@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, issueWorkProducts, type Db, approvals, issueApprovals } from "@paperclipai/db";
+import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, issueWorkProducts, type Db, approvals, issueApprovals, companyMemberships, issueQuestionResponseDeliveries } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
@@ -18,6 +18,19 @@ import { issueService } from "../issues.js";
 import * as nativeResponseNotifications from "../native-response-presentation-notifications.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
+import { publishContinuousNativeReply } from "./native-continuous-reply.js";
+import { answeredContinuousHeldRun, readContinuousSessionInput } from "./continuous-session-input.js";
+import { requeueContinuousUnanswered } from "./native-continuous-unanswered.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { drainContinuousPersonMessages } from "./native-continuous-drain.js";
+import { readBoardQueuedComments } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { questionResponseDeliveryService, type QuestionResponseDeliveryServiceOptions } from "../question-response-delivery.js";
+import { deliverConversationComments } from "../agent-conversations.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
 
 const runLogReads = vi.hoisted(() => [] as unknown[]);
 const presentationAuthorization = vi.hoisted(() => ({ override: null as string | null }));

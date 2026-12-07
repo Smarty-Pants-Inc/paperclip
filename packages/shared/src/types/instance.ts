@@ -139,6 +139,7 @@ export interface InstanceExperimentalSettings {
    * then prompts to connect their own subscription when exhausted.
    */
   enableCloudTrialInference: boolean;
+  enableQueuedMessageSteerCountdown: boolean;
   autoRestartDevServerWhenIdle: boolean;
   enableWorkspaceBranchReconcileForward: boolean;
   enableWorkspaceDirtyQuarantineRepair: boolean;

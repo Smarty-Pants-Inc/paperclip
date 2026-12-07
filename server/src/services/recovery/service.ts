@@ -3,6 +3,9 @@ import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
+import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
+import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -634,6 +637,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
   "configuration_incomplete",
+  "pi_model_provider_required",
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
@@ -5154,6 +5158,16 @@ export function recoveryService(
         agent.lifecycleHolds.includes("manual") &&
         (issue.status === "todo" || issue.status === "in_progress") &&
         !latestRun
+      ) {
+        result.skipped += 1;
+        continue;
+      }
+      if (
+        issue.status !== "in_review" &&
+        agent?.status === "paused" &&
+        agent.companyId === issue.companyId &&
+        latestRun?.agentId === agentId &&
+        !isTerminalIssueRun(latestRun)
       ) {
         result.skipped += 1;
         continue;

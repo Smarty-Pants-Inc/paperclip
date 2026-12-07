@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { buildNativeExecutionInput, budgetNativeFreshFallback } from "./native-execution-input.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -11,7 +15,7 @@ import { undeliveredLegacyUserCommentIds } from "../explicit-native-continuation
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import {
   claimFirstTurnQueuedInput, deferredWakeJoinsFirstTurn, firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnTakesAllQueuedComments,
-  firstTurnWakeColumns, firstTurnWakeContextFields, firstTurnWakePayloadFields, runAcceptsFirstTurnQueuedInput,
+  firstTurnWakeColumns, firstTurnWakeContextFields, firstTurnWakePayloadFields, runAcceptsFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt, renderFirstTurnQueuedInput,
 } from "./first-turn-queued-input.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
@@ -92,6 +96,50 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
       _paperclipWakeContext: { ...(wake!.payload!._paperclipWakeContext as object), antigravitySwarmCommentId: ordinary } } }).where(eq(agentWakeupRequests.id, wake!.id));
     expect(await view()).toEqual([]);
     expect(await claimFirstTurnQueuedInput(db, binding(f, f.runId))).toBeNull();
+  });
+
+  it.each([[100, false], [900000, false], [900000, true]] as const)("budgets failed resume after the saved contextSnapshot makes a real JSONB round trip (%s, Unicode keys %s)", async (chars, unicodeKeys) => {
+    const f = await seed();
+    const body = "Person's exact words: $& $' $` $$ END";
+    const messages = Array.from({ length: 31 }, (_, i) => ({ id: `message-${i}`, authorType: i === 30 ? "user" : "agent", authorId: "author", createdByRunId: null,
+      body: i === 30 ? body : "x".repeat(Math.floor(chars / 30)), createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", deleted: false, sourceTrust: null }));
+    const continuation: ExecutionContinuationEnvelope = { version: 1, companyId: f.companyId, issueId: f.issueId, objective: "Preserve the objective.",
+      objectiveSource: { kind: "comment", id: "message-30", revision: "2026-01-01T00:00:00Z" }, trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
+      originCommentIds: ["message-30"], messages, resumeDelta: { baseRunId: "previous", messages: [messages[30]!] },
+      completedActions: [{ runId: "old", receiptId: "receipt", operationId: "GET /api/issues/{id}/comments", result: unicodeKeys ? { "e\u0301": "decomposed", "é": "composed" } : { longerKeyFirst: "kept", a: "same receipt" } }],
+      humanResponses: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
+      coverage: { kind: "full_task_history", throughCommentId: "message-30", summaryThroughCommentId: null } };
+    const wake = { reason: "issue_commented", commentIds: ["message-30"], executionContinuation: continuation };
+    const issue = { id: f.issueId, identifier: "BUDGET-1", title: "Continue", description: null, workMode: "standard" };
+    const input = buildNativeExecutionInput({ ...f, boundCommandBytes: true, wakePayload: wake, issue, taskPrompt: "Preserve the objective.",
+      normalizedSessionId: "session", resumedSession: true, provider: "pi_rpc", previousTurn: { runId: "previous", task: issue },
+      workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } } });
+    const originalPrompt = input.task.prompt;
+    await db.update(heartbeatRuns).set({ contextSnapshot: { paperclipWake: wake } }).where(eq(heartbeatRuns.id, f.runId));
+    const savedWake = (await readRun(f.runId)).contextSnapshot!.paperclipWake;
+    expect(savedWake).toEqual(wake);
+    expect(JSON.stringify(savedWake)).not.toBe(JSON.stringify(wake));
+    const readState = { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id) };
+    if (chars > 100) {
+      expect(() => budgetNativeFreshFallback(input, savedWake, readState)).toThrow(expect.objectContaining({
+        code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "unread_messages" }),
+      }));
+      expect(input.task.prompt).toBe(originalPrompt);
+      expect((savedWake as typeof wake).executionContinuation.messages).toEqual(messages);
+      console.info(JSON.stringify({ jsonbFallback: "fresh-refused-old-generation-cuts", chars, unicodeKeys, messagesKept: messages.length }));
+      return;
+    }
+    const bounded = budgetNativeFreshFallback(input, savedWake, readState);
+    expect(input.task.prompt).toBe(originalPrompt);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
+    expect(input.task.prompt.split(body)).toHaveLength(2);
+    expect(input.task.prompt).toContain(body);
+    expect(input.continuationPrompt).toBeNull();
+    console.info(JSON.stringify({ jsonbFallback: "fresh-cut", chars, unicodeKeys,
+      ...(unicodeKeys ? { inputKeys: Object.keys(continuation.completedActions![0]!.result as object), savedKeys: Object.keys((savedWake as typeof wake).executionContinuation.completedActions![0]!.result as object) } : {}),
+      knownBytes: commandEnvelopeBytes(buildNativeModelEnvelope(input)), retainedMessages: bounded!.messages.length }));
   });
 
   it("gives a message that arrived during preparation to the first turn, without a stop", async () => {

@@ -21,7 +21,7 @@ import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { configuredEnvironment, configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { beginRunStartupStages, finishRunStartupStages, getRunStartupStage } from "../run-startup-stage.js";
 import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
@@ -351,6 +351,17 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
   const profiles = { ...original.QUALIFIED_ACPX_PROFILES };
   Object.defineProperty(profiles, "antigravity", { enumerable: true,
     get: () => antigravityPack.released ? original.QUALIFIED_ACPX_PROFILES.antigravity : antigravityPending });
+  // Partial session doubles still obey the required snapshot contract. Keep
+  // their identity and explicit snapshot spies; production backends return
+  // HarnessNativeSession for both open and recover.
+  const withSnapshot = <T extends object | null | undefined>(session: T, input: Pick<NativeExecutionInput, "binding" | "session">): T => {
+    if (session && typeof (session as { snapshot?: unknown }).snapshot !== "function") {
+      Object.assign(session, { snapshot: async () => ({ backendKind: "mock" as const,
+        sessionId: input.session.normalizedSessionId!,
+        identity: { ...input.binding, sessionId: input.session.normalizedSessionId! } }) });
+    }
+    return session;
+  };
   return {
     ...original,
     QUALIFIED_ACPX_PROFILES: profiles,
@@ -2994,6 +3005,13 @@ describe("remote provider pack manifest", () => {
         .join(",")}}`;
     }
     return JSON.stringify(value);
+  };
+
+  const restoreArtifactFixture = async (input: { targetRoot: string; receipt: { manifest: { payload: { artifacts: object } } } }) => {
+    await mkdir(input.targetRoot, { recursive: true });
+    for (const name of Object.keys(input.receipt.manifest.payload.artifacts)) {
+      await writeFile(join(input.targetRoot, name), "qualified launch fixture");
+    }
   };
 
   it.each(["opencode", "opencode-new-durable", "opencode-new-durable-reset", "opencode-new-durable-inspect-reset", "opencode-new-durable-provider-reset", "opencode-new-durable-store-failed", "opencode-new-durable-publish-failed", "opencode-new-durable-slow-capture", "opencode-new-durable-ready", "opencode-continuation", "opencode-continuation-missing", "opencode-continuation-no-receipt", "opencode-continuation-replacement", "opencode-continuation-cold", "opencode-continuation-legacy-durable", "opencode-continuation-prior-receipt", "opencode-continuation-prior-receipt-replacement", "opencode-dirty", "opencode-diagnostics", "opencode-diagnostics-stale", "cursor", "claude-x64", "claude-arm64"] as const)("uses the bundled Linux image authority for remote %s without controller overrides", async provider => {
@@ -16483,17 +16501,20 @@ describe("native session bounded recovery", () => {
   it.each(["pending", "acknowledged"])("preserves a %s Stop when cancellation wins before the first turn", async (dispatchState) => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const stop: Record<string, unknown> = {};
-    state.execute.mockReset().mockImplementationOnce(async () => {
+    const db = leaseDb(execution, {}, stop, updates);
+    state.execute.mockReset().mockImplementationOnce(async (options) => {
       Object.assign(stop, { nativeCancellation: {
         schema: "paperclip.native-cancellation.v1", ...execution.binding,
         scope: "run", reasonCode: "cancellation_run_only", dispatchState,
         dispatched: true, intentAuditId: "intent", acknowledgementAuditId: "ack",
       } });
+      vi.spyOn(db, "update").mockReturnValueOnce({ set: () => ({ where: () => ({ returning: async () => [] }) }) } as never);
+      await options.getFirstTurnQueuedInput!();
       throw new Error("native_session_cancelled");
     });
     state.upsertRecoveryAction.mockClear();
     await expect(executePaperclipNativeSession({
-      db: leaseDb(execution, {}, stop, updates), execution, runnerInstanceId: "stop-before-first-turn",
+      db, execution, runnerInstanceId: "stop-before-first-turn",
     })).rejects.toThrow("native_cancellation_pending_recovery");
     expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
