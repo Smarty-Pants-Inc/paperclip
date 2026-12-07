@@ -451,6 +451,7 @@ export interface TaskChatProviderActivityItem {
   children: TaskChatProtocolChild[];
   output?: string;
   outputTruncated?: boolean;
+  outputRunHref?: string;
   /** Index of the latest provider event coalesced into this activity. */
   transcriptIndex?: number;
   /** Provider activity identity, e.g. the delegation id for a subagent. */

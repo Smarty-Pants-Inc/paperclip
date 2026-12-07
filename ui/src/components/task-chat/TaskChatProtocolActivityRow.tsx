@@ -10,6 +10,7 @@ import {
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { WorkspaceFileLink } from "@/components/WorkspaceFileLink";
 import { useSecondTick } from "@/hooks/useSecondTick";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
@@ -133,6 +134,13 @@ function ResearchDetails({ item }: { item: TaskChatProviderActivityItem }) {
   );
 }
 
+export function ToolOutputPreviewNotice({ item }: { item: TaskChatProviderActivityItem }) {
+  if (!item.outputTruncated) return null;
+  return <p className="text-xs text-muted-foreground">
+    Output preview{item.outputRunHref ? <>. <Link className="text-foreground underline" to={item.outputRunHref}>Open saved output</Link></> : null}
+  </p>;
+}
+
 function ProviderDetails({ item, neutral = false }: { item: TaskChatProviderActivityItem; neutral?: boolean }) {
   const currentRun = Boolean(useTaskChatSessionRun());
   if (item.family === "research") return <ResearchDetails item={item} />;
@@ -181,7 +189,7 @@ function ProviderDetails({ item, neutral = false }: { item: TaskChatProviderActi
       {item.output ? (
         <pre className={cn("max-h-(--sz-64) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-2 font-mono text-(length:--text-micro) text-foreground", ANALYTICS_MASK_CLASS)}>{item.output}</pre>
       ) : null}
-      {item.outputTruncated ? <p className="text-muted-foreground">Output truncated to 8 KiB.</p> : null}
+      <ToolOutputPreviewNotice item={item} />
     </div>
   );
 }

@@ -28,6 +28,7 @@ import {
 import { MarkdownBody } from "@/components/MarkdownBody";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { WorkspaceFileLink } from "@/components/WorkspaceFileLink";
+import { ToolOutputPreviewNotice } from "./TaskChatProtocolActivityRow";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -413,11 +414,7 @@ function ProviderActivityCard({
               {item.output}
             </pre>
           ) : null}
-          {item.outputTruncated ? (
-            <p className="mt-1 text-xs text-muted-foreground">
-              Output truncated to 8 KiB.
-            </p>
-          ) : null}
+          <ToolOutputPreviewNotice item={item} />
         </details>
       ) : null}
     </CardShell>

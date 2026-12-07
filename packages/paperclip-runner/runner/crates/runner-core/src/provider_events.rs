@@ -829,9 +829,21 @@ fn provider_status(value: &str, completed: bool) -> &'static str {
     }
 }
 
-fn bounded_output(value: &str) -> Value {
-    let output = redact_text(value);
-    let output_truncated = output != value;
+fn bounded_output(value: &str, completed_bash: bool) -> Value {
+    let (output, output_truncated) = if completed_bash {
+        // Completed output uses the tool event schema's character limit, not the progress preview.
+        let redacted = redact_sensitive_text_values(value);
+        let start = redacted
+            .char_indices()
+            .rev()
+            .nth(65_535)
+            .map_or(0, |(i, _)| i);
+        (redacted[start..].to_owned(), start > 0)
+    } else {
+        let preview = redact_text(value);
+        let truncated = preview != value;
+        (preview, truncated)
+    };
     json!({
         "output": output,
         "outputBytes": value.len(),
@@ -1414,7 +1426,7 @@ pub fn normalize_codex_notification_in(
                     "progress": Value::Null,
                 });
                 if let (Some(object), Value::Object(output)) =
-                    (payload.as_object_mut(), bounded_output(""))
+                    (payload.as_object_mut(), bounded_output("", false))
                 {
                     object.extend(output);
                 }
@@ -1460,11 +1472,16 @@ pub fn normalize_codex_notification_in(
                 });
                 if let (Some(object), Value::Object(output)) = (
                     payload.as_object_mut(),
-                    bounded_output(string(
-                        provider_item
-                            .get("aggregatedOutput")
-                            .or_else(|| provider_item.get("output")),
-                    )),
+                    bounded_output(
+                        string(
+                            provider_item
+                                .get("aggregatedOutput")
+                                .or_else(|| provider_item.get("output")),
+                        ),
+                        completed
+                            && item_type == "commandExecution"
+                            && provider_item.get("tool").and_then(Value::as_str) == Some("bash"),
+                    ),
                 ) {
                     object.extend(output);
                 }
@@ -2071,7 +2088,7 @@ fn normalize_acpx_tool_call(
         normalized["fileChanges"] = file_changes;
     }
     if let (Some(object), Value::Object(output)) =
-        (normalized.as_object_mut(), bounded_output(&output))
+        (normalized.as_object_mut(), bounded_output(&output, false))
     {
         object.extend(output);
     }
@@ -3454,6 +3471,36 @@ mod tests {
         assert_eq!(events[0].payload["outputTruncated"], true);
         assert_eq!(events[0].payload["outputBytes"], 32);
         assert!(!events[0].payload.to_string().contains("top-secret"));
+
+        let output: String = (1..=1800).map(|n| format!("LONG-LINE-{n:06}\n")).collect();
+        let bash = |method, output: &str| {
+            normalize_codex_notification(
+                method,
+                &json!({"item": {
+                    "id": "bash-1", "type": "commandExecution", "tool": "bash", "aggregatedOutput": output,
+                }}),
+            )
+            .remove(0)
+            .payload
+        };
+        let completed = bash("item/completed", &output);
+        assert_eq!(completed["outputBytes"], 30_600);
+        assert_eq!(completed["output"], output);
+        assert_eq!(completed["outputTruncated"], false);
+        let progress = bash("item/updated", &output);
+        assert_eq!(progress["output"].as_str().unwrap().chars().count(), 4_108);
+        assert_eq!(progress["outputTruncated"], true);
+
+        let tail = "é".repeat(65_532) + "end\n";
+        let partial = bash(
+            "item/completed",
+            &("Authorization: Bearer top-secret\n".to_owned() + &tail),
+        );
+        assert_eq!(partial["output"], tail);
+        assert_eq!(partial["outputTruncated"], true);
+        let masked = bash("item/completed", "Authorization: Bearer top-secret");
+        assert!(!masked.to_string().contains("top-secret"));
+        assert_eq!(masked["outputTruncated"], false);
     }
 
     #[test]
