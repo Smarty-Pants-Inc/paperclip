@@ -15,6 +15,12 @@ queue_rules:
     merge_conditions:
       - check-success = boat-image
       - check-success = boat-real-run
+priority_rules:
+  - name: p0
+    conditions:
+      - label = p0
+    priority: high
+    allow_checks_interruption: false
 merge_protections_settings:
   auto_merge_conditions: true
 # Our write Apps queue and dequeue by command; their bots have no collaborator permission.
