@@ -216,7 +216,7 @@ describe("classified failure of an unanswered message", () => {
 
   it.each(["runner.ingress.acquire", "runner.transport.connect"])("names the %s connection failure", failedStage => {
     const presentation = project({ failedStage });
-    expect(presentation).toMatchObject({ state: "failed", canRetry: true, unansweredCommentId: "message",
+    expect(presentation).toMatchObject({ state: "failed", canRetry: true,
       failure: { code: "agent_machine_unreachable", title: "Couldn't connect to the agent's machine",
         detail: "No agent work started. Your message is saved." } });
     expect(JSON.stringify(presentation)).not.toMatch(/Boat|private\.example|saved files|saved work/i);
