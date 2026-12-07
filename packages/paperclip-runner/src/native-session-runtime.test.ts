@@ -28,7 +28,7 @@ import {
   NativeSessionProtocolIntegrityError,
   nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId,
 } from "./contracts/native-session-backend.js";
-import { PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE } from "./contracts/harness-driver.js";
+import { PROVIDER_ATTACH_REFUSED, PROVIDER_PROCESS_CRASHED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, providerStartFailure } from "./contracts/harness-driver.js";
 import type {
   PrpEvent,
   PrpStructuredRunResult,
@@ -1090,12 +1090,14 @@ describe("executeNativeSession recovery", () => {
       async *events() {
         yield runnerEvent(1, "turn.failed", { status: "failed", error: failure });
         if (!startTurn.mock.calls.length) return;
+        // Visible progress must not close the stock disposition-only door.
+        yield { ...runnerEvent(2, "item.delta", { kind: "agentMessage", text: "Checking the background command." }), turnId: "turn-continuation" };
         // The agent ends the continuation saying it will wait for a
         // background command, without paperclip_finish.
         continuationDone = true;
-        yield { ...runnerEvent(2, "turn.completed", { status: "completed", error: null }), turnId: "turn-continuation" };
+        yield { ...runnerEvent(3, "turn.completed", { status: "completed", error: null }), turnId: "turn-continuation" };
         if (startTurn.mock.calls.length < 2) return;
-        yield { ...runnerEvent(3, "turn.completed", { status: "completed", error: null }), turnId: "turn-disposition" };
+        yield { ...runnerEvent(4, "turn.completed", { status: "completed", error: null }), turnId: "turn-disposition" };
       },
       startTurn,
       async result() { return startTurn.mock.calls.length >= 2 ? { result, terminal, turnId: "turn-disposition" } : null; },
@@ -7275,6 +7277,122 @@ describe("executeNativeSession recovery", () => {
     }
   });
 
+  // hq run d0ea62cd (12-05): Pi exited on SIGSEGV opening a saved thread on a resume and the
+  // conversation was replaced at once. A crash is not proof that the saved session is bad:
+  // the cause shown was the box's machine, so the box is stopped (data kept) and recorded.
+  it("keeps the saved session when the provider process crashes on a resume, stops and records its sandbox, and replaces only on a repeat", async () => {
+    const checkpoint: PersistedNativeSession = {
+      backendKind: "mock", sessionId: "driver-crashed", identity,
+      providerSessionId: "provider-crashed", providerRecoveryPolicy: "allow_replacement_after_resume_failure",
+      cursor: "0", activeTurnId: null, pendingRuntimeRequests: [], lineage: [],
+    };
+    const crash = { recovered: false, failureClass: PROVIDER_PROCESS_CRASHED, providerFailedStage: "thread_open" as const,
+      reason: 'Error: PRP command run.attach failed: {"result":{"code":"command_execution_failed","message":"Provider request failed"}}',
+      providerFailure: { schema: "paperclip.provider-failure.v1" as const, provider: "pi_rpc", phase: "startup" as const,
+        category: "unknown" as const, retryability: "unknown" as const, providerCode: "process_signal:SIGSEGV",
+        message: "pi_startup_refused: Pi exited unexpectedly (SIGSEGV); model set 'paperclip/claude-haiku-5-5', routed as 'anthropic/claude-haiku-5-5'" } };
+    const replacementAttempted = new Error("replacement attempted");
+    const run = async (repeatedProviderCrash: boolean, failed: NativeSessionRecoveryResult = crash) => {
+      const openSession = vi.fn();
+      const openReplacementSession = vi.fn(async () => { throw replacementAttempted; });
+      const stopSandboxAfterProviderCrash = vi.fn<NonNullable<NativeSessionBackend["stopSandboxAfterProviderCrash"]>>(
+        async () => ({ providerLeaseId: "bx_crashed", sandboxStop: "stop_and_retain" }));
+      const backend: NativeSessionBackend = {
+        descriptor: async () => ({ kind: "mock", name: "crashed", version: "1",
+          capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
+        openSession, openReplacementSession, stopSandboxAfterProviderCrash,
+        recoverSession: async () => ({ ...failed, ...(repeatedProviderCrash ? { repeatedProviderCrash: true as const } : {}) }),
+      };
+      const port: ControlPlanePort = {
+        openRun: vi.fn(async () => undefined), appendEvent: vi.fn(), completeRun: vi.fn(),
+        loadSessionCheckpoint: async () => structuredClone(checkpoint),
+        replayEvents: async () => ({ events: [], highestContiguousSourceSeq: 0 }),
+      };
+      const failure = await executeNativeSession({
+        input, backend, controlPlane: port,
+        runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+      }).catch((error: unknown) => error);
+      return { failure, openSession, openReplacementSession, stopSandboxAfterProviderCrash };
+    };
+    // First crash: the run fails with the crash class and nothing replaces the saved session.
+    const first = await run(false);
+    expect(first.openReplacementSession).not.toHaveBeenCalled();
+    expect(first.openSession).not.toHaveBeenCalled();
+    expect(first.failure).toMatchObject({ name: "NativeProviderProcessCrashedError", code: "native_provider_process_crashed",
+      message: `native_session_recovery_failed: ${crash.reason}` });
+    // The typed crash rides the error as evidence; the message still hides the provider's text.
+    expect((first.failure as { recoveryProviderFailure?: unknown }).recoveryProviderFailure).toEqual(crash.providerFailure);
+    expect((first.failure as Error).message).not.toContain("SIGSEGV");
+    // The host is asked once to stop the run's sandbox, with the signal and the stage that failed,
+    // and the failure records the sandbox the crash happened in.
+    expect(first.stopSandboxAfterProviderCrash).toHaveBeenCalledOnce();
+    expect(first.stopSandboxAfterProviderCrash.mock.calls[0]![0]).toMatchObject({
+      snapshot: { sessionId: "driver-crashed", providerSessionId: "provider-crashed" }, kind: "signal", signal: "SIGSEGV", failedStage: "thread_open" });
+    expect((first.failure as { providerCrash?: unknown }).providerCrash).toEqual({
+      providerLeaseId: "bx_crashed", kind: "signal", signal: "SIGSEGV", failedStage: "thread_open", sandboxStop: "stop_and_retain" });
+    // The host counted the repeats on this session and sandbox: today's replacement, and no stop.
+    const repeat = await run(true);
+    expect(repeat.failure).toBe(replacementAttempted);
+    expect(repeat.openReplacementSession).toHaveBeenCalledOnce();
+    expect(repeat.stopSandboxAfterProviderCrash).not.toHaveBeenCalled();
+
+    // hq run 3cb129fc (12-05): Pi gave no answer to thread/resume inside the Runner's 25 s startup
+    // bound on a healthy box, and the conversation was replaced at once. The same resume answered in
+    // 0.5 s on the next try. The Runner's own result for run.attach, as the driver receives it. The text is
+    // the one recorded for the frozen Pi of gate75 run 08fdf4bd (12-05): run.attach starts the provider through
+    // ensure_provider, which puts its own "failed to start Codex provider: " first. The earlier text here
+    // lacked that phrase, so the real timeout was not read as a start failure and took the interrupted road.
+    const attachTimedOut = Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+      value: { status: "failed", commandType: "run.attach", result: { code: "command_execution_failed",
+        message: 'failed to start Codex provider: failed to start pi_rpc provider: Codex thread/resume response timed out stderrTail="unknown format \\"uuid\\" ignored in schema at path \\"#/properties/taskId\\""' } },
+      enumerable: false,
+    });
+    // What the driver would have done before with this failure: no class, so the runtime replaced.
+    const unclassified = await run(false, { recovered: false, reason: String(attachTimedOut) });
+    expect(unclassified.openReplacementSession).toHaveBeenCalledOnce();
+    // The driver's reading of it (codex-app-server-driver-impl.ts recoverSession): a start timeout at thread_open.
+    const timeout = providerStartFailure(null, new Error("recovery failed", { cause: attachTimedOut }));
+    expect(timeout).toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
+    const timedOut = await run(false, { recovered: false, reason: String(attachTimedOut), failureClass: PROVIDER_PROCESS_CRASHED,
+      providerStartFailureKind: timeout!.kind, providerFailedStage: timeout!.failedStage! });
+    // The saved session is kept, the sandbox is stopped, and the record names the kind.
+    expect(timedOut.openReplacementSession).not.toHaveBeenCalled();
+    expect(timedOut.openSession).not.toHaveBeenCalled();
+    expect(timedOut.failure).toMatchObject({ name: "NativeProviderProcessCrashedError", code: "native_provider_process_crashed" });
+    expect(timedOut.stopSandboxAfterProviderCrash.mock.calls).toEqual([[expect.objectContaining({ kind: "timeout", signal: null, failedStage: "thread_open" })]]);
+    expect((timedOut.failure as { providerCrash?: unknown }).providerCrash).toEqual({
+      providerLeaseId: "bx_crashed", kind: "timeout", signal: null, failedStage: "thread_open", sandboxStop: "stop_and_retain" });
+    // The host's count still ends in a replacement, whatever the kind.
+    expect((await run(true, { recovered: false, reason: String(attachTimedOut), failureClass: PROVIDER_PROCESS_CRASHED,
+      providerStartFailureKind: "timeout" })).openReplacementSession).toHaveBeenCalledOnce();
+    // The other kinds, each from the Runner's own phrase or the typed failure, never from the provider's text.
+    const runnerResult = (message: string) => Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+      value: { status: "failed", result: { code: "command_execution_failed", message } }, enumerable: false });
+    expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Codex initialize process exited before responding (exitCode=Some(1), signal=None)")))
+      .toEqual({ kind: "exit", signal: null, failedStage: "initialize" });
+    expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Codex thread/resume process exited before responding (exitCode=None, signal=Some(11))")))
+      .toEqual({ kind: "signal", signal: "SIGSEGV", failedStage: "thread_open" });
+    expect(providerStartFailure(null, runnerResult("failed to start pi_rpc provider: Provider thread/resume exceeded its bounded response deadline")))
+      .toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
+    // The Runner's two callers of the start, each with its own fixed phrase first (ensure_provider, restore).
+    expect(providerStartFailure(null, runnerResult("failed to start Codex provider: failed to start pi_rpc provider: Codex initialize process exited before responding (exitCode=Some(1), signal=None)")))
+      .toEqual({ kind: "exit", signal: null, failedStage: "initialize" });
+    expect(providerStartFailure(null, runnerResult("failed to resume Pi provider: failed to start pi_rpc provider: Codex thread/resume response timed out")))
+      .toEqual({ kind: "timeout", signal: null, failedStage: "thread_open" });
+    expect(providerStartFailure(crash.providerFailure)).toEqual({ kind: "signal", signal: "SIGSEGV", failedStage: null });
+    expect(providerStartFailure({ ...crash.providerFailure, providerCode: undefined, category: "timeout" })).toMatchObject({ kind: "timeout" });
+    expect(providerStartFailure({ ...crash.providerFailure, providerCode: "process_exit:1" })).toMatchObject({ kind: "exit" });
+    // Not a start failure: a typed refusal, another provider, the phrase as plain text or inside the provider's text.
+    expect(providerStartFailure({ ...crash.providerFailure, providerCode: undefined, category: "authentication" }, attachTimedOut)).toBeNull();
+    expect(providerStartFailure(null, runnerResult("failed to start codex provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, new Error("failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, runnerResult("saved launch profile changed; failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+    // The outer phrase does not widen it: another provider inside, a phrase the Runner does not write, or the phrase twice.
+    expect(providerStartFailure(null, runnerResult("failed to start Codex provider: failed to start codex provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, runnerResult("failed to start Pi provider: failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+    expect(providerStartFailure(null, runnerResult("failed to start Codex provider: failed to start Codex provider: failed to start pi_rpc provider: Codex thread/resume response timed out"))).toBeNull();
+  });
+
   it("still replaces a session after an unclassified resume failure when the checkpoint allows it", async () => {
     const checkpoint: PersistedNativeSession = {
       backendKind: "mock", sessionId: "driver-transient", identity,
@@ -8552,6 +8670,62 @@ describe("executeNativeSession recovery", () => {
       replacementDriverSessionId: "driver-replacement",
       replacementProviderSessionId: "provider-replacement",
     });
+  });
+
+  it.each([false, true].flatMap(prepared => [
+    { prepared, name: "held Pi conversation", provider: { kind: "pi_rpc" as const, model: "fixture-model", conversationMode: true as const }, fenced: true },
+    { prepared, name: "continuous Pi task (omitted default)", provider: { kind: "pi_rpc" as const, model: "fixture-model" }, fenced: true },
+    { prepared, name: "continuous Pi task (explicit)", provider: { kind: "pi_rpc" as const, model: "fixture-model", sessionContinuity: "continuous" as const }, fenced: true },
+    { prepared, name: "paperclip Pi task", provider: { kind: "pi_rpc" as const, model: "fixture-model", sessionContinuity: "paperclip" as const }, fenced: false },
+    { prepared, name: "paperclip Pi conversation", provider: { kind: "pi_rpc" as const, model: "fixture-model", conversationMode: true as const, sessionContinuity: "paperclip" as const }, fenced: false },
+    { prepared, name: "stock non-Pi task", provider: prepared ? preparedInput().provider : input.provider, fenced: false },
+  ]))("uses the original-input recovery fence after provider output without a terminal ($name; prepared: $prepared)", async ({ prepared, provider, fenced }) => {
+    const executionInput = structuredClone(prepared ? preparedInput() : input);
+    if (provider.kind === "pi_rpc") {
+      executionInput.provider = provider;
+      executionInput.session.driverKind = "pi_rpc";
+    }
+    const checkpoint: PersistedNativeSession = {
+      backendKind: "mock", driverKind: executionInput.session.driverKind, sessionId: "driver-held", identity,
+      providerSessionId: "provider-held", cursor: "1", activeTurnId: null,
+      terminalTurns: [], pendingRuntimeRequests: [], lineage: [],
+    };
+    const startTurn = vi.fn<NativeSession["startTurn"]>(async () => ({ turnId: "must-not-resubmit" }));
+    const session: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
+      async *events() {},
+      startTurn,
+      async result() { return null; },
+      async snapshot() { return structuredClone(checkpoint); },
+      async close() {},
+    };
+    const output = runnerEvent(1, "item.delta", { kind: "agentMessage", text: "Already answering the held input" });
+    const failure = await executeNativeSession({
+      input: executionInput,
+      backend: {
+        async descriptor() { return { kind: "mock", name: "held-replay-fence", version: "1", runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" }, capabilities: await session.capabilities() }; },
+        async openSession() { throw new Error("must retain the held session"); },
+        async recoverSession() { return { recovered: true, session }; },
+      },
+      controlPlane: {
+        async openRun() {}, async checkpointSession() {}, async completeRun() {},
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents(query) { return { events: query.afterSourceSeq < 1 ? [output] : [], highestContiguousSourceSeq: 1 }; },
+      },
+      persistedSession: checkpoint,
+      runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+    }).then(() => null, (error: unknown) => error);
+    if (fenced) {
+      expect(startTurn).not.toHaveBeenCalled();
+    } else {
+      expect(startTurn).toHaveBeenCalledOnce();
+      const envelope = JSON.parse(startTurn.mock.calls[0]![0].message.text);
+      expect(envelope.task.prompt).toBe(executionInput.task.prompt);
+    }
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain(fenced
+      ? "native_provider_output_without_result" : "native event stream closed before a turn terminal fact");
   });
 
   it.each([false, true])("only replays the original ACPX envelope for a proven effect-free initial turn (prepared: %s)", async (prepared) => {

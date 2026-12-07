@@ -1,4 +1,5 @@
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
+import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
@@ -73,6 +74,7 @@ import type {
   PluginEnvironmentLease,
   PluginEnvironmentLeaseObservation,
   PluginEnvironmentRealizeWorkspaceResult,
+  PluginEnvironmentResumeLeaseResult,
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
@@ -1370,6 +1372,20 @@ function createSandboxEnvironmentDriver(
   );
   const environmentsSvc = environmentService(db);
 
+  async function recordSnapshotRestoredResume(lease: EnvironmentLease, resumed: PluginEnvironmentResumeLeaseResult) {
+    if (!resumed.providerLeaseId || resumed.providerLeaseId !== lease.providerLeaseId) throw new Error("sandbox_resume_provider_lease_mismatch");
+    const metadata = sandboxRestartMetadata(lease, resumed);
+    if (Object.keys(metadata).length === 0) return resumed;
+    // Persist only process-loss provenance. Preserve the disk, session files,
+    // workspace metadata and ordinary resumed acquisition semantics.
+    await db.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(metadata)}::jsonb`,
+    }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
+      eq(environmentLeases.providerLeaseId, resumed.providerLeaseId),
+      sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) @> ${JSON.stringify(metadata)}::jsonb)`));
+    return { ...resumed, metadata: { ...resumed.metadata, ...metadata } };
+  }
+
   const deferredOrphanCleanups: DeferredOrphanCleanupRecord[] = [];
   // Keep the token through queue splices, failed flushes and buffer overflow.
   // Release only when the database durably owns cleanup of this exact orphan.
@@ -1980,7 +1996,7 @@ function createSandboxEnvironmentDriver(
             let retryDelayMs = RESUME_RETRY_FIRST_DELAY_MS;
             let idleStartWaitExtended = false;
             let everyResumeTimedOut = true;
-            let resumed: PluginEnvironmentLease;
+            let resumed: PluginEnvironmentResumeLeaseResult;
             while (true) {
               try {
                 resumed = await pluginWorkerManager.call(
@@ -2024,7 +2040,7 @@ function createSandboxEnvironmentDriver(
             }
             providerLease =
               typeof resumed.providerLeaseId === "string" && resumed.providerLeaseId.length > 0
-                ? resumed
+                ? await recordSnapshotRestoredResume(reusableLease, resumed)
                 : null;
             if (!providerLease) {
               const sentinel = isRecord(resumed.metadata?.workspaceSentinel)
@@ -2163,10 +2179,12 @@ function createSandboxEnvironmentDriver(
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
           ...sanitizedProviderMetadata,
+          // A reused allocation carries its successfully handled process-loss
+          // generation even when the provider repeats the old reboot receipt.
+          ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
+            ? { handledProcessRestartKey: reusableLease.metadata.handledProcessRestartKey } : {}),
           sandboxLeaseAcquisition: providerLease
-            ? {
-                outcome: "resumed",
-              }
+            ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
             : reusableLease?.providerLeaseId
               ? {
                   outcome: "replacement",
@@ -2832,8 +2850,8 @@ function createSandboxEnvironmentDriver(
         || (hasStopOnlyCleanup(input.lease) && !pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease"))) {
         throw new Error("The exact sandbox lease cannot be resumed by its verified provider.");
       }
-      // This is a lifecycle resume, never acquisition: no replacement, host
-      // seed, lease mutation, or provider turn is allowed at this boundary.
+      // This is a lifecycle resume, never acquisition: no new allocation, host
+      // seed or provider turn. Snapshot-restore provenance is the only mutation.
       const config = {
         ...stripSandboxProviderEnvelope(await resolvePluginSandboxRuntimeConfig({
           environment: input.environment, lease: input.lease, provider: providerKey,
@@ -2852,7 +2870,7 @@ function createSandboxEnvironmentDriver(
         if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
       }
-      return resumed;
+      return await recordSnapshotRestoredResume(input.lease, resumed);
     },
 
     async execute(input) {

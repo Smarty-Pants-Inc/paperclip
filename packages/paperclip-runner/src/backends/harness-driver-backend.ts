@@ -174,6 +174,10 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         ...(recovered.failureClass ? { failureClass: recovered.failureClass } : {}),
         ...(recovered.resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(recovered.runnerExitConfirmed ? { runnerExitConfirmed: true as const } : {}),
+        ...(recovered.providerFailure ? { providerFailure: recovered.providerFailure } : {}),
+        ...(recovered.providerFailedStage ? { providerFailedStage: recovered.providerFailedStage } : {}),
+        ...(recovered.providerStartFailureKind ? { providerStartFailureKind: recovered.providerStartFailureKind } : {}),
+        ...(recovered.providerStartFailureSignal ? { providerStartFailureSignal: recovered.providerStartFailureSignal } : {}),
       };
     }
     try {
@@ -936,6 +940,10 @@ class HarnessNativeSession implements NativeSession {
       lineage: snapshot.lineage ?? [],
       ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
     };
+  }
+
+  async readUserInputIds(): Promise<string[] | null> {
+    return this.#session.readUserInputIds?.() ?? null;
   }
 
   async usage(): Promise<Record<string, unknown> | null> {

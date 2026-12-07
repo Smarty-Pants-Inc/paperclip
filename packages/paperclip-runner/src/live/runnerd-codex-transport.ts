@@ -76,7 +76,7 @@ import type {
   HarnessRuntimeRequestResolution,
   PersistedHarnessProviderIdentity,
 } from "../contracts/harness-driver.js";
-import { NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError } from "../contracts/harness-driver.js";
+import { NativeRunnerClosedBeforeAttachmentError, NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError } from "../contracts/harness-driver.js";
 import {
   DurablePrpControlPlane,
   inspectStagedRunAttachment,
@@ -107,9 +107,11 @@ import type {
   NativeOpenCodePermissionMode,
 } from "../contracts/native-execution.js";
 import {
+  createNativeRuntimeSkillsOwner,
   prepareIsolatedCodexHome,
   prepareIsolatedCodexRecoveryHome,
   releaseMaterializedNativeRuntimeSkills,
+  type NativeRuntimeSkillsOwner,
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY } from "../drivers/codex/codex-driver-values.js";
@@ -1151,6 +1153,10 @@ async function awaitRunnerSuspensionBarrier(input: {
   queueSuspend: (commandId: string) => void;
   readRunnerState: () => Promise<Record<string, unknown>>;
   runnerHasExited: () => Promise<boolean>;
+  /** False once no result for this command can still arrive: the Runner holds
+   * no connection and no received result is waiting to be applied. Absent,
+   * the wait runs to its deadline. */
+  runnerCanAnswer?: (commandId: string) => boolean;
   pump: () => void;
   /** Called once the Runner's exit is certain: its suspend command completed. */
   onExitCommitted?: () => void;
@@ -1302,7 +1308,15 @@ async function awaitRunnerSuspensionBarrier(input: {
     // Process completion alone is not a suspension proof. The durable state
     // write precedes the terminal command result and process exit, so allow
     // either observation to arrive first while staying within the same bound.
-    await input.runnerHasExited();
+    // A Runner that is gone and can deliver no result never completes a
+    // suspend that is still pending, so no later read can prove it.
+    if (
+      (await input.runnerHasExited()) &&
+      input.runnerCanAnswer?.(commandId) === false &&
+      input.commands().find((candidate) => candidate.commandId === commandId)?.status === "pending"
+    ) {
+      return false;
+    }
     await new Promise<void>((resolveWait) =>
       setTimeout(resolveWait, input.pollIntervalMs ?? 10),
     );
@@ -4189,6 +4203,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #lostRunnerHandle: RunnerProcessHandle | null = null;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
   #adoptedRunnerAuthenticated = false;
+  /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
+  #runnerExitCommitted = false;
   /** Events are delivered only between session start and release, retirement, failure or close. */
   #pumpActive = false;
   #pumpWake: NodeJS.Immediate | null = null;
@@ -4335,6 +4351,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
   #shutdownSettled = false;
   #closeFinished = false;
+  // Held from this transport's first skills staging until its close settles.
+  #skillsOwner: NativeRuntimeSkillsOwner | null = null;
   #probeRetirement: Promise<void> | null = null;
   readonly prepareConversationResume?: CodexAppServerTransport["prepareConversationResume"];
   #detachPromise: Promise<void> | null = null;
@@ -4367,6 +4385,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     ((settlement: "settled" | "unsettled") => Promise<void> | void) | null =
     null;
   #controlPlaneRelease: ((reason?: "detach") => Promise<void> | void) | null = null;
+  #restartConnection: RunnerProcessConnection | undefined;
   /** Quiesce hooks of the registered routes that have not been released yet. */
   readonly #controlPlaneQuiesces = new Set<() => void>();
   #nextTraceDebugSequence = 1;
@@ -5197,12 +5216,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     currentRunGrant?: NativeRunRuntimeGrant;
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }): Promise<void> {
+    if (this.#closed || this.#failure !== null) return Promise.reject(new NativeRunnerClosedBeforeAttachmentError());
     const earlyClaim = this.#earlyClaim?.runId === input.runId ? this.#earlyClaim.operation : undefined;
     if (this.#attachmentOperation !== null && earlyClaim === undefined) {
       return Promise.reject(new Error("native_runner_run_attachment_in_progress"));
     }
     this.#earlyClaim = null;
     const operation = Promise.resolve().then(() => {
+      // Still before any attachment command, including the queued microtask.
+      if (this.#closed || this.#failure !== null) throw new NativeRunnerClosedBeforeAttachmentError();
       this.#assertStartupOpen();
       return this.#attachRun(input, earlyClaim);
     }).finally(() => { this.#attachmentOperation = null; });
@@ -5378,6 +5400,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
+      this.#restartConnection = connection;
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
         const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
@@ -5846,6 +5869,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     try {
       await this.#closeAndSettle();
       this.#closeFinished = true;
+      // A close that failed, or a detach that leaves the runner alive, keeps
+      // the claim: its provider may still read the snapshot.
+      this.#skillsOwner?.release();
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
@@ -6003,6 +6029,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           },
           runnerHasExited: () => this.#runnerExitObservedWithin(
             Math.min(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS), "barrierExitProbe"),
+          runnerCanAnswer: (commandId) => (this.#core?.activeRunnerConnectionCount() ?? 0) > 0
+            || (this.#core?.queuedCommandResultProgressAt(commandId) ?? null) !== null,
           pump: () => this.#pumpEventsSafely(),
           onExitCommitted: () => {
             suspensionExitCommitted = true;
@@ -6416,9 +6444,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.#core?.unclaimedBootstrapCheckpoint()) {
         await releaseMaterializedNativeRuntimeSkills(resolve(localCodexHome, "skills"));
       }
+      // A start that died after staging left its snapshot in this retained
+      // home. Only one whose launch is provably gone is moved aside; a live
+      // launch's snapshot still refuses this one.
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
         codexHome: localCodexHome,
+        skillsOwner: this.#skillsOwner ??= createNativeRuntimeSkillsOwner(),
+        onStaleSkillsMovedAside: stale => this.#diagnostic(`stale skills snapshot of an ended launch moved aside: ${stale}`),
         observability: this.options.observability,
         sourceCodexHome:
           this.options.sourceCodexHome ??
@@ -6672,6 +6705,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
+      onAuthenticatedDisconnect: () => this.#handle?.requestExitVerification?.(),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
@@ -7235,6 +7269,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
+      onAuthenticatedDisconnect: () => this.#handle?.requestExitVerification?.(),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
@@ -7567,6 +7602,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await prepareIsolatedCodexHome({
           ...auth,
           context: sourceRuntimeContext,
+          skillsOwner: this.#skillsOwner ??= createNativeRuntimeSkillsOwner(),
           observability: this.options.observability,
         });
       }
@@ -8790,6 +8826,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : canonicalMethod
             ? expandRunnerdCanonicalNotifications(canonicalMethod, eventPayload, event.eventType)
             : [];
+      // Stock can hang live after an accepted finish: kill runnerd before the
+      // provider terminal, then restore (stock Codex gate-7 H2 8bcd040b; offline
+      // finish/restart kit). History already recognizes the recovery pair;
+      // project it here too, only for this run/session's bound provider turn.
+      if (event.eventType === "run.terminal" && this.#threadId && this.#turnId &&
+          recoveryIdentityMatches(event.envelope, core.store.state.identity)) {
+        const turnEvents = events.filter(candidate => candidate.sourceSeq <= event.sourceSeq &&
+          recoveryIdentityMatches(candidate.envelope, core.store.state.identity));
+        const terminal = runnerdRecoveredTurnTerminal(turnEvents, this.#turnId);
+        const prior = runnerdRecoveredTurnTerminal(
+          turnEvents.filter(candidate => candidate.sourceSeq < event.sourceSeq), this.#turnId);
+        if (terminal && !prior) notifications.push({ method: "turn/completed", params: {
+          threadId: this.#threadId, turnId: this.#turnId,
+          turn: { id: this.#turnId, ...terminal, items: [] },
+        } });
+      }
       for (const payload of notifications) {
         const method = payload.method;
         if (typeof method !== "string") continue;
@@ -9181,6 +9233,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#stopFollowingCore = core.onReadableStateChange(() => {
       if (this.#core === core) this.#wakePump();
     });
+    // Verify the committed exit now instead of on a later poll.
+    core.onRunnerExitCommitted(() => {
+      this.#runnerExitCommitted = true;
+      this.#handle?.requestExitVerification?.(true);
+    });
   }
 
   #startPump(): void {
@@ -9270,6 +9327,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let unverifiedSince: number | null = null;
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
+      // A connected Runner reports its own end: probe only while it cannot,
+      // or once its exit result is committed. A closed socket is not that proof.
+      if (!this.#runnerExitCommitted && (this.#core?.activeRunnerConnectionCount() ?? 0) > 0) return;
       checking = true;
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {
@@ -9528,7 +9588,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           const ticket = this.#core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
           await this.#core.flushCheckpoint();
           if (this.#closed || this.#failure !== null) return;
-          recoveredHandle = restart(ticket);
+          recoveredHandle = restart(ticket, this.#core.store.state.identity, this.#restartConnection);
         } catch (error) {
           lastDetail = error instanceof Error ? error.message : String(error);
           attempt += 1;

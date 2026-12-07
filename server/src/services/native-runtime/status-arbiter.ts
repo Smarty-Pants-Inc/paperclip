@@ -335,6 +335,7 @@ export function arbitrateNativeStatus(input: {
     reasonCode: "case_handoff_waiting_for_release", unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
+      effects: [{ kind: "release_run_resources" }, { kind: "release_checkout" }],
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
     if (input.nativeReviewOutcome === "pending") {

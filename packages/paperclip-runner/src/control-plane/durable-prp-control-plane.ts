@@ -63,6 +63,11 @@ const externalCoreStateSchema = "paperclip.runner.external-control-plane-state.v
 const transitionCoreStateSchema =
   "paperclip.runner.durable.control-plane-state.warm-transition.v1";
 const maxFrameBytes = 1024 * 1024;
+// A half-open Runner-dialed connection never emits `close`. Ping it and close
+// after this much total silence, as the Paperclip-opened route already does;
+// runnerd answers every ping with a pong, however long its provider is quiet.
+const inboundLivenessIntervalMs = 20_000;
+const inboundLivenessTimeoutMs = 90_000;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const RUN_ATTACH_ENVELOPE_BYTES = 32 * 1024;
@@ -352,6 +357,8 @@ export interface DurablePrpControlPlaneOptions {
   ) => void;
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
+  /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
+  onAuthenticatedDisconnect?: () => void;
   connectionLeaseTtlMs?: number;
 }
 
@@ -977,8 +984,10 @@ export interface RunnerProcessHandle {
   processGroupId?: number | null;
   startedAt?: string;
   isExitConfirmed?(): boolean;
-  /** Relaunches the same immutable process specification with a fresh ticket. */
-  restart?: ((ticket: string) => RunnerProcessHandle) | null;
+  /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
+  requestExitVerification?(exitCommitted?: boolean): void;
+  /** Relaunches the same process specification with a fresh ticket and current authority. */
+  restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
 
 export type RunnerProcessConnection =
@@ -2240,14 +2249,28 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   #closed = false;
   #onJson: (value: unknown) => void = () => undefined;
   #onClose: (reason: TransportCloseReason) => void = () => undefined;
+  #lastInboundAt = Date.now();
+  #liveness: NodeJS.Timeout;
 
-  constructor(socket: Duplex) {
+  constructor(socket: Duplex, liveness = { intervalMs: inboundLivenessIntervalMs, timeoutMs: inboundLivenessTimeoutMs }) {
     this.socket = socket;
     socket.on("data", (chunk: Buffer) => this.#consume(chunk));
     // An upgraded HTTP socket is half-open by default. A peer may exit during
     // handoff without a WebSocket close frame; retain no writable half-owner.
     socket.on("end", () => this.close());
+    let lastTickAt = Date.now();
+    this.#liveness = setInterval(() => {
+      const now = Date.now();
+      // A blocked event loop delays this timer and the queued pongs alike.
+      // That silence is not runner evidence; restart the window.
+      if (now - lastTickAt > liveness.intervalMs * 2) this.#lastInboundAt = now;
+      lastTickAt = now;
+      if (now - this.#lastInboundAt >= liveness.timeoutMs) this.close();
+      else this.#sendControl(0x9, Buffer.alloc(0));
+    }, liveness.intervalMs);
+    this.#liveness.unref?.();
     socket.on("close", () => {
+      clearInterval(this.#liveness);
       if (!this.#closed) {
         this.#closed = true;
         this.#onClose({ message: "socket_closed" });
@@ -2301,11 +2324,13 @@ class RawWebSocketWireConnection implements PrpWireConnection {
       return;
     }
     this.#closed = true;
+    clearInterval(this.#liveness);
     this.socket.destroy();
     this.#onClose({ message: "local_close" });
   }
 
   #consume(chunk: Buffer): void {
+    this.#lastInboundAt = Date.now();
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     while (this.#buffer.length >= 2) {
       const first = this.#buffer[0]!;
@@ -2469,6 +2494,7 @@ export class DurablePrpControlPlane {
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
+  #onAuthenticatedDisconnect?: DurablePrpControlPlaneOptions["onAuthenticatedDisconnect"];
   readonly #runnerExitListeners = new Set<() => void>();
   #protocolIntegrityError: NativeSessionProtocolIntegrityError | null = null;
   #eventDeliveryStall: { runId: string; ackedSourceSeq: number; since: number; failures: number } | null = null;
@@ -2536,6 +2562,7 @@ export class DurablePrpControlPlane {
     this.#onCommandJournalFull = options.onCommandJournalFull;
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
+    this.#onAuthenticatedDisconnect = options.onAuthenticatedDisconnect;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
   }
 
@@ -3468,6 +3495,8 @@ export class DurablePrpControlPlane {
     socket: Duplex,
     expectedPath = "/api/runner/v1/connect",
     head: Buffer<ArrayBufferLike> = Buffer.alloc(0),
+    /** Ping interval and silence bound of this Runner-dialed connection. Default 20 s and 90 s. */
+    liveness?: { intervalMs: number; timeoutMs: number },
   ): void {
     const requestPath = new URL(request.url ?? "/", "http://paperclip.invalid")
       .pathname;
@@ -3505,7 +3534,7 @@ export class DurablePrpControlPlane {
         "\r\n",
       ].join("\r\n"),
     );
-    const wire = new RawWebSocketWireConnection(socket);
+    const wire = new RawWebSocketWireConnection(socket, liveness);
     this.attachWireConnection(wire);
     wire.acceptInitialData(head);
   }
@@ -3578,8 +3607,10 @@ export class DurablePrpControlPlane {
       onClose: () => {
         this.#recordLeaseFailureIfLapsed(connection);
         this.#connections.delete(connection);
-        if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0)
+        if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
+          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+        }
       },
     });
     this.#connections.add(connection);
@@ -5474,12 +5505,12 @@ export function spawnRunner(options: {
     ...handle,
     // Remote owners publish this identity after dispatch; keep it live through the wrapper.
     get startedAt() { return handle.startedAt; },
-    restart: (ticket) => {
+    restart: (ticket, identity, connection) => {
       if (handle.isExitConfirmed?.() === false) {
         throw new Error("runner_process_termination_unconfirmed");
       }
       if (lifetimeDeadline !== undefined && lifetimeDeadline <= Date.now()) throw new Error("runner_process_lifetime_expired");
-      return spawnRunner({ ...options, ticket, refreshBootstrapTicket: undefined,
+      return spawnRunner({ ...options, ...(identity ? { identity, environment: { ...options.environment, PAPERCLIP_RUN_ID: identity.runId } } : {}), ...(connection ? { connection } : {}), ticket, refreshBootstrapTicket: undefined,
         ...(lifetimeDeadline === undefined ? {} : { maxLifetimeMs: lifetimeDeadline - Date.now() }) });
     },
   });

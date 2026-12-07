@@ -39,6 +39,8 @@ async function verifyLiveRunnerAdoption(
     evidence: [], verification: [], attentionRequests: [], artifacts: [],
   }));
   const server = createServer();
+  // A short ping bound for the frozen-Runner take; every other take keeps the 20 s / 90 s default.
+  const frozenRunnerLiveness = { intervalMs: 1_000, timeoutMs: 4_000 };
   let authority = null as DurablePrpControlPlane | null;
   const checkpoint = vi.fn(async () => undefined);
   server.on("upgrade", (request, socket, head) => {
@@ -46,7 +48,8 @@ async function verifyLiveRunnerAdoption(
       socket.destroy();
       return;
     }
-    authority.handleUpgrade(request, socket, "/runner", head);
+    authority.handleUpgrade(request, socket, "/runner", head,
+      livenessUnverifiedWhileConnected === "past-grace" ? frozenRunnerLiveness : undefined);
   });
   await new Promise<void>((resolveListen) =>
     server.listen(0, "127.0.0.1", resolveListen),
@@ -208,6 +211,7 @@ async function verifyLiveRunnerAdoption(
     const signal = vi.fn(() => true);
     const probeError = new Error("fixture remote process identity is unavailable");
     let rejectLiveness = false;
+    let livenessProbes = 0;
     const intervals = uncertainAtClose ? vi.spyOn(globalThis, "setInterval") : null;
     const clearedIntervals = uncertainAtClose ? vi.spyOn(globalThis, "clearInterval") : null;
     restoreIntervalSpies = () => { intervals?.mockRestore(); clearedIntervals?.mockRestore(); };
@@ -240,6 +244,7 @@ async function verifyLiveRunnerAdoption(
         startedAt: runnerStartedAt,
         signal,
         isAlive: () => {
+          livenessProbes += 1;
           if (rejectLiveness) return Promise.reject(probeError);
           try {
             process.kill(runnerPid!, 0);
@@ -316,6 +321,7 @@ async function verifyLiveRunnerAdoption(
     if (livenessUnverifiedWhileConnected) {
       const pause = (ms: number) => new Promise(resolveWait => setTimeout(resolveWait, ms));
       expect(authority?.activeRunnerConnectionCount()).toBe(1);
+      const probesWhileConnected = livenessProbes;
       rejectLiveness = true;
       if (livenessUnverifiedWhileConnected === "reset-by-success") {
         await pause(1_400);
@@ -326,13 +332,28 @@ async function verifyLiveRunnerAdoption(
       } else {
         await pause(livenessUnverifiedWhileConnected === "within-grace" ? 1_500 : 3_000);
       }
+      // A connected Runner reports its own end, so the failing probe was never consulted,
+      // however long it failed, and the Runner kept its connection under the ping.
+      expect(livenessProbes).toBe(probesWhileConnected);
+      expect(authority?.activeRunnerConnectionCount()).toBe(1);
+      // A request reads the probe itself, so it is asked only once the probe answers again.
       rejectLiveness = false;
+      await expect(adopted.transport.request("thread/read", {})).resolves.toEqual(
+        expect.objectContaining({ thread: expect.objectContaining({ id: "codex-thread-1" }) }));
+      expect(adopted.evidence().diagnostics.join("\n")).not.toContain("native_adopted_runner_identity_unverifiable");
       if (livenessUnverifiedWhileConnected === "past-grace") {
+        // Frozen but still connected: the ping closes the silent connection within its bound.
+        // Probing resumes at once, and a Runner that cannot be verified is refused.
+        const probesBeforeFreeze = livenessProbes;
+        rejectLiveness = true;
+        process.kill(runnerPid!, "SIGSTOP");
+        const frozenAt = Date.now();
+        while (authority?.activeRunnerConnectionCount() !== 0 && Date.now() - frozenAt < 15_000) await pause(25);
+        expect(Date.now() - frozenAt).toBeLessThan(frozenRunnerLiveness.timeoutMs + 3 * frozenRunnerLiveness.intervalMs);
+        await vi.waitFor(() => expect(livenessProbes).toBeGreaterThan(probesBeforeFreeze), { timeout: 5_000, interval: 50 });
+        rejectLiveness = false;
         await expect(adopted.transport.request("thread/read", {})).rejects.toThrow("native_adopted_runner_identity_unverifiable");
-      } else {
-        await expect(adopted.transport.request("thread/read", {})).resolves.toEqual(
-          expect.objectContaining({ thread: expect.objectContaining({ id: "codex-thread-1" }) }));
-        expect(adopted.evidence().diagnostics.join("\n")).not.toContain("native_adopted_runner_identity_unverifiable");
+        process.kill(runnerPid!, "SIGCONT");
       }
       expect(() => process.kill(runnerPid!, 0)).not.toThrow();
       expect(signal).not.toHaveBeenCalled();
@@ -548,7 +569,7 @@ it.each(["deny", "legacy", "legacy-missing", "missing-binding"] as const)("prese
   mode => verifyLiveRunnerAdoption(false, false, false, false, false, true, mode), 30_000);
 
 it.each(["within-grace", "past-grace", "reset-by-success"] as const)(
-  "bounds a rejected liveness probe of a connected adopted runner by the reconnect grace (%s)",
+  "asks a connected adopted runner nothing while its liveness probe rejects; a frozen one is closed by the ping and refused (%s)",
   mode => verifyLiveRunnerAdoption(false, false, false, false, false, false, "allow", undefined, false, undefined, undefined, mode), 30_000);
 
 it("retains authenticated adopted-runner ownership when a close probe rejects", () => verifyLiveRunnerAdoption(false, false, false, false, false, false, "allow", undefined, true), 30_000);

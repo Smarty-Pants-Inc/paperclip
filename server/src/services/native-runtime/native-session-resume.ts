@@ -113,6 +113,10 @@ export const NATIVE_PROVIDER_STATE_UNSAVED_KEY = "nativeProviderStateUnsaved";
 export function isNativeProviderStateUnsaved(profile: unknown): boolean {
   return record(record(profile)[NATIVE_PROVIDER_STATE_UNSAVED_KEY]).code === NATIVE_PROVIDER_STATE_INCOMPATIBLE;
 }
+/** The provider process crashed on a signal while it resumed the saved
+ * session. The saved session was not replaced: the next run resumes it. A
+ * second crash in a row on the same session allows replacement. */
+export const NATIVE_PROVIDER_PROCESS_CRASHED = "native_provider_process_crashed";
 /** The saved session owned a side-effecting call without a delivered result.
  * Recovery requires an explicit reconciliation of that action. */
 export const NATIVE_PROVIDER_SIDE_EFFECT_PENDING = "native_provider_side_effect_pending";

@@ -707,6 +707,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
+              // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
+              onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:
                 stopCleanup
                   ? options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "stop_cleanup" })

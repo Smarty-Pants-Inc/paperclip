@@ -1,4 +1,5 @@
 import type { NativeRunRuntimeGrant } from "./runtime-context.js";
+import type { ProviderFailure } from "./provider-failure.generated.js";
 import type { DurableRecoveryIdentity } from "./durable-recovery.js";
 import type {
   PrpEvent,
@@ -524,16 +525,105 @@ export const PROVIDER_ATTACH_REFUSED = "provider_attach_refused";
  * result. Replacing the session could repeat or lose that external action. */
 export const PROVIDER_SIDE_EFFECT_PENDING = "provider_side_effect_pending";
 
+/** The provider process was killed by a signal (SIGSEGV, SIGBUS, SIGILL,
+ * SIGABRT...) while it started on the saved session: a crash of the provider,
+ * not a refusal of the request and not proof that the saved session is bad.
+ * Read only from the typed failure's providerCode (process_signal:<SIG>),
+ * never from text. The cause shown on 12-05 is a faulty sandbox machine (plain
+ * node and python loops crashed the same way on it), so the saved session is
+ * kept and the host stops the run's sandbox, keeping its data: the provider
+ * may restore it on another machine. The host allows replacement only for
+ * repeats on the same sandbox. */
+export const PROVIDER_PROCESS_CRASHED = "provider_process_crashed";
+const PROVIDER_PROCESS_SIGNAL_CODE = /^process_signal:(SIG[A-Z0-9]{2,12})$/;
+export function isProviderStartupCrash(failure: ProviderFailure | null | undefined): boolean {
+  return providerStartupCrashSignal(failure) !== null;
+}
+/** The signal that killed the provider process at startup (SIGSEGV...), or null. */
+export function providerStartupCrashSignal(failure: ProviderFailure | null | undefined): string | null {
+  return failure?.phase === "startup" ? PROVIDER_PROCESS_SIGNAL_CODE.exec(failure.providerCode ?? "")?.[1] ?? null : null;
+}
+
+/** How the provider failed to start on the saved session. Every kind is handled
+ * as PROVIDER_PROCESS_CRASHED: the saved session is kept, the run's sandbox is
+ * stopped, and the host counts it toward its limit before replacement.
+ * - signal: the provider process was killed by a signal.
+ * - timeout: the provider gave no answer inside the Runner's startup bound, or
+ *   its own driver's startup deadline passed. hq run 3cb129fc (12-05): Pi's
+ *   `thread/resume` got no answer in the Runner's 25 s on a healthy box, the
+ *   conversation was replaced at once, and the same resume answered in 0.5 s
+ *   on the next try.
+ * - exit: the provider process ended before it answered.
+ * A typed refusal (authentication, model, quota...) is none of these and keeps
+ * its own road. */
+export type ProviderStartFailureKind = "signal" | "timeout" | "exit";
+export interface ProviderStartFailure {
+  kind: ProviderStartFailureKind;
+  /** The signal that killed the process, for kind signal; else null. */
+  signal: string | null;
+  failedStage: "initialize" | "thread_open" | null;
+}
+const PROVIDER_PROCESS_EXIT_CODE = /^process_exit(?::-?\d{1,3})?$/;
+/** The Runner's own fixed phrases for a Pi process that did not answer its
+ * startup request (codex_provider.rs request_classified_until, wrapped by
+ * provider_backend.rs start_observed_provider). Anchored at the start of the
+ * Runner's authenticated command result: the provider's text only follows.
+ * The Runner's two callers of that start put their own fixed phrase first:
+ * ensure_provider "failed to start Codex provider: " (provider_backend.rs,
+ * what run.attach returned for the frozen Pi of gate75 run 08fdf4bd, 12-05,
+ * which this pattern then missed) and restore "failed to resume Pi provider: ". */
+const RUNNER_PI_START_NO_ANSWER = /^(?:failed to start Codex provider: |failed to resume Pi provider: )?failed to start pi_rpc provider: (?:Codex (initialize|thread\/start|thread\/resume) (response timed out|process exited before responding \(exitCode=(?:None|Some\(-?\d{1,3}\)), signal=(?:None|Some\((\d{1,3})\))\))|Provider (initialize|thread\/start|thread\/resume) exceeded its bounded response deadline)/;
+const LINUX_CRASH_SIGNALS: Readonly<Record<string, string>> = { 4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM" };
+
+/** Reads how the provider failed to start, or null when it did not fail that
+ * way. Typed evidence first: the provider failure's providerCode
+ * (process_signal:<SIG>, process_exit[:<code>]) or, for Pi, its startup
+ * category timeout. Else the Runner's own fixed phrase in its authenticated
+ * command result. Never the provider's text. */
+export function providerStartFailure(failure: ProviderFailure | null | undefined, error?: unknown): ProviderStartFailure | null {
+  const signal = providerStartupCrashSignal(failure);
+  if (signal) return { kind: "signal", signal, failedStage: null };
+  if (failure?.phase === "startup" && failure.provider === "pi_rpc") {
+    if (PROVIDER_PROCESS_EXIT_CODE.test(failure.providerCode ?? "")) return { kind: "exit", signal: null, failedStage: null };
+    if (failure.category === "timeout") return { kind: "timeout", signal: null, failedStage: null };
+  }
+  return failure ? null : runnerProviderStartFailure(error);
+}
+function runnerProviderStartFailure(error: unknown, depth = 0): ProviderStartFailure | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
+  const match = detail?.code === "command_execution_failed" && typeof detail.message === "string"
+    ? RUNNER_PI_START_NO_ANSWER.exec(detail.message) : null;
+  if (match) {
+    const failedStage = (match[1] ?? match[4]) === "initialize" ? "initialize" as const : "thread_open" as const;
+    if (match[3]) return { kind: "signal", signal: LINUX_CRASH_SIGNALS[match[3]] ?? `SIG${match[3]}`, failedStage };
+    return { kind: match[2]?.startsWith("process exited") ? "exit" : "timeout", signal: null, failedStage };
+  }
+  return runnerProviderStartFailure(value.cause, depth + 1);
+}
+
 export type RunnerRecoveryFailureClass =
   | typeof PROVIDER_STATE_INCOMPATIBLE
   | typeof PROVIDER_ATTACH_REFUSED
-  | typeof PROVIDER_SIDE_EFFECT_PENDING;
+  | typeof PROVIDER_SIDE_EFFECT_PENDING
+  | typeof PROVIDER_PROCESS_CRASHED;
 
 const RUNNER_RECOVERY_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   PROVIDER_STATE_INCOMPATIBLE,
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
 ]);
+
+/** No attachment has started: the cached controller's process is already gone.
+ * The host may evict only this owner and retry once from its saved checkpoint. */
+export class NativeRunnerClosedBeforeAttachmentError extends Error {
+  readonly code = "native_runner_closed_before_attachment";
+  constructor() {
+    super("native_runner_closed_before_attachment");
+    this.name = "NativeRunnerClosedBeforeAttachmentError";
+  }
+}
 
 /** A predecessor's semantic tool call or bridged runtime input has no settled
  * result, so the source runner cannot hand its session to a new run. */
@@ -576,6 +666,19 @@ export interface HarnessSessionRecoveryResult {
    * the checkpoint had no turn or runtime request in flight. */
   resumeStateUnavailable?: true;
   runnerExitConfirmed?: true;
+  /** Evidence only, never the recovery decision: the provider's typed refusal
+   * behind a failed recovery (already masked by its driver) and the startup
+   * stage that failed. The reason text hides both ("Provider request failed"). */
+  providerFailure?: ProviderFailure;
+  providerFailedStage?: "initialize" | "thread_open";
+  /** Set only with PROVIDER_PROCESS_CRASHED: how the provider failed to start,
+   * and the signal when the Runner (not the typed failure) named it. */
+  providerStartFailureKind?: ProviderStartFailureKind;
+  providerStartFailureSignal?: string;
+  /** Set only by the host, with PROVIDER_PROCESS_CRASHED: the runs before this
+   * one on this same saved session ended with the same crash in this same
+   * sandbox often enough (the host's count), so replacement is allowed. */
+  repeatedProviderCrash?: true;
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a
@@ -669,6 +772,8 @@ export interface HarnessSession {
   lineage?(): HarnessThreadLineageEntry[];
   read?(): Promise<Record<string, unknown>>;
   reconcile?(): Promise<Record<string, unknown>>;
+  /** Correlation IDs on provider-retained user entries; old packs may omit it. */
+  readUserInputIds?(): Promise<string[] | null>;
   usage?(): Promise<Record<string, unknown> | null>;
   transcript?(): Promise<HarnessTranscriptSnapshot>;
   snapshot(): Promise<PersistedHarnessSession>;
