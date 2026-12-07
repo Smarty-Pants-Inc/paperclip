@@ -4,6 +4,9 @@ import { createContext, useContext } from "react";
 
 export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string } | null>(null);
 export const TaskChatScrollReady = createContext(true);
+// Measured while concealed; lets the first bottom-follow scrollbar color be
+// committed with reveal, rather than invalidating the whole history afterward.
+export const TaskChatInitialOverflow = createContext(false);
 
 /** Decision links name the conversation anchor separately from the artifact. */
 export function taskChatHashAnchor(hash: string): string | null {
@@ -33,10 +36,13 @@ const positions = new Map<string, { top: number; anchor: ThreadScrollAnchor | nu
 export function useTaskChatScrollNavigation() {
   const navigation = useContext(TaskChatScrollNavigation);
   const ready = useContext(TaskChatScrollReady);
+  const initialOverflow = useContext(TaskChatInitialOverflow);
   // Native hash links can reuse React Router's history key. Keep those entries
   // separate so their POP event does not restore the previous hash's position.
   const positionKey = navigation ? JSON.stringify([navigation.key, navigation.hash]) : null;
+  const saved = navigation?.restore && positionKey ? positions.get(positionKey) : undefined;
   return {
+    initialScrollActive: initialOverflow && !navigation?.hash && (!saved || saved.followBottom),
     key: navigation?.key,
     hash: navigation?.hash,
     ready,

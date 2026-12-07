@@ -60,5 +60,11 @@ export const activityLog = pgTable(
       .on(table.companyId, table.createdAt.desc().nullsFirst())
       .where(sql`${table.entityType} = 'issue' AND ${table.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')`)
       .concurrently(),
+    // What a task created (projects, skills): a task's activity read names the
+    // source task, and without this index that read scans the whole log.
+    sourceIssueIdx: index("activity_log_source_issue_idx")
+      .on(sql`(${table.details} ->> 'sourceIssueId')`)
+      .where(sql`${table.action} in ('project.created', 'company.skill_created')`)
+      .concurrently(),
   }),
 );

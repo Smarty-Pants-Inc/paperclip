@@ -1,7 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -822,9 +826,42 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     }
 }
 
+/// A selectable hint for already-owned provider output. The bounded output
+/// channel and the provider's retained FIFO remain the sources of truth.
+#[cfg(unix)]
+pub struct ProviderEventSource<'a> {
+    pub(crate) fd: BorrowedFd<'a>,
+    pub(crate) buffered: bool,
+}
+
+#[cfg(unix)]
+impl<'a> ProviderEventSource<'a> {
+    pub fn new(fd: BorrowedFd<'a>, buffered: bool) -> Self {
+        Self { fd, buffered }
+    }
+
+    pub(crate) fn with_buffered(mut self, buffered: bool) -> Self {
+        self.buffered |= buffered;
+        self
+    }
+}
+
+#[cfg(unix)]
+fn notify_output(mut wake: &UnixStream) {
+    loop {
+        match wake.write(&[1]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // WouldBlock means the wake is already readable. Any other error
+            // means the process owner has gone away; never block its reader.
+            _ => break,
+        }
+    }
+}
+
 fn forward_bounded_output<R: io::Read + Send + 'static>(
     reader: R,
     sender: SyncSender<ProcessOutput>,
+    #[cfg(unix)] wake: Arc<UnixStream>,
     stdout: bool,
     max_line_bytes: usize,
 ) {
@@ -849,7 +886,14 @@ fn forward_bounded_output<R: io::Read + Send + 'static>(
                 }
             };
             let terminal_output = matches!(&output, ProcessOutput::StdoutError(_));
-            if sender.send(output).is_err() || terminal_output {
+            if sender.send(output).is_err() {
+                return;
+            }
+            // Notify only after enqueueing. A full nonblocking wake socket is
+            // already readable; it must never backpressure the output reader.
+            #[cfg(unix)]
+            notify_output(&wake);
+            if terminal_output {
                 return;
             }
         }
@@ -858,7 +902,10 @@ fn forward_bounded_output<R: io::Read + Send + 'static>(
         } else {
             ProcessOutput::StderrClosed
         };
-        let _ = sender.send(closed);
+        if sender.send(closed).is_ok() {
+            #[cfg(unix)]
+            notify_output(&wake);
+        }
     });
 }
 
@@ -932,8 +979,13 @@ pub struct SupervisedProcess {
     child: Child,
     stdin: Option<ChildStdin>,
     output: Receiver<ProcessOutput>,
+    peeked_output: RefCell<Option<ProcessOutput>>,
+    #[cfg(unix)]
+    output_ready: UnixStream,
     stdout_closed: Cell<bool>,
     stdout_failed: Cell<bool>,
+    /// Diagnostic only: the provider's most recent stderr lines (bounded).
+    recent_stderr: RefCell<VecDeque<String>>,
     process_group_id: u32,
     shutdown_grace: Duration,
     finished: bool,
@@ -1108,6 +1160,16 @@ impl SupervisedProcess {
         #[cfg(unix)]
         command.process_group(0);
 
+        #[cfg(unix)]
+        let (output_ready, wake) = (|| -> io::Result<_> {
+            let (ready, wake) = UnixStream::pair()?;
+            ready.set_nonblocking(true)?;
+            wake.set_nonblocking(true)?;
+            Ok((ready, Arc::new(wake)))
+        })()
+        .map_err(|error| {
+            LocalRunnerError::invalid(format!("output readiness setup failed: {error}"))
+        })?;
         let mut child = command.spawn().map_err(|error| {
             LocalRunnerError::invalid(format!(
                 "failed to start supervised process {}: {error}",
@@ -1156,15 +1218,33 @@ impl SupervisedProcess {
             .take()
             .ok_or_else(|| LocalRunnerError::invalid("supervised process stderr was not piped"))?;
         let (sender, output) = mpsc::sync_channel(PROCESS_OUTPUT_QUEUE_CAPACITY);
-        forward_bounded_output(stdout, sender.clone(), true, max_line_bytes.max(1));
-        forward_bounded_output(stderr, sender, false, max_line_bytes.max(1));
+        forward_bounded_output(
+            stdout,
+            sender.clone(),
+            #[cfg(unix)]
+            wake.clone(),
+            true,
+            max_line_bytes.max(1),
+        );
+        forward_bounded_output(
+            stderr,
+            sender,
+            #[cfg(unix)]
+            wake,
+            false,
+            max_line_bytes.max(1),
+        );
 
         Ok(Self {
             child,
             stdin: Some(stdin),
             output,
+            peeked_output: RefCell::new(None),
+            #[cfg(unix)]
+            output_ready,
             stdout_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
+            recent_stderr: RefCell::new(VecDeque::new()),
             process_group_id,
             shutdown_grace,
             finished: false,
@@ -1201,11 +1281,37 @@ impl SupervisedProcess {
             })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn event_source(&self) -> ProviderEventSource<'_> {
+        // Clear hints BEFORE inspecting the queue: an enqueue racing the peek
+        // is either observed here or leaves a readable wake for poll(2).
+        let mut bytes = [0; 4096];
+        let _ = (&self.output_ready).read(&mut bytes);
+        let mut peeked = self.peeked_output.borrow_mut();
+        let buffered = if peeked.is_some() {
+            true
+        } else {
+            match self.output.try_recv() {
+                Ok(output) => {
+                    *peeked = Some(output);
+                    true
+                }
+                Err(mpsc::TryRecvError::Empty) => false,
+                Err(mpsc::TryRecvError::Disconnected) => true,
+            }
+        };
+        ProviderEventSource::new(self.output_ready.as_fd(), buffered)
+    }
+
     pub(crate) fn recv_timeout(
         &self,
         timeout: Duration,
     ) -> Result<ProcessOutput, RecvTimeoutError> {
-        let result = self.output.recv_timeout(timeout);
+        let result = self
+            .peeked_output
+            .borrow_mut()
+            .take()
+            .map_or_else(|| self.output.recv_timeout(timeout), Ok);
         match &result {
             Ok(output) => self.observe_output(output),
             Err(RecvTimeoutError::Disconnected) if !self.stdout_closed.get() => {
@@ -1236,6 +1342,24 @@ impl SupervisedProcess {
         self.shutdown_grace
     }
 
+    /// Diagnostic only: keep the last 40 stderr lines (each capped at 512 bytes).
+    fn keep_recent_stderr(&self, line: String) {
+        let mut recent = self.recent_stderr.borrow_mut();
+        if recent.len() >= 40 {
+            recent.pop_front();
+        }
+        let mut end = line.len().min(512);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        recent.push_back(line[..end].to_owned());
+    }
+
+    /// Diagnostic only: the most recent stderr lines seen while reading stdout.
+    pub(crate) fn recent_stderr(&self) -> Vec<String> {
+        self.recent_stderr.borrow().iter().cloned().collect()
+    }
+
     pub fn receive_stdout_line(
         &self,
         timeout: Duration,
@@ -1248,7 +1372,8 @@ impl SupervisedProcess {
             }
             match self.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                Ok(ProcessOutput::Stderr(_)) | Ok(ProcessOutput::StderrClosed) => {}
+                Ok(ProcessOutput::Stderr(line)) => self.keep_recent_stderr(line),
+                Ok(ProcessOutput::StderrClosed) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
                     return Err(LocalRunnerError::invalid(message));
                 }
@@ -1264,7 +1389,11 @@ impl SupervisedProcess {
     }
 
     pub(crate) fn try_recv(&self) -> Result<ProcessOutput, mpsc::TryRecvError> {
-        let result = self.output.try_recv();
+        let result = self
+            .peeked_output
+            .borrow_mut()
+            .take()
+            .map_or_else(|| self.output.try_recv(), Ok);
         match &result {
             Ok(output) => self.observe_output(output),
             Err(mpsc::TryRecvError::Disconnected) if !self.stdout_closed.get() => {

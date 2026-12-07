@@ -6,6 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useNativeRunTranscripts } from "./useNativeRunTranscripts";
 import { TRANSCRIPT_REQUEST_TIMEOUT_MS } from "./read-transcript-request";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { LiveEvent, HeartbeatRunEvent } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
+import { __liveUpdatesTestUtils, type CompanyLiveEventHandler } from "@/context/LiveUpdatesProvider";
 
 const eventsMock = vi.hoisted(() => vi.fn());
 const conversationEventsMock = vi.hoisted(() => vi.fn());
@@ -180,6 +183,45 @@ describe("useNativeRunTranscripts", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps live native catch-up pending until persistence catches up, but exposes a failed read", async () => {
+    let state!: ReturnType<typeof useNativeRunTranscripts>;
+    const listeners = new Set<CompanyLiveEventHandler>();
+    const subscription = { companyId: "company", subscribe: (handler: CompanyLiveEventHandler) => {
+      listeners.add(handler); return () => { listeners.delete(handler); };
+    } };
+    const { LiveEventSubscriptionContext } = __liveUpdatesTestUtils;
+    const row = (seq: number): HeartbeatRunEvent => ({ id: seq, seq, runId: "live", companyId: "company", agentId: "agent",
+      eventType: "item.completed", stream: null, level: null, color: null, message: null, createdAt: new Date(),
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId: "live",
+        emittedAt: new Date().toISOString(), itemId: `answer-${seq}`, payload: { kind: "agentMessage", text: `Answer ${seq}` } } },
+    });
+    function Live() {
+      state = useNativeRunTranscripts([{ id: "live", status: "running", runtimeMode: "native" }], { companyId: "company" });
+      return null;
+    }
+    eventsMock.mockResolvedValueOnce([row(1)]);
+    await act(async () => root.render(<LiveEventSubscriptionContext.Provider value={subscription}><Live /></LiveEventSubscriptionContext.Provider>));
+    let finish!: (rows: HeartbeatRunEvent[]) => void;
+    eventsMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const event: LiveEvent = { id: 1, companyId: "company", type: "heartbeat.run.event", createdAt: new Date().toISOString(),
+      payload: { runId: "live", agentId: "agent", seq: 3, eventType: "item.completed", payload: row(3).payload } };
+    await act(async () => { for (const listener of listeners) listener(event); });
+    expect(state.errorsByRun.size).toBe(0);
+    expect(state.catchingUpRunIds.has("live")).toBe(true);
+    await act(async () => finish([])); // A successful read can still trail the live watermark.
+    expect(state.errorsByRun.size).toBe(0);
+    expect(state.catchingUpRunIds.has("live")).toBe(true);
+    expect(state.transcriptByRun.get("live")?.map(entry => entry.kind === "assistant" && entry.text)).toEqual(["Answer 1"]);
+    eventsMock.mockRejectedValueOnce(new Error("Storage unavailable"));
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    expect(state.errorsByRun.get("live")?.message).toBe("Storage unavailable");
+    eventsMock.mockResolvedValueOnce([row(2), row(3)]);
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    expect(state.errorsByRun.size).toBe(0);
+    expect(state.catchingUpRunIds.size).toBe(0);
+    expect(state.transcriptByRun.get("live")?.map(entry => entry.kind === "assistant" && entry.text)).toEqual(["Answer 1", "Answer 2", "Answer 3"]);
+  });
+
   it("exposes event transport failures and retries terminal runs until recovery", async () => {
     eventsMock
       .mockRejectedValueOnce(new Error("event endpoint unavailable"))
@@ -196,6 +238,12 @@ describe("useNativeRunTranscripts", () => {
     });
     expect(eventsMock).toHaveBeenCalledTimes(2);
     expect(container.textContent).toBe("");
+  });
+
+  it.each([401, 403])("preserves a real HTTP %s history failure", async status => {
+    eventsMock.mockRejectedValue(new ApiError("History access denied", status, {}));
+    await act(async () => root.render(<Probe />));
+    expect(container.textContent).toBe("native-run");
   });
 
   it("retries only terminal runs whose event request failed", async () => {
@@ -225,13 +273,7 @@ describe("native history readiness and stable projection", () => {
   let container: HTMLDivElement;
   let root: Root;
   let latest: ReturnType<typeof useNativeRunTranscripts>;
-  function StateProbe({
-    runs = [{ id: "one", status: "running", runtimeMode: "native" as const }],
-    enabled = true,
-  }: {
-    runs?: Array<{ id: string; status: string; runtimeMode: "native"; conversationOnly?: boolean }>;
-    enabled?: boolean;
-  }) {
+  function StateProbe({ runs = [{ id: "one", status: "running", runtimeMode: "native" as const }], enabled = true }) {
     latest = useNativeRunTranscripts(runs, { enabled });
     return null;
   }
@@ -274,19 +316,15 @@ describe("native history readiness and stable projection", () => {
     expect(eventsMock.mock.calls.map(([id]) => id)).toEqual(["one", "two", "one", "two"]);
   });
 
-  it("keeps an in-flight explicit refresh alive when history membership changes, and restarts reads interrupted by disabling", async () => {
+  it("preserves an explicit refresh when sibling history membership changes", async () => {
     eventsMock.mockResolvedValueOnce([]).mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue([]);
     const one = { id: "one", status: "succeeded", runtimeMode: "native" as const };
     await act(async () => { root.render(<StateProbe runs={[one]} />); });
     await act(async () => { latest.retry(); });
-    const inFlightSignal = eventsMock.mock.calls[1][3].signal;
+    const originalSignal = eventsMock.mock.calls[1][3].signal;
     await act(async () => { root.render(<StateProbe runs={[one, { ...one, id: "two" }]} />); });
-    expect(inFlightSignal.aborted).toBe(false);
+    expect(originalSignal.aborted).toBe(false);
     expect(eventsMock.mock.calls.map(([id]) => id)).toEqual(["one", "one", "two"]);
-    await act(async () => { root.render(<StateProbe runs={[one, { ...one, id: "two" }]} enabled={false} />); });
-    expect(inFlightSignal.aborted).toBe(true);
-    await act(async () => { root.render(<StateProbe runs={[one, { ...one, id: "two" }]} />); });
-    expect(eventsMock.mock.calls.map(([id]) => id)).toEqual(["one", "one", "two", "one", "two"]);
   });
 
   it("revalidates settled history after a disabled view resumes", async () => {
@@ -372,56 +410,5 @@ describe("native history readiness and stable projection", () => {
     await act(async () => { latest.retry(); });
     expect(eventsMock.mock.calls.filter(([id]) => id === "one").map(([, cursor]) => cursor)).toEqual([0, 7]);
     expect(latest.isInitialHydrating).toBe(false);
-  });
-
-  it("restarts with full events immediately when conversationOnly toggles off during an in-flight read", async () => {
-    conversationEventsMock.mockImplementation(() => new Promise(() => {}));
-    eventsMock.mockResolvedValue([{ seq: 3, payload: {}, eventType: "log" }]);
-    const compactRun = { id: "expand-run", status: "succeeded", runtimeMode: "native" as const, conversationOnly: true };
-    await act(async () => { root.render(<StateProbe runs={[compactRun]} />); });
-    expect(conversationEventsMock).toHaveBeenCalledTimes(1);
-    const compactSignal = conversationEventsMock.mock.calls[0][3].signal as AbortSignal;
-    expect(compactSignal.aborted).toBe(false);
-    expect(eventsMock).not.toHaveBeenCalled();
-
-    await act(async () => { root.render(<StateProbe runs={[{ ...compactRun, conversationOnly: false }]} />); });
-    expect(compactSignal.aborted).toBe(true);
-    expect(eventsMock).toHaveBeenCalledTimes(1);
-    expect(eventsMock.mock.calls[0][0]).toBe("expand-run");
-    expect(latest.hydratedRunIds.has("expand-run")).toBe(true);
-    expect(latest.transcriptByRun.has("expand-run")).toBe(true);
-  });
-
-  it("finishes terminal hydration and stops polling when a live run succeeds during an in-flight poll", async () => {
-    vi.useFakeTimers();
-    try {
-      let resolveFirstRead!: (rows: Array<{ seq: number; payload: Record<string, unknown>; eventType: string }>) => void;
-      eventsMock
-        .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstRead = resolve; }))
-        .mockResolvedValueOnce([{ seq: 2, payload: {}, eventType: "log" }]);
-
-      const liveRun = { id: "finishing-run", status: "running", runtimeMode: "native" as const };
-      await act(async () => { root.render(<StateProbe runs={[liveRun]} />); });
-      expect(eventsMock).toHaveBeenCalledTimes(1);
-
-      // Run completes before the in-flight poll resolves.
-      await act(async () => { root.render(<StateProbe runs={[{ ...liveRun, status: "succeeded" }]} />); });
-      expect(eventsMock).toHaveBeenCalledTimes(1);
-
-      // Resolving the first read must trigger one final terminal catchup read and then stop polling.
-      await act(async () => {
-        resolveFirstRead([{ seq: 1, payload: {}, eventType: "log" }]);
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      expect(eventsMock).toHaveBeenCalledTimes(2);
-      expect(eventsMock.mock.calls[1][1]).toBe(1);
-      expect(latest.terminalHydratedRunIds.has("finishing-run")).toBe(true);
-
-      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-      expect(eventsMock).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

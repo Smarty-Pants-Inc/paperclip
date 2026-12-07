@@ -7,6 +7,7 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
+import { preparedStatements } from "./prepared-statements.js";
 
 /**
  * A run row's `error` without SQL statement text. Rows saved before run errors
@@ -25,6 +26,24 @@ const REGISTRY_KEY = "paperclipSecretRedactions";
 const OUTPUT_SECRET_KEY = "paperclipOutputSecretRedactions";
 // Project only the registry: run contexts can contain megabytes of prompt data.
 const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions')`;
+// Only runs with registered values belong to issue redaction history. Ordinary
+// chat turns must not consume the bounded notification lookup's run budget.
+const hasRegisteredSecrets = sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
+  and ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`;
+
+const NOTIFICATION_MAX_RUNS = 128;
+const notificationRegistryStatements = preparedStatements((db: Db, shape: "issue" | "paperclipIssue") => {
+  const boundedSnapshot = sql`case when octet_length(coalesce((${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions')::text, '')) <= 16384
+    then ${registrySnapshot} else null end`;
+  const binding = shape === "issue"
+    ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${sql.placeholder("issueId")}`
+    : sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${sql.placeholder("issueId")}`;
+  const order = shape === "issue" ? desc(heartbeatRuns.createdAt) : sql`${heartbeatRuns.createdAt} desc nulls last`;
+  return db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), binding, hasRegisteredSecrets))
+    .orderBy(order).limit(NOTIFICATION_MAX_RUNS + 1)
+    .prepare(`notification_redaction_${shape}`);
+});
 
 export function runSecretRedactionVersionSql() {
   return sql<string>`md5(coalesce((${heartbeatRuns.contextSnapshot}->${REGISTRY_KEY})::text, ''))`;
@@ -164,6 +183,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
       .from(heartbeatRuns)
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
+        hasRegisteredSecrets,
         or(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`,
@@ -173,19 +193,12 @@ export function createRunSecretRedactionRegistry(db: Db) {
   }
 
   async function notificationValuesForIssue(companyId: string, issueId: string) {
-    const maxRuns = 128;
+    const maxRuns = NOTIFICATION_MAX_RUNS;
     const maxValues = 64;
     const maxMaterialBytes = 64 * 1024;
-    const boundedSnapshot = sql`case when octet_length(coalesce((${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions')::text, '')) <= 16384
-      then ${registrySnapshot} else null end`;
     const rowsById = new Map<string, { contextSnapshot: unknown }>();
-    for (const [binding, order] of [
-      [sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, desc(heartbeatRuns.createdAt)],
-      [sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${issueId}`, sql`${heartbeatRuns.createdAt} desc nulls last`],
-    ]) {
-      const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), binding))
-        .orderBy(order).limit(maxRuns + 1);
+    for (const shape of ["issue", "paperclipIssue"] as const) {
+      const rows = await notificationRegistryStatements(db, shape).execute({ companyId, issueId });
       if (rows.length > maxRuns || rows.some(row => row.contextSnapshot === null)) throw new Error("Task notification redaction budget exceeded");
       for (const row of rows) rowsById.set(row.id, row);
       if (rowsById.size > maxRuns) throw new Error("Task notification redaction budget exceeded");

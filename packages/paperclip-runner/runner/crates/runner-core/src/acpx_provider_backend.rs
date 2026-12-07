@@ -1754,7 +1754,7 @@ impl AcpxCommandExecutor {
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &path)?;
+            crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
             #[cfg(test)]
             if self.fail_after_state_rename {
                 return Err(std::io::Error::other("injected post-rename sync failure"));
@@ -3474,6 +3474,20 @@ impl CommandExecutor for AcpxCommandExecutor {
         }
         self.poll_provider(false)?;
         self.retained_events()
+    }
+
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        if !self.provider_poll_is_live() {
+            return None;
+        }
+        self.session.as_ref().map(|session| {
+            session.event_source().with_buffered(
+                self.state
+                    .as_ref()
+                    .is_some_and(|state| !state.pending_events.is_empty()),
+            )
+        })
     }
 
     fn provider_poll_is_live(&self) -> bool {

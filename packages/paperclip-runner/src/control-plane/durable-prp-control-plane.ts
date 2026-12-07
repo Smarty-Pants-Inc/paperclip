@@ -63,6 +63,11 @@ const externalCoreStateSchema = "paperclip.runner.external-control-plane-state.v
 const transitionCoreStateSchema =
   "paperclip.runner.durable.control-plane-state.warm-transition.v1";
 const maxFrameBytes = 1024 * 1024;
+// A half-open Runner-dialed connection never emits `close`. Ping it and close
+// after this much total silence, as the Paperclip-opened route already does;
+// runnerd answers every ping with a pong, however long its provider is quiet.
+const inboundLivenessIntervalMs = 20_000;
+const inboundLivenessTimeoutMs = 90_000;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const RUN_ATTACH_ENVELOPE_BYTES = 32 * 1024;
@@ -344,12 +349,16 @@ export interface DurablePrpControlPlaneOptions {
     input: Parameters<NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>>[0]
       & { readonly admission: SemanticInputAdmission },
   ) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
+  /** End the owning run when a tool result exhausts the command-count bound. */
+  onCommandJournalFull?: (error: Error) => void;
   /** Stop this exact owner after a proven, authenticated permanent integrity fault. */
   onProtocolIntegrityError?: (
     error: NativeSessionProtocolIntegrityError,
   ) => void;
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
+  /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
+  onAuthenticatedDisconnect?: () => void;
   connectionLeaseTtlMs?: number;
 }
 
@@ -413,7 +422,8 @@ function evictionCandidate(state: StoredCoreState): number {
   return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
 }
 
-function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
+function checkpointChanges(records: ReadonlyMap<string, string>, runId: string,
+  previous?: Pick<DurablePrpCheckpoint, "runId" | "records">) {
   const reset = !previous || previous.runId !== runId;
   if (reset) return { changedRecords: new Map(records), removedRecords: [], reset };
   // Unchanged records keep the same string, so most comparisons are by reference.
@@ -424,17 +434,60 @@ function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, 
   return { changedRecords, removedRecords, reset };
 }
 
+type CheckpointPart = { readonly key: string; readonly json: string };
+type CheckpointRecord = CheckpointPart & { readonly fields: readonly unknown[] };
+type CapturedEvents = { readonly records: readonly CheckpointPart[]; readonly highestSourceSeq: number; readonly ordered: boolean };
+type WindowEntry = { readonly event: DurableRecoveryCommittedEvent; readonly kind: number; readonly sequence: number; record: CheckpointRecord | undefined };
+
 /**
- * Reuses the JSON of a command or event record while the record is unchanged,
- * so a checkpoint serialises only what changed since the last one, not the
- * whole journal. Commands and events are flat: their fields are edited in place
- * (status, result, controllerSeq), but their nested payload, result and
- * envelope objects are owned copies that are replaced, never edited. The JSON
- * is therefore reused only while the record has the same keys, in the same
- * order, with identical values.
+ * One capture's records as ordered lists. The next capture reuses the object
+ * of every record that did not change, so two captures are compared by
+ * reference and the record map is built only for a reader that asks for it.
+ */
+interface CheckpointParts {
+  readonly template: string | undefined;
+  readonly commands: readonly CheckpointPart[];
+  readonly events: readonly CheckpointPart[];
+  readonly header: string;
+  readonly cursor: string;
+  /** Sequence numbers rise strictly through each list, so every record name is unique and in order. */
+  readonly ordered: boolean;
+}
+
+type CheckpointCore = Omit<DurablePrpCheckpoint, "records" | "changedRecords" | "removedRecords" | "reset" | "restoreSessionDirectory">;
+type CheckpointCapture = { readonly core: CheckpointCore; readonly parts: CheckpointParts };
+
+const maintenanceCommands = new Set(["turn.stop", "runner.drain", "runner.suspend", "session.snapshot", "session.close"]);
+const usageEvent = 1;
+const recoveryEvent = 2;
+
+function workCommandIds(commands: readonly DurableRecoveryCoreCommand[]): string[] {
+  return commands.filter(command => !maintenanceCommands.has(command.type)).map(command => command.commandId);
+}
+
+/**
+ * Captures a checkpoint from what changed since the last capture, not from the
+ * whole journal.
+ *
+ * Commands are flat and their fields are edited in place (status, result,
+ * controllerSeq); their nested payload and result objects are owned copies
+ * that are replaced, never edited. A command's JSON is therefore reused only
+ * while the command has the same keys, in the same order, with identical
+ * values, and every command is compared at every capture.
+ *
+ * Events are immutable once they are in the window: a redelivery puts a new
+ * object in the old one's place. An event seen at the last capture is
+ * therefore recognised by reference and not read again.
  */
 class CheckpointRecordCache {
   #entries = new WeakMap<object, CheckpointRecord>();
+  #commands: readonly CheckpointRecord[] = [];
+  #workCommandIds: readonly string[] = [];
+  #header = "";
+  /** The event window as last captured, and where its latest usage report is. */
+  #window: WindowEntry[] = [];
+  #latestUsage = -1;
+  #events: CapturedEvents = { records: [], highestSourceSeq: -Infinity, ordered: true };
 
   /** The record's part name and JSON. The name derives from a field, so it is reused with the JSON. */
   record(prefix: "command:" | "event:", sequence: number, value: object): CheckpointRecord {
@@ -446,9 +499,114 @@ class CheckpointRecordCache {
     this.#entries.set(value, created);
     return created;
   }
-}
 
-type CheckpointRecord = { readonly key: string; readonly json: string; readonly fields: readonly unknown[] };
+  /** Every command's record. The list is the last capture's own list while no record changed. */
+  commands(commands: readonly DurableRecoveryCoreCommand[]) {
+    const previous = this.#commands;
+    const records: CheckpointRecord[] = [];
+    let same = previous.length === commands.length;
+    let ordered = true;
+    let last = -Infinity;
+    for (let index = 0; index < commands.length; index += 1) {
+      const command = commands[index];
+      const record = this.record("command:", command.controllerSeq, command);
+      if (previous[index] !== record) same = false;
+      if (!(command.controllerSeq > last)) ordered = false;
+      last = command.controllerSeq;
+      records.push(record);
+    }
+    if (!same) {
+      this.#commands = records;
+      this.#workCommandIds = workCommandIds(commands);
+    }
+    return { records: this.#commands, workCommandIds: this.#workCommandIds, ordered };
+  }
+
+  /** The records of the events a restart restores: all but streamed output, plus the latest usage report. */
+  events(window: readonly DurableRecoveryCommittedEvent[]): CapturedEvents {
+    const seen = this.#window;
+    const before = seen.length;
+    const shared = Math.min(before, window.length);
+    let kept = 0;
+    while (kept < shared && seen[kept].event === window[kept]) kept += 1;
+    if (kept === before && kept === window.length) return this.#events;
+    // From the first difference on, find each event among those seen before
+    // and move its entry down: a full window evicts events ahead of it. An
+    // entry is read at or after the place it is written to, so this is done
+    // in place. The search is bounded by one pass over the old entries, so a
+    // wholly replaced window costs one pass too.
+    let at = kept;
+    let budget = before - kept;
+    for (let index = kept; index < window.length; index += 1) {
+      const event = window[index];
+      let found = at;
+      while (found < before && seen[found].event !== event && budget > 0) {
+        found += 1;
+        budget -= 1;
+      }
+      if (found < before && seen[found].event === event) {
+        if (found !== index) seen[index] = seen[found];
+        at = found + 1;
+      } else {
+        if (at < before) at += 1;
+        seen[index] = { event, sequence: event.sourceSeq, record: undefined,
+          kind: (event.eventType === "usage.reported" ? usageEvent : 0) | (isStreamingEvent(event) ? 0 : recoveryEvent) };
+      }
+    }
+    seen.length = window.length;
+    // The latest usage report: a later one in the changed part, else the one before it.
+    const floor = this.#latestUsage < kept ? kept : 0;
+    let latest = seen.length - 1;
+    while (latest >= floor && !(seen[latest].kind & usageEvent)) latest -= 1;
+    if (latest < floor) latest = floor === 0 ? -1 : this.#latestUsage;
+    const previous = this.#events;
+    let rising = previous.ordered && kept === before;
+    for (let index = kept, last = previous.highestSourceSeq; rising && index < seen.length; index += 1) {
+      rising = seen[index].sequence > last;
+      last = seen[index].sequence;
+    }
+    let records: CheckpointRecord[];
+    let highestSourceSeq = previous.highestSourceSeq;
+    if (rising) {
+      // Events were only added and every sequence number rises: extend the
+      // last list. A streamed usage report leaves it when a later one arrives.
+      records = previous.records.slice() as CheckpointRecord[];
+      const earlier = this.#latestUsage;
+      if (earlier >= 0 && earlier !== latest && !(seen[earlier].kind & recoveryEvent)) {
+        const dropped = records.lastIndexOf(seen[earlier].record as CheckpointRecord);
+        if (dropped >= 0) records.splice(dropped, 1);
+      }
+      for (let index = kept; index < seen.length; index += 1) {
+        const entry = seen[index];
+        highestSourceSeq = entry.sequence;
+        if (entry.kind & recoveryEvent || index === latest) {
+          records.push(entry.record ??= this.record("event:", entry.sequence, entry.event));
+        }
+      }
+    } else {
+      records = [];
+      highestSourceSeq = -Infinity;
+      rising = true;
+      const latestUsage = latest >= 0 ? seen[latest].event : undefined;
+      for (const entry of seen) {
+        if (entry.sequence > highestSourceSeq) highestSourceSeq = entry.sequence;
+        else rising = false;
+        if (entry.kind & recoveryEvent || entry.event === latestUsage) {
+          records.push(entry.record ??= this.record("event:", entry.sequence, entry.event));
+        }
+      }
+    }
+    this.#latestUsage = latest;
+    this.#events = { records, highestSourceSeq, ordered: rising };
+    return this.#events;
+  }
+
+  /** Unchanged header text is the last capture's own string, so it compares by reference. */
+  header(json: string): string {
+    if (this.#header !== json) this.#header = json;
+    return this.#header;
+  }
+}
 
 function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
   let index = 0;
@@ -459,53 +617,143 @@ function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
   return index === fields.length;
 }
 
-function uncachedRecord(prefix: "command:" | "event:", sequence: number, value: object): Omit<CheckpointRecord, "fields"> {
+function uncachedRecord(prefix: "command:" | "event:", sequence: number, value: object): CheckpointPart {
   return { key: `${prefix}${sequence}`, json: JSON.stringify(value) };
 }
 
-function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runnerDigest: string,
-  cache?: CheckpointRecordCache): DurablePrpCheckpoint {
-  const runId = checkpointRunId(state);
+function uncachedEvents(window: readonly DurableRecoveryCommittedEvent[]): CapturedEvents {
+  const latestUsage = window.findLast(event => event.eventType === "usage.reported");
+  return {
+    records: window.filter(event => !isStreamingEvent(event) || event === latestUsage)
+      .map(event => uncachedRecord("event:", event.sourceSeq, event)),
+    highestSourceSeq: window.reduce((highest, event) => Math.max(highest, event.sourceSeq), -Infinity),
+    ordered: false,
+  };
+}
+
+function partsRecords(parts: CheckpointParts): Map<string, string> {
   const records = new Map<string, string>();
-  const record = cache ? cache.record.bind(cache) : uncachedRecord;
+  if (parts.template !== undefined) records.set("staged-attachment-template", parts.template);
+  for (const { key, json } of parts.commands) records.set(key, json);
+  for (const { key, json } of parts.events) records.set(key, json);
+  records.set("header", parts.header);
+  records.set("cursor", parts.cursor);
+  return records;
+}
+
+/** The changes from one ordered record list to the next: the same result as comparing the two by name. */
+function listChanges(before: readonly CheckpointPart[], after: readonly CheckpointPart[],
+  changed: Map<string, string>, removed: string[]): void {
+  if (before === after) return;
+  let from = 0;
+  let to = 0;
+  while (from < before.length && to < after.length) {
+    if (before[from] === after[to]) {
+      from += 1;
+      to += 1;
+    } else if (before[from + 1] === after[to]) {
+      // This record is gone and the next one follows: names rise, so it cannot return later.
+      removed.push(before[from].key);
+      from += 1;
+    } else break;
+  }
+  if (from < before.length && to < after.length) {
+    const rest = new Map<string, string>();
+    for (; from < before.length; from += 1) rest.set(before[from].key, before[from].json);
+    for (; to < after.length; to += 1) {
+      const { key, json } = after[to];
+      if (rest.get(key) !== json) changed.set(key, json);
+      rest.delete(key);
+    }
+    removed.push(...rest.keys());
+    return;
+  }
+  for (; from < before.length; from += 1) removed.push(before[from].key);
+  for (; to < after.length; to += 1) changed.set(after[to].key, after[to].json);
+}
+
+/** The atomic write set from the last saved capture to this one; `checkpointChanges` without building either map. */
+function partsChanges(parts: CheckpointParts, runId: string, previous?: { readonly runId: string; readonly parts: CheckpointParts }) {
+  if (!previous || previous.runId !== runId || !parts.ordered || !previous.parts.ordered) {
+    return checkpointChanges(partsRecords(parts), runId,
+      previous && { runId: previous.runId, records: partsRecords(previous.parts) });
+  }
+  const before = previous.parts;
+  const changedRecords = new Map<string, string>();
+  const removedRecords: string[] = [];
+  if (parts.template === undefined) {
+    if (before.template !== undefined) removedRecords.push("staged-attachment-template");
+  } else if (before.template !== parts.template) changedRecords.set("staged-attachment-template", parts.template);
+  listChanges(before.commands, parts.commands, changedRecords, removedRecords);
+  listChanges(before.events, parts.events, changedRecords, removedRecords);
+  if (before.header !== parts.header) changedRecords.set("header", parts.header);
+  if (before.cursor !== parts.cursor) changedRecords.set("cursor", parts.cursor);
+  return { changedRecords, removedRecords, reset: false };
+}
+
+function captureCheckpointParts(state: StoredCoreState, runnerVersion: string, runnerDigest: string,
+  cache?: CheckpointRecordCache): CheckpointCapture {
+  const runId = checkpointRunId(state);
   const { commands, committedEvents, ackedSourceSeq: _cursor, replayDeliveries: _replays, stagedRunAttachment, ...metadata } = state;
   const stagedDescriptor = stagedRunAttachment ? (({ runAttachTemplate: _template, ...descriptor }) => descriptor)(stagedRunAttachment) : undefined;
-  if (stagedRunAttachment?.commandId === null) records.set("staged-attachment-template", JSON.stringify(stagedRunAttachment.runAttachTemplate));
-  const latestUsage = committedEvents.findLast(event => event.eventType === "usage.reported");
-  const recoveryEvents = committedEvents.filter(event => !isStreamingEvent(event) || event === latestUsage);
-  for (const command of commands) {
-    const { key, json } = record("command:", command.controllerSeq, command);
-    records.set(key, json);
-  }
-  for (const event of recoveryEvents) {
-    const { key, json } = record("event:", event.sourceSeq, event);
-    records.set(key, json);
-  }
+  const template = stagedRunAttachment?.commandId === null ? JSON.stringify(stagedRunAttachment.runAttachTemplate) : undefined;
+  const captured = cache ? cache.commands(commands) : {
+    records: commands.map(command => uncachedRecord("command:", command.controllerSeq, command)),
+    workCommandIds: workCommandIds(commands), ordered: false,
+  };
+  const events = cache ? cache.events(committedEvents) : uncachedEvents(committedEvents);
   const header: CheckpointHeader = { schema: "paperclip.runner.controller-checkpoint.v2",
     runnerVersion, runnerDigest, state: { ...metadata, ...(stagedDescriptor ? { stagedRunAttachment: stagedDescriptor } : {}), checkpointEventPolicy: "control-v1" } };
-  records.set("header", JSON.stringify(header));
-  records.set("cursor", JSON.stringify({ ackedSourceSeq: state.ackedSourceSeq, replayDeliveries: state.replayDeliveries,
-    commandCount: commands.length, eventCount: recoveryEvents.length }));
-  const maintenance = new Set(["turn.stop", "runner.drain", "runner.suspend", "session.snapshot", "session.close"]);
+  const headerJson = JSON.stringify(header);
   return {
-    // The controller replaces this full write set with a delta before it persists.
-    runnerVersion, runnerDigest, runId, records,
-    ...(cache ? { changedRecords: records, removedRecords: [], reset: true } : checkpointChanges(records, runId)),
-    recoveryEvidence: { runnerInstanceId: state.identity.runnerInstanceId, normalizedSessionId: state.identity.normalizedSessionId,
-      authenticatedConnectionCount: state.connectionCount,
-      highestRecordedSourceSeq: state.committedEvents.reduce((highest, event) => Math.max(highest, event.sourceSeq), state.ackedSourceSeq) },
-    predecessor: state.identity.runId === runId ? null
-      : { runId: state.identity.runId, normalizedSessionId: state.identity.normalizedSessionId },
-    workCommandIds: commands.filter(command => !maintenance.has(command.type)).map(command => command.commandId),
+    parts: {
+      template, commands: captured.records, events: events.records,
+      header: cache ? cache.header(headerJson) : headerJson,
+      cursor: JSON.stringify({ ackedSourceSeq: state.ackedSourceSeq, replayDeliveries: state.replayDeliveries,
+        commandCount: commands.length, eventCount: events.records.length }),
+      ordered: captured.ordered && events.ordered,
+    },
+    core: {
+      runnerVersion, runnerDigest, runId,
+      recoveryEvidence: { runnerInstanceId: state.identity.runnerInstanceId, normalizedSessionId: state.identity.normalizedSessionId,
+        authenticatedConnectionCount: state.connectionCount,
+        highestRecordedSourceSeq: Math.max(state.ackedSourceSeq, events.highestSourceSeq) },
+      predecessor: state.identity.runId === runId ? null
+        : { runId: state.identity.runId, normalizedSessionId: state.identity.normalizedSessionId },
+      workCommandIds: captured.workCommandIds,
+    },
+  };
+}
+
+/** The checkpoint a persistence callback receives. Its record map is built on first read. */
+function checkpointFromParts(capture: CheckpointCapture,
+  changes: Pick<DurablePrpCheckpoint, "changedRecords" | "removedRecords" | "reset">,
+  built?: ReadonlyMap<string, string>): DurablePrpCheckpoint {
+  const { core, parts } = capture;
+  let records = built;
+  const read = () => records ??= partsRecords(parts);
+  return {
+    runnerVersion: core.runnerVersion, runnerDigest: core.runnerDigest, runId: core.runId,
+    get records() { return read(); },
+    ...changes,
+    recoveryEvidence: core.recoveryEvidence, predecessor: core.predecessor, workCommandIds: core.workCommandIds,
     restoreSessionDirectory(root) {
       mkdirSync(root, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(root);
       const directory = resolve(root, "control-plane");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(directory);
-      atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(checkpointState(records).state));
+      atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(checkpointState(read()).state));
     },
   };
+}
+
+function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runnerDigest: string,
+  cache?: CheckpointRecordCache): DurablePrpCheckpoint {
+  const capture = captureCheckpointParts(state, runnerVersion, runnerDigest, cache);
+  const records = partsRecords(capture.parts);
+  return checkpointFromParts(capture, cache ? { changedRecords: records, removedRecords: [], reset: true }
+    : checkpointChanges(records, capture.core.runId), records);
 }
 
 export function captureLegacyDurablePrpCheckpoint(contents: string, expected: {
@@ -736,8 +984,10 @@ export interface RunnerProcessHandle {
   processGroupId?: number | null;
   startedAt?: string;
   isExitConfirmed?(): boolean;
-  /** Relaunches the same immutable process specification with a fresh ticket. */
-  restart?: ((ticket: string) => RunnerProcessHandle) | null;
+  /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
+  requestExitVerification?(exitCommitted?: boolean): void;
+  /** Relaunches the same process specification with a fresh ticket and current authority. */
+  restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
 
 export type RunnerProcessConnection =
@@ -1999,14 +2249,28 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   #closed = false;
   #onJson: (value: unknown) => void = () => undefined;
   #onClose: (reason: TransportCloseReason) => void = () => undefined;
+  #lastInboundAt = Date.now();
+  #liveness: NodeJS.Timeout;
 
-  constructor(socket: Duplex) {
+  constructor(socket: Duplex, liveness = { intervalMs: inboundLivenessIntervalMs, timeoutMs: inboundLivenessTimeoutMs }) {
     this.socket = socket;
     socket.on("data", (chunk: Buffer) => this.#consume(chunk));
     // An upgraded HTTP socket is half-open by default. A peer may exit during
     // handoff without a WebSocket close frame; retain no writable half-owner.
     socket.on("end", () => this.close());
+    let lastTickAt = Date.now();
+    this.#liveness = setInterval(() => {
+      const now = Date.now();
+      // A blocked event loop delays this timer and the queued pongs alike.
+      // That silence is not runner evidence; restart the window.
+      if (now - lastTickAt > liveness.intervalMs * 2) this.#lastInboundAt = now;
+      lastTickAt = now;
+      if (now - this.#lastInboundAt >= liveness.timeoutMs) this.close();
+      else this.#sendControl(0x9, Buffer.alloc(0));
+    }, liveness.intervalMs);
+    this.#liveness.unref?.();
     socket.on("close", () => {
+      clearInterval(this.#liveness);
       if (!this.#closed) {
         this.#closed = true;
         this.#onClose({ message: "socket_closed" });
@@ -2060,11 +2324,13 @@ class RawWebSocketWireConnection implements PrpWireConnection {
       return;
     }
     this.#closed = true;
+    clearInterval(this.#liveness);
     this.socket.destroy();
     this.#onClose({ message: "local_close" });
   }
 
   #consume(chunk: Buffer): void {
+    this.#lastInboundAt = Date.now();
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     while (this.#buffer.length >= 2) {
       const first = this.#buffer[0]!;
@@ -2225,8 +2491,10 @@ export class DurablePrpControlPlane {
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
+  #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
+  #onAuthenticatedDisconnect?: DurablePrpControlPlaneOptions["onAuthenticatedDisconnect"];
   readonly #runnerExitListeners = new Set<() => void>();
   #protocolIntegrityError: NativeSessionProtocolIntegrityError | null = null;
   #eventDeliveryStall: { runId: string; ackedSourceSeq: number; since: number; failures: number } | null = null;
@@ -2234,15 +2502,16 @@ export class DurablePrpControlPlane {
   #persistCheckpoint: ((checkpoint: DurablePrpCheckpoint) => Promise<void>) | null = null;
   #persistedRevision = -1;
   #queuedRevision = -1;
-  #lastCheckpoint?: DurablePrpCheckpoint;
+  #lastCheckpoint?: { runId: string; parts: CheckpointParts };
   readonly #checkpointRecords = new CheckpointRecordCache();
   #publishedState?: StoredCoreState;
   #publishedStore?: DurablePrpControlPlaneStore;
   #publicationCommands = new Map<string, { record: string; command: DurableRecoveryCoreCommand }>();
+  #publication?: { header: string; state: CheckpointHeader["state"]; records: readonly CheckpointPart[]; commands: readonly DurableRecoveryCoreCommand[] };
   #visibleStateCache?: { working: StoredCoreState; published: StoredCoreState; revision: number; state: StoredCoreState };
   #checkpointPersistenceFailed = false;
   #persistenceTail = Promise.resolve();
-  #waitingCheckpoint: { snapshot: DurablePrpCheckpoint; published: StoredCoreState; revision: number } | null = null;
+  #waitingCheckpoint: { snapshot: CheckpointCapture; published: StoredCoreState; revision: number } | null = null;
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
@@ -2290,8 +2559,10 @@ export class DurablePrpControlPlane {
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
+    this.#onCommandJournalFull = options.onCommandJournalFull;
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
+    this.#onAuthenticatedDisconnect = options.onAuthenticatedDisconnect;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
   }
 
@@ -2337,22 +2608,30 @@ export class DurablePrpControlPlane {
     }
   }
 
-  #capturePublishedState(snapshot: DurablePrpCheckpoint): StoredCoreState {
-    const header = JSON.parse(snapshot.records.get("header")!) as CheckpointHeader;
-    const cursor = JSON.parse(snapshot.records.get("cursor")!) as { ackedSourceSeq: number; replayDeliveries: number };
-    const cached = new Map<string, { record: string; command: DurableRecoveryCoreCommand }>();
-    for (const [part, record] of snapshot.records) {
-      if (!part.startsWith("command:")) continue;
-      const prior = this.#publicationCommands.get(part);
-      cached.set(part, prior?.record === record ? prior : { record, command: JSON.parse(record) });
+  #capturePublishedState(snapshot: CheckpointParts): StoredCoreState {
+    // Parse only what changed since the last capture: the header while its
+    // text differs, and the commands while their record list differs.
+    const prior = this.#publication;
+    const state = prior?.header === snapshot.header ? prior.state
+      : (JSON.parse(snapshot.header) as CheckpointHeader).state;
+    const cursor = JSON.parse(snapshot.cursor) as { ackedSourceSeq: number; replayDeliveries: number };
+    let commands = prior?.commands;
+    if (commands === undefined || prior?.records !== snapshot.commands) {
+      const cached = new Map<string, { record: string; command: DurableRecoveryCoreCommand }>();
+      for (const { key, json } of snapshot.commands) {
+        const parsed = this.#publicationCommands.get(key);
+        cached.set(key, parsed?.record === json ? parsed : { record: json, command: JSON.parse(json) });
+      }
+      this.#publicationCommands = cached;
+      commands = [...cached.values()].map(value => value.command);
     }
-    this.#publicationCommands = cached;
-    const descriptor = header.state.stagedRunAttachment;
+    this.#publication = { header: snapshot.header, state, records: snapshot.commands, commands };
+    const descriptor = state.stagedRunAttachment;
     const workingStage = this.#store.state.stagedRunAttachment;
     const staged = descriptor?.commandId === null ? { ...descriptor,
       runAttachTemplate: workingStage?.templateDigest === descriptor.templateDigest && workingStage.runAttachTemplate
-        ? workingStage.runAttachTemplate : JSON.parse(snapshot.records.get("staged-attachment-template")!) as Record<string, unknown> } : descriptor;
-    return { ...header.state, ...(staged ? { stagedRunAttachment: staged } : {}), ...cursor, commands: [...cached.values()].map(value => value.command),
+        ? workingStage.runAttachTemplate : JSON.parse(snapshot.template!) as Record<string, unknown> } : descriptor;
+    return { ...state, ...(staged ? { stagedRunAttachment: staged } : {}), ...cursor, commands: [...commands],
       // Event records are immutable after insertion. Retain their array, not
       // another deep copy of the streaming payload window.
       committedEvents: this.#store.state.committedEvents };
@@ -2393,8 +2672,8 @@ export class DurablePrpControlPlane {
     }
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
-    this.#publishedState = this.#capturePublishedState(captureCheckpoint(this.#store.state,
-      this.#expectedRunnerVersion, this.#expectedRunnerDigest, this.#checkpointRecords));
+    this.#publishedState = this.#capturePublishedState(captureCheckpointParts(this.#store.state,
+      this.#expectedRunnerVersion, this.#expectedRunnerDigest, this.#checkpointRecords).parts);
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
   }
@@ -2404,13 +2683,13 @@ export class DurablePrpControlPlane {
       || this.#queuedRevision === this.#store.revision) {
       return this.#persistenceTail;
     }
-    const snapshot = captureCheckpoint(this.#store.state,
+    const snapshot = captureCheckpointParts(this.#store.state,
       this.#expectedRunnerVersion, this.#expectedRunnerDigest, this.#checkpointRecords);
-    const published = this.#capturePublishedState(snapshot);
+    const published = this.#capturePublishedState(snapshot.parts);
     const revision = this.#store.revision;
     this.#queuedRevision = revision;
     const waiting = this.#waitingCheckpoint;
-    if (waiting !== null && waiting.snapshot.runId === snapshot.runId) {
+    if (waiting !== null && waiting.snapshot.core.runId === snapshot.core.runId) {
       waiting.snapshot = snapshot;
       waiting.published = published;
       waiting.revision = revision;
@@ -2424,11 +2703,11 @@ export class DurablePrpControlPlane {
       const { snapshot, published, revision } = job;
       // The previous write may have failed after committing. Rebuild the delta
       // at execution time, and reset after uncertainty instead of assuming it failed.
-      const checkpoint = { ...snapshot, ...checkpointChanges(snapshot.records, snapshot.runId,
-        this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpoint) };
+      const checkpoint = checkpointFromParts(snapshot, partsChanges(snapshot.parts, snapshot.core.runId,
+        this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpoint));
       try {
         await persist(checkpoint);
-        this.#lastCheckpoint = checkpoint;
+        this.#lastCheckpoint = { runId: snapshot.core.runId, parts: snapshot.parts };
         this.#publishedState = published;
         this.#persistedRevision = revision;
         this.#checkpointPersistenceFailed = false;
@@ -3216,6 +3495,8 @@ export class DurablePrpControlPlane {
     socket: Duplex,
     expectedPath = "/api/runner/v1/connect",
     head: Buffer<ArrayBufferLike> = Buffer.alloc(0),
+    /** Ping interval and silence bound of this Runner-dialed connection. Default 20 s and 90 s. */
+    liveness?: { intervalMs: number; timeoutMs: number },
   ): void {
     const requestPath = new URL(request.url ?? "/", "http://paperclip.invalid")
       .pathname;
@@ -3253,7 +3534,7 @@ export class DurablePrpControlPlane {
         "\r\n",
       ].join("\r\n"),
     );
-    const wire = new RawWebSocketWireConnection(socket);
+    const wire = new RawWebSocketWireConnection(socket, liveness);
     this.attachWireConnection(wire);
     wire.acceptInitialData(head);
   }
@@ -3326,8 +3607,10 @@ export class DurablePrpControlPlane {
       onClose: () => {
         this.#recordLeaseFailureIfLapsed(connection);
         this.#connections.delete(connection);
-        if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0)
+        if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
+          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+        }
       },
     });
     this.#connections.add(connection);
@@ -4838,7 +5121,12 @@ export class DurablePrpControlPlane {
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
           this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
           this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
-          this.disconnectActiveRunner();
+          try {
+            if (stage === "persist_result" && error instanceof CommandJournalLimitError
+              && error.code === "command_journal_full") this.#onCommandJournalFull?.(error);
+          } finally {
+            this.disconnectActiveRunner();
+          }
         };
         const queueResult = (result: unknown, isError: boolean): void => {
           if (this.#semanticCallbacksRetired) return;
@@ -4856,9 +5144,9 @@ export class DurablePrpControlPlane {
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
           } catch (error) {
-            // A result that cannot fit the bounded durable journal cannot be
-            // acknowledged as a usable tool response. Force a reconnect so
-            // the caller can recover or terminate the run explicitly.
+            // Exhausting the command count ends the owning run. Other
+            // persistence failures stay unsettled for explicit recovery;
+            // neither path acknowledges a usable tool response or retries it.
             recordFailure("persist_result", error);
           }
         };
@@ -4953,6 +5241,13 @@ const runnerExplicitProviderEnvironmentKeys = [
   "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+  "PAPERCLIP_AI_PROVIDER_PROTOCOL",
+  "PAPERCLIP_AI_PROVIDER_AUTH",
+  "PAPERCLIP_AI_PROVIDER_HEADERS",
+  "PAPERCLIP_PI_RUNTIME_DIR",
+  "PAPERCLIP_PI_RESOURCES_DIR",
+  "PAPERCLIP_PI_THINKING_LEVEL",
+  "PAPERCLIP_PI_CONTINUOUS",
   "PAPERCLIP_OPENCODE_PERMISSION_MODE",
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
   "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",
@@ -5211,12 +5506,12 @@ export function spawnRunner(options: {
     ...handle,
     // Remote owners publish this identity after dispatch; keep it live through the wrapper.
     get startedAt() { return handle.startedAt; },
-    restart: (ticket) => {
+    restart: (ticket, identity, connection) => {
       if (handle.isExitConfirmed?.() === false) {
         throw new Error("runner_process_termination_unconfirmed");
       }
       if (lifetimeDeadline !== undefined && lifetimeDeadline <= Date.now()) throw new Error("runner_process_lifetime_expired");
-      return spawnRunner({ ...options, ticket, refreshBootstrapTicket: undefined,
+      return spawnRunner({ ...options, ...(identity ? { identity, environment: { ...options.environment, PAPERCLIP_RUN_ID: identity.runId } } : {}), ...(connection ? { connection } : {}), ticket, refreshBootstrapTicket: undefined,
         ...(lifetimeDeadline === undefined ? {} : { maxLifetimeMs: lifetimeDeadline - Date.now() }) });
     },
   });

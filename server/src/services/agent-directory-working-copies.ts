@@ -18,6 +18,7 @@ import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { agentDirectoryBaselineDigest, agentDirectoryProbeProgram, observeLocalAgentDirectory } from "./agent-directory-probe.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { cachedAgentFileManifest, captureAgentFileCheckpoint, checkpointBaseline, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
+import { readManagedAgentFileWriteEpoch } from "./agent-file-durability.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { logger } from "../middleware/logger.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
@@ -32,7 +33,18 @@ export class AgentDirectoryReuseInvalidatedError extends Error {}
 export class AgentDirectoryOperationBusyError extends HttpError {
   constructor() { super(409, "Agent directory operation is already active"); }
 }
+const prepareDeadlineOverride = process.env.PAPERCLIP_AGENT_FILES_PREPARE_DEADLINE_MS?.trim();
+const AGENT_FILES_PREPARE_DEADLINE_MS = prepareDeadlineOverride ? Number(prepareDeadlineOverride) : 600_000;
+if (!Number.isSafeInteger(AGENT_FILES_PREPARE_DEADLINE_MS) || AGENT_FILES_PREPARE_DEADLINE_MS <= 0 || AGENT_FILES_PREPARE_DEADLINE_MS > 2_147_483_647)
+  throw new Error("PAPERCLIP_AGENT_FILES_PREPARE_DEADLINE_MS must be a whole number of milliseconds between 1 and 2147483647");
 const completed = new Set(["saved", "unchanged", "resolved", "unavailable"]);
+/** Collection from the sandbox failed: any changes exist only in the sandbox copy. */
+export function isAgentDirectoryCollectionFailure(row: Pick<Copy, "state" | "errorCode">): boolean {
+  return row.state === "unavailable" && (row.errorCode === "AGENT_FILES_FINAL_COLLECTION_UNAVAILABLE" || row.errorCode === "INSTRUCTION_COLLECTION_UNAVAILABLE");
+}
+export function isAgentDirectorySaveFailure(row: Pick<Copy, "state" | "errorCode">): boolean {
+  return row.state === "unavailable" && (row.errorCode === "AGENT_FILES_SAVE_FAILED" || row.errorCode === "AGENT_FILES_LIMIT_EXCEEDED");
+}
 const transports = new Map<string, PreparedAdapterExecutionTargetRuntime>();
 const key = (row: Pick<Copy, "companyId" | "runId">) => `${row.companyId}:${row.runId}`;
 function sandboxTransferRoot(row: Copy, remoteCwd: string): string {
@@ -174,12 +186,42 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       : localRoot;
     const location = input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local";
     if (row && ((!disposableRemoteCopy(row) && row.localRoot !== localRoot) || row.executionRoot !== executionRoot || row.agentId !== input.agentId || row.location !== location)) throw conflict("Agent directory belongs to a different execution environment");
-    if (row && !serialHeld) {
+    // A restart re-attach finds its run's copy intact: live, no stop recorded and
+    // kept on this server. Binding it again resets no receipt, creates no host
+    // byte and does not call the sandbox, so it needs no lock. Every run of the
+    // agent shares that lock, and another run can hold it across its own sandbox
+    // collection, checkpoint or cleanup for longer than the lock wait.
+    const rebindsLiveCopy = row !== null && !disposableRemoteCopy(row) && !row.processStoppedAt
+      && !completed.has(row.state) && row.state !== "preparing"
+      // A warm successor reuses this copy's roots and writes them under the lock.
+      && row.state !== "warm_saved" && row.state !== "superseded";
+    if (row && !serialHeld && !rebindsLiveCopy) {
       // Restart preparation can replace a completed copy under the same run ID.
       // Join cleanup's lock before resetting its receipt or creating new bytes.
       // Interrupted admission may have registered the row before making this root.
       await fs.mkdir(path.resolve(localRoot, "../../.."), { recursive: true, mode: 0o700 });
       return serial(row, () => prepareCopy(input, true), "agent_directory_prepare");
+    }
+    if (row && (isAgentDirectorySaveFailure(row) || isAgentDirectoryCollectionFailure(row))) {
+      // The same run is preparing again (e.g. a warm successor's retirement).
+      // Move the unsaved copies aside, never into the new copy and never
+      // deleted: the host copy (a save failure's collected changes) and the
+      // sandbox copy (a collection failure's only copy), then prepare as usual.
+      const suffix = `.unsaved-${row.updatedAt instanceof Date ? row.updatedAt.getTime() : Date.now()}`;
+      const unsaved = `${path.dirname(row.localRoot)}${suffix}`;
+      await fs.rename(path.dirname(row.localRoot), unsaved).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      let unsavedRemote: string | null = null;
+      if (row.location !== "local" && input.target?.kind === "remote" && row.executionRoot === executionRoot) {
+        unsavedRemote = `${row.executionRoot}${suffix}`;
+        const [from, to] = [row.executionRoot, unsavedRemote].map(p => `'${p.replaceAll("'", `'"'"'`)}'`);
+        const moved = await runAdapterExecutionTargetShellCommand(row.runId, input.target,
+          `if [ -e ${from} ]; then mv -- ${from} ${to}; fi`, { cwd: input.target.remoteCwd, env: {}, timeoutSec: 15 })
+          .then(result => result.exitCode === 0 && !result.timedOut, () => false);
+        // Never prepare over the only copy: fail this preparation instead.
+        if (!moved) throw conflict("The unsaved agent-file copy in the sandbox could not be moved aside; preparation stopped to keep it");
+      }
+      logger.warn({ companyId: row.companyId, agentId: row.agentId, runId: row.runId, errorCode: row.errorCode, unsaved, unsavedRemote },
+        "unsaved agent-file copy moved aside before same-run preparation");
     }
     if (row && !completed.has(row.state) && row.state !== "preparing") {
       if (input.target?.kind === "remote") {
@@ -200,24 +242,70 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!, ...preparing });
       row = (await get(input.companyId, input.runId))!;
     }
-    const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, canonical) => {
-      // Storage quotas govern saves, never admission to a future run. Restore
-      // existing bytes so the agent can work normally and remove excess files.
-      // Path/link validation remains mandatory even for an over-quota folder.
-      const inspected = await inspectAgentDirectory(canonical, false);
-      // A stopped lifecycle has already accounted for all its bytes. No live
-      // or pending candidate ever enters this replacement path.
-      await fs.rm(localRoot, { recursive: true, force: true });
-      await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+    const cancellation = new AbortController();
+    let filesystemWork: Promise<Awaited<ReturnType<typeof inspectAgentDirectory>>> | undefined;
+    // Copies the canonical files into this run's private root, then snapshots
+    // the copy itself, so the baseline always describes the copied bytes.
+    const copyCanonical = async (canonical: string) => {
+      // A connection can close before this callback resumes. Never start more
+      // filesystem work after the outside failure handler runs.
+      cancellation.signal.throwIfAborted();
+      const interrupted = new Promise<never>((_, reject) => {
+        cancellation.signal.addEventListener("abort", () => reject(cancellation.signal.reason), { once: true });
+      });
+      const deadline = setTimeout(() => cancellation.abort(Object.assign(
+        new Error("Agent files preparation exceeded its deadline"), { code: "AGENT_FILES_PREPARE_DEADLINE" },
+      )), AGENT_FILES_PREPARE_DEADLINE_MS);
       try {
-        await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
-        return inspected;
-      } catch (error) {
+        filesystemWork = (async () => {
+          // A stopped lifecycle has already accounted for all its bytes. No live
+          // or pending candidate ever enters this replacement path.
+          await fs.rm(localRoot, { recursive: true, force: true });
+          cancellation.signal.throwIfAborted();
+          await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+          cancellation.signal.throwIfAborted();
+          await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
+          cancellation.signal.throwIfAborted();
+          // Storage quotas govern saves, never admission to a future run. Restore
+          // existing bytes so the agent can work normally and remove excess files.
+          // Path/link validation remains mandatory even for an over-quota folder.
+          return inspectAgentDirectory(localRoot, false);
+        })();
+        // End at the deadline, not after fs.cp drains.
+        return await Promise.race([filesystemWork, interrupted]);
+      } finally { clearTimeout(deadline); }
+    };
+    const { snapshot, storageWarning } = await (async () => {
+      // Managed writes invalidate the epoch under the agent-row lock. Checking
+      // it around the unlocked copy detects managed writes, not out-of-band edits.
+      const { canonical, epoch } = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) => ({
+        canonical: root, epoch: await readManagedAgentFileWriteEpoch(root, { createIfMissing: true }),
+      }));
+      const copied = await copyCanonical(canonical).catch(error => {
+        // A concurrent writer can make an unlocked copy fail. The deadline cannot.
+        if (cancellation.signal.aborted) throw error;
+        return null;
+      });
+      if (copied && await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) =>
+        root === canonical && epoch !== null && (await readManagedAgentFileWriteEpoch(root)) === epoch)) return copied;
+      // A failed copy or an unconfirmed epoch requires the locked copy.
+      await filesystemWork?.catch(() => undefined);
+      logger.info({ companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "Could not verify agent files stayed unchanged during preparation; copying under the agent lock");
+      return store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, root) => {
+        const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        // End renewal and the transaction at the deadline, not after fs.cp drains.
+        return withWorkspaceLockKeepalive(tx as unknown as Db, Number(settings?.idle_timeout_ms), () => copyCanonical(root));
+      });
+    })().catch(async error => {
+      cancellation.abort(error);
+      // Postgres may reject a transaction while the copy is still running.
+      // fs.cp cannot be cancelled; join it before cleanup.
+      await filesystemWork?.catch(() => undefined);
+      try {
         await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
-        throw error;
+      } catch (cleanupError) {
+        logger.warn({ err: cleanupError, runId: input.runId }, "Agent files prepare cleanup failed after transaction failure");
       }
-    }).catch(async error => {
-      await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
       throw error;
     });
     const loadedEntry = snapshot.entries.get(deriveBundleState(agent).entryFile);
@@ -463,7 +551,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       errorMessage: rejection ? `Agent-file save rejected: ${rejection} Changes were not saved.` : "Incremental checkpoint could not be validated; collecting after provider stop.", nextAttemptAt: null });
     const storageLimit = failure instanceof AgentFileLimitError || String(failure).includes("LIMIT_EXCEEDED");
     return patch(row, { state: "unavailable", processStoppedAt: new Date(), errorCode: storageLimit ? "AGENT_FILES_LIMIT_EXCEEDED" : "AGENT_FILES_SAVE_FAILED",
-      errorMessage: rejection ? `Agent-file save rejected: ${rejection} Changes were not saved.` : "Agent-file synchronization failed after provider stop. No successful save is claimed.", nextAttemptAt: null,
+      errorMessage: rejection ? `Agent-file save rejected: ${rejection} Changes were not saved; the copy is kept for recovery.` : "Agent-file changes are not saved yet; the copy is kept for recovery.", nextAttemptAt: null,
       receipt: { ...row.receipt, storageWarning: storageLimit ? agentStorageWarning(failure instanceof AgentFileLimitError ? failure.message : "Agent folder exceeds a storage limit") : null } });
   }
   async function collectStopped(row: Copy, target?: AdapterExecutionTarget | null) {
@@ -484,8 +572,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     // Adoption may win between the initial read and the stop CAS. The returned
     // current row is authoritative; a transferred alias cannot inspect or save.
     if (row.receipt?.retainedByRunId || !row.processStoppedAt) return row;
-    // The stopped working copy is the only temporary tree. Retry transient I/O
-    // at this boundary, then clean it up; there are no preserved run snapshots.
+    // Retry transient I/O at this boundary. Successful saves are cleaned up;
+    // failed saves retain the working copy for recovery, not per-run history.
     let inspected: Awaited<ReturnType<typeof retrieve>> | undefined;
     for (;;) {
       row = await patch(row, { attempts: row.attempts + 1 });
@@ -509,8 +597,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           receipt: { ...row.receipt, storageWarning: error instanceof AgentFileLimitError ? agentStorageWarning(error.message) : row.receipt?.storageWarning ?? null },
           errorCode: error instanceof AgentFileLimitError ? "AGENT_FILES_LIMIT_EXCEEDED" : "AGENT_FILES_SAVE_FAILED",
           errorMessage: error instanceof HttpError && (error.status === 403 || error.status === 422)
-            ? `${error.message}. This run's agent-folder changes were not saved; the temporary copy is discarded.`
-            : "Agent-file synchronization failed. No successful save is claimed; the temporary copy is discarded.",
+            ? `${error.message}. This run's agent-folder changes were not saved; the copy is kept for recovery.`
+            : "Agent-file changes are not saved yet; the copy is kept for recovery.",
         });
         break;
       }
@@ -520,16 +608,26 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
   }
   function releaseIsNoop(row: Copy) {
     return row.state === "superseded" || !row.processStoppedAt ||
-      completed.has(row.state) && row.receipt?.cleanupPending === false;
+      !isAgentDirectorySaveFailure(row) && completed.has(row.state) && row.receipt?.cleanupPending === false;
   }
   async function settleCompletedCleanupRetry(row: Copy) {
-    if (completed.has(row.state) && row.processStoppedAt && !row.receipt?.retainedByRunId && row.receipt?.cleanupPending === false && row.nextAttemptAt) {
+    if (!isAgentDirectorySaveFailure(row) && completed.has(row.state) && row.processStoppedAt && !row.receipt?.retainedByRunId && row.receipt?.cleanupPending === false && row.nextAttemptAt) {
       return patch(row, { nextAttemptAt: null }, sql`${copies.receipt} = ${JSON.stringify(row.receipt)}::jsonb
         AND ${copies.processStoppedAt} IS NOT NULL`);
     }
     return row;
   }
   async function release(row: Copy, target?: AdapterExecutionTarget | null) {
+    // A terminal save failure is not a completed removal obligation. Keep the
+    // baseline, host projection and remote directory; no automatic save retry
+    // exists for this state. Do not even clean the cached transport's scratch.
+    if (isAgentDirectorySaveFailure(row)) {
+      transports.delete(key(row));
+      if (row.receipt?.retainedForRecovery !== true || row.receipt?.cleanupPending !== true || row.nextAttemptAt) {
+        await patch(row, { receipt: { ...row.receipt, cleanupPending: true, retainedForRecovery: true }, nextAttemptAt: null });
+      }
+      return;
+    }
     row = await settleCompletedCleanupRetry(row);
     if (releaseIsNoop(row) || !await owns(row)) return;
     const destroyedOnly = row.receipt?.cleanupDestroyedOnly === true;
@@ -551,8 +649,11 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const remoteUnavailable = row.location !== "local" && !destroyed && (!lease || terminated
       || Boolean(lease && (lease.releasedAt || lease.status !== "active"))
       || Boolean(cleanupLeaseId && (!lease || cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id)));
-    if (remoteUnavailable) cleanupPending = true;
-    else if (!destroyed && row.processStoppedAt && completed.has(row.state) && cleanupTarget?.kind === "remote") {
+    // A failed collection leaves the only copy of any changes in the sandbox:
+    // remove the host projection, never the sandbox copy.
+    const keepRemote = isAgentDirectoryCollectionFailure(row);
+    if (remoteUnavailable) cleanupPending = !keepRemote;
+    else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && cleanupTarget?.kind === "remote") {
       const expected = path.posix.join(cleanupTarget.remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId));
       if (row.executionRoot !== expected) throw new Error("Agent directory cleanup path changed");
       const paths = cleanupTarget.transport === "sandbox" ? [expected, sandboxTransferRoot(row, cleanupTarget.remoteCwd)] : [expected];
@@ -560,7 +661,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       const remoteCleanupFailed = await runAdapterExecutionTargetShellCommand(row.runId, cleanupTarget, `rm -rf -- ${quoted}`,
         { cwd: cleanupTarget.remoteCwd, env: {}, timeoutSec: 15 }).then(result => result.exitCode !== 0 || result.timedOut, () => true);
       cleanupPending ||= remoteCleanupFailed;
-    } else if (!destroyed && row.processStoppedAt && completed.has(row.state) && row.location !== "local") {
+    } else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && row.location !== "local") {
       // Rebind only the current host-owned lease. Never acquire a replacement.
       cleanupPending ||= !await cleanupRemoteAfterRestart(row).catch(() => false);
     }
@@ -574,6 +675,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await patch(row, { receipt: { schema: AGENT_FILES_CONTRACT, state: row.state, appliedCandidateHash: row.candidateHash, storageWarning: row.receipt?.storageWarning ?? null, cleanupPending,
         materializationRunId: row.receipt?.materializationRunId ?? row.runId,
         ...(row.receipt?.directoryRunId ? { directoryRunId: row.receipt.directoryRunId } : {}),
+        ...(keepRemote && row.location !== "local" && !destroyed ? { sandboxCopyRetained: true, cleanup: row.receipt?.cleanup } : {}),
         ...(cleanupPending ? { cleanup: row.receipt?.cleanup, ...(destroyedOnly ? { cleanupDestroyedOnly: true } : {}) } : {}) },
         nextAttemptAt: cleanupPending ? new Date(Date.now() + 30_000) : null });
     }

@@ -5,6 +5,7 @@ import {
   ENVIRONMENT_PROVIDER_WAIT,
   ENVIRONMENT_PROVIDER_WAIT_KEY,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+  environmentProviderWaitCeilingMs,
   readEnvironmentProviderWait,
 } from "../../../services/environment-provider-wait.js";
 
@@ -17,7 +18,7 @@ export async function parkEnvironmentProviderWaitInTx(tx: Db, run: HeartbeatRun,
   if (run.status !== "scheduled_retry" || run.scheduledRetryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) return false;
   const wait = readEnvironmentProviderWait(run.contextSnapshot);
   if (!wait) return false;
-  if (Date.parse(wait.waitingSince) + ENVIRONMENT_PROVIDER_WAIT.ceilingMs <= now.getTime()) return false;
+  if (environmentProviderWaitCeilingMs(wait) <= now.getTime()) return false;
   const [recovered] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId),
     eq(environmentLeases.environmentId, wait.environmentId),

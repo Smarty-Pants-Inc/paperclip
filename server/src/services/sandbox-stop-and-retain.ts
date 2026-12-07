@@ -4,11 +4,12 @@ import { notifyInstructionCopyStopEvidence } from "./instruction-collection-noti
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql, type SQL } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
+import { settleKeptUpSiblingsAfterStop } from "./per-turn-keepup.js";
 
 type Lease = Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">;
@@ -231,8 +232,9 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
   // receipt, and nothing claims its files were retained.
   const gone = receipt?.state === "destroyed";
   const now = new Date();
-  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain'`
-    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt'` : sql``;
+  // A confirmed stop also pays a per-turn keep-up's owed stop on this row.
+  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain' - 'perTurnKeepUp'`
+    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt' - 'perTurnKeepUp'` : sql``;
   const recordedIntent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as Record<string, unknown> | undefined;
   const legacyOrphan = stopped && recordedIntent?.recoveredOrphanedRunLease === true && !lease.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY]
     ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { recoveredOrphanedRunLease: true, ownerProof: recordedIntent.ownerProof ?? null,
@@ -246,7 +248,7 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeRunProjection,
         JSON.stringify({ companyId: lease.companyId, runId: lease.heartbeatRunId }));
     }
-    return tx.update(environmentLeases).set({
+    const updated = await tx.update(environmentLeases).set({
       status: stopped || gone ? "released" : "pending_cleanup", cleanupStatus: stopped || gone ? "success" : "failed",
       failureReason: stopped ? null : gone ? "workspace_source_unavailable" : "sandbox_stop_pending",
       releasedAt: now, lastUsedAt: now, updatedAt: now,
@@ -264,6 +266,17 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
         pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
       })}::jsonb`,
     }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
+    // Per-turn keep-up: this one stop of the box settles every other row on
+    // the box that still owed its kept-up stop.
+    if ((stopped || gone) && updated.length) await settleKeptUpSiblingsAfterStop(tx, lease, {
+      state: stopped ? "stopped" : "destroyed", confirmedAt: receipt!.confirmedAt, requestId: intent.requestId,
+      pluginId: intent.pluginId, builtinProvider: "builtinProvider" in intent ? intent.builtinProvider : null });
+    const creationOperationId = updated[0]?.metadata?.creationOperationId;
+    if ((stopped || gone) && typeof creationOperationId === "string") await tx.update(sandboxCreationOperations)
+      .set({ state: "resolved", updatedAt: now }).where(and(eq(sandboxCreationOperations.id, creationOperationId),
+        eq(sandboxCreationOperations.companyId, lease.companyId), eq(sandboxCreationOperations.leaseId, lease.id),
+        eq(sandboxCreationOperations.state, "cleanup_pending")));
+    return updated;
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;
 }

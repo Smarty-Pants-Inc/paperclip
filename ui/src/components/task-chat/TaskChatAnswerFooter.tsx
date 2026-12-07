@@ -1,0 +1,142 @@
+import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { AlertCircle, ChevronDown } from "lucide-react";
+import { MarkdownBody } from "@/components/MarkdownBody";
+import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
+import { mapCommentMetadataToSystemNoticeSections } from "@/lib/system-notice-comment";
+import { humanizeSystemNotice } from "@/lib/system-notice-humanizer";
+import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
+import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
+import { Link } from "@/lib/router";
+import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
+import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlacement } from "./TaskChatAnswerPlacement";
+import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
+import { taskChatAnswerElapsed } from "./answer-clock";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+
+export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
+
+/** Rich recovery notices retain their own wording/actions, but have one owner. */
+export const TaskChatAnswerNoticeContext = createContext<{ runId: string; content: ReactNode } | null>(null);
+const FooterQuestion = createContext<string | undefined>(undefined);
+
+/** The existing rendered question is a footer destination, not an answer rule. */
+export function TaskChatAnswerFooterScope({ questionId, children }: { questionId?: string; children: ReactNode }) {
+  return <FooterQuestion.Provider value={questionId}>{children}</FooterQuestion.Provider>;
+}
+
+export function formatAnswerDuration(ms: number | null): string | null {
+  if (ms == null || !Number.isFinite(ms)) return null;
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
+}
+
+export function answerEndState({ duration, failed, personStopped, waitingLabel }: {
+  duration?: string | null; failed?: boolean; personStopped?: boolean; waitingLabel?: string | null;
+}) {
+  if (!failed && !personStopped && waitingLabel != null) return waitingLabel;
+  const label = personStopped ? "Stopped" : failed ? "Couldn't finish" : "Worked";
+  return duration ? `${label} ${personStopped || failed ? "after" : "for"} ${duration}` : label;
+}
+
+/** Authored reply/progress text is copyable; tools and reasoning are not prose. */
+export function answerCopyText(items: readonly TaskChatItem[]): string {
+  return items.flatMap(item => item.kind === "message" && item.author === "agent" ? [item.text]
+    : item.kind === "activity_phase" ? [item.interstitial?.text ?? "", answerCopyText(item.items)] : [])
+    .filter(text => text.trim()).join("\n\n");
+}
+
+/** A sealed answer or a recovery notice owns its complete ending line. */
+export function TaskChatAnswerFooter({ runId, answerId, failed = false, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
+  runId?: string | null;
+  answerId?: string;
+  failed?: boolean;
+  waiting?: boolean;
+  state: string;
+  duration?: string | null;
+  at?: number | string | null;
+  timestamp?: ReactNode;
+  copyText?: string;
+  actions?: ReactNode;
+  notice?: TaskChatAnswerNotice;
+  retry?: ReactNode;
+  placedWithAnswer?: boolean;
+}) {
+  // A pending question survives independently; it cannot repaint a failed run.
+  if (failed && waiting) state = answerEndState({ failed, duration });
+  waiting = waiting && !failed;
+  const placeAt = useTaskChatRunItemPlacement(runId, true);
+  const recordedAtMs = at == null ? undefined : typeof at === "number" ? at : Date.parse(at);
+  const questionId = useContext(FooterQuestion);
+  const answerQuestions = useTaskChatAnswerQuestions();
+  const placement = placeAt(recordedAtMs) ?? (answerQuestions && questionId
+    ? { questionId, atMs: recordedAtMs ?? Number.MAX_SAFE_INTEGER, runId: runId ?? undefined } : undefined);
+  const ownedNotice = useContext(TaskChatAnswerNoticeContext);
+  const override = failed && !waiting && ownedNotice && ownedNotice.runId === runId ? ownedNotice.content : undefined;
+  const [open, setOpen] = useState(false);
+  const detailsId = useId();
+  const message = notice?.kind === "message" ? notice : undefined;
+  const marker = notice?.kind === "marker" ? notice : undefined;
+  const humanized = message ? humanizeSystemNotice({ body: message.text, presentation: message.presentation }) : undefined;
+  const noticeLabel = marker?.label ?? humanized?.title;
+  const label = useProviderLimitMessage(waiting ? state : noticeLabel && failed && duration ? `${noticeLabel} after ${duration}` : noticeLabel ?? state);
+  const detail = useProviderLimitMessage(marker?.detail ?? message?.text ?? "", open);
+  const sections = message ? mapCommentMetadataToSystemNoticeSections(message.metadata, { runAgentId: message.runAgentId }) : [];
+  const expandable = Boolean(detail || sections.length || marker?.runHref || marker?.planHref);
+  const recordedAt = at == null ? null : typeof at === "number" ? new Date(at).toISOString() : at;
+  const wrap = failed || waiting;
+  const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failed);
+  const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
+  const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
+  // No padding-only ending or detached time line while the seal/time is absent.
+  if (!state || (!failed && !waiting && state === "Worked")) return null;
+  const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer" data-answer-id={answerId}>
+    <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-baseline" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
+      <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
+        <>{override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
+          <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className={`size-3 shrink-0${open ? " rotate-180" : ""}`} aria-hidden />
+        </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span>}
+        {override !== undefined && duration ? <span className="shrink-0" aria-label={`Run length: ${duration}`}>{duration}</span> : null}
+        {override === undefined && retry ? <span className="shrink-0">{retry}</span> : null}</>
+      </div>
+      <div className="flex shrink-0 flex-nowrap items-center gap-1 whitespace-nowrap" data-testid="task-chat-answer-footer-actions">
+        {recordedAt ? <CoordinatorRelativeTime value={recordedAt} /> : timestamp}
+        {copyText.trim() ? actions ?? <TaskChatBubbleActions copyText={copyText} /> : null}
+      </div>
+    </div>
+    {override === undefined && open && expandable ? <div id={detailsId} className="mt-1 rounded-lg border border-border bg-muted/25 px-3 py-2 text-sm" data-testid="task-chat-answer-details">
+      {detail ? <MarkdownBody softBreaks linkIssueReferences>{detail}</MarkdownBody> : null}
+      {sections.length ? <SystemNoticeMetadataSections sections={sections} tone={humanized?.tone ?? "neutral"} /> : null}
+      {marker?.runHref ? <Link to={marker.runHref}>View run</Link> : null}
+      {marker?.planHref ? <Link to={marker.planHref}>View saved plan</Link> : null}
+    </div> : null}
+  </div>;
+  // The answer-order renderer owns prose and work independently. Use its
+  // existing chronological boundary for this end-state only, never its identity.
+  return placement && !placedWithAnswer ? <TaskChatPlacedGroup header={null} identity={null}
+    parts={[{ key: "answer-footer", placement, identity: false, content: footer }]} /> : footer;
+}
+
+/** The saved/native final's own seal, never the newest answer in its run. */
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, endingOwnedByRun = false }: {
+  answer: TaskChatMessageItem;
+  runId?: string | null;
+  startedAtMs: number | null;
+  endingOwnedByRun?: boolean;
+}) {
+  // A terminal run is not this answer's seal. Only its own completion or
+  // durable saved final releases the line; an unknown start gives no number.
+  const currentRunId = useTaskChatSessionRun();
+  const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  const duration = end == null ? null : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: end }));
+  const sealed = duration != null && end != null && Number.isFinite(end);
+  return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
+    data-status-pending={!sealed && currentRunId === runId || undefined}>
+    {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+      placedWithAnswer state={answerEndState({ duration })} duration={duration}
+      at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
+  </div>;
+}

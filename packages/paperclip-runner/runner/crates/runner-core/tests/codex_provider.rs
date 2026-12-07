@@ -1246,6 +1246,56 @@ fn verify_late_goal_retention(clear_goal: bool) {
     fs::remove_dir_all(directory).unwrap();
 }
 
+// catch: (Pi startup metadata)
+#[test]
+#[cfg(unix)]
+fn pi_startup_rpc_rejection_preserves_only_validated_provider_failure() {
+    for structured in [true, false] {
+        let directory = temporary_directory("pi-startup-rpc-rejection");
+        let node = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        assert!(node.status.success());
+        let source = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+        let node = directory.join("node");
+        fs::copy(source, &node).unwrap();
+        let proxy = directory.join("proxy.cjs");
+        let failure = json!({"schema":"paperclip.provider-failure.v1", "phase":"startup", "provider":"pi_rpc", "category":"model_unavailable", "message":"model refused", "retryability":"requires_action"});
+        let error = if structured {
+            json!({"code":-32000,"message":"model refused","data":{"providerFailure":failure}})
+        } else {
+            json!({"code":-32000,"message":"model refused"})
+        };
+        fs::write(&proxy, format!(r#"const rl = require('node:readline').createInterface({{input:process.stdin}});
+rl.on('line', line => {{ const m = JSON.parse(line); if (m.id === undefined) return;
+console.log(JSON.stringify(m.method === 'thread/start' ? {{id:m.id,error:{error}}} : {{id:m.id,result:{{}}}})); }});
+"#)).unwrap();
+        let config: CodexProviderConfig = serde_json::from_value(json!({
+            "provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
+            "command":node, "args":[proxy], "cwd":directory, "model":"openai/fixture",
+        }))
+        .unwrap();
+        let mut executor =
+            CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+        executor
+            .execute(&command(
+                "prepare",
+                1,
+                "run.prepare",
+                json!({"provider":config}),
+            ))
+            .unwrap();
+        let rejected = executor
+            .execute(&command("open", 2, "session.open", json!({})))
+            .unwrap_err();
+        assert!(rejected.to_string().contains("model refused"), "{rejected}");
+        assert_eq!(rejected.provider_failure(), structured.then_some(failure));
+        drop(executor);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 #[test]
 fn failed_provider_startup_is_persistently_fenced_before_another_process_can_resume() {
     let directory = temporary_directory("failed-startup-fence");
@@ -1470,6 +1520,51 @@ fn poll_and_ack(
     let events = executor.poll_events()?;
     executor.acknowledge_events(events.len())?;
     Ok(events)
+}
+
+/// While a tool call is in flight, an acknowledgement trims the provider's
+/// queue in memory and the call's result save carries it. This is what the
+/// runner's next loop pass does before it hands off anything: the trimmed
+/// queue reaches the saved state. A test that reads the saved state as it is
+/// once the runner has moved on calls this first.
+fn save_acknowledged_queue(executor: &mut CodexCommandExecutor) {
+    let waiting = executor
+        .retained_events()
+        .expect("save the queue the last acknowledgement trimmed");
+    assert!(
+        waiting.is_empty(),
+        "no event waits behind the acknowledged batch"
+    );
+}
+
+/// The runner's receipt journal, for a test that polls an executor directly.
+/// A process that dies right after acknowledging a tool call's input, before
+/// the call's result is saved, leaves that batch in the saved queue, and the
+/// next process hands it out again. The runner drops an
+/// event that is exactly one it already committed (same identity, type,
+/// priority and payload) and refuses an identity reused with other data.
+/// Returns only the events that are new to the runner.
+fn drop_committed_replays(
+    committed: &mut Vec<PolledEvent>,
+    events: Vec<PolledEvent>,
+) -> Vec<PolledEvent> {
+    let mut fresh = Vec::new();
+    for event in events {
+        match committed
+            .iter()
+            .find(|known| known.executor_event_id == event.executor_event_id)
+        {
+            Some(known) => assert_eq!(
+                known, &event,
+                "a replayed event identity carries the committed event exactly"
+            ),
+            None => {
+                committed.push(event.clone());
+                fresh.push(event);
+            }
+        }
+    }
+    fresh
 }
 
 fn retained_and_ack(
@@ -4676,17 +4771,23 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
             json!({"text": "Hold the tool call across recovery."}),
         ))
         .expect("start the first turn");
+    // Every event the runner committed, as its receipt journal holds them.
+    let mut committed = Vec::new();
     let mut input_seen = false;
     for _ in 0..32 {
-        input_seen |= poll_and_ack(&mut first)
-            .expect("poll first tool input")
-            .iter()
-            .any(|event| event.event_type == "semantic_tool.input");
+        input_seen |= drop_committed_replays(
+            &mut committed,
+            poll_and_ack(&mut first).expect("poll first tool input"),
+        )
+        .iter()
+        .any(|event| event.event_type == "semantic_tool.input");
         if input_seen {
             break;
         }
     }
     assert!(input_seen);
+    // The first process dies right after acknowledging the tool input, before
+    // any later save: the saved queue still holds that acknowledged batch.
     drop(first);
 
     let state_path = directory.join("codex-provider-state.json");
@@ -4699,8 +4800,12 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
         let resume_count = call_count(&directory, "thread/resume");
         let mut next = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
         let mut session_resumed_events = 0;
+        let mut replayed_events = 0;
         for _ in 0..32 {
-            let events = poll_and_ack(&mut next).expect("poll exact pending replay");
+            let polled = poll_and_ack(&mut next).expect("poll exact pending replay");
+            replayed_events += polled.len();
+            let events = drop_committed_replays(&mut committed, polled);
+            replayed_events -= events.len();
             session_resumed_events += events
                 .iter()
                 .filter(|event| event.event_type == "session.resumed")
@@ -4719,7 +4824,10 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
             "recovery {replay} resumes the active provider turn"
         );
         for _ in 0..4 {
-            let events = poll_and_ack(&mut next).expect("poll exact pending replay");
+            let events = drop_committed_replays(
+                &mut committed,
+                poll_and_ack(&mut next).expect("poll exact pending replay"),
+            );
             session_resumed_events += events
                 .iter()
                 .filter(|event| event.event_type == "session.resumed")
@@ -4730,13 +4838,24 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
                     && event.event_type != "semantic_tool.result"
             }));
         }
+        // Recovery 0 follows the death right after an acknowledgement: it
+        // hands out the batch the saved queue still held, as exact copies of
+        // committed events, which the runner drops. The later recoveries
+        // follow a saved queue and replay nothing.
+        assert_eq!(
+            replayed_events > 0,
+            replay == 0,
+            "recovery {replay} replays only the batch acknowledged before an unsaved death"
+        );
+        save_acknowledged_queue(&mut next);
         let after: Value = serde_json::from_slice(
             &fs::read(&state_path).expect("read state after pending replay"),
         )
         .expect("parse state after pending replay");
         assert_eq!(
-            after["pendingEvents"], before["pendingEvents"],
-            "exact pending replay {replay} must not append pending events"
+            after["pendingEvents"],
+            json!([]),
+            "exact pending replay {replay} must not leave or append pending events"
         );
         assert_eq!(
             after["queuedEvents"], before["queuedEvents"],
@@ -7538,7 +7657,7 @@ fn pending_runtime_request_count_limit_rejects_the_overflowing_request() {
         .start_turn("Bound pending runtime requests by count.", &config.cwd)
         .expect("start held provider turn");
     provider
-        .interrupt_turn()
+        .interrupt_turn(None)
         .expect("request the runtime-request flood");
 
     let deadline = event_deadline();

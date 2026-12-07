@@ -1,3 +1,5 @@
+import { lockHeldNativeSettingsConsumers, requestHeldNativeConfigurationEndForSettings } from "./native-runtime/held-native-turn.js";
+import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -249,6 +251,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableEnvironments: parsed.data.enableEnvironments ?? false,
       enableNativeRunner: parsed.data.enableNativeRunner ?? true,
       enableAiConnectionRouters: parsed.data.enableAiConnectionRouters ?? false,
+      autoFreshSessionOnRecovery: parsed.data.autoFreshSessionOnRecovery ?? false,
       enableManagedSandboxOnly: parsed.data.enableManagedSandboxOnly ?? false,
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
@@ -296,6 +299,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableSimplifiedEnglishInteractions: parsed.data.enableSimplifiedEnglishInteractions ?? false,
       enableFirstTaskPlanProposal: parsed.data.enableFirstTaskPlanProposal ?? false,
       enableCloudTrialInference: parsed.data.enableCloudTrialInference ?? false,
+      enableQueuedMessageSteerCountdown: parsed.data.enableQueuedMessageSteerCountdown ?? false,
       autoRestartDevServerWhenIdle: parsed.data.autoRestartDevServerWhenIdle ?? false,
       enableWorkspaceBranchReconcileForward: parsed.data.enableWorkspaceBranchReconcileForward ?? true,
       enableWorkspaceDirtyQuarantineRepair: parsed.data.enableWorkspaceDirtyQuarantineRepair ?? true,
@@ -314,6 +318,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableEnvironments: false,
     enableNativeRunner: true,
     enableAiConnectionRouters: false,
+    autoFreshSessionOnRecovery: false,
     enableManagedSandboxOnly: false,
     enableIsolatedWorkspaces: false,
     // An unrelated malformed field must not erase an explicit enrollment opt-out.
@@ -360,6 +365,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableSimplifiedEnglishInteractions: false,
     enableFirstTaskPlanProposal: false,
     enableCloudTrialInference: false,
+    enableQueuedMessageSteerCountdown: false,
     autoRestartDevServerWhenIdle: false,
     enableWorkspaceBranchReconcileForward: true,
     enableWorkspaceDirtyQuarantineRepair: true,
@@ -582,6 +588,13 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
   return {
     get: async (): Promise<InstanceSettings> => toInstanceSettings(await getCachedRow()),
 
+    /** Uncached, non-creating read for fresh selection and its content fence. */
+    getReadOnly: async (): Promise<InstanceSettings | null> => {
+      const [row] = await db.select().from(instanceSettings)
+        .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+      return row ? toInstanceSettings(row) : null;
+    },
+
     update: async (
       patch: PatchInstanceSettings,
       writeOptions?: { db?: InstanceSettingsWriteDb },
@@ -590,7 +603,9 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       // atomically with a sibling write (e.g. clearing the managed-default
       // stamp on the environment row alongside a defaultEnvironmentId
       // change). Reads use the same runner so the row is visible to the tx.
-      const runner = writeOptions?.db ?? db;
+      const save = async (runner: InstanceSettingsWriteDb) => {
+      const consumers = Object.hasOwn(patch, "defaultEnvironmentId")
+        ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
       const current = await getOrCreateRow(runner);
       const now = new Date();
       const [updated] = await runner
@@ -604,7 +619,15 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         .where(eq(instanceSettings.id, current.id))
         .returning();
       await announceInstanceSettingsChange(runner);
-      return toInstanceSettings(updated ?? current);
+      const settings = toInstanceSettings(updated ?? current);
+      if (Object.hasOwn(patch, "defaultEnvironmentId")) {
+        await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
+      }
+      return settings;
+      };
+      // A caller-owned transaction must retry its whole operation, not this
+      // nested save. The managed-default writer does so at its outer boundary.
+      return writeOptions?.db ? save(writeOptions.db) : retryDeadlockedTransactionOnce(() => db.transaction(save));
     },
 
     getGeneral: async (
@@ -620,13 +643,18 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       return toExperimentalView(row?.experimental);
     },
 
-    getExperimental: async (): Promise<InstanceExperimentalSettingsWithManaged> => {
-      const row = await getCachedRow();
+    getExperimental: async (
+      readOptions?: { db?: InstanceSettingsWriteDb },
+    ): Promise<InstanceExperimentalSettingsWithManaged> => {
+      const row = await getCachedRow(readOptions?.db);
       return toExperimentalView(row.experimental);
     },
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
-      const current = await getOrCreateRow();
+      const save = async (runner: InstanceSettingsWriteDb) => {
+      const current = await getOrCreateRow(runner);
+      const consumers = Object.hasOwn(patch, "executionMode")
+        ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
       const storedGeneral = normalizeGeneralSettings(current.general);
       // A full-GET echo carries the overlaid operator value for a field the
       // user never chose; stripping it keeps the overlay strictly read-time,
@@ -637,7 +665,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         operatorDefaults,
       );
       const now = new Date();
-      const [updated] = await db
+      const [updated] = await runner
         .update(instanceSettings)
         .set({
           general: { ...nextGeneral },
@@ -645,11 +673,18 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         })
         .where(eq(instanceSettings.id, current.id))
         .returning();
-      await announceInstanceSettingsChange(db);
-      return toInstanceSettings(updated ?? current);
+      await announceInstanceSettingsChange(runner);
+      const settings = toInstanceSettings(updated ?? current);
+      if (Object.hasOwn(patch, "executionMode")) {
+        await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
+      }
+      return settings;
+      };
+      // Only execution-policy writes need to commit with held-turn retirement.
+      return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
     },
 
-    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
+    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
@@ -680,6 +715,9 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       }
       const now = new Date();
       const [updated] = await db.transaction(async tx => {
+        const consumers = Object.hasOwn(patch, "enableManagedSandboxOnly") ||
+          toExperimentalView(current.experimental).enableManagedSandboxOnly !== nextExperimental.enableManagedSandboxOnly
+          ? await lockHeldNativeSettingsConsumers(tx as unknown as Db) : undefined;
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
         if (patch.enableMcpTasks !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
@@ -713,7 +751,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         }
         if (patch.enableChatConnectors !== undefined) await notifyVoiceChange(tx);
         await notifyToolConnectionHealth(tx, "*");
-        return tx
+        const rows = await tx
           .update(instanceSettings)
           .set({
             experimental: { ...nextExperimental },
@@ -721,9 +759,15 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
           })
           .where(eq(instanceSettings.id, current.id))
           .returning();
+        const settings = toInstanceSettings(rows[0] ?? current);
+        if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
+          toExperimentalView(current.experimental).enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
+          await requestHeldNativeConfigurationEndForSettings(tx as unknown as Db, settings, consumers);
+        }
+        return rows;
       });
       return toInstanceSettings(updated ?? current);
-    },
+    }),
 
     listCompanyIds: async (): Promise<string[]> =>
       db

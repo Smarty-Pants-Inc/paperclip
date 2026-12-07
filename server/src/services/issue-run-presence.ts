@@ -10,6 +10,7 @@ import {
   stripLiveRunProjectionInternals,
 } from "./live-run-projection-columns.js";
 import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
+import { runModelColumn } from "./heartbeat/run-model.js";
 import type { heartbeatService } from "./heartbeat.js";
 import type { agentService } from "./agents.js";
 
@@ -55,6 +56,7 @@ export function issueRunPresenceService(
       .select({
         id: heartbeatRuns.id,
         runtimeMode: heartbeatRuns.runtimeMode,
+        runModel: runModelColumn,
         wakeupRequestId: heartbeatRuns.wakeupRequestId,
         status: heartbeatRuns.status,
         invocationSource: heartbeatRuns.invocationSource,

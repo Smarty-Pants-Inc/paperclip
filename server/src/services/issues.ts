@@ -3,7 +3,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
-import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -306,6 +306,7 @@ import {
   type IssueReviewAttentionInput,
   type ListReviewAttentionOptions,
 } from "./issue-review-attention.js";
+import { readLimitFromEnv } from "./env-limits.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -317,7 +318,6 @@ const ALL_ISSUE_STATUSES = [
   "cancelled",
 ];
 const MAX_ISSUE_COMMENT_PAGE_LIMIT = 500;
-const MAX_CHAT_PRESENTATION_ATTACHMENTS = 20;
 export const ISSUE_LIST_DEFAULT_LIMIT = 500;
 export const ISSUE_LIST_MAX_LIMIT = 1000;
 export const ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS = 100;
@@ -2137,7 +2137,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   trustExplicitResponsibleUserId?: boolean;
   idempotencyKey?: string | null;
   allowDuplicate?: boolean;
-  assertCanReuseIssue?: (issue: typeof issues.$inferSelect) => Promise<void>;
+  assertCanReuseIssue?: (issue: typeof issues.$inferSelect, tx: Db) => Promise<void>;
+  assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -3805,6 +3806,7 @@ function appendBlockerAttentionEdges(
 
 type IssueRelationSummaryRow = {
   displayStatus?: IssueDisplayStatus;
+  unblockDescriptor?: typeof issues.$inferSelect.unblockDescriptor;
   relatedId: string;
   identifier: string | null;
   title: string;
@@ -3823,6 +3825,7 @@ function summarizeIssueRelationRow(
     title: row.title,
     status: row.status as IssueRelationIssueSummary["status"],
     displayStatus: row.displayStatus,
+    unblockDescriptor: row.unblockDescriptor ?? null,
     priority: row.priority as IssueRelationIssueSummary["priority"],
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
@@ -3939,7 +3942,7 @@ async function terminalExplicitBlockersByRoot(
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          displayStatus: issueDisplayStatusSql(),
+          ...issueStatusProjectionFields(),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -6799,7 +6802,7 @@ export function issueService(db: Db) {
 
   async function getIssueByUuid(id: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, ...issueStatusProjectionFields(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -6810,7 +6813,7 @@ export function issueService(db: Db) {
 
   async function getIssueByIdentifier(identifier: string) {
     const row = await retryIdempotentDatabaseOperation(() => db
-      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql() })
+      .select({ ...publicIssueColumns, claimTokenHash: sql<null>`null`, ...issueStatusProjectionFields(), externalConversationState: externalConversationStateSql() })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -7339,8 +7342,12 @@ export function issueService(db: Db) {
     });
   }
 
-  async function assertAssignableUser(companyId: string, userId: string) {
-    const membership = await db
+  async function assertAssignableUser(
+    companyId: string,
+    userId: string,
+    dbOrTx: DbReader = db,
+  ) {
+    const membership = await dbOrTx
       .select({ id: companyMemberships.id })
       .from(companyMemberships)
       .where(
@@ -7461,7 +7468,7 @@ export function issueService(db: Db) {
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          displayStatus: issueDisplayStatusSql(),
+          ...issueStatusProjectionFields(),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -7482,7 +7489,7 @@ export function issueService(db: Db) {
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          displayStatus: issueDisplayStatusSql(),
+          ...issueStatusProjectionFields(),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -8577,16 +8584,10 @@ export function issueService(db: Db) {
         includeLiveDescendantSummary
           ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, issueIds))
           : Promise.resolve(new Map<string, LiveDescendantCounts>()),
-        filters?.listProjection === "index" && !includeBlockedInboxAttention
-          ? Promise.resolve([
-              new Map<string, IssueBlockerAttention>(),
-              new Map<string, IssueReviewAttention>(),
-              new Map<string, IssueBlockedInboxAttention>(),
-            ] as const)
-          : timePhase("attention", () => Promise.all([
-              filters?.listProjection === "index"
-                ? Promise.resolve(new Map<string, IssueBlockerAttention>())
-                : timePhase("blocker_attention", () => listIssueBlockerAttentionMap(db, companyId, rows)),
+        // Ours (#22042 group 17): index rows use the same batched blocker projection as full/compact
+        // lists and detail (upstream skips attention for index rows).
+        timePhase("attention", () => Promise.all([
+              timePhase("blocker_attention", () => listIssueBlockerAttentionMap(db, companyId, rows)),
               filters?.listProjection === "index"
                 ? Promise.resolve(new Map<string, IssueReviewAttention>())
                 : timePhase("review_attention", () => listIssueReviewAttentionMap(db, companyId, rows, readExternalReviewWaits)),
@@ -9798,7 +9799,7 @@ export function issueService(db: Db) {
               "Child creation idempotency key belongs to another parent issue",
             );
           }
-          await data.assertCanReuseIssue?.(existingChild);
+          await data.assertCanReuseIssue?.(existingChild, childDb);
           assertQualityReviewPolicyReuse(data.executionPolicy, existingChild.executionPolicy);
           data.onDeduplicated?.("idempotency_key");
           const [enriched] = await withIssueLabels(childDb, [existingChild]);
@@ -9835,9 +9836,10 @@ export function issueService(db: Db) {
             notInArray(issues.status, ["done", "cancelled"]),
           ),
         );
-      if (childCount >= MAX_CHILD_ISSUES_CREATED_BY_HELPER) {
+      const maxChildIssues = readLimitFromEnv("PAPERCLIP_MAX_CHILD_TASKS_PER_PARENT", MAX_CHILD_ISSUES_CREATED_BY_HELPER);
+      if (childCount >= maxChildIssues) {
         throw unprocessable(
-          `Parent issue already has the maximum ${MAX_CHILD_ISSUES_CREATED_BY_HELPER} active child issues for this helper`,
+          `Parent issue already has the maximum ${maxChildIssues} active child issues for this helper`,
         );
       }
 
@@ -10348,6 +10350,7 @@ export function issueService(db: Db) {
         idempotencyKey: rawIdempotencyKey,
         allowDuplicate,
         assertCanReuseIssue,
+        assertCanCreateIssue,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -10368,7 +10371,7 @@ export function issueService(db: Db) {
       const deduplicateByTitle = allowDuplicate === false && !titleNeedsGeneration;
       issueData.title = resolvedTitle;
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
         delete issueData.executionWorkspaceId;
@@ -10385,12 +10388,12 @@ export function issueService(db: Db) {
         throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
       if (data.assigneeAgentId) {
-        await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
+        await assertAssignableAgent(dbOrTx as Db, companyId, data.assigneeAgentId, {
           kind: "work",
         });
       }
       if (data.assigneeUserId) {
-        await assertAssignableUser(companyId, data.assigneeUserId);
+        await assertAssignableUser(companyId, data.assigneeUserId, dbOrTx);
       }
       if (
         data.status === "in_progress" &&
@@ -10411,6 +10414,9 @@ export function issueService(db: Db) {
           issueData.title = resolvedTitle;
         }
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+        // Routine policy locks belong here, not across create's cross-connection await.
+        // Internal callers only: the plugin host spreads raw input, so ignore a non-function.
+        if (typeof assertCanCreateIssue === "function") await assertCanCreateIssue(tx);
         await assertAgentInteraction(tx as unknown as Db, {
           companyId, actorAgentId: issueData.createdByAgentId,
           operation: "assign", targetAgentId: issueData.assigneeAgentId,
@@ -10527,7 +10533,7 @@ export function issueService(db: Db) {
         }
         if (existingIssue) {
           // A duplicate may have a different scope or assignee than the proposed task.
-          await assertCanReuseIssue?.(existingIssue);
+          await assertCanReuseIssue?.(existingIssue, tx as unknown as Db);
           assertQualityReviewPolicyReuse(issueData.executionPolicy, existingIssue.executionPolicy);
           if (idempotencyKey) {
             await tx
@@ -11596,7 +11602,7 @@ export function issueService(db: Db) {
         }
       }
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
@@ -11735,6 +11741,7 @@ export function issueService(db: Db) {
         await assertAssignableUser(
           existing.companyId,
           issueData.assigneeUserId,
+          dbOrTx,
         );
       }
       let nextProjectId =
@@ -11766,8 +11773,8 @@ export function issueService(db: Db) {
           ? { ...nextExecutionWorkspaceSettings }
           : null;
       }
-      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId);
-      if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId);
+      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId, dbOrTx);
+      if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId, dbOrTx);
       if (
         isolatedWorkspacesEnabled &&
         issueData.executionWorkspaceSettings !== undefined
@@ -13576,6 +13583,9 @@ export function issueService(db: Db) {
         authorizationReason?: string | null;
         /** Server-only final assistant response, never a tool/progress comment. */
         completionReply?: boolean;
+        /** Server-only plugin ingress: another agent's authored input, not the
+         * conversation agent's assistant output. Interaction ACLs still apply. */
+        allowConversationAgentInput?: boolean;
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
@@ -13585,6 +13595,7 @@ export function issueService(db: Db) {
       },
       dbOrTx: any = db,
     ): Promise<IssueComment> {
+      const maxChatAttachments = readLimitFromEnv("PAPERCLIP_MAX_CHAT_ATTACHMENTS", 20);
       const pluginOrigin = currentPluginInteractionOrigin();
       if (pluginOrigin) {
         actor = { ...actor, agentId: pluginOrigin.agentId, runId: pluginOrigin.runId ?? undefined, userId: undefined };
@@ -13683,7 +13694,11 @@ export function issueService(db: Db) {
         throw forbidden("Chat message provenance is server-owned");
       }
       const peerChatMessage = Boolean(issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId);
-      if (issue.conversationAgentId && actor.agentId && !actor.runId) {
+      // Plugin tool calls carrying a run remain run-authored output and must
+      // pass cancellation/session fences. Only run-less ingress is input.
+      const conversationAgentInput = options?.allowConversationAgentInput === true
+        && Boolean(actor.agentId) && actor.agentId !== issue.conversationAgentId && !actor.runId;
+      if (issue.conversationAgentId && actor.agentId && !actor.runId && !conversationAgentInput) {
         throw forbidden("Agent chat messages require an authenticated run");
       }
       if (issue.conversationAgentId && actor.runId) {
@@ -13868,6 +13883,8 @@ export function issueService(db: Db) {
                 ? eq(issueComments.authorAgentId, actor.agentId)
                 : isNull(issueComments.authorAgentId),
               eq(issueComments.body, redactedBody),
+              // Event-keyed replies may repeat the same words for distinct inputs.
+              actor.agentId && options?.clientRequestId?.startsWith("native-final:") ? eq(issueComments.clientRequestId, options.clientRequestId) : undefined,
               isNull(issueComments.deletedAt),
             ),
           )
@@ -14085,12 +14102,12 @@ export function issueService(db: Db) {
             for (const attachmentId of attachmentIds) {
               selectedIds.add(attachmentId);
             }
-            if (selectedIds.size > MAX_CHAT_PRESENTATION_ATTACHMENTS) {
+            if (selectedIds.size > maxChatAttachments) {
               throw unprocessable(
-                `An agent run can select at most ${MAX_CHAT_PRESENTATION_ATTACHMENTS} attachments for one chat response`,
+                `An agent run can select at most ${maxChatAttachments} attachments for one chat response`,
                 {
                   code: "chat_attachment_selection_limit_exceeded",
-                  limit: MAX_CHAT_PRESENTATION_ATTACHMENTS,
+                  limit: maxChatAttachments,
                   selectedCount: selectedIds.size,
                 },
               );
@@ -14168,12 +14185,12 @@ export function issueService(db: Db) {
             originalFilename: attachment.originalFilename,
           });
         }
-        if (boundAttachments.length > MAX_CHAT_PRESENTATION_ATTACHMENTS) {
+        if (boundAttachments.length > maxChatAttachments) {
           throw unprocessable(
-            `An agent run can select at most ${MAX_CHAT_PRESENTATION_ATTACHMENTS} attachments for one chat response`,
+            `An agent run can select at most ${maxChatAttachments} attachments for one chat response`,
             {
               code: "chat_attachment_selection_limit_exceeded",
-              limit: MAX_CHAT_PRESENTATION_ATTACHMENTS,
+              limit: maxChatAttachments,
               selectedCount: boundAttachments.length,
             },
           );
@@ -14340,6 +14357,7 @@ export function issueService(db: Db) {
       createdByUserId?: string | null;
       createdByRunId?: string | null;
     }) => {
+      const maxChatAttachments = readLimitFromEnv("PAPERCLIP_MAX_CHAT_ATTACHMENTS", 20);
       const issue = await db
         .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
         .from(issues)
@@ -14449,12 +14467,12 @@ export function issueService(db: Db) {
                 agentId: input.createdByAgentId,
                 runId: registeredRunId,
               });
-            if (alreadySelected.length >= MAX_CHAT_PRESENTATION_ATTACHMENTS) {
+            if (alreadySelected.length >= maxChatAttachments) {
               throw unprocessable(
-                `An agent run can select at most ${MAX_CHAT_PRESENTATION_ATTACHMENTS} attachments for one chat response`,
+                `An agent run can select at most ${maxChatAttachments} attachments for one chat response`,
                 {
                   code: "chat_attachment_selection_limit_exceeded",
-                  limit: MAX_CHAT_PRESENTATION_ATTACHMENTS,
+                  limit: maxChatAttachments,
                   selectedCount: alreadySelected.length + 1,
                 },
               );

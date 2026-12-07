@@ -32,7 +32,7 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
   return { ...query, handoffs, enabled: enabled && conversationMode };
 }
 
-export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {
+export function standaloneChatHandoffs<T extends ConversationTaskHandoff>(handoffs: T[], interactions: IssueThreadInteraction[]) {
   const renderedSuggestions = new Set(interactions.filter(item => item.kind === "suggest_tasks" && item.status === "accepted").map(item => item.id));
   return handoffs.filter(item => !item.suggestionInteractionId || !renderedSuggestions.has(item.suggestionInteractionId));
 }
@@ -54,9 +54,9 @@ export function useLiveChatHandoffIds(scope: string, handoffs: ConversationTaskH
   }, [scope, handoffs, fetched]);
 }
 
-export function CoordinatorChatTaskHandoff({ handoff, animateEntry = false }: { handoff: ConversationTaskHandoff; animateEntry?: boolean }) {
+export function CoordinatorChatTaskHandoff({ handoff, animateEntry = false }: { handoff: ConversationTaskHandoff & { deleted?: boolean }; animateEntry?: boolean }) {
   return <CoordinatorTaskMotion eventId={handoff.id} phase="created" createdAt={handoff.createdAt} animateCreatedEntry={animateEntry}>
-    <CoordinatorCreatedTaskLink task={handoff} createdAt={handoff.createdAt} />
+    <CoordinatorCreatedTaskLink compact task={handoff} createdAt={handoff.createdAt} />
   </CoordinatorTaskMotion>;
 }
 

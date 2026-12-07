@@ -8,6 +8,7 @@ import {
   forwardRef,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -66,7 +67,7 @@ import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from ".
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { useEditorAutocomplete, type SlashCommandOption } from "../context/EditorAutocompleteContext";
+import { useEditorAutocomplete, useTaskMentionPicker, type SlashCommandOption } from "../context/EditorAutocompleteContext";
 
 /* ---- Mention types ---- */
 
@@ -620,6 +621,11 @@ function slashCommandMarkdown(option: SlashCommandOption): string {
   return `[/${option.slug}](${option.href})`;
 }
 
+function isExactActionCommand(option: AutocompleteOption, text: string): boolean {
+  return option.kind === "action" && !option.disabled
+    && text.trim().toLowerCase() === `/${option.command.trim().toLowerCase()}`;
+}
+
 function autocompleteMarkdown(option: AutocompleteOption): string {
   const token = option.kind === "skill" || option.kind === "routine" || option.kind === "action"
     ? slashCommandMarkdown(option)
@@ -797,6 +803,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     [actionCommands, sharedSlashCommands],
   );
   const containerRef = useRef<HTMLDivElement>(null);
+  const onSubmitRef = useRef(onSubmit);
+  onSubmitRef.current = onSubmit;
   const ref = useRef<MDXEditorMethods>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
   const valueRef = useRef(editorValue);
@@ -821,12 +829,24 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   // Mention state (ref kept in sync so callbacks always see the latest value)
   const [mentionState, setMentionState] = useState<MentionState | null>(null);
   const mentionStateRef = useRef<MentionState | null>(null);
+  const { setOpen: setTaskPickerOpen, status: taskPickerStatus } = useTaskMentionPicker();
+  const taskPickerOpen = mentionState?.trigger === "mention";
+  useEffect(() => {
+    if (!taskPickerOpen) return;
+    setTaskPickerOpen(true);
+    return () => setTaskPickerOpen(false);
+  }, [taskPickerOpen, setTaskPickerOpen]);
+  const taskPickerMessage = taskPickerOpen && taskPickerStatus === "pending"
+    ? "Loading tasks…"
+    : taskPickerOpen && taskPickerStatus === "error"
+      ? "Could not load tasks. Close and reopen to retry."
+      : null;
   const [mentionIndex, setMentionIndex] = useState(0);
   const autocompleteOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const skillEnterArmedRef = useRef(false);
   const autocompleteSelectionHandledRef = useRef(false);
   const mentionActive = mentionState !== null && (
-    (mentionState.trigger === "mention" && Boolean(mentions?.length))
+    (mentionState.trigger === "mention" && (Boolean(mentions?.length) || taskPickerStatus !== null))
     || (mentionState.trigger === "skill" && slashCommands.length > 0)
   );
   const mentionOptionByKey = useMemo(() => {
@@ -1052,7 +1072,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     return all;
   }, [hasImageUpload]);
 
-  useEffect(() => {
+  // External transfers (Send/Stop) must reach the editor before the same paint
+  // removes their source row or draws their thread echo.
+  useLayoutEffect(() => {
     if (editorValue !== latestValueRef.current) {
       if (ref.current) {
         // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
@@ -1114,7 +1136,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     if (
       result
       && result.trigger === "mention"
-      && (!mentions || mentions.length === 0)
+      && (!mentions || mentions.length === 0) && taskPickerStatus === null
     ) {
       mentionStateRef.current = null;
       skillEnterArmedRef.current = false;
@@ -1139,10 +1161,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       setMentionIndex(0);
     }
     setMentionState(result);
-  }, [mentions, slashCommands.length]);
+  }, [mentions, slashCommands.length, taskPickerStatus]);
 
   useEffect(() => {
-    if ((!mentions || mentions.length === 0) && slashCommands.length === 0) return;
+    if ((!mentions || mentions.length === 0) && slashCommands.length === 0 && taskPickerStatus === null) return;
 
     const el = containerRef.current;
     // Listen for input events on the container so mention detection
@@ -1155,7 +1177,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       document.removeEventListener("selectionchange", checkMention);
       el?.removeEventListener("input", onInput, true);
     };
-  }, [checkMention, mentions, slashCommands.length]);
+  }, [checkMention, mentions, slashCommands.length, taskPickerStatus]);
 
   useEffect(() => {
     if (!mentionActive) return;
@@ -1280,6 +1302,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       mentionStateRef.current = null;
       skillEnterArmedRef.current = false;
       setMentionState(null);
+      if (isExactActionCommand(option, toStoredMarkdown(next))) {
+        // Let the parent render the inserted command before submitting it.
+        requestAnimationFrame(() => onSubmitRef.current?.());
+      }
       return true;
     },
     [decorateProjectMentions, onChange],
@@ -1559,10 +1585,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           }
         }
 
-        // Leave an unselected slash menu's Enter with the editor.
+        const exactActionMatch = mentionStateRef.current?.trigger === "skill"
+          && filteredMentions.some((option) => isExactActionCommand(option, `/${mentionStateRef.current?.query.trim()}`));
+        // Leave unselected slash menus with the editor unless an exact action is ready to send.
         if (
           onSubmit && isSubmitShortcut(e)
-          && !(mentionActive && filteredMentions.length > 0)
+          && !(mentionActive && filteredMentions.length > 0 && !exactActionMatch)
           && e.target instanceof HTMLElement
           && e.target.closest('[contenteditable="true"]')
         ) {
@@ -1687,7 +1715,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       </MarkdownEditorRichErrorBoundary>
 
       {/* Mention dropdown — rendered via portal so it isn't clipped by overflow containers */}
-      {mentionActive && filteredMentions.length > 0 && mentionMenuPosition &&
+      {mentionActive && (filteredMentions.length > 0 || taskPickerMessage) && mentionMenuPosition &&
         createPortal(
           <div
             data-paperclip-floating-ui=""
@@ -1715,6 +1743,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               event.stopPropagation();
             }}
           >
+            {taskPickerMessage && (
+              <div role="status" className="px-3 py-2 text-xs text-muted-foreground">{taskPickerMessage}</div>
+            )}
             {filteredMentions.map((option, i) => (
               <button
                 key={option.id}

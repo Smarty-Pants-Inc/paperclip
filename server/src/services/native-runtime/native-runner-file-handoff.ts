@@ -35,6 +35,7 @@ import {
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { readLimitFromEnv } from "../env-limits.js";
 import { issueService } from "../issues.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -123,7 +124,6 @@ const scrubbedForeignStagingDirectoriesByWorkspace = new Map<
   string,
   Set<string>
 >();
-const MAX_NATIVE_STAGED_ATTACHMENTS = 20;
 const stagingProcessToken = randomUUID();
 let stagingProcessDirectoryNamePromise: Promise<string> | null = null;
 
@@ -898,7 +898,8 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   }
   const selections: Array<{ readonly id: string; readonly commentId: string | null }> =
     wakeAttachmentSelections(run.contextSnapshot);
-  if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {
+  const maxStagedAttachments = readLimitFromEnv("PAPERCLIP_MAX_STAGED_ATTACHMENTS", 20);
+  if (selections.length > maxStagedAttachments) {
     throw new Error("paperclip_runner_attachment_staging_count_denied");
   }
   // Files a person attached to the task itself (usually description
@@ -909,7 +910,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   // saved description links to it (files saved before the marker existed).
   // Only files a person uploaded qualify: an agent, including a low-trust one,
   // can mark or link its own upload, and agent files carry no per-file trust.
-  const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
+  const remaining = maxStagedAttachments - selections.length;
   if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
     const taskAttachments = await input.db
       .select({ id: issueAttachments.id })

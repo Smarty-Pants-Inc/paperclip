@@ -1,4 +1,6 @@
+import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
+import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
@@ -15,6 +17,7 @@ import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import type {
   TaskChatInteractionItem,
   TaskChatItem,
+  TaskChatTurnItem,
   TaskChatMessageItem,
   TaskChatRuntimeRequestDecision,
   TaskChatRuntimeRequestItem,
@@ -26,6 +29,8 @@ import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
+import { TaskChatAnswerFooter, TaskChatAnswerFooterScope, answerEndState } from "./TaskChatAnswerFooter";
+import { Button } from "@/components/ui/button";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
@@ -45,6 +50,10 @@ interface TaskChatThreadViewProps {
   onboardingWelcomeAnimation?: WelcomeAnimation;
   historyVisible?: boolean;
   items: TaskChatItem[];
+  /** Unacknowledged mid-run sends stay below the run, not inside its group. */
+  pinnedInputIds?: ReadonlySet<string>;
+  inputHeardPoints?: ReadonlyMap<string, RunHeardPoint>;
+  runOutputRuns?: ReadonlyMap<string, string>;
   /**
    * Content rendered above the first message INSIDE the scroll viewport (the
    * issue header when hosted by the live thread) — it scrolls away with the
@@ -83,6 +92,10 @@ interface TaskChatThreadViewProps {
   renderMessageActions?: (item: TaskChatMessageItem) => ReactNode;
   /** Renders an interrupt action beside a queued human message. */
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode;
+  /** A streaming turn keeps its chronological keyed slot when it settles. */
+  renderTurn?: (item: TaskChatTurnItem) => ReactNode;
+  /** One execution notice, replacing its current slot or following the last turn. */
+  executionNotice?: { itemId?: string; content: ReactNode };
   /** Requeues a blocked task from its no-live-execution-path failure surfaces. */
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
@@ -92,6 +105,8 @@ interface TaskChatThreadViewProps {
   tail?: ReactNode;
   /** Optional streaming-aware key when `tail` changes without changing `items`. */
   contentKey?: unknown;
+  /** Identifies the reader's latest send, so the scroller brings it into view. */
+  followKey?: unknown;
   className?: string;
   /** When false, render the list without the scroll container (e.g. previews). */
   scroll?: boolean;
@@ -160,7 +175,18 @@ function renderItem(
   attachments: IssueAttachment[] = [],
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
+  unheard = false,
 ) {
+  const footerRetryFor = (turn: TaskChatTurnItem) => {
+    const actions = turn.footerNotice?.kind === "message" ? renderMessageActions?.(turn.footerNotice) : null;
+    if (actions) return actions;
+    const marker = turn.footerRetryMarker;
+    const retry = marker && marker.retryable !== false ? onTryAgainNoLiveExecutionPath ?? (marker?.runId && onRetryFailedRun ? () => onRetryFailedRun(marker.runId!) : undefined) : undefined;
+    return retry ? <Button type="button" variant="outline" size="xs" disabled={retryFailedRunId === marker?.runId}
+      data-testid="task-chat-run-failed-try-again"
+      onClick={() => { void Promise.resolve().then(retry).catch(() => undefined); }}>
+      {retryFailedRunId === marker?.runId ? "Trying again..." : "Try again"}</Button> : null;
+  };
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
     case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
@@ -187,6 +213,7 @@ function renderItem(
       const turn = attachedTurnItem ? (
         <TaskChatTurn
           item={attachedTurnItem}
+          hideFooter={attachedTurnItem.standaloneHeader}
           timestampPrefix={
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
@@ -220,6 +247,7 @@ function renderItem(
       const bubble = (
         <TaskChatBubble
           item={item}
+          unheard={unheard}
           // Hydration and live-to-durable reconciliation may move a logical
           // message between parents. Mounting must never replay a fade.
           animateEntry={false}
@@ -234,6 +262,14 @@ function renderItem(
           beforeTurn={item.attachedTurn?.standaloneHeader ? <>{turn}{appViews}</> : undefined}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
           hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
+          footer={attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter placedWithAnswer runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped} waiting={Boolean(attachedTurnItem.waitingLabel)}
+            duration={attachedTurnItem.summary.durationLabel}
+            state={answerEndState({ duration: attachedTurnItem.summary.durationLabel, failed: attachedTurnItem.summary.failed, personStopped: attachedTurnItem.summary.personStopped, waitingLabel: attachedTurnItem.waitingLabel })}
+            at={attachedTurnItem.finishedAtMs ?? item.createdAtIso ?? item.atMs}
+            timestamp={item.timestamp} copyText={item.text} actions={actions}
+            notice={attachedTurnItem.footerNotice}
+            retry={footerRetryFor(attachedTurnItem)}
+          /> : undefined}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
           tryAgainNoLiveExecutionPathPending={
             tryAgainNoLiveExecutionPathPending
@@ -303,6 +339,7 @@ function renderItem(
       return (
         <TaskChatTurn
           item={item}
+          footerRetry={footerRetryFor(item)}
           renderChild={(child) =>
             renderItem(
               child,
@@ -373,6 +410,9 @@ export function TaskChatThreadView({
   items,
   onboardingWelcomeAnimation,
   historyVisible = true,
+  pinnedInputIds,
+  inputHeardPoints,
+  runOutputRuns,
   header,
   onApprovalDecision,
   onRuntimeRequestDecision,
@@ -381,12 +421,15 @@ export function TaskChatThreadView({
   replayMask = false,
   renderMessageActions,
   renderQueuedAction,
+  renderTurn,
+  executionNotice,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending = false,
   onRetryFailedRun,
   retryFailedRunId = null,
   tail,
   contentKey,
+  followKey,
   className,
   scroll = true,
   attachments = EMPTY_ATTACHMENTS,
@@ -394,8 +437,48 @@ export function TaskChatThreadView({
   onOpenBrowser,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
+  const answerQuestions = useTaskChatAnswerQuestions();
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
-  const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
+  const groupedItems = useMemo(() => {
+    const grouped = groupImageResources(compactedItems);
+    const owners = new Map<string, TaskChatTurnItem>();
+    for (const item of grouped) {
+      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+      if (turn?.standaloneHeader && turn.settled) owners.set(turn.id.split(":turn")[0]!, turn);
+    }
+    const notices = new Map<TaskChatTurnItem, TaskChatItem>();
+    for (const item of grouped) {
+      if (executionNotice?.itemId === item.id) continue;
+      const marker = item.kind === "marker" ? item : retryMarkers.get(item.id);
+      const runId = item.kind === "message" ? item.endStateRunId ?? marker?.runId : marker?.runId;
+      const owner = runId ? owners.get(runId) : undefined;
+      if (owner && (item.kind === "message" || (item.kind === "marker" && item.variant === "interrupted" && item.tone !== "neutral" && !item.credentialAccess))) notices.set(owner, item);
+    }
+    const moved = new Set(notices.values());
+    return grouped.filter(item => !moved.has(item)).map(item => {
+      const turn = item.kind === "turn" ? item : item.kind === "message" ? item.attachedTurn : undefined;
+      const notice = turn && notices.get(turn);
+      if (!turn || (notice?.kind !== "marker" && notice?.kind !== "message")) return item;
+      const decorated = { ...turn, footerNotice: notice, footerRetryMarker: notice.kind === "marker" ? notice : retryMarkers.get(notice.id) };
+      return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
+    });
+  }, [compactedItems, retryMarkers, executionNotice]);
+  const visibleItems = useMemo(() => {
+    const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
+    // At the receipt, the bubble is already below everything authored before
+    // it. Freeze it there; later run items can then be placed after it. This
+    // is drawing order only, independent of admission/segment/status state.
+    for (const [id, point] of inputHeardPoints ?? []) {
+      const index = visible.findIndex(item => item.id === id && item.kind === "message" && item.author === "human");
+      if (index < 0) continue;
+      const [input] = visible.splice(index, 1);
+      const before = visible.findLastIndex(item => runOutputRuns?.get(item.id) === point.runId &&
+        authoredBeforeHeard(taskChatAuthoredAt(item) ?? Infinity, taskChatAuthoredEventSeq(item), point));
+      visible.splice(Math.max(index, before + 1), 0, input!);
+    }
+    return visible;
+  }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns]);
+  const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
       ? [...visibleItems]
@@ -410,6 +493,9 @@ export function TaskChatThreadView({
   // Streaming tail and header updates must not rebuild settled markdown/tool trees.
   const history = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
+      if (executionNotice?.itemId === item.id) return executionNotice.content;
+      const renderedTurn = item.kind === "turn" ? renderTurn?.(item) : undefined;
+      if (renderedTurn !== undefined) return renderedTurn;
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
       const runId = marker?.retryable !== false ? marker?.runId : undefined;
       const runRetry = !onTryAgainNoLiveExecutionPath && onRetryFailedRun && runId
@@ -430,6 +516,26 @@ export function TaskChatThreadView({
     const replayClass = (item: TaskChatItem) => replayMask
       ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
       : undefined;
+    const questionGroupEnds = new Map<string, string>();
+    const questionByItemId = new Map<string, string | undefined>();
+    let questionId: string | undefined;
+    const isSessionBoundary = (item: TaskChatItem | undefined) => item?.kind === "marker" && item.variant === "session_start";
+    visibleItems.forEach((item, index) => {
+      // A new session is outside the preceding question's answer destination.
+      // Close that group before the marker, including while its first input
+      // has not arrived. Never let an old answer portal below the divider.
+      if (isSessionBoundary(item)) questionId = undefined;
+      if (item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id))) questionId = item.id;
+      questionByItemId.set(item.id, questionId);
+      const next = visibleItems[index + 1];
+      if (questionId && (!next || isSessionBoundary(next) || (next.kind === "message" && (next.author === "human" || answerQuestions?.has(next.id))))) {
+        questionGroupEnds.set(item.id, questionId);
+      }
+    });
+    const answerSlot = (item: TaskChatItem) => {
+      const id = questionGroupEnds.get(item.id);
+      return id ? <TaskChatAnswerSlot questionId={id} /> : null;
+    };
     const renderedItems = streamlined
       ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
           .filter((entry) => entry.content !== null)
@@ -448,17 +554,19 @@ export function TaskChatThreadView({
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
                 className={cn(
-                  taskChatItemSpacingClass(
-                    item,
-                    renderedItems[index - 1]?.item ?? null,
-                  ),
+                  taskChatItemSpacingClass(item, renderedItems[index - 1]?.item ?? null),
+                  item.kind === "turn" && "[&:has([data-testid=task-chat-runner-turn]:empty):not(:has([data-saved-answer-slot]:not(:empty)))]:mt-0",
                   replayClass(item),
                 )}
                 data-thread-item-kind={
                   item.kind === "message" ? item.author : item.kind
                 }
               >
-                {content}
+                <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
+                  {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
+                  <TaskChatChronologicalItem item={item}>{content}</TaskChatChronologicalItem>
+                  {answerSlot(item)}
+                </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
               </div>
             ))
           : visibleItems.map((item, index) => (
@@ -479,14 +587,18 @@ export function TaskChatThreadView({
                   replayClass(item),
                 )}
               >
-                {renderVisibleItem(item)}
+                <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
+                  {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
+                  <TaskChatChronologicalItem item={item}>{renderVisibleItem(item)}</TaskChatChronologicalItem>
+                  {answerSlot(item)}
+                </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
               </div>
             ))}
       </>
     );
   }, [
-    visibleItems, retryMarkers, streamlined, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
+    visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
+    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
     replayMask,
@@ -507,15 +619,23 @@ export function TaskChatThreadView({
           {header}
         </div>
       ) : null}
+      <TaskChatQuestionOrder items={visibleItems}>
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
+      {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
+      {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4")}>{executionNotice.content}</div> : null}
+      {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={streamlined ? taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null) : undefined}>
+        <TaskChatQuestionGroup questionId={item.id}>
+          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true)}
+        </TaskChatQuestionGroup>
+      </div>)}
+      </TaskChatQuestionOrder>
     </div>
   );
 
   if (!scroll) return body;
 
   return (
-    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} scrollingHistory={scrollingHistory}>
+    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} followKey={followKey} scrollingHistory={scrollingHistory}>
       {body}
     </TaskMessageScroller>
   );

@@ -19,6 +19,7 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableFastResponses",
   "enableFirstTaskPlanProposal",
   "enableCloudTrialInference",
+  "enableQueuedMessageSteerCountdown",
   "enableGoogleWorkspaceConnector",
   "enableAwsConnector",
   "enableGoalsSidebarLink",

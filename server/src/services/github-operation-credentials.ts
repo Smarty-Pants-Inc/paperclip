@@ -186,11 +186,12 @@ export async function resolveGitHubOperationCredentials(
     companyId: string;
     agentId: string;
     runId: string;
+    repository?: string;
   },
 ) {
   const { run, context } = await captureRunIdentity(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
-  return resolveCapturedGitHubCredentials(db, run, context);
+  return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository });
 }
 
 /**
@@ -621,7 +622,7 @@ async function resolveAuthorizedGitHubPat(
 
 export async function resolveGitHubCompletionCredentials(
   db: Db,
-  input: { companyId: string; issueId: string; runId: string },
+  input: { companyId: string; issueId: string; runId: string; repository?: string },
 ) {
   const [source] = await db.select({ agentId: heartbeatRuns.agentId })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
@@ -632,7 +633,7 @@ export async function resolveGitHubCompletionCredentials(
   if (!context || context.companyId !== run.companyId || context.status !== "accepted") {
     throw forbidden("GitHub completion requires the run's accepted identity");
   }
-  return resolveCapturedGitHubCredentials(db, run, context);
+  return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository });
 }
 
 async function resolveCapturedGitHubCredentials(
@@ -643,10 +644,13 @@ async function resolveCapturedGitHubCredentials(
     authorized?: boolean;
     saveSummary?: boolean;
     allowAbsentFallback?: boolean;
+    /** Operation repository (owner/name) used to route a shared GitHub App installation. */
+    repository?: string;
   },
 ) {
   const saveSummary = options?.saveSummary !== false;
   const allowAbsentFallback = options?.allowAbsentFallback !== false;
+  const repository = options?.repository;
   let summary: GitHubCredentialSummary;
   let env: Record<string, string> = {};
   // A sponsored guest's responsible person is an internal accountability field,
@@ -676,6 +680,7 @@ async function resolveCapturedGitHubCredentials(
       {
         agentId: run.agentId,
         heartbeatRunId: run.id,
+        repository,
         allowStandingDelegation: false,
         responsibleUserId:
           context?.cause === "company_default"
@@ -696,7 +701,7 @@ async function resolveCapturedGitHubCredentials(
         grantId: resolved.credential.grantId,
         authenticationMode: "managed",
       };
-      env = buildGitAuthInvocation(resolved.credential).env;
+      env = buildGitAuthInvocation(resolved.credential, repository).env;
     } else {
       summary = {
         status: resolved.configured || !allowAbsentFallback ? "unavailable" : "absent",

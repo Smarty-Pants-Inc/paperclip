@@ -40,7 +40,9 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
       scroller.scrollBy({ left: deltaX * horizontalUnit, top: deltaY * verticalUnit, behavior: "instant" });
     };
     if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
-    const measure = () => thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
+    // Status space is render-owned: its handoff to the answer footer must not
+    // wait a frame for this observer. Measure only the rest of the dock.
+    const measure = () => thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height - (dock.querySelector('.task-chat-status-line')?.getBoundingClientRect().height ?? 0)}px`);
     measure();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(dock);

@@ -49,6 +49,7 @@ import {
   useQuery,
   useQueryClient,
   type InfiniteData,
+  type Query,
   type QueryClient,
 } from "@tanstack/react-query";
 import {
@@ -71,6 +72,7 @@ import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import type { CompanyUserDirectoryResponse } from "../api/access";
 import type { CaseDetail, IssueCaseLink } from "../api/cases";
 import { issuesApi } from "../api/issues";
+import { api } from "../api/client";
 import { authApi } from "../api/auth";
 import type { CompanyListResult } from "../api/companies-query";
 import { healthApi } from "../api/health";
@@ -85,6 +87,7 @@ import {
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
 import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { hasLocalCommentSend } from "../lib/local-comment-send";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -129,6 +132,9 @@ const LiveEventSubscriptionContext =
   createContext<LiveEventSubscription | null>(null);
 
 const CompanyLiveConnectionContext = createContext<string | null>(null);
+// Shared observers must not follow an event-owned read with a duplicate read.
+// Reads already in flight before the event still need their usual follow-up.
+const visibleRunEventReads = new WeakSet<Query>();
 
 export function useHasCompanyLiveConnection(companyId: string | null | undefined): boolean {
   const connectedCompanyId = useContext(CompanyLiveConnectionContext);
@@ -189,6 +195,7 @@ export function useTaskRunLiveUpdates(scope: {
     if (!owner?.active) return;
     for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
       const query = queryClient.getQueryCache().find({ queryKey });
+      if (coveredByVisibleRoute && query && visibleRunEventReads.has(query)) continue;
       if (query?.state.fetchStatus === "fetching") {
         void (query.promise ?? queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }))
           .catch(() => undefined).then(() => {
@@ -225,11 +232,17 @@ const disconnectedSnapshot = () => DISCONNECTED_TRANSCRIPT_STREAM;
 export function useTranscriptLiveStream(runIds: readonly string[], options: { companyId?: string | null; enabled?: boolean }, handler: CompanyLiveEventHandler) {
   const subscription = useContext(LiveEventSubscriptionContext);
   const { visible } = usePageVisibility();
+  const wasHidden = useRef(!visible);
+  const [resumeEpoch, setResumeEpoch] = useState(0);
+  useEffect(() => {
+    if (!visible) { wasHidden.current = true; return; }
+    if (wasHidden.current) { wasHidden.current = false; setResumeEpoch(epoch => epoch + 1); }
+  }, [visible]);
   useCompanyLiveEvent(event => {
-    if (visible && options.enabled !== false && (options.companyId === undefined || event.companyId === options.companyId)) handler(event);
+    if (options.enabled !== false && (options.companyId === undefined || event.companyId === options.companyId)) handler(event);
   });
   const key = [...new Set(runIds)].sort().join(",");
-  const active = visible && options.enabled !== false && subscription?.transcripts !== undefined
+  const active = options.enabled !== false && subscription?.transcripts !== undefined
     && (options.companyId === undefined || subscription.companyId === options.companyId);
   const state = useSyncExternalStore(subscription?.transcripts?.subscribe ?? subscribeNoop,
     subscription?.transcripts?.snapshot ?? disconnectedSnapshot, disconnectedSnapshot);
@@ -239,8 +252,9 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
   }, [active, subscription, key]);
   return active ? {
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
-    epoch: state.epoch,
-  } : DISCONNECTED_TRANSCRIPT_STREAM;
+    // A frozen page may retain its socket but miss delivery. Re-read on wake.
+    epoch: state.epoch + resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
 }
 
 function shortId(value: string) {
@@ -451,8 +465,8 @@ function resolveVisibleIssueRouteContext(
   pathname: string,
   options?: VisibleRouteOptions,
 ): VisibleIssueRouteContext | null {
-  const isForegrounded = options?.isForegrounded ?? isPageForegrounded();
-  if (!isForegrounded) return null;
+  // Data follows the mounted route, even when the page is not foregrounded.
+  if (options?.isForegrounded === false) return null;
 
   const relativePath = toCompanyRelativePath(pathname);
   const segments = relativePath.split("/").filter(Boolean);
@@ -575,6 +589,7 @@ function shouldSuppressActivityToastForVisibleIssue(
   payload: Record<string, unknown>,
   options?: VisibleRouteOptions,
 ): boolean {
+  if (!(options?.isForegrounded ?? isPageForegrounded())) return false;
   const entityType = readString(payload.entityType);
   const entityId = readString(payload.entityId);
   if (entityType !== "issue" || !entityId) return false;
@@ -651,6 +666,8 @@ function invalidateVisibleIssueRunQueries(
   if (!runEventMatchesVisibleIssue(context, payload)) return false;
 
   const status = readString(payload.status);
+  const newVisibleRun = Boolean(runId && !context.runIds.has(runId) &&
+    (!status || status === "queued" || status === "running"));
   if (runId && status && TERMINAL_RUN_STATUSES.has(status)) {
     for (const issueRef of context.issueRefs) {
       // Finalization may commit the selected reply without comment_added.
@@ -680,7 +697,20 @@ function invalidateVisibleIssueRunQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueRef) });
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(issueRef) });
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueRef) });
-    queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueRef) });
+    if (newVisibleRun) {
+      // The watching device has no local send to own its line. Read only its
+      // visible conversation's new run now, not after the invalidation batch.
+      // Queued/status events share an in-flight read instead of restarting it.
+      const queryKey = queryKeys.issues.liveRuns(issueRef);
+      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+      const startsRead = query && query.state.fetchStatus !== "fetching";
+      if (startsRead) visibleRunEventReads.add(query);
+      queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+      const read = queryClient.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false });
+      if (startsRead) void read.then(() => visibleRunEventReads.delete(query), () => visibleRunEventReads.delete(query));
+    } else {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueRef) });
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(issueRef) });
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
       // A final comment can race the last in-flight history fetch. Reconcile
@@ -1067,16 +1097,15 @@ function activityChangesTaskIdentity(
 
 function refreshMentionPoolForActivity(
   queryClient: QueryClient,
-  companyId: string,
+  queryKey: readonly unknown[],
   entityId: string | null,
   identityChanged: boolean,
 ) {
-  const queryKey = queryKeys.issues.mentionPool(companyId);
   if (identityChanged) {
     queryClient.invalidateQueries({ queryKey });
     return;
   }
-  const pool = queryClient.getQueryData<Issue[]>(queryKey);
+  const pool = queryClient.getQueryData<Pick<Issue, "id" | "identifier">[]>(queryKey);
   if (!pool) return;
   const cache = queryClient.getQueryCache();
   const query = cache.find({ queryKey, exact: true });
@@ -1096,7 +1125,7 @@ function refreshMentionPoolForActivity(
   if (index >= 0) {
     if (index > 0) {
       // Keep the freshness clock: a reorder is not a fetch.
-      queryClient.setQueryData<Issue[]>(
+      queryClient.setQueryData<Pick<Issue, "id" | "identifier">[]>(
         queryKey,
         [pool[index], ...pool.slice(0, index), ...pool.slice(index + 1)],
         { updatedAt: query.state.dataUpdatedAt },
@@ -1109,8 +1138,9 @@ function refreshMentionPoolForActivity(
     refresh = new Map();
     mentionPoolRefreshes.set(cache, refresh);
   }
-  const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
-  refresh.set(companyId, state);
+  const poolId = JSON.stringify(queryKey);
+  const state = refresh.get(poolId) ?? { lastRequestedAt: 0, timer: null };
+  refresh.set(poolId, state);
   if (state.timer !== null) return;
   // Count both the last completed fetch and the last one requested here, so a
   // burst that arrives before the refetch finishes cannot start another.
@@ -1296,7 +1326,9 @@ function buildActivityToast(
     };
   }
 
-  const changeDesc = describeIssueUpdate(details);
+  // System admission/retry puts work back on the queue; keep other changes audible.
+  const changeDesc = describeIssueUpdate(actorType === "system" && action === "issue.updated" && details?.status === "todo"
+    ? { ...details, status: undefined, reopened: false } : details);
   if (action === "issue.updated") {
     if (details?.source === "comment" || !changeDesc) return null;
     return {
@@ -1429,8 +1461,26 @@ function buildRunStatusToast(
   const title = `${name} run ${statusLabel}`;
 
   let body: string | undefined;
-  if (error) {
-    body = truncate(error, 100);
+  if (error || errorCode) {
+    // Keep known classifications; preserve an unknown failure's readable cause.
+    const code = (errorCode ?? error ?? "").split(":", 1)[0]!.toLowerCase();
+    // Show a cause only when it is plain words: paths, URLs, credentials and long ids stay in the run.
+    const cause = error ?? errorCode ?? "";
+    body = ({
+      provider_quota: "Error: usage limit reached",
+      claude_auth_required: "Error: not logged in to Claude",
+      acpx_auth_required: "Error: agent login required",
+      native_provider_runtime_missing: "Runtime missing",
+      native_provider_model_rejected: "Model unavailable",
+      native_provider_approval_required: "Approval required",
+      native_provider_usage_limit: "Usage limit reached",
+      sandbox_disk_full: "Disk full",
+    } as Record<string, string>)[code] ?? (code.startsWith("native_controller_recovery_")
+      ? "Automatic recovery blocked"
+      : /[/@=]|[A-Za-z0-9]{20,}/.test(cause) ? "Open the run for details." : truncate(cause.replace(
+          /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?::[a-z0-9]+(?:_[a-z0-9]+)*)*\b/gi,
+          token => token.toLowerCase().replaceAll("_", " ").replaceAll(":", ": "),
+        ), 100));
   } else if (triggerDetail) {
     body = `Trigger: ${triggerDetail}`;
   }
@@ -1691,6 +1741,18 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   });
 }
 
+function hasLocallySubmittedComment(
+  queryClient: QueryClient,
+  companyId: string,
+  issueId: string,
+  payload: Record<string, unknown>,
+): boolean {
+  const details = readRecord(payload.details);
+  const commentId = readString(details?.commentId)
+    ?? readString(readRecord(payload.notificationDetails)?.commentId);
+  return Boolean(commentId && hasLocalCommentSend(queryClient, companyId, issueId, commentId));
+}
+
 function invalidateActivityQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
@@ -1840,7 +1902,7 @@ function invalidateActivityQueries(
     }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.list(companyId),
-      predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
+      predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId), queryKeys.issues.mentionPoolIndex(companyId)),
     });
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
@@ -1854,12 +1916,14 @@ function invalidateActivityQueries(
       invalidateVisibleRowDetails(queryClient, companyId, entityId);
     }
     refreshTaskIndexForActivity(queryClient, companyId, ownActorActivity);
-    refreshMentionPoolForActivity(
-      queryClient,
-      companyId,
-      entityId,
-      activityChangesTaskIdentity(payload, action, details),
-    );
+    for (const poolKey of [queryKeys.issues.mentionPool(companyId), queryKeys.issues.mentionPoolIndex(companyId)]) {
+      refreshMentionPoolForActivity(
+        queryClient,
+        poolKey,
+        entityId,
+        activityChangesTaskIdentity(payload, action, details),
+      );
+    }
     const inboxMineUrgency =
       options?.inboxMineUrgency ??
       classifyInboxMineActivityRefresh(queryClient, companyId, payload, currentActor, {
@@ -1953,6 +2017,15 @@ function invalidateActivityQueries(
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        if (selfCommentActivity && action === "issue.comment_added" && !visibleIssueAgentActivity && !visibleIssueCommentActivity) {
+          // Another browser can be the same user. At the batch flush, only the
+          // browser with the matching pending/settled submission may skip its
+          // active comments read. The POST response can beat that flush.
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.issues.comments(ref), type: "active",
+            predicate: () => !hasLocallySubmittedComment(queryClient, companyId, entityId, payload),
+          });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
@@ -1965,6 +2038,15 @@ function invalidateActivityQueries(
             queryKey: queryKeys.issues.comments(ref),
             ...(visibleConversation || isBoardCommentAction ? undefined : invalidationOptions),
           });
+        }
+        // Continuous replies update run receipts without ending the run.
+        // Hidden tabs have no foreground poll to hand the live answer over.
+        if (action === "issue.comment_added" && actorType === "agent") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
+        }
+        // A server hold on a message (or its release) reaches the open page now, not on a reload.
+        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {
           // These cards are durable API objects, not streamed text. Refresh the
@@ -2425,7 +2507,24 @@ function handleLiveEvent(
       }
       const toast = buildRunStatusToast(payload, nameOf);
       if (toast && event.toastEligible === true && !suppressRunToast) {
-        gatedPushToast(gate, pushToast, "run-status", toast);
+        const notify = () => gatedPushToast(gate, pushToast, "run-status", toast);
+        if (payload.status === "failed" || payload.status === "timed_out") {
+          // Recovery labels are provisional: only an existing successor can
+          // silence an automatic failure. Exhaustion and a person's run win.
+          // Use the shared bounded, fresh GET; errors and timeouts fail open.
+          void api.get<HeartbeatRun>(`/heartbeat-runs/${readString(payload.runId)!}`, {
+            fresh: true, timeoutMs: 5_000,
+          }).then((run) => {
+            const personStarted = payload.invocationSource === "on_demand" || payload.triggerDetail === "manual" ||
+              run.invocationSource === "on_demand" || run.triggerDetail === "manual" ||
+              (!run.retryOfRunId && (run.contextSnapshot?.triggeredBy === "board" ||
+                ["issue.comment", "issue.comment.reopen"].includes(readString(run.contextSnapshot?.source) ?? "")));
+            if (!personStarted && !run.retryExhaustedReason && run.execution?.successorRunId) return;
+            notify();
+          }, notify);
+        } else {
+          notify();
+        }
       }
     }
     return;
@@ -2722,16 +2821,18 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     if (!visible) {
       wasHidden.current = true;
       hasNeededSocketRecovery.current = true;
-      invalidationBatcher.dispose();
       return;
     }
     if (!canConnectSocket || !liveCompanyId) return;
     if (wasHidden.current) {
       wasHidden.current = false;
-      // Reconcile events missed while hidden, including completed runs/issues.
+      // Frozen/offline pages still reconcile; ordinary hidden tabs keep listening.
       void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
     }
+  }, [visible, canConnectSocket, liveCompanyId, queryClient]);
 
+  useEffect(() => {
+    if (!canConnectSocket || !liveCompanyId) return;
     let closed = false;
     let reconnectAttempt = 0;
     let reconnectTimer: number | null = null;
@@ -2788,7 +2889,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       socket = nextSocket;
       let recoveryActive = true;
       const recoverQueries = createLiveQueryRecovery(queryClient,
-        () => !closed && recoveryActive && socket === nextSocket && getPageVisibility().visible,
+        () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isLiveReconciledQuery });
 
       nextSocket.onopen = () => {
@@ -2844,7 +2945,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             }
             return;
           }
-          if (!getPageVisibility().visible) return;
+          // Ours (group 13): a hidden page keeps reading live events, so a returning reader does not see stale chat.
           const currentActor = {
             userId: currentActorRef.current.userId,
             agentId: currentActorRef.current.agentId,
@@ -2867,7 +2968,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             liveCompanyId,
             pathnameRef.current,
             parsed,
-            pushToast,
+            (toast) => !closed && socket === nextSocket && getPageVisibility().visible &&
+              !(parsed.type === "heartbeat.run.status" &&
+                shouldSuppressRunStatusToastForVisibleIssue(queryClient, pathnameRef.current, parsed.payload ?? {}))
+              ? pushToast(toast) : null,
             gateRef.current,
             currentActor,
             { calmAttention: useCalmAttention, inboxMineUrgency },
@@ -2884,15 +2988,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      nextSocket.onerror = () => {
-        if (closed || socket !== nextSocket) return;
-        recoveryActive = false;
-        setConnectedScopeKey((current) => current === socketScopeKey ? null : current);
-        // Wait for onclose to drive the reconnect. Self-closing here is what
-        // produces the "closed before connection established" browser noise.
-      };
-
-      nextSocket.onclose = () => {
+      const handleDisconnect = () => {
         if (socket !== nextSocket) return;
         recoveryActive = false;
         socket = null;
@@ -2904,6 +3000,14 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         connectivity.reportSocketStatus("closed");
         startPolling();
         scheduleReconnect();
+      };
+      nextSocket.onclose = handleDisconnect;
+      nextSocket.onerror = () => {
+        if (closed || socket !== nextSocket) return;
+        // An error need not be followed by a peer close. Release the socket
+        // and take the same fallback and reconnect path immediately.
+        closeSocketQuietly(nextSocket, "socket_error");
+        handleDisconnect();
       };
     };
 
@@ -2924,8 +3028,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       closeSocketQuietly(activeSocket, "provider_unmount");
     };
   }, [
-    visible,
-    invalidationBatcher,
     queryClient,
     liveCompanyId,
     pushToast,
@@ -2938,7 +3040,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
   return (
     <CompanyLiveConnectionContext.Provider value={
-      visible && canConnectSocket && connectedScopeKey === socketScopeKey ? liveCompanyId : null
+      canConnectSocket && connectedScopeKey === socketScopeKey ? liveCompanyId : null
     }>
       <LiveEventSubscriptionContext.Provider value={subscriptionValue}>
         {children}

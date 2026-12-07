@@ -6,7 +6,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -229,6 +229,8 @@ function MarkdownIssueLink({
   //   - Privacy: don't prefetch / hover-preview an issue of unconfirmed
   //     readability. `data-mention-pending` marks the transient state for tests.
   const pending = !data;
+  const label = Children.toArray(children);
+  const leadingText = typeof label[0] === "string" ? label[0].match(/^([A-Z][A-Z0-9]*-\d+)\b([\s\S]*)$/i) : null;
 
   return (
     <Link
@@ -244,10 +246,12 @@ function MarkdownIssueLink({
       title={title}
       aria-label={issueLabel}
     >
-      {statusIconProps ? (
-        <StatusIcon {...statusIconProps} size="md" className="relative -top-px mr-1 inline-block h-4 w-4 align-middle" />
-      ) : null}
-      {children}
+      <span className="paperclip-markdown-issue-ref-key">
+        {statusIconProps ? (
+          <StatusIcon {...statusIconProps} size="md" className="relative -top-px mr-1 inline-block h-4 w-4 align-middle" />
+        ) : null}
+        {leadingText?.[1]}
+      </span>{leadingText ? leadingText[2] : label[0]}{label.slice(1)}
     </Link>
   );
 }

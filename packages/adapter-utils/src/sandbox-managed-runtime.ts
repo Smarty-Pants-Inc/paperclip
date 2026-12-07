@@ -1,8 +1,8 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
-import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileInHelper } from "./exec-file-helper.js";
 import {
   constants as fsConstants,
   createReadStream,
@@ -11,7 +11,6 @@ import {
 import os from "node:os";
 import { assertWorkspaceManifestDiskSpace, createWorkspaceManifest, WorkspaceManifestMap, workspacePaths, workspacePathMatcher, writeWorkspacePaths, isPathManifest, type WorkspacePaths } from "./workspace-manifest.js";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   buildRemoteGitDeltaBundleScript,
   GIT_SHALLOW_METADATA_EXIT_CODE,
@@ -67,7 +66,6 @@ import {
   type WorkspaceRestoreDiagnostic,
 } from "./workspace-restore-diagnostics.js";
 
-const execFile = promisify(execFileCallback);
 const SANDBOX_WORKSPACE_HEAVY_DIR_NAMES = [
   "node_modules",
   "vendor",
@@ -454,6 +452,12 @@ export interface SandboxTransferProgressOptions {
 
 export const MAX_SANDBOX_SYNC_TIMEOUT_MS = 30 * 60_000;
 
+/** Unknown directory sizes keep the baseline; known sizes get a bounded transfer budget. */
+export function sandboxSyncMinimumTimeoutMs(byteSize?: number): number {
+  if (typeof byteSize !== "number" || !Number.isSafeInteger(byteSize) || byteSize <= 0) return 60_000;
+  return Math.min(MAX_SANDBOX_SYNC_TIMEOUT_MS, 60_000 + Math.ceil(byteSize / 1024 ** 2) * 1_000);
+}
+
 export interface SandboxSyncOptions {
   minimumTimeoutMs?: number;
 }
@@ -756,7 +760,7 @@ async function bindWorkspaceSeedGitArchive(input: {
     await fs.mkdir(path.dirname(path.join(input.directory, headPath)), { recursive: true });
     if (snapshot.branchName === null) await fs.writeFile(path.join(input.directory, headPath), `${snapshot.headCommit}\n`);
     else {
-      await execFile("git", ["check-ref-format", "--branch", snapshot.branchName]);
+      await execFileInHelper("git", ["check-ref-format", "--branch", snapshot.branchName]);
       const ref = `refs/heads/${snapshot.branchName}`;
       const refPath = path.posix.join(relative, ".git", ref);
       await fs.mkdir(path.dirname(path.join(input.directory, refPath)), { recursive: true });
@@ -923,7 +927,9 @@ async function persistDurableSeedArchive(input: {
 }
 
 async function execTar(args: string[]): Promise<void> {
-  await execFile("tar", args, {
+  // Started by the helper process: a fork from this process blocks its main
+  // thread for a time that grows with its memory (see exec-file-helper.ts).
+  await execFileInHelper("tar", args, {
     env: {
       ...process.env,
       COPYFILE_DISABLE: "1",
@@ -1584,7 +1590,9 @@ export async function prepareSandboxManagedRuntime(input: {
         params.progressLabel,
         { sink: input.onRuntimeProgress, phase: params.statusPhase },
       );
-      const syncResult = await runStepSpan("workspace.transfer", () => syncIn(operations));
+      const syncResult = await runStepSpan("workspace.transfer", () => syncIn(operations, {
+        minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(params.progressBytes),
+      }));
       // Prefer the transport's own byte total. It is the real count for a
       // provider that has no host tarball to stat (a referenced project rides
       // a `directory` mapping). Fall back to the caller-supplied count when
@@ -1793,7 +1801,8 @@ export async function prepareSandboxManagedRuntime(input: {
             }
           };
           if (!stageWorkspace) {
-            await publishSeed();
+            // Adoption retains its per-run recovery archives above, but does not
+            // wait for optional shared-cache publication before the run starts.
             return;
           }
 

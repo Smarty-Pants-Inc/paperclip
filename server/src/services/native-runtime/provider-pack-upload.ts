@@ -1,4 +1,6 @@
+import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { logger } from "../../middleware/logger.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import { readProviderPackArchive, stageProviderPackArchive } from "./provider-pack-archive.js";
 import { requiredProviderAssetNames } from "./provider-pack-compatibility.js";
@@ -79,9 +81,17 @@ export async function uploadVerifiedProviderPack(input: {
   }
   if (!archive) await verifyDirectory();
   input.signal?.throwIfAborted();
+  // Smarty seam (never-OK): a delete never runs on an empty, root, dot, parent-traversing or non-canonical target.
+  if (!input.targetPath || input.targetPath === "." || input.targetPath === "/" || input.targetPath === ".."
+    || input.targetPath.startsWith("../") || input.targetPath.startsWith("./") || input.targetPath.includes("/../")
+    || input.targetPath.endsWith("/") || posix.normalize(input.targetPath) !== input.targetPath) {
+    logger.warn({ pack: posix.basename(input.targetPath) }, "Skipping unsafe provider pack target");
+    throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
+  }
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
-    command: "sh", args: ["-c", `rm -rf ${quote(input.targetPath)}`],
-    cwd: input.cwd, bypassSession: true, timeoutMs: 10_000,
+    command: "sh", args: ["-c", `rm -rf -- ${quote(input.targetPath)}`],
+    // Smarty seam: a multi-gigabyte old pack on a busy sandbox can outlast 10 s (the reason for e1e16dd3, reverted).
+    cwd: input.cwd, bypassSession: true, timeoutMs: 120_000,
   }));
   if (cleared.exitCode !== 0 || cleared.timedOut) {
     throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");

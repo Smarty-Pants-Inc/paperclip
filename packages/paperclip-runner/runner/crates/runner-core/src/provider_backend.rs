@@ -28,7 +28,7 @@ use crate::durable::{
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
     PendingToolCall, ProviderBridgeError, ProviderToolBridge, ToolResult, EXPIRED_RESULT_CODE,
-    MAX_PENDING_CALLS, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
+    MAX_PENDING_CALLS, RESULT_STORE_DIRECTORY, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
 };
 use crate::provider_events::{
     codex_context_usage, normalize_codex_notification, normalize_codex_notification_in,
@@ -80,7 +80,7 @@ fn invalid_tool_call_result(
 }
 
 fn serialize_provider_state(state: &CodexProviderState) -> Result<Vec<u8>, DurableRunnerError> {
-    let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
+    let bytes = serde_json::to_vec(state).map_err(|error| {
         DurableRunnerError::invalid(format!("failed to serialize Codex provider state: {error}"))
     })?;
     if bytes.len() as u64 > MAX_PROVIDER_STATE_BYTES {
@@ -473,6 +473,11 @@ fn restart_lost_turn_is_continuable(provider: &str) -> bool {
     matches!(provider, "codex" | "opencode")
 }
 
+/// Longest wait, at a failed provider launch, for the process and process
+/// group this runner just stopped to leave the process table. A group member
+/// the kill reached can stay visible until its parent collects it.
+const FAILED_STARTUP_GONE_PROOF_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// True only when signal 0 reports that no such process (or process group)
 /// exists. A live process, a permission error, or an invalid id is not proof.
 #[cfg(unix)]
@@ -497,6 +502,7 @@ fn local_process_definitely_gone(_id: u32, _group: bool) -> bool {
 fn facade_provider_name(provider: &str) -> &'static str {
     match provider {
         "opencode" => "OpenCode",
+        "pi_rpc" => "Pi",
         "cursor_cloud" => "Cursor Cloud",
         _ => "Codex",
     }
@@ -506,7 +512,10 @@ fn validate_proxy_run_result(
     state: &CodexProviderState,
     params: &Value,
 ) -> Result<(Value, String, String), DurableRunnerError> {
-    if !matches!(state.config.provider.as_str(), "opencode" | "cursor_cloud") {
+    if !matches!(
+        state.config.provider.as_str(),
+        "opencode" | "pi_rpc" | "cursor_cloud"
+    ) {
         return Err(DurableRunnerError::invalid(
             "paperclip/runResult is reserved for verified provider proxies",
         ));
@@ -947,6 +956,13 @@ fn terminal_events(
                 }),
             },
         ];
+    }
+    if state.config.provider == "pi_rpc"
+        && event_type == "turn.completed"
+        && state.config.conversation_mode.as_deref() == Some("conversation")
+        && state.active_provider_result_fingerprint.is_none()
+    {
+        return Vec::new(); // Core resolves the bound final reply as a conversation yield.
     }
     // Once the correlated semantic-tool result has been accepted, Paperclip's
     // bounded controller finalizer may interrupt the provider after the result
@@ -1722,7 +1738,7 @@ impl CodexProviderState {
                     !matches!(disposition, "done" | "blocked" | "needs_review" | "yielded")
                         || !matches!(
                             self.config.provider.as_str(),
-                            "codex" | "opencode" | "cursor_cloud"
+                            "codex" | "opencode" | "pi_rpc" | "cursor_cloud"
                         )
                 })
             || (matches!(
@@ -2026,9 +2042,17 @@ pub struct CodexCommandExecutor {
     cursor_cloud_launch_profile: Option<CursorCloudLaunchProfile>,
     startup_command: Option<ProviderStartupCommand>,
     startup_evidence_error: Option<DurableRunnerError>,
+    /// This runner process retired the fence of a provider launch that failed
+    /// (see `retire_failed_startup_proven_gone`). It may drain, suspend and
+    /// shut down, but it never launches the provider again: the next run does.
+    failed_startup_retired: bool,
     recovery_pending_effects: Option<usize>,
     awaiting_new_run_attach: bool,
     unsaved_frame_state: std::cell::Cell<bool>,
+    /// The runner acknowledged events that the saved queue still holds. A
+    /// crash replays at most that one batch, and the runner's receipt journal
+    /// recognizes every event in it.
+    unsaved_acknowledgement: std::cell::Cell<bool>,
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
@@ -2047,9 +2071,11 @@ impl CodexCommandExecutor {
             cursor_cloud_launch_profile: None,
             startup_command: None,
             startup_evidence_error: None,
+            failed_startup_retired: false,
             recovery_pending_effects: None,
             awaiting_new_run_attach: false,
             unsaved_frame_state: std::cell::Cell::new(false),
+            unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
@@ -2260,6 +2286,13 @@ impl CodexCommandExecutor {
         generation: u64,
     ) -> Result<(), DurableRunnerError> {
         self.assert_startup_admitted()?;
+        if self.failed_startup_retired {
+            // No hidden retry: the launch that failed in this runner process
+            // was retired so the run can end; only the next run starts again.
+            return Err(DurableRunnerError::invalid(
+                "provider startup failed in this runner process; the next run restores the saved session",
+            ));
+        }
         let state = self
             .state
             .as_mut()
@@ -2357,7 +2390,7 @@ impl CodexCommandExecutor {
             args.splice(position..position, attachment_args);
         }
         self.begin_startup(trigger, generation)?;
-        CodexProvider::start_with_tools_observed(
+        let launched = CodexProvider::start_with_tools_observed(
             &state.config,
             state.tool_bridge.authorized_tools().cloned(),
             state.thread_id.as_deref(),
@@ -2375,7 +2408,18 @@ impl CodexCommandExecutor {
                     crate::local_runner::LocalRunnerError::invalid(error.to_string())
                 })
             },
-        )
+        );
+        if launched.is_err() {
+            // The launch itself failed. When this runner stopped the provider
+            // and saw it gone, the fence has nothing left to guard. A failed
+            // retirement keeps the fence; the launch error is what is reported.
+            let _ = self.retire_failed_startup_proven_gone(
+                &|pid| local_process_definitely_gone(pid, false),
+                &|group| local_process_definitely_gone(group, true),
+                FAILED_STARTUP_GONE_PROOF_WINDOW,
+            );
+        }
+        launched
         .and_then(|mut provider| {
             provider.restore_descendant_thread_identities(&state.descendant_thread_ids);
             if state.config.provider == "cursor_cloud" && state.active_provider_turn_id.is_none() {
@@ -2484,6 +2528,9 @@ impl CodexCommandExecutor {
     /// still run, a startup that failed spawn or was rejected by the provider
     /// (a real provider failure that needs reconciliation), and a session that
     /// recovery deliberately closed.
+    ///
+    /// A rejected or exited launch has one more way out, taken by the runner
+    /// that saw it fail and not here: `retire_failed_startup_proven_gone`.
     fn retire_orphaned_startup_attempt(
         &mut self,
         process_gone: &dyn Fn(u32) -> bool,
@@ -2545,6 +2592,85 @@ impl CodexCommandExecutor {
         Ok(())
     }
 
+    /// A provider launch that failed while restoring a settled checkpoint is
+    /// retired by the runner that saw it fail, at the failure, when that
+    /// runner proved the launch can no longer act:
+    ///
+    /// - the launch itself failed (`initialize`, `thread_open` or
+    ///   `thread_read`): the provider crashed, exited, rejected the request or
+    ///   gave no reply, so no work was admitted and the saved thread is
+    ///   unchanged; and
+    /// - this runner stopped its direct child and collected its exit
+    ///   (`directChildExitObserved`); for a provider that gave no reply, that
+    ///   is the runner's own stop of it; and
+    /// - the recorded process and process group are gone, within `window`; and
+    /// - the state is the settled checkpoint that run.attach restores
+    ///   (`prepared` over a saved thread that a provider process once served).
+    ///
+    /// The state is then that checkpoint again, so this runner can drain,
+    /// suspend and shut down, and the next run's run.attach restores the same
+    /// thread. This runner never launches the provider again (`begin_startup`).
+    ///
+    /// Every other failed launch keeps its fence: an exit this runner did not
+    /// collect, a process or group that may still run, a spawn that failed, a
+    /// started provider refused at admission, a rollover, a first launch with
+    /// no saved thread, and a session with an open or unknown turn.
+    fn retire_failed_startup_proven_gone(
+        &mut self,
+        process_gone: &dyn Fn(u32) -> bool,
+        group_gone: &dyn Fn(u32) -> bool,
+        window: std::time::Duration,
+    ) -> Result<bool, DurableRunnerError> {
+        if self.provider.is_some() || self.startup_evidence_error.is_some() {
+            return Ok(false);
+        }
+        let Some(state) = self.state.as_ref() else {
+            return Ok(false);
+        };
+        let Some(attempt) = state.startup_attempt.clone() else {
+            return Ok(false);
+        };
+        let settled_checkpoint = state.lifecycle == "prepared"
+            && state.thread_id.is_some()
+            && state.provider_process_generation > 0
+            && state.active_provider_turn_id.is_none()
+            && !state.ambiguous_turn_start_pending;
+        let launch_failed = attempt.phase == ProviderStartupPhase::InitializationFailed
+            && attempt.trigger != ProviderStartupTrigger::Rollover
+            && matches!(
+                attempt.failed_stage,
+                Some(
+                    ProviderStartupStage::Initialize
+                        | ProviderStartupStage::ThreadOpen
+                        | ProviderStartupStage::ThreadRead
+                )
+            );
+        if !settled_checkpoint || !launch_failed || !attempt.direct_child_exit_observed {
+            return Ok(false);
+        }
+        let (Some(pid), Some(group)) = (attempt.process_id, attempt.process_group_id) else {
+            return Ok(false);
+        };
+        let deadline = std::time::Instant::now() + window;
+        while !(process_gone(pid) && group_gone(group)) {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut next = state.clone();
+        next.startup_attempt = None;
+        next.push_terminal_event(NormalizedProviderEvent {
+            event_type: "harness.diagnostic".to_owned(),
+            priority: EventPriority::P0,
+            payload: json!({"code":"provider_startup_retired", "startup": attempt}),
+        })?;
+        self.persist_state(&next)?;
+        self.state = Some(next);
+        self.failed_startup_retired = true;
+        Ok(true)
+    }
+
     fn load_state_without_provider(&mut self) -> Result<(), DurableRunnerError> {
         let path = self.state_path();
         let mut file = match open_private_regular_file(&path) {
@@ -2571,6 +2697,9 @@ impl CodexCommandExecutor {
         let mut state: CodexProviderState = serde_json::from_slice(&input).map_err(|error| {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
+        state
+            .tool_bridge
+            .attach_result_store(self.state_dir.join(RESULT_STORE_DIRECTORY));
         state.tool_bridge.attach_existing_run().map_err(|error| {
             DurableRunnerError::invalid(format!(
                 "Codex semantic tool state could not be reattached: {error}"
@@ -3132,12 +3261,32 @@ impl CodexCommandExecutor {
         let bytes = serialize_provider_state(state)?;
         if fs::read(self.state_path()).is_ok_and(|saved| saved == bytes) {
             self.unsaved_frame_state.set(false);
+            self.unsaved_acknowledgement.set(false);
             return Ok(());
         }
         state.validate()?;
         self.write_state_bytes(&bytes)?;
+        state.tool_bridge.prune_result_store();
         self.unsaved_frame_state.set(false);
+        self.unsaved_acknowledgement.set(false);
         Ok(())
+    }
+
+    /// Saves the queue an acknowledgement trimmed, when no save has carried it
+    /// yet. It runs before every event hand-off, so the saved queue never
+    /// holds more acknowledged events than the one batch handed off last,
+    /// which is what the runner's receipt journal can recognize after a crash.
+    /// It also runs before every command except a tool result (whose own save
+    /// precedes its reply) and when the executor stops.
+    fn save_acknowledged_events(&self) -> Result<(), DurableRunnerError> {
+        if !self.unsaved_acknowledgement.get() {
+            return Ok(());
+        }
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
+        self.persist_state(state)
     }
 
     fn record_saved_trace_interpretations(&mut self) {
@@ -3175,7 +3324,14 @@ impl CodexCommandExecutor {
     fn persist_state(&self, state: &CodexProviderState) -> Result<(), DurableRunnerError> {
         state.validate()?;
         let bytes = serialize_provider_state(state)?;
-        self.write_state_bytes(&bytes)
+        self.write_state_bytes(&bytes)?;
+        // The saved state is now the only authority for which result bodies
+        // are still needed; files it does not reference are released.
+        state.tool_bridge.prune_result_store();
+        // Every saved state is the current one or its successor, so it
+        // carries any queue an acknowledgement trimmed.
+        self.unsaved_acknowledgement.set(false);
+        Ok(())
     }
 
     fn write_state_bytes(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
@@ -3199,7 +3355,7 @@ impl CodexCommandExecutor {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &path)?;
+            crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
             #[cfg(unix)]
             File::open(&self.state_dir)?.sync_all()?;
             Ok(())
@@ -3283,6 +3439,7 @@ impl CodexCommandExecutor {
             }
         } else {
             let mut tool_bridge = ProviderToolBridge::default();
+            tool_bridge.attach_result_store(self.state_dir.join(RESULT_STORE_DIRECTORY));
             tool_bridge.prepare(tool_set).map_err(|error| {
                 DurableRunnerError::invalid(format!("run.prepare tool contract rejected: {error}"))
             })?;
@@ -3599,10 +3756,18 @@ impl CodexCommandExecutor {
                 next_state.config.include_skill_instructions = config.include_skill_instructions;
                 upgraded_skill_config = true;
             }
-            if next_state.config.provider == "cursor_cloud"
-                && config.provider == "cursor_cloud"
+            if matches!(
+                next_state.config.provider.as_str(),
+                "cursor_cloud" | "pi_rpc"
+            ) && config.provider == next_state.config.provider
                 && self.provider.is_none()
-                && next_state.lifecycle == "prepared"
+                && (next_state.lifecycle == "prepared"
+                    || (config.provider == "pi_rpc"
+                        && self.awaiting_new_run_attach
+                        && matches!(
+                            next_state.lifecycle.as_str(),
+                            "session_open" | "provider_exited"
+                        )))
             {
                 next_state.config.instructions = config.instructions.clone();
             }
@@ -4347,9 +4512,11 @@ impl CodexCommandExecutor {
         // Record cause and pending identities before touching the provider.
         self.persist_state(&next_state)?;
         self.state = Some(next_state);
-        self.ensure_provider()?.interrupt_turn().map_err(|error| {
-            DurableRunnerError::invalid(format!("Codex turn interrupt failed: {error}"))
-        })?;
+        self.ensure_provider()?
+            .interrupt_turn(Some(reason))
+            .map_err(|error| {
+                DurableRunnerError::invalid(format!("Codex turn interrupt failed: {error}"))
+            })?;
         Ok(CommandExecution::result(json!({
             "status": "interrupt_requested",
             "reason": reason,
@@ -4451,9 +4618,12 @@ impl CodexCommandExecutor {
             .get("text")
             .and_then(Value::as_str)
             .ok_or_else(|| DurableRunnerError::invalid("turn.steer payload.text is required"))?;
-        self.ensure_provider()?.steer_turn(text).map_err(|error| {
-            DurableRunnerError::invalid(format!("Codex turn steer failed: {error}"))
-        })?;
+        let correlation_id = payload.get("correlationId").and_then(Value::as_str);
+        self.ensure_provider()?
+            .steer_turn(text, correlation_id)
+            .map_err(|error| {
+                DurableRunnerError::invalid(format!("Codex turn steer failed: {error}"))
+            })?;
         Ok(CommandExecution::result(json!({"status": "steered"})))
     }
 
@@ -5874,7 +6044,7 @@ impl CodexCommandExecutor {
                                 "prompt": prompt,
                                 "input": question_set,
                                 "origin": {
-                                    "adapter": match state.config.provider.as_str() { "opencode" => "opencode-server", "cursor_cloud" => "cursor-cloud-api", _ => "codex-app-server" },
+                                    "adapter": match state.config.provider.as_str() { "opencode" => "opencode-server", "pi_rpc" => "pi-rpc", "cursor_cloud" => "cursor-cloud-api", _ => "codex-app-server" },
                                     "provider": state.config.provider,
                                     "method": "item/tool/requestUserInput",
                                 },
@@ -5890,6 +6060,7 @@ impl CodexCommandExecutor {
                 }
                 CodexProviderEvent::Exited {
                     exit_code,
+                    signal,
                     success,
                     completed_turn_authoritative,
                     completed_turn_observed_by_process,
@@ -5899,12 +6070,36 @@ impl CodexCommandExecutor {
                 } => {
                     self.save_unsaved_frame_state()?;
                     self.record_saved_trace_interpretations();
+                    let last_output_age_ms = self
+                        .provider
+                        .as_ref()
+                        .and_then(|provider| provider.last_output_age_ms());
+                    let stderr_tail = self
+                        .provider
+                        .as_mut()
+                        .map(|provider| provider.recent_stderr_tail());
                     self.provider = None;
                     if !success {
                         let state = self
                             .state
                             .as_mut()
                             .expect("Codex state remains available while polling");
+                        // Diagnostic only: session.failed does not reach the run's
+                        // events, so record the process exit where it does. A
+                        // regular, non-fatal push: it never changes the runner's flow.
+                        let _ = state.push_event(NormalizedProviderEvent {
+                            event_type: "harness.diagnostic".to_owned(),
+                            priority: EventPriority::P0,
+                            payload: json!({
+                                "provider": state.config.provider,
+                                "code": "provider_process_exited",
+                                "exitCode": exit_code,
+                                "signal": signal,
+                                "lastOutputAgeMs": last_output_age_ms,
+                                "stderrTail": stderr_tail,
+                                "processGeneration": process_generation,
+                            }),
+                        });
                         // The durable terminal remains the run outcome. Use the
                         // provider's generation correlation only to decide
                         // whether this separate session exit belongs to that
@@ -5927,6 +6122,7 @@ impl CodexCommandExecutor {
                                 "provider": state.config.provider,
                                 "code": "provider_exited",
                                 "exitCode": exit_code,
+                                "signal": signal,
                                 "expected": success,
                                 "previousTurnCompleted": completed_turn_authoritative,
                                 "completedByExitedProcess": completed_turn_observed_by_process,
@@ -6016,6 +6212,12 @@ impl CommandExecutor for CodexCommandExecutor {
         });
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
+            if command.command_type != "semantic_tool.result" {
+                // A tool result saves the state itself before its reply, and
+                // that save carries the trimmed queue. Every other command
+                // starts from a saved queue with no acknowledged event in it.
+                self.save_acknowledged_events()?;
+            }
             self.restore()?;
             if self.awaiting_new_run_attach
                 && !matches!(
@@ -6154,6 +6356,7 @@ impl CommandExecutor for CodexCommandExecutor {
             return Err(error.clone());
         }
         self.save_before_provider_writes(false)?;
+        self.save_acknowledged_events()?;
         Ok(self
             .state
             .as_ref()
@@ -6203,6 +6406,20 @@ impl CommandExecutor for CodexCommandExecutor {
         Ok(drained.next_drain_deadline)
     }
 
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        if !self.provider_poll_is_live() {
+            return None;
+        }
+        self.provider.as_ref().map(|provider| {
+            provider.event_source().with_buffered(
+                self.state
+                    .as_ref()
+                    .is_some_and(|state| !state.pending_events.is_empty()),
+            )
+        })
+    }
+
     fn provider_poll_is_live(&self) -> bool {
         self.provider.is_some()
             && self.state.as_ref().is_some_and(|state| {
@@ -6226,19 +6443,42 @@ impl CommandExecutor for CodexCommandExecutor {
         if count == 0 {
             return Ok(());
         }
-        let mut next_state = self
+        let state = self
             .state
-            .clone()
+            .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        if count > next_state.pending_events.len() {
+        if count > state.pending_events.len() {
             return Err(DurableRunnerError::invalid(
                 "provider event acknowledgement exceeded the pending prefix",
             ));
         }
-        next_state.pending_events.drain(..count);
-        next_state.refill_pending_events();
-        self.persist_state(&next_state)?;
-        self.state = Some(next_state);
+        if state.tool_bridge.pending_calls().next().is_none() {
+            // No tool call is in flight, so nothing promises a save soon, and
+            // recovery reads this saved queue: a settled session may re-bind
+            // only when it is empty (rebinds_settled_opencode_session), and a
+            // terminal batch must not come back once it was acknowledged.
+            // Save the trimmed queue now, as an acknowledgement always did.
+            let mut next_state = state.clone();
+            next_state.pending_events.drain(..count);
+            next_state.refill_pending_events();
+            self.persist_state(&next_state)?;
+            self.state = Some(next_state);
+            return Ok(());
+        }
+        // A tool call is in flight, and its result is saved before its reply:
+        // that save carries this trim. Dropping the acknowledged prefix only
+        // trims the queue: the runner committed those events to its outbox
+        // first, and its receipt journal recognizes a copy that a crash
+        // leaves here, as it does for a crash between its own save and this
+        // acknowledgement. No reader treats a session with a pending call as
+        // settled. Should the result not come, the trim is saved before the
+        // next event hand-off, the next command that is not a tool result,
+        // and the executor's stop. It is not unsaved frame state: nothing
+        // has to wait for it before a provider write.
+        let state = self.state.as_mut().expect("provider state is present");
+        state.pending_events.drain(..count);
+        state.refill_pending_events();
+        self.unsaved_acknowledgement.set(true);
         Ok(())
     }
 
@@ -6248,8 +6488,11 @@ impl CommandExecutor for CodexCommandExecutor {
         // attempted against the persisted session instead of reporting a
         // successful no-op from an empty in-memory provider slot.
         self.restore()?;
+        // A failed save of the trimmed queue must not leave the provider
+        // running: stop it first, then report the save.
+        let saved = self.save_acknowledged_events();
         self.stop_owned_provider()?;
-        Ok(())
+        saved
     }
 
     fn reconcile_terminal_delivery(
@@ -6258,7 +6501,9 @@ impl CommandExecutor for CodexCommandExecutor {
         // A fresh terminal-delivery process has no provider handle. Validate
         // its retained state without starting a provider merely to stop it.
         // If this process already owns a handle, stop only that exact handle.
+        let saved = self.save_acknowledged_events();
         self.stop_owned_provider()?;
+        saved?;
         if self.state.is_none() {
             self.load_state_without_provider()?;
         }
@@ -6724,9 +6969,151 @@ mod tests {
         }
 
         #[test]
-        fn restart_keeps_a_rejected_or_previously_saved_initialization_fence() {
-            // A provider that answered with a rejection (no `noReply`), and a
-            // fact saved by a runner that predates the field, stay fenced.
+        fn a_failed_launch_is_retired_only_when_this_runner_saw_its_provider_gone() {
+            fn runner_command(id: &str, sequence: u64, command_type: &str) -> Command {
+                Command {
+                    schema: "paperclip.prp.command.v1".to_owned(),
+                    command_id: id.to_owned(),
+                    controller_seq: sequence,
+                    command_type: command_type.to_owned(),
+                    issued_at: "2026-08-24T00:00:00.000Z".to_owned(),
+                    deadline_at: None,
+                    precondition: None,
+                    payload: json!({}),
+                }
+            }
+            fn launches(directory: &std::path::Path) -> usize {
+                fs::read_to_string(directory.join("launches"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            }
+
+            // The launch that restores a saved thread fails: the provider is
+            // killed, exits, or answers with a rejection. This runner stops its
+            // child and collects the exit, so nothing can act for the launch.
+            // The run must still end cleanly (drain, suspend, shutdown), the
+            // saved thread stays for the next run, and this runner never
+            // launches the provider a second time.
+            for (kind, on_resume, signal, exit_code) in [
+                ("crash", "kill -KILL $$", json!(9), Value::Null),
+                ("exit", "exit 7", Value::Null, json!(7)),
+                (
+                    "rejection",
+                    r#"printf '%s\n' '{"id":2,"error":{"code":-32600,"message":"no rollout found"}}'"#,
+                    Value::Null,
+                    Value::Null,
+                ),
+            ] {
+                // A settled checkpoint (`prepared` over a saved thread) whose
+                // provider is a real process: `/bin/sh` answers `initialize`,
+                // records each launch, and runs `on_resume` when it is asked
+                // to reopen the saved thread.
+                let directory = std::env::temp_dir().join(format!(
+                    "paperclip-failed-launch-suspends-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                fs::create_dir_all(&directory).unwrap();
+                let script = format!(
+                    r#"
+echo launch >> '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"id":1,"result":{{}}}}' ;;
+    *'"method":"thread/resume"'*) {on_resume} ;;
+  esac
+done
+"#,
+                    directory.join("launches").display()
+                );
+                let mut executor = CodexCommandExecutor::new(&directory);
+                let mut state = opencode_result_state();
+                state.config.provider = "codex".to_owned();
+                state.config.driver = "codex_app_server".to_owned();
+                state.config.command = PathBuf::from("/bin/sh");
+                state.config.args = vec!["-c".to_owned(), script];
+                state.config.model = None;
+                state.lifecycle = "prepared".to_owned();
+                state.provider_process_generation = 1;
+                state.active_provider_turn_id = None;
+                executor.state = Some(state);
+                executor.save_state().unwrap();
+
+                executor
+                    .execute(&runner_command("open", 1, "session.open"))
+                    .expect_err("the provider launch fails");
+                assert_eq!(launches(&directory), 1, "{kind}");
+
+                for (sequence, command_type) in [
+                    (2, "runner.drain"),
+                    (3, "runner.suspend"),
+                    (4, "runner.shutdown"),
+                ] {
+                    let done = executor
+                        .execute(&runner_command(command_type, sequence, command_type))
+                        .unwrap_or_else(|error| panic!("{kind}: {command_type}: {error}"));
+                    assert_eq!(done.result["status"], "completed", "{kind}: {command_type}");
+                }
+                executor
+                    .shutdown()
+                    .unwrap_or_else(|error| panic!("{kind}: shutdown: {error}"));
+
+                let saved: CodexProviderState =
+                    serde_json::from_slice(&fs::read(executor.state_path()).unwrap()).unwrap();
+                assert!(saved.startup_attempt.is_none(), "{kind}");
+                assert_eq!(saved.lifecycle, "prepared", "{kind}");
+                assert_eq!(saved.thread_id.as_deref(), Some("thread-1"), "{kind}");
+                assert_eq!(saved.provider_process_generation, 1, "{kind}");
+                let events = executor.retained_events().unwrap();
+                let retired = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "harness.diagnostic"
+                            && event.payload["code"] == "provider_startup_retired"
+                    })
+                    .unwrap_or_else(|| panic!("{kind}: the retirement is reported"));
+                let startup = &retired.payload["startup"];
+                assert_eq!(startup["phase"], "initialization_failed", "{kind}");
+                assert_eq!(startup["failedStage"], "thread_open", "{kind}");
+                assert_eq!(startup["trigger"], "ensure", "{kind}");
+                assert_eq!(startup["directChildExitObserved"], true, "{kind}");
+                if kind == "rejection" {
+                    // The provider is alive after its answer; the exit is this
+                    // runner's stop of it (a signal, or its exit on closed input).
+                    assert!(
+                        startup["signal"].is_null() != startup["exitCode"].is_null(),
+                        "{startup}"
+                    );
+                } else {
+                    assert_eq!(startup["signal"], signal, "{kind}");
+                    assert_eq!(startup["exitCode"], exit_code, "{kind}");
+                }
+                assert_eq!(startup["command"]["commandType"], "session.open", "{kind}");
+
+                // No hidden retry: this runner refuses to launch again.
+                let again = executor
+                    .execute(&runner_command("open-again", 5, "session.open"))
+                    .expect_err("this runner does not launch the provider again");
+                assert!(
+                    again
+                        .to_string()
+                        .contains("provider startup failed in this runner process"),
+                    "{kind}: {again}"
+                );
+                assert_eq!(launches(&directory), 1, "{kind}");
+                drop(executor);
+
+                // The next runner process finds the settled checkpoint, unfenced.
+                let next = reload_and_retire(&directory);
+                assert!(next.assert_startup_admitted().is_ok(), "{kind}");
+                assert_eq!(next.state.as_ref().unwrap().lifecycle, "prepared");
+                assert_eq!(launches(&directory), 1, "{kind}");
+                fs::remove_dir_all(directory).unwrap();
+            }
+
+            // Unknown outcome: a provider that answered with a rejection (no
+            // `noReply`) and whose exit no runner collected, and a fact saved
+            // by a runner that predates the field, stay fenced.
             let pid = exited_process_group();
             let directory = orphaned_startup_fixture(
                 "rejected-startup",
@@ -6738,6 +7125,7 @@ mod tests {
             )
             .unwrap();
             assert!(saved["startupAttempt"].get("noReply").is_none());
+            assert_eq!(saved["startupAttempt"]["directChildExitObserved"], false);
             assert!(reload_and_retire(&directory)
                 .assert_startup_admitted()
                 .is_err());
@@ -7307,6 +7695,11 @@ done
         assert_eq!(terminal.len(), 1);
         assert_eq!(terminal[0].event_type, "run.terminal");
         assert_eq!(terminal[0].payload["reportedWorkDisposition"], "done");
+        assert!(state.validate().is_ok());
+        state.config.provider = "pi_rpc".to_owned();
+        state.config.driver = "pi_rpc".to_owned();
+        state.config.provider_version = "pi-rpc-v1".to_owned();
+        assert!(validate_proxy_run_result(&state, &params).is_ok());
         assert!(state.validate().is_ok());
     }
 
@@ -8363,6 +8756,68 @@ done
         ] {
             assert_eq!(payload.pointer(path), Some(&Value::Null), "{path}");
         }
+    }
+
+    // Unit test agreed: the serializer must preserve nested durable results without pretty-print overhead.
+    #[test]
+    fn compact_provider_state_round_trips_nested_bridge_results() {
+        let mut state = opencode_result_state();
+        state.config.provider = "codex".to_owned();
+        state.config.driver = "codex_app_server".to_owned();
+        let operation = crate::provider_bridge::AuthorizedTool {
+            operation_id: "get_task_context".to_owned(),
+            version: 1,
+            description: "Read the active task context.".to_owned(),
+            input_schema: json!({"type": "object"}),
+            response_schema: json!({"type": "object"}),
+        };
+        state
+            .tool_bridge
+            .prepare(AuthorizedToolSet {
+                schema: TOOL_SET_SCHEMA.to_owned(),
+                schema_version: 1,
+                catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                    .unwrap(),
+                operations: vec![operation],
+            })
+            .unwrap();
+        for index in 0..128 {
+            let call_id = format!("call-{index}");
+            state
+                .tool_bridge
+                .begin_call(call_id.clone(), "get_task_context".to_owned(), json!({}))
+                .unwrap();
+            state
+                .tool_bridge
+                .apply_result(ToolResult {
+                    call_id,
+                    operation_id: "get_task_context".to_owned(),
+                    result: json!({"task": {"id": index, "status": "completed",
+                        "details": {"summary": "Finished the assigned work.",
+                            "evidence": [{"path": "result.txt", "verified": true}]}}}),
+                    is_error: false,
+                })
+                .unwrap();
+        }
+        let pretty = serde_json::to_vec_pretty(&state).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-compact-provider-state-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let executor = CodexCommandExecutor::new(&directory);
+        executor.persist_state(&state).unwrap();
+        let bytes = fs::read(executor.state_path()).unwrap();
+        let mut restored = CodexCommandExecutor::new(&directory);
+        restored.load_state_without_provider().unwrap();
+        assert_eq!(restored.state.as_ref(), Some(&state));
+        fs::remove_dir_all(directory).unwrap();
+        println!(
+            "provider state with 128 completed nested bridge results: pretty={} compact={} reduction={:.2}%",
+            pretty.len(),
+            bytes.len(),
+            100.0 * (pretty.len() - bytes.len()) as f64 / pretty.len() as f64
+        );
+        assert!(bytes.len() < pretty.len());
     }
 
     #[test]

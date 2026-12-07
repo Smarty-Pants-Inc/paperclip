@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, FileCheck2 } from "lucide-react";
-import type { ConversationTaskHandoff, IssueSummary } from "@paperclipai/shared";
+import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import type { SuggestTasksInteraction } from "@/lib/issue-thread-interactions";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
@@ -9,7 +9,7 @@ import { Link } from "@/lib/router";
 import { StatusIcon } from "@/components/StatusIcon";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { resolveTaskStatusPresentation, taskStatusIconProps, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 
 // Presentation-only memory. It contains no task text or authority, and prevents
 // revisiting a conversation from replaying its task-creation celebration.
@@ -121,20 +121,29 @@ export function CoordinatorTaskMotion({
 
 /** A server-confirmed task identity. This is also shared by native create_task
  * handoffs, so both creation paths settle into the same card. */
-export function CoordinatorCreatedTaskLink({ task, createdAt }: {
+export function CoordinatorCreatedTaskLink({ task, createdAt, compact = false }: {
+  compact?: boolean;
   createdAt?: Date | string | null;
-  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
-    & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
+  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; deleted?: boolean; currentTask?: TaskStatusPresentationInput | null }
+    & Partial<Omit<TaskStatusPresentationInput, "id" | "status">>;
 }) {
-  return <Link to={`/issues/${task.identifier ?? task.issueId}`} className="coordinator-created-task">
-    {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
+  const className = `coordinator-created-task${compact ? " coordinator-created-task-compact" : ""}`;
+  // Null explicitly marks history without a current server read. Direct callers
+  // (handoffs and summary batches) already supply current task state themselves.
+  const currentTask = task.currentTask === null ? null : task.currentTask
+    ?? (task.status ? { ...task, id: task.issueId, status: task.status } : null);
+  const stateLabel = currentTask ? resolveTaskStatusPresentation(currentTask).label : "Created";
+  const content = <>
+    {currentTask && !task.deleted ? <StatusIcon {...taskStatusIconProps(currentTask)} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
     <span className="min-w-0 flex-1">
       <span className="block truncate text-sm font-medium">{task.title}</span>
-      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · Created</span>
+      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · {task.deleted ? "Deleted" : stateLabel}</span>
     </span>
     {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
-    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-  </Link>;
+    <ArrowUpRight className={`size-4 shrink-0 text-muted-foreground${task.deleted ? " invisible" : ""}`} aria-hidden="true" />
+  </>;
+  return task.deleted ? <div className={className}>{content}</div>
+    : <Link to={`/issues/${task.identifier ?? task.issueId}`} className={className}>{content}</Link>;
 }
 
 function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteraction }) {
@@ -150,14 +159,12 @@ function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteractio
   return <div className="divide-y divide-border">
     {tasks.map(task => {
       const summary = query.data?.find(candidate => candidate.id === task.issueId);
-      return <CoordinatorCreatedTaskLink key={task.issueId} createdAt={interaction.resolvedAt} task={{
+      return <CoordinatorCreatedTaskLink compact key={task.issueId} createdAt={interaction.resolvedAt} task={{
+        ...(summary ? taskStatusIconProps(summary) : {}),
         issueId: task.issueId,
         identifier: summary?.identifier ?? task.identifier ?? null,
         title: summary?.title ?? task.title ?? "Task created",
         status: summary?.status,
-        displayStatus: summary?.displayStatus,
-        externalConversationState: summary?.externalConversationState,
-        blockerAttention: summary?.blockerAttention,
       }} />;
     })}
   </div>;

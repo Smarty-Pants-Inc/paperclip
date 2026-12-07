@@ -7,11 +7,12 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { readRunCancellation } from "../run-cancellation.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { logger } from "../../middleware/logger.js";
 
 export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
 
@@ -212,6 +213,20 @@ function sameSandboxWorkspaceAllocation(recorded: string, current: string): bool
 const UUID = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const WORKSPACE_ALLOCATION = new RegExp(`^(${UUID})(?:-[1-9][0-9]*-${UUID})?$`);
 
+/** TEST build only (smarty-dev#4605): say in a log line which condition refused the binding.
+ * The thrown text stays exact, because continued-session.ts compares it whole with ===.
+ * Ids, counts and enum words only: no metadata and no path. Logging never changes the refusal. */
+function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
+  owner: { recoveryState: string | null; leaseOwner: string | null; phase: string } | undefined,
+  leases: { status: string }[]): void {
+  const word = (value: string | undefined) => value === undefined ? "none" : /^[a-z_]{1,40}$/.test(value) ? value : "other";
+  const fields = { cond, priorRunId, leases: leases.length, leaseStatus: word(leases.length === 1 ? leases[0].status : undefined),
+    recoveryState: owner?.recoveryState ? "set" : "null", leaseOwner: owner?.leaseOwner ? "set" : "null", phase: word(owner?.phase) };
+  try {
+    logger.warn(fields, `native_controller_recovery_missing_evidence:retained_sandbox_binding [cond=${fields.cond} priorRunId=${fields.priorRunId} leases=${fields.leases} leaseStatus=${fields.leaseStatus} recoveryState=${fields.recoveryState} leaseOwner=${fields.leaseOwner} phase=${fields.phase}]`);
+  } catch { /* measuring only */ }
+}
+
 /** Bind a read of retained Runner lifecycle to the surviving sandbox and
  * return the directory that Runner wrote under. The ordinary admission owner
  * still checks current permissions before execution. */
@@ -232,15 +247,33 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.environmentId, target.environmentId),
     eq(environmentLeases.provider, target.providerKey), eq(environmentLeases.providerLeaseId, target.sandboxLeaseAcquisition.providerLeaseId)));
   const recordedCwd = leases.length === 1 ? leases[0].metadata?.remoteCwd : undefined;
-  if (!owner || !owner.resultId || owner.recoveryState || typeof recordedCwd !== "string"
+  // A provider start failure the guard handled (the provider crashed, froze or
+  // exited at start: native-session-executor.ts stopSandboxAfterProviderCrash)
+  // ends as a terminal failure with no result, held for its owner. Its record
+  // names the sandbox the guard stopped and kept. That record for this exact
+  // sandbox binds the read as a committed result does. It accepts nothing by
+  // itself: the Runner's own state must still say `suspended` for that run.
+  const providerCrash = owner?.failureDetail?.providerCrash as Record<string, unknown> | null | undefined;
+  const startFailureStopped = Boolean(owner && !owner.resultId && owner.phase === "terminal_failure"
+    && owner.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && providerCrash && typeof providerCrash === "object"
+    && providerCrash.sandboxStop === "stop_and_retain"
+    && providerCrash.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId
+    && (!owner.recoveryState || owner.recoveryState === "blocked"));
+  if (!owner || (!startFailureStopped && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
+    warnRetainedSandboxBindingRefusal(!owner ? "c2 finalization_row_missing" : !startFailureStopped && !owner.resultId ? "c3 result_id_null"
+      : !startFailureStopped && owner.recoveryState ? "c4 recovery_state_set" : leases.length !== 1 ? "c5 lease_rows_not_one"
+      : typeof recordedCwd !== "string" ? "c5 recorded_cwd_not_string"
+      : !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd) ? "c6 cwd_mismatch" : "c7 lease_status_not_allowed",
+      input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
-  if (owner.leaseOwner || owner.phase !== "committed") {
+  if (owner.leaseOwner || (owner.phase !== "committed" && !startFailureStopped)) {
+    warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   return { remoteCwd: recordedCwd };

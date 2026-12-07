@@ -73,7 +73,9 @@ import { authorizationDeniedDetails, authorizationService } from "./authorizatio
 import { findActiveServerAdapter } from "../adapters/index.js";
 import { logActivity } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
+import { requestHeldNativeConfigurationEndForTargets, type HeldNativeConfigurationTarget } from "./native-runtime/held-native-turn.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
+import { runtimeSecretBindingConfiguration } from "./runtime-secret-binding-configuration.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
 // `local_encrypted` secret can ever name a Codex account-home directory. A
 // create or a rotate that writes a new `local_encrypted` value runs inside
@@ -323,6 +325,21 @@ export function claudeOAuthClaimRejectedError(): HttpError {
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+// The number of secret rotations, updates and deletes this process has
+// finished. A holder of resolved secret material reads it before it resolves
+// and drops what it holds when the number has moved.
+let finishedSecretWrites = 0;
+export function finishedSecretWriteCount() {
+  return finishedSecretWrites;
+}
+async function countSecretWrite<T>(write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } finally {
+    finishedSecretWrites += 1;
+  }
+}
 type SecretBindingDb = Pick<Db | DbTransaction, "select" | "delete" | "insert">;
 
 function isUniqueConstraintViolation(error: unknown, constraintName: string) {
@@ -725,6 +742,12 @@ export type RuntimeSecretManifestEntry = {
   version: number;
   provider: SecretProvider;
   providerVersionRef?: string | null;
+  /** Metadata read with the admitted value, never a second provider resolution. */
+  dispatchRevision?: {
+    versionId: string;
+    versionSelector: number | "latest";
+    binding: ReturnType<typeof runtimeSecretBindingConfiguration> | null;
+  };
   outcome: "success" | "failure";
   errorCode?: string | null;
 };
@@ -1504,6 +1527,11 @@ export function secretService(db: Db | DbTransaction) {
           version: resolvedVersion,
           provider: providerId,
           providerVersionRef: versionRow.providerVersionRef,
+          dispatchRevision: {
+            versionId: versionRow.id,
+            versionSelector: version,
+            binding: binding ? runtimeSecretBindingConfiguration(binding) : null,
+          },
           outcome: "success",
         },
       };
@@ -2685,6 +2713,18 @@ export function secretService(db: Db | DbTransaction) {
             eq(companySecretVersions.version, nextVersion),
           ));
 
+        const bindings = await tx.select({ targetType: companySecretBindings.targetType, targetId: companySecretBindings.targetId })
+          .from(companySecretBindings).where(and(eq(companySecretBindings.companyId, secret.companyId), eq(companySecretBindings.secretId, secret.id)));
+        const declarations = secret.userSecretDefinitionId ? await tx.select({ targetType: userSecretDeclarations.targetType, targetId: userSecretDeclarations.targetId })
+          .from(userSecretDeclarations).where(and(eq(userSecretDeclarations.companyId, secret.companyId),
+            eq(userSecretDeclarations.userSecretDefinitionId, secret.userSecretDefinitionId))) : [];
+        const targets: HeldNativeConfigurationTarget[] = [...bindings, ...declarations].flatMap(binding =>
+          binding.targetType === "environment" || binding.targetType === "project" || binding.targetType === "agent"
+            ? [{ targetType: binding.targetType, targetId: binding.targetId, companyId: secret.companyId,
+              ...(secret.scope === "user" && secret.ownerUserId ? { responsibleUserId: secret.ownerUserId, admittedSecretId: secret.id } : {}) }] : []);
+        // Commit the new revision and held-turn fence together. A subsequent
+        // message remains queued and resolves the current value on its next run.
+        await requestHeldNativeConfigurationEndForTargets(tx as unknown as Db, targets);
         return updated;
       });
     } catch (error) {
@@ -3498,7 +3538,7 @@ export function secretService(db: Db | DbTransaction) {
           .returning({ id: companySecrets.id });
         if (claimed.length === 0) return null;
       }
-      return removeSecretUnlocked(secretId, options);
+      return countSecretWrite(() => removeSecretUnlocked(secretId, options));
     });
   }
 
@@ -4499,6 +4539,10 @@ export function secretService(db: Db | DbTransaction) {
         manifestEntry: {
           ...resolution.manifestEntry,
           bindingId: declaration?.id ?? resolution.manifestEntry.bindingId ?? null,
+          ...(resolution.manifestEntry.dispatchRevision ? { dispatchRevision: {
+            ...resolution.manifestEntry.dispatchRevision,
+            binding: declaration ? runtimeSecretBindingConfiguration(declaration) : null,
+          } } : {}),
         },
       };
     },
@@ -4892,7 +4936,7 @@ export function secretService(db: Db | DbTransaction) {
         if (input.value) {
           await assertAccountHomeCacheDirStillValid(undefined, preCheckSecret.companyId, input.value);
         }
-        return rotateUnlocked(secretId, input, actor);
+        return countSecretWrite(() => rotateUnlocked(secretId, input, actor));
       });
     },
 
@@ -4923,7 +4967,7 @@ export function secretService(db: Db | DbTransaction) {
       const preCheckSecret = await getById(secretId);
       if (!preCheckSecret) throw notFound("Secret not found");
       return withAccountHomeSecretMutationLock(undefined, preCheckSecret.companyId, () =>
-        updateUnlocked(secretId, patch),
+        countSecretWrite(() => updateUnlocked(secretId, patch)),
       );
     },
 

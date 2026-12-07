@@ -1,5 +1,7 @@
 import { groupImageResources } from "./image-resources";
+import { RunnerReasoningDisplay } from "./reasoning-display";
 import { useState, type ReactNode } from "react";
+import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { cn } from "@/lib/utils";
 import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -11,6 +13,9 @@ import type {
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { useReportTaskStatus } from "./TaskChatStatusContext";
+import { TaskChatAnswerFooter, answerEndState, answerCopyText } from "./TaskChatAnswerFooter";
+import { TaskChatRunStatusScope, taskChatRunHasContent, useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -27,6 +32,8 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  hideFooter?: boolean;
+  footerRetry?: ReactNode;
 }
 
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
@@ -48,7 +55,7 @@ export function turnSummaryMetrics(
 /** "✓ Worked · 38s · 3 tools · +34 −3 · 12.3k tokens" (parts omitted when unknown). */
 export function turnSummaryText(summary: TaskChatTurnItem["summary"]): string {
   const metrics = turnSummaryMetrics(summary);
-  const label = summary.failed ? "Stopped" : "Worked";
+  const label = summary.personStopped ? "Stopped" : summary.failed ? "Couldn't finish" : "Worked";
   return metrics ? `${label} · ${metrics}` : label;
 }
 
@@ -71,14 +78,35 @@ export function turnSummaryText(summary: TaskChatTurnItem["summary"]): string {
  * `liveStatus` (harness fixtures) renders its children expanded with no header
  * and folds when it settles.
  */
-export function TaskChatTurn({
+export function TaskChatTurn(props: TaskChatTurnProps) {
+  // Turn ids retain their originating run, including steered segments.
+  return <TaskChatRunStatusScope runId={props.item.id.split(":turn")[0]}>
+    <TaskChatTurnContent {...props} />
+  </TaskChatRunStatusScope>;
+}
+
+function TaskChatTurnContent({
   item,
   renderChild,
   timestampPrefix,
   leading,
+  hideFooter = false,
+  footerRetry,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
+  const currentRunId = useTaskChatSessionRun();
+  const dockRunId = item.summary.failed || item.summary.personStopped ? null : currentRunId;
+  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim());
+  const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
+    Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
+  const settledLabel = item.summary.personStopped ? "Stopped" : item.summary.failed ? "Couldn't finish" : "Worked";
   const parentRow = !item.settled && item.liveStatus != null;
+  const summaryCopy = item.standaloneHeader
+    ? item.historical ? item.agentName ?? "" : `${item.agentName ?? ""}. ${item.continuedAfterSteering ? "Continued after steering · " : ""}${item.summary.durationLabel
+      ? `${settledLabel} ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}` : settledLabel}`
+    : item.settled && (!item.historical || item.items.length > 0)
+      ? item.historical ? "Activity" : turnSummaryText(item.summary) : "";
+  useReportTaskStatus(summaryCopy, "footer");
   // The new Paperclip Runner task surface owns one durable chronological
   // timeline. The Worked/Stopped row is its stable header, so it stays directly
   // below the preceding human bubble and above commentary, activity phases,
@@ -86,11 +114,11 @@ export function TaskChatTurn({
   // to use the run-wide fold below.
   if (item.standaloneHeader) {
     return (
-      <div
+      <RunnerReasoningDisplay><div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {item.agentName || !item.historical ? <div
+        {(item.agentName || !item.historical) && hasContent ? <div
           className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
@@ -101,14 +129,6 @@ export function TaskChatTurn({
               agentIcon={item.agentIcon} agent={item.agent}
             />
           ) : null}
-          {!item.historical ? <span className="min-w-0 truncate">
-            {item.continuedAfterSteering ? "Continued after steering · " : ""}
-            {item.summary.durationLabel
-              ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-              : item.summary.failed
-                ? "Stopped"
-                : "Worked"}
-          </span> : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
         {item.items.length > 0 ? (
@@ -130,7 +150,7 @@ export function TaskChatTurn({
           </div>
         ) : null}
         {item.finalResponse ? (
-          <div className="w-full" data-testid="task-chat-final-response">
+          <div ref={readRef} className="w-full" data-testid="task-chat-final-response">
             <div
               className="break-words px-1 py-2 text-sm text-foreground"
               data-reply-run={item.finalResponse.sourceRunId}
@@ -142,7 +162,13 @@ export function TaskChatTurn({
             </div>
           </div>
         ) : null}
-      </div>
+        {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} waiting={Boolean(item.waitingLabel)}
+          duration={item.summary.durationLabel}
+          state={answerEndState({ duration: item.summary.durationLabel, failed: item.summary.failed, personStopped: item.summary.personStopped, waitingLabel: item.waitingLabel })}
+          at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
+          timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
+          actions={leading} notice={item.footerNotice} retry={footerRetry} /> : null}
+      </div></RunnerReasoningDisplay>
     );
   }
   const persistentItems = item.settled
@@ -180,10 +206,10 @@ export function TaskChatTurn({
   }
 
   const expandable = foldedItems.length > 0;
-  const folded = (item.settled || parentRow) && !open;
+  const folded = !dockRunId && (item.settled || parentRow) && !open;
   const SummaryIcon = item.summary.failed ? X : Check;
 
-  const showSettledHeader = item.settled && (!item.historical || expandable);
+  const showSettledHeader = item.settled && !dockRunId && (!item.historical || expandable);
   const header = showSettledHeader ? (
     <button
       type="button"
@@ -211,10 +237,8 @@ export function TaskChatTurn({
       ) : null}
       <span>
         {item.historical ? "Activity" : item.standaloneHeader && item.summary.durationLabel
-          ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-          : item.summary.failed
-            ? "Stopped"
-            : "Worked"}
+          ? `${settledLabel} ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`
+          : settledLabel}
       </span>
       {!item.standaloneHeader && turnSummaryMetrics(item.summary) ? (
         // Time/tools/tokens is demoted, not deleted (PAP-502): it stays in the

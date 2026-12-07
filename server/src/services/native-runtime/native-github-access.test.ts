@@ -41,13 +41,14 @@ async function broker(resolveCredentials = vi.fn(async (binding: ReturnType<type
   status: "available", env: { GH_TOKEN: `fixture-${binding.runId}` },
 })), remote = false, bridgeUnavailable = false, onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>,
 duplex?: { enabled?: boolean; capability: boolean; unavailable?: boolean; startupFailure?: "lost" | "unreachable"; fallbackUnavailable?: boolean; fileProbeFails?: boolean; recorder?: DuplexObservabilityRecorder },
-placement: { root?: string; launcherKey?: string } = {}) {
+placement: { root?: string; launcherKey?: string; deferTransportCheck?: boolean; holdProbe?: Promise<void> } = {}) {
   const root = placement.root ?? await mkdtemp(path.join(tmpdir(), "native-github-reuse-"));
   if (!placement.root) cleanups.push(() => rm(root, { recursive: true, force: true }));
   const bin = path.join(root, "real-bin");
   await mkdir(bin, { recursive: true });
   await writeFile(path.join(bin, "gh"), `#!${process.execPath}\nprocess.stdout.write(process.env.GH_TOKEN || 'anonymous');`, { mode: 0o700 });
   const execute = vi.fn<CommandManagedRuntimeRunner["execute"]>(async (input) => {
+    if (placement.holdProbe && input.command === "node") await placement.holdProbe;
     const startedAt = new Date().toISOString();
     const child = promisify(execFile)(input.command, input.args ?? [], {
       cwd: input.cwd ?? root, env: { ...process.env, ...input.env }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
@@ -72,7 +73,7 @@ placement: { root?: string; launcherKey?: string } = {}) {
   const bridges: NonNullable<Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>>>[] = [];
   const result = await createNativeGitHubAccess({ scope, target, cwd: root,
     env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, PAPERCLIP_API_KEY: "old-run-api-key" }, resolveCredentials, onLog,
-    launcherKey: placement.launcherKey },
+    launcherKey: placement.launcherKey, deferTransportCheck: placement.deferTransportCheck },
     bridgeUnavailable ? async () => { throw new Error("fixture bridge unavailable"); } : async input => {
       if (duplex?.fallbackUnavailable && input.enableSandboxDuplexBridge === false) throw new Error("fixture fallback unavailable");
       const bridge = await startAdapterExecutionTargetPaperclipBridge(input);
@@ -153,7 +154,11 @@ it("uses the selected duplex transport across credential rotation without file p
   const commandsAfterStartup = b.execute.mock.calls.length;
   expect((await request(b)).status).toBe(403);
   const releaseA = b.activate(run("a"));
-  expect(await (await request(b)).json()).toMatchObject({ env: { GH_TOKEN: "fixture-a" } });
+  const operation = await promisify(execFile)(path.join(b.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, "gh"), ["repo", "view", "second-org/x", "--json", "name"], {
+    env: { ...process.env, ...b.env }, timeout: 15_000,
+  });
+  expect(operation.stdout).toBe("fixture-a");
+  expect(b.resolveCredentials).toHaveBeenCalledWith({ ...run("a"), repository: "second-org/x" });
   releaseA();
   expect((await request(b)).status).toBe(403);
   const releaseB = b.activate(run("b"));
@@ -232,16 +237,33 @@ it("closes a healthy HTTP/2 bridge without reporting a lost active run", async (
   expect(b.ready).toBe(false);
   expect(onLog.mock.calls.filter(([, chunk]) => chunk.includes("channel lost"))).toEqual([]);
 });
-it.each([
+const fileFallbackSettings: { enabled?: boolean; capability: boolean; unavailable: boolean; opens: number; deferTransportCheck?: boolean }[] = [
   { enabled: false, capability: true, unavailable: false, opens: 0 },
   { enabled: undefined, capability: true, unavailable: false, opens: 0 },
   { enabled: true, capability: false, unavailable: false, opens: 0 },
   { enabled: true, capability: true, unavailable: true, opens: 1 },
-])("retains authorized file fallback with duplex settings %j", async options => {
-  const b = await broker(undefined, true, false, undefined, options);
+  { enabled: false, capability: true, unavailable: false, opens: 0, deferTransportCheck: true },
+];
+it.each(fileFallbackSettings)("retains authorized file fallback with duplex settings %j", async options => {
+  let releaseProbe = () => {};
+  const holdProbe = options.deferTransportCheck ? new Promise<void>(resolve => { releaseProbe = resolve; }) : undefined;
+  const starting = broker(undefined, true, false, undefined, options, { deferTransportCheck: options.deferTransportCheck, holdProbe });
+  // A deferred check is not awaited: the access is returned while its probe is still held.
+  const b = await Promise.race([starting, new Promise<never>((_, reject) => {
+    if (holdProbe) setTimeout(() => reject(new Error("GitHub access waited for its transport check")), 5_000).unref(); // test-budget:allow-sleep: a deadline, not a wait; it fires only when the access wrongly waits for its check
+  })]).catch(async error => { releaseProbe(); await starting.catch(() => undefined); throw error; });
   expect(b.bridgeModes).toEqual(["queue_v1"]);
   expect(b.openDuplexChannel).toHaveBeenCalledTimes(options.opens);
   const release = b.activate(run("fallback"));
+  if (holdProbe) {
+    // Before the check passes no credential is served: a launcher is told to retry.
+    const launcher = { authorization: `Bearer ${b.env.PAPERCLIP_GITHUB_BRIDGE_TOKEN}`, "content-type": "application/json", "x-paperclip-github-capability": b.env.PAPERCLIP_GITHUB_BROKER_TOKEN };
+    expect((await request(b, { headers: launcher })).status).toBe(503);
+    expect((await request(b)).status).toBe(403);
+    expect(b.resolveCredentials).not.toHaveBeenCalled();
+    releaseProbe();
+    await vi.waitFor(async () => expect((await request(b, { headers: launcher })).status).toBe(200), { timeout: 10_000, interval: 100 });
+  }
   expect(await (await request(b)).json()).toMatchObject({ env: { GH_TOKEN: "fixture-fallback" } });
   release();
   expect((await request(b)).status).toBe(403);

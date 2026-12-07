@@ -11,11 +11,13 @@ import { isAgentStatusInvokable } from "@paperclipai/shared";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { logger } from "../middleware/logger.js";
-import { agents, companies, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { persistActivity, type ActivityPublication } from "./activity-log.js";
+import { publishLiveEvent } from "./live-events.js";
 import * as lifecycle from "../modules/agent-lifecycle/index.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
+import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } from "./budgets.js";
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
@@ -63,6 +65,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     async beforeStatusChange(tx, companyId, agentId, before, after) {
       await notifyAttentionRetentionWork(tx, { companyId });
       if (before !== after) {
+        afterTransactionCommit(() => publishLiveEvent({ companyId, type: "agent.status", payload: { agentId, status: after } }));
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
         await notifyAgentStatusDispatch(tx, { companyId, agentId });
         await notifyDeferredExecutionEligibility(tx, { companyId });
@@ -83,7 +86,8 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     },
     reportFailure(context, error) {
       const code = lifecycle.lifecycleFailureCode(error);
-      logger.warn({ ...context, failureCode: code ?? "unclassified" }, "Agent lifecycle operation failed");
+      const failureReason = lifecycle.lifecycleFailureReason(error);
+      logger.warn({ ...context, failureCode: code ?? "unclassified", ...(failureReason ? { failureReason } : {}) }, "Agent lifecycle operation failed");
     },
     transaction: withAccountingTransaction,
     deleteDependencies: deleteAgentDependencies,
@@ -106,7 +110,14 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
 }
 
 export function createAgentLifecycle(db: Db, hooks: BudgetServiceHooks = {}) {
-  return lifecycle.createAgentLifecycle(db, createAgentLifecycleEffects(hooks));
+  const service = lifecycle.createAgentLifecycle(db, createAgentLifecycleEffects(hooks));
+  return {
+    ...service,
+    // A status-carrying PATCH is one configuration + lifecycle transaction.
+    // Retry the complete operation, with a fresh post-commit list per attempt.
+    updateAndTransition: (...args: Parameters<typeof service.updateAndTransition>) =>
+      retryDeadlockedTransactionOnce(() => service.updateAndTransition(...args)),
+  };
 }
 
 export function initializeImportedAgentConfigurationInTransaction(tx: Db, publications: ActivityPublication[],

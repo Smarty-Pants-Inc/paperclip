@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { resolveSessionContinuity } from "./continued-session.js";
+import { logger } from "../../middleware/logger.js";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
   heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
@@ -11,6 +14,29 @@ import type {
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
+
+/** TEST build only (smarty-dev#4605): no user text, paths or secrets, even on malformed inputs. */
+export function warnNativeCheckpointNotAccepted(
+  check: string, runId: string | undefined, priorNativeSessionId: string | null | undefined,
+  expected: unknown, found: unknown,
+): void {
+  try {
+    if (!priorNativeSessionId) return;
+    const value = (raw: unknown): string => {
+      if (raw === undefined) return "missing";
+      if (raw === null) return "null";
+      if (typeof raw === "boolean") return String(raw);
+      if (typeof raw === "string" && (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(raw) ||
+        ["present", "missing", "unknown", "parseable", "invalid", "unavailable", "terminal", "native", "accepted", "rejected", "string", "undefined", "object"].includes(raw))) return raw;
+      if (typeof raw === "string" && /^sha256:[a-f0-9]{64}$/i.test(raw)) return `${raw.slice(0, 23)}:len:${raw.length}`;
+      const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+      return `sha256:${createHash("sha256").update(text ?? "undefined").digest("hex").slice(0, 16)}:len:${text?.length ?? 0}`;
+    };
+    const fields = { check, runId: value(runId), priorNativeSessionId: value(priorNativeSessionId), expected: value(expected), found: value(found) };
+    // TEST build only (smarty-dev#4605).
+    logger.warn(fields, `native_checkpoint_not_accepted [check=${fields.check} runId=${fields.runId} priorNativeSessionId=${fields.priorNativeSessionId} expected=${fields.expected} found=${fields.found}]`);
+  } catch { /* measuring only */ }
+}
 
 /** Fence live ACPX owners when shared runtime semantics change, even if the
  * underlying native executable/profile did not change. Undefined preserves
@@ -112,6 +138,10 @@ export const NATIVE_PROVIDER_STATE_UNSAVED_KEY = "nativeProviderStateUnsaved";
 export function isNativeProviderStateUnsaved(profile: unknown): boolean {
   return record(record(profile)[NATIVE_PROVIDER_STATE_UNSAVED_KEY]).code === NATIVE_PROVIDER_STATE_INCOMPATIBLE;
 }
+/** The provider process crashed on a signal while it resumed the saved
+ * session. The saved session was not replaced: the next run resumes it. A
+ * second crash in a row on the same session allows replacement. */
+export const NATIVE_PROVIDER_PROCESS_CRASHED = "native_provider_process_crashed";
 /** The saved session owned a side-effecting call without a delivered result.
  * Recovery requires an explicit reconciliation of that action. */
 export const NATIVE_PROVIDER_SIDE_EFFECT_PENDING = "native_provider_side_effect_pending";
@@ -193,20 +223,44 @@ export function selectNativeSessionResumeRun<
     if (
       run.runtimeMode !== "native" ||
       !LEGACY_RETRY_SOURCE_TERMINAL_STATUSES.has(run.status)
-    )
+    ) {
+      // TEST build only (smarty-dev#4605).
+      try {
+        warnNativeCheckpointNotAccepted(run.runtimeMode !== "native" ? "resume_barrier_runtime_mode" : "resume_barrier_status",
+          input.currentRunId, input.normalizedSessionId, run.runtimeMode !== "native" ? "native" : "terminal",
+          run.runtimeMode !== "native" ? run.runtimeMode : run.status);
+      } catch { /* measuring only */ }
       return null;
+    }
     // Even an incompatible checkpoint is a progress barrier. The caller must
     // reject it or start a fresh session, not fall back to an older checkpoint.
-    if (record(run.runnerProfileJson).sessionCheckpoint != null)
+    if (record(run.runnerProfileJson).sessionCheckpoint != null) {
+      // TEST build only (smarty-dev#4605).
+      try {
+        if (run.createdAt > input.beforeCreatedAt) {
+          warnNativeCheckpointNotAccepted("resume_barrier_creation_cutoff", input.currentRunId, input.normalizedSessionId,
+            input.beforeCreatedAt.getTime(), run.createdAt.getTime());
+        }
+      } catch { /* measuring only */ }
       return run.createdAt > input.beforeCreatedAt ? null : run;
+    }
     if (
       !isUnusedNativeSessionBootstrap(
         run,
         input.providerEvidenceRunIds.has(run.id),
       )
-    )
+    ) {
+      // TEST build only (smarty-dev#4605).
+      try {
+        warnNativeCheckpointNotAccepted("newest_progress_barrier_checkpoint", input.currentRunId, input.normalizedSessionId, "present", "missing");
+      } catch { /* measuring only */ }
       return null;
+    }
   }
+  // TEST build only (smarty-dev#4605).
+  try {
+    warnNativeCheckpointNotAccepted("resume_candidates_exhausted", input.currentRunId, input.normalizedSessionId, "present", "missing");
+  } catch { /* measuring only */ }
   return null;
 }
 
@@ -253,11 +307,17 @@ const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
-  if (!isNativeSessionId(input.normalizedSessionId)) return null;
+  if (!isNativeSessionId(input.normalizedSessionId)) {
+    // TEST build only (smarty-dev#4605).
+    try {
+      warnNativeCheckpointNotAccepted("resume_session_id_valid", input.currentRunId, input.normalizedSessionId, true, false);
+    } catch { /* measuring only */ }
+    return null;
+  }
   const barrier = await selectNativeSessionResumeBarrier(db, input, []);
-  // A follow-up that failed before any provider or controller work holds only
-  // the checkpoint it inherited. Select its source instead, but only when
-  // every skipped run proves that and inherited exactly that source session.
+  // A failed follow-up may have started a process/controller without a turn.
+  // Select its inherited source only when every skipped run has no own
+  // checkpoint, result or provider progress and inherited that exact session.
   const skipped: NonNullable<typeof barrier>[] = [];
   let selected = barrier;
   while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW &&
@@ -269,13 +329,16 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   const source = record(selected?.runnerProfileJson.sessionCheckpoint);
   const inherited = selected !== null && typeof source.sessionId === "string" && skipped.every(run => {
     const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
-    return INHERITED_CHECKPOINT_SOURCE_FIELDS.every(field => checkpoint[field] === source[field]);
+    return INHERITED_CHECKPOINT_SOURCE_FIELDS.every(field => checkpoint[field] === source[field]) &&
+      // A staged follower may inherit a non-null committed cursor. It is not
+      // new progress, but it must still be the exact source cursor.
+      (checkpoint.cursor == null || isDeepStrictEqual(checkpoint.cursor, source.cursor));
   });
   return inherited ? selected : barrier;
 }
 
-/** The run row, its coordinator, and the absence of controller checkpoints,
- * results and provider events together prove no provider work started. */
+/** A process/controller startup is not a committed turn. Keep all provider
+ * progress fences and prove no controller checkpoint parts belong to this run. */
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
@@ -284,35 +347,61 @@ async function isUnstartedInheritedFollowUp(
 ): Promise<boolean> {
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
-  if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) || run.processPid !== null ||
-      run.processGroupId !== null || run.processStartedAt !== null || run.runnerProfileJson.nativeControllerRecovery != null ||
-      identity.runId !== run.id || identity.sessionId !== input.normalizedSessionId || checkpoint.cursor !== null) return false;
+  if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
+      record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
+      identity.companyId !== input.companyId || identity.agentId !== input.agentId || identity.issueId !== input.issueId ||
+      identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
+      checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  return nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true });
+}
+
+/** Shared negative-work proof for inherited-source selection and the preparation
+ * owner's Stop settlement. A cancellation label or lease release alone is not proof.
+ * Only source selection may allow dispatch/process/controller startup; Stop must
+ * still prove no handoff or process/controller ownership. Neither may skip a turn. */
+export async function nativeRunHasNoProviderWork(db: Db,
+  input: Pick<NativeSessionResumeSelection, "companyId" | "agentId" | "issueId">, runId: string,
+  options: { allowDispatchHandoff?: boolean; allowProcessStartup?: boolean } = {}): Promise<boolean> {
   const [evidence] = await db.select({
+    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
+    dispatchHandedOffAt: sql<unknown>`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}'`,
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
     phase: nativeRunFinalizations.phase,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
     controllerPid: nativeRunFinalizations.controllerPid,
+    processStart: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and ${heartbeatRunEvents.eventType} in (${sql.join(OWN_PROCESS_START_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
+    committedTurn: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`,
     controllerCheckpoint: sql<boolean>`exists (select 1 from ${nativeRunnerCheckpoints}
       where ${nativeRunnerCheckpoints.companyId} = ${heartbeatRuns.companyId} and ${nativeRunnerCheckpoints.runId} = ${heartbeatRuns.id})`,
     result: sql<boolean>`exists (select 1 from ${nativeRunResults}
       where ${nativeRunResults.companyId} = ${heartbeatRuns.companyId} and ${nativeRunResults.runId} = ${heartbeatRuns.id})`,
-  }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
     eq(nativeRunFinalizations.issueId, input.issueId),
-  )).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId),
-    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
+  )).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`));
+  // Stop before dispatch may have no coordinator and no executionRecovery
+  // record at all. Absence of actual work, not the failure label, is the proof.
   const recovery = record(evidence?.executionRecovery);
-  const startup = record(evidence?.startupCleanup);
-  const unstarted = run.status === "cancelled"
-    ? startup.schema === "paperclip.native-startup-cleanup.v1" && startup.runId === run.id &&
-      startup.state === "complete" && startup.beforeProviderWork === true
-    : recovery.kind === "bootstrap" && recovery.providerWorkStarted === false && evidence?.controllerPid === null;
-  return Boolean(evidence && unstarted &&
-    evidence.phase === "terminal_failure" && evidence.resultId === null && evidence.leaseOwner === null &&
-    !evidence.controllerCheckpoint && !evidence.result &&
-    !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id));
+  const checkpoint = record(evidence?.profile?.sessionCheckpoint);
+  return Boolean(evidence && (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
+    evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
+    (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
+    record(evidence.profile?.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1" &&
+    checkpoint.activeTurnId == null &&
+    (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
+    recovery.providerWorkStarted !== true &&
+    (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)) &&
+    evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result &&
+    !(await nativeSessionProviderEvidence(db, [runId])).has(runId));
 }
 
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
@@ -412,6 +501,13 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       sql`${heartbeatRuns.nativeIssueId}::text = ${input.issueId}`,
       sql`${heartbeatRuns.nativeSessionId}::text = ${input.normalizedSessionId}`,
     ));
+  // TEST build only (smarty-dev#4605): the unchanged query cannot distinguish a
+  // refused newest-progress barrier from an empty search; found stays unknown.
+  try {
+    if (!run) {
+      warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown");
+    }
+  } catch { /* measuring only */ }
   return run ?? null;
 }
 
@@ -499,10 +595,15 @@ export function isUnusedLegacyNativeRetryReplacement(input: {
   );
 }
 
-function sameProvider(
+export function nativeSessionProvidersMatch(
   previous: NativeExecutionInput["provider"],
   current: NativeExecutionInput["provider"],
 ): boolean {
+  if (previous.kind === "pi_rpc" && current.kind === "pi_rpc" &&
+      resolveSessionContinuity(previous.kind, previous.sessionContinuity) === "continuous" &&
+      resolveSessionContinuity(current.kind, current.sessionContinuity) === "continuous")
+    return isDeepStrictEqual({ ...previous, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined },
+      { ...current, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined });
   return JSON.stringify(previous) === JSON.stringify(current);
 }
 
@@ -554,6 +655,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   previousRun:
     Parameters<typeof rebindNativeSessionCheckpoint>[0]["previousRun"] | null;
   normalizedSessionId: string;
+  sessionContinuity?: unknown;
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
@@ -581,6 +683,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        sessionContinuity: input.sessionContinuity,
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
@@ -592,6 +695,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        sessionContinuity: input.sessionContinuity,
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
@@ -603,6 +707,11 @@ export function buildNativeExecutionWithCheckpoint(input: {
       checkpoint,
       normalizedSessionId: input.normalizedSessionId,
     };
+  // TEST build only (smarty-dev#4605): only already-available IDs, no new caller input.
+  try {
+    warnNativeCheckpointNotAccepted("fresh_execution", execution.binding.runId,
+      input.previousRun?.nativeSessionId, "accepted", input.previousRun ? "rejected" : "missing");
+  } catch { /* measuring only */ }
   // Rebuild both task context and wake instructions. Merely rotating the ID
   // leaves a fresh provider with a compact delta and missing task context.
   const normalizedSessionId = randomUUID();
@@ -620,9 +729,21 @@ export function nativeRuntimeContextsMatch(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
+  instructionRefreshOnResume = false,
+  packPromptRefreshOnResume = false,
+  skillRefreshOnResume = false,
 ): boolean {
   return previous.aggregateDigest === current.aggregateDigest ||
-    (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
+    ((instructionRefreshOnResume || packPromptRefreshOnResume || skillRefreshOnResume || toolRefreshOnResume === true) && canonicalNativeRuntimeContextDigest({
+      ...previous,
+      ...(instructionRefreshOnResume ? { instructions: current.instructions } : {}),
+      // Pack-owned execution framing may advance; account instructions and
+      // tool assignments are still retained-session compatibility inputs.
+      ...(packPromptRefreshOnResume ? { prompt: current.prompt } : {}),
+      // A continuous Pi session takes a new skill list at its next launch.
+      ...(skillRefreshOnResume ? { skills: current.skills } : {}),
+      ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+    }) === current.aggregateDigest);
 }
 
 /**
@@ -640,32 +761,63 @@ export function rebindNativeSessionCheckpoint(input: {
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
+  sessionContinuity?: unknown;
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
 }): PersistedNativeSession | null {
-  if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
+  // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
+  const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
+    try {
+      warnNativeCheckpointNotAccepted(check, input.currentExecution.binding.runId,
+        input.previousRun.nativeSessionId ?? input.currentExecution.session.normalizedSessionId, expected, found);
+    } catch { /* measuring only */ }
+  };
+  if (input.refreshTools && input.toolRefreshOnResume !== true) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("tool_refresh_on_resume", true, input.toolRefreshOnResume); } catch { /* measuring only */ }
+    return null;
+  }
   // The source is still the progress barrier. Its provider session cannot be
   // restored, so the next run starts a fresh session in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("provider_state_incompatible", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   // The saved session still holds the unsettled call and refuses attachment.
   // Generic Retry is blocked until an operator reconciles that action; the
   // reconciled continuation then starts a fresh session in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return null;
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("provider_side_effect_pending", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
-  if (isNativeProviderStateUnsaved(previousProfile)) return null;
+  if (isNativeProviderStateUnsaved(previousProfile)) {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("provider_state_unsaved", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   if (
     previousProfile.nativeToolContractFingerprint !==
     nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
   ) {
+    // TEST build only (smarty-dev#4605).
+    try {
+      warnRefusal("tool_contract_fingerprint",
+        nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind), previousProfile.nativeToolContractFingerprint);
+    } catch { /* measuring only */ }
     return null;
   }
   const rawCheckpoint = record(previousProfile.sessionCheckpoint);
   const checkpointIdentity = record(rawCheckpoint.identity);
   const current = input.currentExecution;
   const normalizedSessionId = current.session.normalizedSessionId;
+  const continuousPi = current.provider.kind === "pi_rpc" &&
+    resolveSessionContinuity(current.provider.kind, current.provider.sessionContinuity) === "continuous";
   if (
     !isNativeSessionId(normalizedSessionId) ||
     input.previousRun.companyId !== current.binding.companyId ||
@@ -677,8 +829,22 @@ export function rebindNativeSessionCheckpoint(input: {
     checkpointIdentity.issueId !== current.binding.issueId ||
     checkpointIdentity.agentId !== current.binding.agentId ||
     checkpointIdentity.sessionId !== normalizedSessionId
-  )
+  ) {
+    // TEST build only (smarty-dev#4605): explain only after the unchanged guard rejected.
+    try {
+      if (!isNativeSessionId(normalizedSessionId)) warnRefusal("normalized_session_id_valid", true, false);
+      else if (input.previousRun.companyId !== current.binding.companyId) warnRefusal("source_company_id", current.binding.companyId, input.previousRun.companyId);
+      else if (input.previousRun.agentId !== current.binding.agentId) warnRefusal("source_agent_id", current.binding.agentId, input.previousRun.agentId);
+      else if (input.previousRun.nativeSessionId !== normalizedSessionId) warnRefusal("source_native_session_id", normalizedSessionId, input.previousRun.nativeSessionId);
+      else if (typeof rawCheckpoint.sessionId !== "string") warnRefusal("checkpoint_session_id_type", "string", typeof rawCheckpoint.sessionId);
+      else if (checkpointIdentity.runId !== input.previousRun.id) warnRefusal("checkpoint_run_id", input.previousRun.id, checkpointIdentity.runId);
+      else if (checkpointIdentity.companyId !== current.binding.companyId) warnRefusal("checkpoint_company_id", current.binding.companyId, checkpointIdentity.companyId);
+      else if (checkpointIdentity.issueId !== current.binding.issueId) warnRefusal("checkpoint_issue_id", current.binding.issueId, checkpointIdentity.issueId);
+      else if (checkpointIdentity.agentId !== current.binding.agentId) warnRefusal("checkpoint_agent_id", current.binding.agentId, checkpointIdentity.agentId);
+      else if (checkpointIdentity.sessionId !== normalizedSessionId) warnRefusal("checkpoint_identity_session_id", normalizedSessionId, checkpointIdentity.sessionId);
+    } catch { /* measuring only */ }
     return null;
+  }
 
   let previousExecution: NativeExecutionInput;
   try {
@@ -686,8 +852,17 @@ export function rebindNativeSessionCheckpoint(input: {
       previousProfile.nativeExecutionInput,
     );
   } catch {
+    // TEST build only (smarty-dev#4605).
+    try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  const localContinuousPi = current.provider.kind === "pi_rpc" &&
+    resolveSessionContinuity(current.provider.kind, input.sessionContinuity) === "continuous" &&
+    (input.executionTargetKind ?? "local") === "local";
+  const workspaceChanged = !sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current }) ||
+    (localContinuousPi && previousExecution.workspace.cwd !== current.workspace.cwd);
+  const workspaceContinuation = workspaceChanged && localContinuousPi &&
+    (!rawCheckpoint.goal || record(rawCheckpoint.goal).status === "complete");
   if (
     previousExecution.binding.runId !== input.previousRun.id ||
     previousExecution.binding.companyId !== current.binding.companyId ||
@@ -695,24 +870,48 @@ export function rebindNativeSessionCheckpoint(input: {
     previousExecution.binding.agentId !== current.binding.agentId ||
     previousExecution.session.normalizedSessionId !== normalizedSessionId ||
     previousExecution.session.driverKind !== current.session.driverKind ||
-    !sameWorkspaceScope({
-      previousExecution,
-      previousRunId: input.previousRun.id,
-      currentExecution: current,
-    }) ||
+    (workspaceChanged && !workspaceContinuation) ||
     previousExecution.task.workMode !== current.task.workMode ||
     ("executionMode" in previousExecution
       ? previousExecution.executionMode
       : "default") !==
       ("executionMode" in current ? current.executionMode : "default") ||
-    !sameProvider(previousExecution.provider, current.provider) ||
+    !nativeSessionProvidersMatch(previousExecution.provider, current.provider) ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    ("runtimeContext" in previousExecution &&
-      "runtimeContext" in current &&
-      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume))
-  )
+    ("runtimeContext" in previousExecution && "runtimeContext" in current &&
+      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi))
+  ) {
+    // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
+    try {
+      if (previousExecution.binding.runId !== input.previousRun.id) warnRefusal("execution_run_id", input.previousRun.id, previousExecution.binding.runId);
+      else if (previousExecution.binding.companyId !== current.binding.companyId) warnRefusal("execution_company_id", current.binding.companyId, previousExecution.binding.companyId);
+      else if (previousExecution.binding.issueId !== current.binding.issueId) warnRefusal("execution_issue_id", current.binding.issueId, previousExecution.binding.issueId);
+      else if (previousExecution.binding.agentId !== current.binding.agentId) warnRefusal("execution_agent_id", current.binding.agentId, previousExecution.binding.agentId);
+      else if (previousExecution.session.normalizedSessionId !== normalizedSessionId) warnRefusal("execution_session_id", normalizedSessionId, previousExecution.session.normalizedSessionId);
+      else if (previousExecution.session.driverKind !== current.session.driverKind) warnRefusal("driver_kind", current.session.driverKind, previousExecution.session.driverKind);
+      else if (workspaceChanged && !workspaceContinuation) {
+        if (!sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current })) {
+          warnRefusal("workspace_scope", nativeCheckpointWorkspaceScope(current, current.binding.runId), nativeCheckpointWorkspaceScope(previousExecution, input.previousRun.id));
+        }
+        if (localContinuousPi && previousExecution.workspace.cwd !== current.workspace.cwd) warnRefusal("workspace_cwd", current.workspace.cwd, previousExecution.workspace.cwd);
+      }
+      else if (previousExecution.task.workMode !== current.task.workMode) warnRefusal("work_mode", current.task.workMode, previousExecution.task.workMode);
+      else if (("executionMode" in previousExecution ? previousExecution.executionMode : "default") !== ("executionMode" in current ? current.executionMode : "default")) {
+        warnRefusal("execution_mode", "executionMode" in current ? current.executionMode : "default", "executionMode" in previousExecution ? previousExecution.executionMode : "default");
+      }
+      else if (!nativeSessionProvidersMatch(previousExecution.provider, current.provider)) warnRefusal("provider_configuration", current.provider, previousExecution.provider);
+      else if (previousExecution.schema !== current.schema) warnRefusal("execution_schema", current.schema, previousExecution.schema);
+      else if (("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated")) {
+        warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
+      }
+      else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
+          !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi)) {
+        warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
+      }
+    } catch { /* measuring only */ }
     return null;
+  }
 
   const priorSemanticResult = record(rawCheckpoint.semanticResult);
   const priorContinuation = record(priorSemanticResult.continuation);
@@ -737,6 +936,7 @@ export function rebindNativeSessionCheckpoint(input: {
       issueId: current.binding.issueId,
       agentId: current.binding.agentId,
     },
+    ...(workspaceContinuation ? { workingDirectory: current.workspace.cwd ?? undefined } : {}),
     cursor: null,
     semanticResult: null,
     terminal: null,

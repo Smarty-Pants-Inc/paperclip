@@ -151,6 +151,23 @@ export async function captureTaskDirectorySnapshot(root: string, options: { limi
   return encodeTaskDirectorySnapshot({ schema: TASK_DIRECTORY_SNAPSHOT_SCHEMA, entries: walked.entries, excluded: walked.excluded }, bodies);
 }
 
+/**
+ * A dry run's check: the walk, limits, skip reasons and digest of a capture, with each file hashed as a
+ * stream. It never holds file contents, so a report-only sweep costs no memory per directory byte.
+ */
+export async function checkTaskDirectorySnapshot(root: string, options: { limits?: TaskDirectorySnapshotLimits; signal?: AbortSignal } = {}) {
+  const walked = await walk(root, { limits: options.limits ?? DEFAULT_TASK_DIRECTORY_SNAPSHOT_LIMITS, signal: options.signal,
+    readFile: (absolute, _relative, size) => hashFile(absolute, size) });
+  const manifest: TaskDirectorySnapshotManifest = { schema: TASK_DIRECTORY_SNAPSHOT_SCHEMA, entries: walked.entries, excluded: walked.excluded };
+  try { readTaskDirectorySnapshotManifest(Buffer.from(JSON.stringify(manifest))); }
+  catch { throw new TaskDirectorySnapshotSkip("task_directory_not_restorable"); }
+  return {
+    digest: taskDirectoryManifestDigest(manifest),
+    files: manifest.entries.filter(entry => entry.type === "file").length,
+    excluded: manifest.excluded.length,
+  };
+}
+
 export function createEmptyTaskDirectorySnapshot() {
   return encodeTaskDirectorySnapshot({ schema: TASK_DIRECTORY_SNAPSHOT_SCHEMA, entries: [], excluded: [] }, []);
 }
@@ -183,9 +200,18 @@ export function decodeTaskDirectorySnapshot(payload: Buffer): { manifest: TaskDi
   }
   const length = payload.readUInt32BE(PAYLOAD_MAGIC.length);
   const start = PAYLOAD_MAGIC.length + 4;
-  if (length > MAX_MANIFEST_BYTES || start + length > payload.length) throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload");
+  if (start + length > payload.length) throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload");
+  const { manifest, bodyBytes } = readTaskDirectorySnapshotManifest(payload.subarray(start, start + length));
+  const bodies = payload.subarray(start + length);
+  if (bodies.length !== bodyBytes) throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload");
+  return { manifest, bodies };
+}
+
+/** The manifest rules of a snapshot payload, without its file bodies: what a restore accepts. */
+function readTaskDirectorySnapshotManifest(encoded: Buffer): { manifest: TaskDirectorySnapshotManifest; bodyBytes: number } {
+  if (encoded.length > MAX_MANIFEST_BYTES) throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload");
   let manifest: TaskDirectorySnapshotManifest;
-  try { manifest = JSON.parse(payload.subarray(start, start + length).toString("utf8")); }
+  try { manifest = JSON.parse(encoded.toString("utf8")); }
   catch { throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload"); }
   if (!manifest || manifest.schema !== TASK_DIRECTORY_SNAPSHOT_SCHEMA || !Array.isArray(manifest.entries) || !Array.isArray(manifest.excluded)) {
     throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload");
@@ -208,9 +234,7 @@ export function decodeTaskDirectorySnapshot(payload: Buffer): { manifest: TaskDi
     kinds.set(entry.path, entry.type);
   }
   if (manifest.excluded.some(value => !validRelativePath(value))) throw new TaskDirectoryRestoreFailure("invalid_snapshot_entry");
-  const bodies = payload.subarray(start + length);
-  if (bodies.length !== bodyBytes) throw new TaskDirectoryRestoreFailure("invalid_snapshot_payload");
-  return { manifest, bodies };
+  return { manifest, bodyBytes };
 }
 
 export function shortSiblingName(target: string, prefix: string) {

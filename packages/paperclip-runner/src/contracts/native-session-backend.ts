@@ -91,6 +91,11 @@ export interface NativeSessionRecoveryResult {
   failureClass?: HarnessSessionRecoveryResult["failureClass"];
   resumeStateUnavailable?: HarnessSessionRecoveryResult["resumeStateUnavailable"];
   runnerExitConfirmed?: HarnessSessionRecoveryResult["runnerExitConfirmed"];
+  providerFailure?: HarnessSessionRecoveryResult["providerFailure"];
+  providerFailedStage?: HarnessSessionRecoveryResult["providerFailedStage"];
+  providerStartFailureKind?: HarnessSessionRecoveryResult["providerStartFailureKind"];
+  providerStartFailureSignal?: HarnessSessionRecoveryResult["providerStartFailureSignal"];
+  repeatedProviderCrash?: HarnessSessionRecoveryResult["repeatedProviderCrash"];
 }
 
 /** Runner-owned cause: the process was restored, but its active turn was lost. */
@@ -241,8 +246,8 @@ export interface NativeSession {
   identity(): NativeRunIdentity;
   capabilities(): Promise<NativeSessionCapabilities>;
   downloadAttachment?: DownloadRunnerAttachment;
-  /** completionContract is the attaching run's own contract; a retained session must not keep the prior run's. */
-  attachRun?(input: { identity: NativeRunIdentity; currentRunGrant?: NativeRunRuntimeGrant; completionContract?: { revision: string; criterionIds: readonly string[] } }): Promise<void>;
+  /** Catalog and completion contract belong to the attaching run, not the retained session. */
+  attachRun?(input: { identity: NativeRunIdentity; dynamicTools?: readonly Readonly<Record<string, unknown>>[]; currentRunGrant?: NativeRunRuntimeGrant; completionContract?: { revision: string; criterionIds: readonly string[] } }): Promise<void>;
   beginRunAttachment?(input: { identity: NativeRunIdentity }): boolean;
   /** Return the confirmed released source, or false when active use was not released. */
   release?(): Promise<DurableRecoveryIdentity | false>;
@@ -254,6 +259,8 @@ export interface NativeSession {
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
+    /** Consume the one-shot marker only for orchestration's semantic-result recovery submission. */
+    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -314,6 +321,10 @@ export interface NativeSession {
     terminal: PrpTerminalState;
     turnId: string | null;
   } | null>;
+  /** Read the provider's own retained user entries; null means unavailable. */
+  readUserMessages?(): Promise<string[] | null>;
+  /** Correlation IDs on provider-retained user entries, not command receipts. */
+  readUserInputIds?(): Promise<string[] | null>;
   usage?(): Promise<Record<string, unknown> | null>;
   snapshot(
     options?: NativeSessionSnapshotOptions,
@@ -345,6 +356,31 @@ export interface NativeSessionBackend {
     snapshot: PersistedNativeSession,
     options: NativeSessionRecoveryOptions,
   ): Promise<NativeSessionRecoveryResult>;
+  /** The provider failed to start on the saved session (killed by a signal,
+   * no answer in time, or ended before it answered: `kind`), and the session
+   * is kept. The cause can be the sandbox's machine,
+   * so the host must end this run with its sandbox stopped and its data kept
+   * (never retired or destroyed): the next run's acquisition resumes it, on
+   * whatever machine the provider then picks. Returns the sandbox the crash
+   * happened in, for the run's failure record. */
+  stopSandboxAfterProviderCrash?(input: {
+    snapshot: PersistedNativeSession;
+    kind: NativeProviderCrashRecord["kind"];
+    signal: string | null;
+    failedStage: "initialize" | "thread_open" | null;
+  }): Promise<Pick<NativeProviderCrashRecord, "providerLeaseId" | "sandboxStop">>;
+}
+
+/** One provider start failure on a resume, as the run's failure record keeps it. */
+export interface NativeProviderCrashRecord {
+  /** The provider's id of the sandbox (box) the crash happened in; null when the run has none. */
+  providerLeaseId: string | null;
+  /** signal: killed by a signal; timeout: no answer inside the startup bound; exit: ended before it answered. */
+  kind: NonNullable<HarnessSessionRecoveryResult["providerStartFailureKind"]>;
+  signal: string | null;
+  failedStage: "initialize" | "thread_open" | null;
+  /** stop_and_retain: the host ends the run with that sandbox stopped and its data kept. */
+  sandboxStop: "stop_and_retain" | "not_requested";
 }
 
 /** Same-session recovery is forbidden here, and the runner proved that the
@@ -366,6 +402,18 @@ export class NativeProviderSideEffectPendingError extends Error {
   constructor(reason: string) {
     super(`native_session_recovery_failed: ${reason}`);
     this.name = "NativeProviderSideEffectPendingError";
+  }
+}
+
+/** The provider failed to start while resuming the saved session: killed by a
+ * signal, no answer inside the startup bound, or ended before it answered
+ * (providerCrash.kind). The saved session is intact and is not replaced: the
+ * next run resumes it. Only repeats in the same sandbox allow replacement. */
+export class NativeProviderProcessCrashedError extends Error {
+  readonly code = "native_provider_process_crashed";
+  constructor(reason: string, readonly providerCrash: NativeProviderCrashRecord | null = null) {
+    super(`native_session_recovery_failed: ${reason}`);
+    this.name = "NativeProviderProcessCrashedError";
   }
 }
 

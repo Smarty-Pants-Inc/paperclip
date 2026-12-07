@@ -7,6 +7,7 @@ import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSy
   recoveryRunSql } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { isPersonOwnWakeSql } from "./person-own-wake.js";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -60,7 +61,13 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at)
     or exists (select 1 from ${heartbeatRuns} held where ${refusedLater}
-      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since}))`);
+      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
+    or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
+      and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
+      and person_wake.requested_at > source.finished_at
+      and ${isPersonOwnWakeSql({ id: sql`person_wake.id`, companyId: sql`person_wake.company_id`,
+        requestedByActorType: sql`person_wake.requested_by_actor_type`, payload: sql`person_wake.payload`,
+        idempotencyKey: sql`person_wake.idempotency_key` })}))`);
   const systemRetriedSource = sql`(${continuationCauseIsSystemOwnedSql("source")}
     and coalesce(source.context_snapshot->>'wakeReason', '') <> 'task_retry' and not coalesce(source.context_snapshot ? 'explicitUserContinuation', false)
     and exists (select 1 from ${heartbeatRuns} held where ${refusedLater} and ${recoveryRunSql("held")}))`;

@@ -279,6 +279,24 @@ it.skipIf(!tar || !hasZstd)("reuses only byte-matched image files, keeps modes, 
   expect(await fs.readlink(path.join(targetPath, "tool"))).toBe("bin/tool");
 });
 
+it.skipIf(!tar || !hasZstd)("budgets reuse hashing by total layered file bytes and keeps the floor for small packs", async () => {
+  for (const sizes of [[], [1024 * 1024 + 1, 2 * 1024 * 1024 + 1]]) {
+    const { root, pack } = await fixture();
+    for (const [index, bytes] of sizes.entries()) {
+      await fs.writeFile(path.join(pack, "bin", `large-${index}`), Buffer.alloc(bytes, 42));
+    }
+    await createProviderPackLayers(pack);
+    const archive = (await readProviderPackArchive(pack, digest))!;
+    if (!("kind" in archive)) throw Error("Expected layered archive");
+    const remote = await runner(root);
+    expect(await stageProviderPackArchive({ archive, runner: remote, targetPath: path.join(root, "fresh"), reuseRoots: [pack] })).toBe(true);
+    const totalBytes = sizes.reduce((sum, bytes) => sum + bytes, 0);
+    expect(remote.execute.mock.calls.find(([input]) => input.command === "node")?.[0]).toMatchObject({
+      timeoutMs: 60_000 + Math.ceil(totalBytes / 1024 ** 2) * 1_000,
+    });
+  }
+});
+
 it.skipIf(!tar || !hasZstd)("stages a complete layered pack into a fresh nested runtime directory", async () => {
   const { root, pack, archive } = await layeredFixture();
   const remote = await runner(root);
@@ -847,4 +865,36 @@ it("narrows native execution providers safely and fails open when manifest is ab
   expect(requiredProviderAssetNames({ kind: "acpx", agent: "claude" })).toEqual([]);
   expect(requiredProviderAssetNames({ kind: "acpx", agent: "cursor" })).toEqual(["cursor"]);
   expect(requiredProviderAssetNames({ kind: "acpx", agent: "future-provider" })).toBeNull();
+});
+
+// Smarty seam: e1e16dd3's rename is reverted to Paperclip's delete; its never-OK target fence stays.
+it("refuses an unsafe pack target before any command, and a failed delete stops the upload", async () => {
+  const { root, pack } = await fixture();
+  const { logger } = await import("../../middleware/logger.js");
+  const warn = vi.spyOn(logger, "warn");
+  try {
+    const unsafeTargets = ["", ".", "/", "..", "../pack", "../../pack", "pack/../other", "/tmp/..", "/tmp/../pack", "./pack", "pack//nested", "/tmp/pack/", "pack/"];
+    for (const targetPath of unsafeTargets) {
+      const remote = await runner(await fs.mkdtemp(path.join(root, "guard-")));
+      const stageDirectory = vi.fn(), verifyUploaded = vi.fn();
+      await expect(uploadVerifiedProviderPack({ root: pack, sourceDigest: digest, expectedDigest: digest, runner: remote, cwd: root,
+        targetPath, reuseRoots: [], verifyDirectory: () => {}, stageDirectory, verifyUploaded })).rejects.toThrow("stale provider pack could not be replaced");
+      expect(remote.execute).not.toHaveBeenCalled();
+      expect(remote.syncIn).not.toHaveBeenCalled();
+      expect(stageDirectory).not.toHaveBeenCalled();
+      expect(verifyUploaded).not.toHaveBeenCalled();
+    }
+    expect(warn).toHaveBeenCalledTimes(unsafeTargets.length);
+  } finally { warn.mockRestore(); }
+  for (const result of [{ exitCode: 1, timedOut: false }, { exitCode: 0, timedOut: true }]) {
+    const remote = { syncIn: vi.fn(), execute: vi.fn().mockResolvedValue(result) };
+    const verifyUploaded = vi.fn();
+    await expect(uploadVerifiedProviderPack({ root: pack, sourceDigest: digest, expectedDigest: digest, runner: remote, cwd: root,
+      targetPath: path.join(root, "failed"), reuseRoots: [], verifyDirectory: () => {}, stageDirectory: async () => {}, verifyUploaded }))
+      .rejects.toThrow("stale provider pack could not be replaced");
+    expect(remote.execute).toHaveBeenCalledOnce();
+    expect(remote.execute.mock.calls[0]![0]).toMatchObject({ args: ["-c", `rm -rf -- '${path.join(root, "failed")}'`], timeoutMs: 120_000 });
+    expect(remote.syncIn).not.toHaveBeenCalled();
+    expect(verifyUploaded).not.toHaveBeenCalled();
+  }
 });

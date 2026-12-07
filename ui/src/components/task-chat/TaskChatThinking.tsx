@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { MarkdownBody } from "@/components/MarkdownBody";
 import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { TaskChatThinkingItem } from "./task-chat-model";
@@ -6,17 +7,21 @@ import { flattenSelfTalk } from "./transcript-adapter";
 import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { latestReasoningHeadline } from "./reasoning-summary";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 /** Provider-authored reasoning summaries and deltas; never reconstructed hidden reasoning. */
 export function TaskChatThinking({
   item,
   defaultOpen,
+  inline = false,
   rowClassName,
   active = Boolean(item.streaming),
 }: {
   item: TaskChatThinkingItem;
   /** Activity timelines keep reasoning as one compact row until requested. */
   defaultOpen?: boolean;
+  /** Plain provider-authored prose at the answer's left edge. */
+  inline?: boolean;
   /** Optional alignment override for a containing activity rail. */
   rowClassName?: string;
   /** Whether this reasoning block is the runner's current activity. */
@@ -24,12 +29,22 @@ export function TaskChatThinking({
 }) {
   const [open, setOpen] = useState(defaultOpen ?? false);
   const shimmer = useTaskChatShimmer(item.id);
+  const dockRunId = useTaskChatSessionRun();
   const body = item.lines.join("\n").trim();
   const preview = latestReasoningHeadline(body) ?? flattenSelfTalk(body);
   const baseLabel = item.channel === "detail" ? "Reasoning detail" : "Reasoning";
   const label = active
     ? body ? `${baseLabel}…` : "Thinking…"
     : item.summaryLabel ?? (body ? baseLabel : "Thought");
+
+  // Reasoning is content; the live Thinking label belongs only to the dock.
+  if (dockRunId && active && !body) return null;
+  if ((inline || (dockRunId && active)) && body) {
+    return <div className="task-chat-reasoning-inline min-w-0 px-1 text-sm italic text-muted-foreground"
+      data-testid="task-chat-thinking-inline" data-conversation-text="reasoning">
+      <MarkdownBody className="task-chat-reasoning-markdown" softBreaks linkIssueReferences>{body}</MarkdownBody>
+    </div>;
+  }
 
   if (body && !active) {
     return (

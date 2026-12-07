@@ -21,6 +21,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueDocuments,
   issueRelations,
   issueRecoveryActions,
@@ -42,6 +43,7 @@ import { reserveRunBudget } from "../../../services/budget-reservations.js";
 import { budgetService, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
 import { costService } from "../../../services/costs.js";
 import { refreshIssueContinuationSummary } from "../../../services/issue-continuation-summary.js";
+import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent } from "../../../services/heartbeat/execution-configuration-fence.js";
 
 // Proves the DB-to-facts mapping this adapter owns for each state the two
 // run-dispatch gates decide on. `application/use-cases.test.ts` and
@@ -83,6 +85,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     await db.delete(documents);
     await db.delete(issueTreeHolds);
     await db.delete(issueRelations);
+    await db.delete(issueComments);
     await db.delete(issues);
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
@@ -446,6 +449,64 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       })).toMatchObject({ state: "resolved", canRetry: false });
     }
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("in_progress");
+  });
+
+  async function prepareConfigurationFence(companyId: string, agentId: string, issueId: string) {
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const snapshot = await readExecutionConfigurationRows(db, { companyId, environmentId: null, projectId: null,
+      plainSources: { agentId, agentEnv: null, agentDefaultEnvironmentId: agent.defaultEnvironmentId, issue, liveRoutine: null } });
+    return (transaction: unknown, ownershipIssueId: string | null, lockIssue: () => Promise<void>) =>
+      assertExecutionConfigurationCurrent(transaction as typeof db, snapshot, [], 0, ownershipIssueId, lockIssue);
+  }
+
+  it("v10 a fence cannot silently omit issue validation by ignoring a returned check", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: agentId });
+    const fence = await prepareConfigurationFence(companyId, agentId, issueId);
+    await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { env: { NOTE: "new" } } } }).where(eq(issues.id, issueId));
+    // No returned callback is consumed: the fence itself must reject.
+    await expect(db.transaction(tx => fence(tx, null, async () => {}))).rejects.toThrow("Configuration changed before launch");
+  });
+
+  it("v8 a person's comment insert commits during an ordinary dispatch's synchronous handoff", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: agentId });
+    const runId = await seedRun({ companyId, agentId, status: "running", contextSnapshot: { issueId } });
+    const reservation = await reserveRunBudget(db, companyId, runId, null);
+    const configurationFence = await prepareConfigurationFence(companyId, agentId, issueId);
+    const transaction = db.transaction.bind(db);
+    let phase = 0, handoff!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { handoff = resolve; });
+    const proceed = new Promise<void>(resolve => { release = resolve; });
+    const holdCommit = vi.spyOn(db, "transaction").mockImplementation((callback, config) => {
+      const current = ++phase;
+      return transaction(async tx => {
+        const value = await callback(tx);
+        if (current === 2) { handoff(); await proceed; }
+        return value;
+      }, config);
+    });
+    const admission = createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({ companyId, runId,
+      reservationId: reservation.id, expectedStatus: "running", now: new Date(), enforceContinuationOwnership: false,
+      configurationFence, dispatch: async () => "provider response" });
+    void admission.catch(() => {});
+    try {
+      await Promise.race([entered, admission]);
+      // Independent connection: the FK's KEY SHARE must not wait on an ordinary
+      // launch's issue SHARE. A v7 UPDATE fence makes this real INSERT time out.
+      await transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '1000ms'`);
+        await tx.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "responsible-user", body: "A person's next instruction" });
+      });
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(1);
+      release();
+      const gate = await admission;
+      expect(gate.dispatched).toBe(true);
+      if (gate.dispatched) expect(await gate.resultPromise).toBe("provider response");
+    } finally { release(); await admission.catch(() => {}); holdCommit.mockRestore(); }
   });
 
   it("commits the handoff without awaiting a recovered provider that fails before spawning", async () => {

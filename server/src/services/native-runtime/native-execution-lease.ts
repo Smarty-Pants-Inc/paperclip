@@ -6,6 +6,8 @@ import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-reco
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { recordMissedLeaseRenewal } from "../server-metrics.js";
+import { appendHeartbeatRunEvent, type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
+import type { ReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 
 export const NATIVE_SESSION_EXECUTION_LEASE_TTL_MS = 20 * 60_000;
 const NATIVE_SESSION_EXECUTION_LEASE_RENEW_INTERVAL_MS = 5 * 60_000;
@@ -252,6 +254,69 @@ export async function releaseLapsedNativeRestartClaim(input: {
         and ${heartbeatRuns.companyId} = ${input.companyId} and ${heartbeatRuns.status} = 'running')`))
     .returning({ runId: nativeRunFinalizations.runId });
   return released.length > 0;
+}
+
+/** How often one run may be handed back to restart recovery after a failed re-attach preparation. */
+export const REATTACH_PREPARATION_MAX_HAND_BACKS = 3;
+
+export type ReattachPreparationHandBack =
+  | { handedBack: true; count: number; event: AppendHeartbeatRunEventResult["row"] }
+  | { handedBack: false; reason: "bound_reached" | "stop_requested" | "run_not_running" | "claim_moved"; count: number };
+
+/**
+ * A preparation failed under a live remote re-attach claim before the executor
+ * was entered, so nothing has contacted or closed that run's Runner. Failing
+ * the run there keeps its sandbox with the Runner alive and unowned. Release
+ * exactly this claim instead and leave the coordinator `observed` and the run
+ * `running`: the state restart recovery reads after a restart, so it re-attaches
+ * the same run. Counted on the run and bounded; past the bound, after a Stop,
+ * or when the claim, a result or the run's status moved, nothing is changed
+ * and the caller fails the run as before. The reason event is mandatory in
+ * this transaction: if it cannot be written, neither release nor count commits.
+ */
+export async function handBackFailedReattachPreparation(input: {
+  db: Db; companyId: string; runId: string; leaseOwner: string; controllerGeneration: number; providerAttempt: number;
+  failure: ReattachPreparationFailure; nextAttemptAt: Date; maxHandBacks?: number;
+}): Promise<ReattachPreparationHandBack> {
+  const maxHandBacks = input.maxHandBacks ?? REATTACH_PREPARATION_MAX_HAND_BACKS;
+  return input.db.transaction(async tx => {
+    const [coordinator] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)))
+      .for("update");
+    const [run] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId, contextSnapshot: heartbeatRuns.contextSnapshot,
+      resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
+    const context = { ...(run?.contextSnapshot ?? {}) } as Record<string, unknown>;
+    const count = typeof context.reattachPreparationHandBacks === "number" ? context.reattachPreparationHandBacks : 0;
+    if (!coordinator || !run || run.status !== "running") return { handedBack: false, reason: "run_not_running", count };
+    const result = (run.resultJson ?? {}) as Record<string, unknown>;
+    // A Stop or cancellation belongs to its own recovery; never keep such a run alive here.
+    if (result.cancellation != null || result.startupCancellation != null || result.nativeCancellation != null)
+      return { handedBack: false, reason: "stop_requested", count };
+    if (count >= maxHandBacks) return { handedBack: false, reason: "bound_reached", count };
+    const released = await tx.update(nativeRunFinalizations)
+      .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+        eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
+        eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
+        eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration),
+        eq(nativeRunFinalizations.attempt, input.providerAttempt)))
+      .returning({ runId: nativeRunFinalizations.runId });
+    if (released.length === 0) return { handedBack: false, reason: "claim_moved", count };
+    // Use the shared sequenced writer on THIS transaction, with no catch.
+    // Count in its sequence-reserving UPDATE: a second run UPDATE would recheck
+    // foreign keys and can deadlock with an unrelated agent/issue row writer.
+    // A rejected append rolls back both the claim release and the counter.
+    const event = await appendHeartbeatRunEvent(tx as unknown as Db, {
+      companyId: input.companyId, runId: input.runId, agentId: run.agentId,
+      eventType: "lifecycle", stream: "system", level: "warn",
+      message: "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
+      payload: { retryReasonCode: "reattach_preparation_failed", handBack: count + 1,
+        maxHandBacks, ...input.failure, nextAttemptAt: input.nextAttemptAt.toISOString() },
+      runUpdate: { contextSnapshot: { ...context, reattachPreparationHandBacks: count + 1 } },
+    });
+    return { handedBack: true, count: count + 1, event: event.row };
+  });
 }
 
 /**

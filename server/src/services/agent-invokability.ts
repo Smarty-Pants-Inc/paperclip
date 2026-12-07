@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { agents } from "@paperclipai/db";
-import { getAgentWorkEligibility, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
+import { getAgentWorkEligibility, indexAgentsById, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
 
 type AgentStatus = (typeof agents.$inferSelect)["status"];
@@ -70,9 +70,24 @@ function invalidChainReason(health: AgentOrgChainHealth): AgentInvokabilityBlock
   return "manager_missing";
 }
 
+/** A company's agents as `evaluateAgentInvokability` reads them, copied and indexed one time. */
+export type AgentOrgRoster = {
+  agents: AgentEligibilityAgent[];
+  agentsById: ReadonlyMap<string, AgentEligibilityAgent>;
+};
+
+/**
+ * For a caller that checks many agents against one company's rows: without it
+ * every check copies and indexes all of the rows again.
+ */
+export function indexAgentOrgRows(companyAgents: AgentOrgRow[]): AgentOrgRoster {
+  const agents = companyAgents.map(toEligibilityAgent);
+  return { agents, agentsById: indexAgentsById(agents) };
+}
+
 export function evaluateAgentInvokability(
   agent: AgentOrgRow | null | undefined,
-  companyAgents: AgentOrgRow[],
+  companyAgents: AgentOrgRow[] | AgentOrgRoster,
 ): AgentInvokability {
   if (!agent) {
     return blocked("missing", "Agent no longer exists", {}, false);
@@ -80,7 +95,7 @@ export function evaluateAgentInvokability(
 
   const eligibility = getAgentWorkEligibility({
     agent: toEligibilityAgent(agent),
-    agents: companyAgents.map(toEligibilityAgent),
+    ...(Array.isArray(companyAgents) ? { agents: companyAgents.map(toEligibilityAgent) } : companyAgents),
   });
 
   if (eligibility.invokable) return { invokable: true };

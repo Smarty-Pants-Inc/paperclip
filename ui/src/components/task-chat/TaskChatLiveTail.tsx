@@ -9,6 +9,7 @@ import { TaskChatThinking } from "./TaskChatThinking";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { buildTurnTimelineRows } from "./transcript-adapter";
 import { visibleTranscriptPlaceholder } from "./TaskChatShimmer";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 
 /**
  * Live body for legacy runner transcripts. The adapter drops debug plumbing;
@@ -36,6 +37,7 @@ export function TaskChatLiveTail({
     decision: TaskChatRuntimeRequestDecision,
   ) => void | Promise<void>;
 }) {
+  const dockRunId = useTaskChatSessionRun();
   const visibleItems = excludeFinal
     ? items.filter((item) => item.kind !== "message" || item.interstitial)
     : items;
@@ -44,7 +46,7 @@ export function TaskChatLiveTail({
     .filter((row): row is ReactElement => row != null);
 
   if (rows.length === 0) {
-    const placeholder = visibleTranscriptPlaceholder(emptyMessage);
+    const placeholder = dockRunId ? undefined : visibleTranscriptPlaceholder(emptyMessage);
     return placeholder ? (
       <div className="px-1 py-1 text-xs text-muted-foreground/70">{placeholder}</div>
     ) : null;

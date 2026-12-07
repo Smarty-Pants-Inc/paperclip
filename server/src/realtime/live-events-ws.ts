@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentApiKeys, companyMemberships, instanceUserRoles, heartbeatRuns, issues, projects } from "@paperclipai/db";
+import { agentApiKeys, companyMemberships, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
@@ -51,8 +51,9 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { authorizationService, readInstanceAdmin, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import { preparedStatement } from "../services/prepared-statements.js";
 import { canActorReadCase } from "../services/case-access.js";
 
 interface UpgradeContext {
@@ -74,6 +75,16 @@ interface IncomingMessageWithContext extends IncomingMessage {
   paperclipWebSocketHandled?: boolean;
   paperclipUpgradeContext?: UpgradeContext;
 }
+
+// Each delivered run event binds its run, and the task's parent for navigation hints.
+const liveEventRunBindingStatement = preparedStatement(db => db.select({
+  companyId: heartbeatRuns.companyId,
+  scopeKind: heartbeatRuns.scopeKind,
+  issueId: heartbeatRuns.issueId,
+  parentId: issues.parentId,
+}).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+  .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+  .prepare("live_event_run_binding"));
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -193,12 +204,8 @@ async function authorizeUpgrade(
     const userId = session?.user?.id;
     if (!userId) return null;
 
-    const [roleRow, memberships] = await Promise.all([
-      db
-        .select({ id: instanceUserRoles.id })
-        .from(instanceUserRoles)
-        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-        .then((rows) => rows[0] ?? null),
+    const [isAdmin, memberships] = await Promise.all([
+      readInstanceAdmin(db, userId),
       db
         .select({ companyId: companyMemberships.companyId })
         .from(companyMemberships)
@@ -212,7 +219,7 @@ async function authorizeUpgrade(
     ]);
 
     const hasCompanyMembership = memberships.some((row) => row.companyId === companyId);
-    if (!roleRow && !hasCompanyMembership) return null;
+    if (!isAdmin && !hasCompanyMembership) return null;
 
     return {
       companyId,
@@ -330,8 +337,7 @@ export function setupLiveEventsWebSocketServer(
         const membership = await db.select({ id: companyMemberships.id }).from(companyMemberships)
           .where(and(eq(companyMemberships.companyId, context!.companyId), eq(companyMemberships.principalType, "user"),
             eq(companyMemberships.principalId, context!.actorId), eq(companyMemberships.status, "active"))).limit(1);
-        const admin = context!.actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
-          .where(and(eq(instanceUserRoles.userId, context!.actorId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
+        const admin = context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
         return membership.length > 0 || admin;
       });
       if (!principalActive) return null;
@@ -352,14 +358,8 @@ export function setupLiveEventsWebSocketServer(
         readBindings.push({ companyId: event.companyId, scopeKind: "issue", issueId });
       }
       if (runId) {
-        const run = await sharedDeliveryRead(reads, `run:${runId}`, async () => (await db.select({
-          companyId: heartbeatRuns.companyId,
-          scopeKind: heartbeatRuns.scopeKind,
-          issueId: heartbeatRuns.issueId,
-          // Reuse this narrow binding for navigation hints after authorization.
-          parentId: issues.parentId,
-        }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
-          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, event.companyId))))[0]);
+        const run = await sharedDeliveryRead(reads, `run:${runId}`, async () =>
+          (await liveEventRunBindingStatement(db).execute({ runId, companyId: event.companyId }))[0]);
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
