@@ -742,6 +742,24 @@
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
+      "app": "github",
+      "method": "app-installation",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "GitHub MCP tools, shell Git and gh under the bot identity of the customer's own GitHub App, on the repositories listed in the connection. Paperclip signs an App JWT with the saved private key and requests a short-lived installation access token for those repositories only, with one permission set: Read (contents, pull requests and issues: read; the default), Author (contents and pull requests: write; issues: read), Reviewer (pull requests: write; contents and issues: read), or a custom set of GitHub App permission names with read, write or admin levels. The get_me tool is not offered, because an installation token is not a user.",
+      "evidence": [
+        "https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation",
+        "https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app",
+        "https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app"
+      ],
+      "reviewedAt": "2026-12-07",
+      "liveProof": "not-run",
+      "providerRestrictions": "GitHub App permissions are not OAuth scopes, so no scope string is requested. GitHub issues each token for at most one hour and never for more than the installation has: a token cannot be granted a permission or a repository the installation was not granted, and Paperclip cannot add one. Every listed repository must belong to the installation's account (500 at most); a suspended installation is refused. Git and gh act with the whole token; Paperclip's per-tool Ask-first controls cover MCP tools only. A token already given to a run stays usable until GitHub expires or revokes it.",
+      "evidenceLimit": "Reviewed from Paperclip's token exchange (server/src/services/github-app-credentials.ts) and GitHub's public documentation. No account-bound connect, token request, read or write was run for this review."
+    },
+    {
       "app": "gmail",
       "method": "paperclip-read",
       "auth": "oauth",
