@@ -804,7 +804,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(responseAgent.adapterConfig).not.toHaveProperty("dangerouslyBypassApprovalsAndSandbox");
   });
 
-  it.each(["gpt-6.1-sol", undefined])("caller-runtime Codex defaults model and level regardless of caller model %s", async model => {
+  it.each(["gpt-6.1-sol", undefined])("caller-runtime Codex preserves reasoning effort with caller model %s", async model => {
     const companyId = await seedCompany();
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
     const environmentId = randomUUID();
@@ -817,8 +817,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    expect(child!.adapterConfig.modelReasoningEffort).toBe("medium");
-    expect(child!.adapterConfig.model).toBe("claude-opus-5-5");
+    expect(child!.adapterConfig.modelReasoningEffort).toBe("high");
+    expect(child!.adapterConfig.model).toBe(model ?? "gpt-6.1-sol");
     expect(child!.defaultEnvironmentId).toBe(environmentId);
   });
 
@@ -957,23 +957,41 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(responseAgent.adapterConfig).toMatchObject(expected);
   });
 
-  it.each([undefined, null, "", " \t", "fable/gpt-6.1-sol"])("pi_rpc caller-runtime hire defaults model and level regardless of caller model %j", async callerModel => {
+  it.each([
+    ...[undefined, null, "", " \t", "fable/gpt-6.1-sol"].map(callerModel => ({ callerModel, saved: { piRpcThinkingLevel: "xhigh" } as Record<string, string>, level: "xhigh" })),
+    // PATCH saves each of these as written; the Pi runtime resolves it to `level`.
+    { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "none" }, level: "off" },
+    { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "auto" }, level: "medium" },
+    { callerModel: "fable/gpt-6.1-sol", saved: { modelReasoningEffort: "high" }, level: "high" },
+    // The other runtimes resolve modelReasoningEffort ?? reasoningEffort ?? effort. Create writes Grok's to reasoningEffort; PATCH can leave either.
+    ...([["gpt-6.1-sol", { provider: "codex" }], ["claude-sonnet-5", { provider: "acpx", acpxAgent: "claude" }], ["grok-4.7", { provider: "acpx", acpxAgent: "grok" }]] as const)
+      .flatMap(([callerModel, runtime]) => ["reasoningEffort", "effort"].map(key => ({ callerModel, saved: { ...runtime, [key]: "high" }, level: "high" }))),
+  ])("caller-runtime hire preserves settings or rejects a missing caller model ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
     const companyId = await seedCompany();
     await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
     await db.update(agents).set({ adapterConfig: {
-      provider: "pi_rpc", model: callerModel, piRpcThinkingLevel: "xhigh",
+      provider: "pi_rpc", model: callerModel, ...saved,
     } }).where(eq(agents.id, parent.id));
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
+    if (!callerModel?.trim()) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: ["model"] } });
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+      return;
+    }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    const expected = { piRpcThinkingLevel: "medium", model: "paperclip/claude-opus-5-5" };
+    const { provider, acpxAgent } = saved as Record<string, string | undefined>;
+    const expected = provider ? { ...saved, model: callerModel } : { piRpcThinkingLevel: level, model: callerModel };
     expect(child!.adapterConfig).toMatchObject(expected);
     expect(res.body.agent.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig).toMatchObject(expected);
+    if (provider) expect(resolvePaperclipRunnerNativeProviderInput({ backend: provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig }))
+      .toMatchObject({ [acpxAgent ? `${acpxAgent}Effort` : "codexReasoningEffort"]: level });
   });
 
   it("rejects native runtime inheritance for a board actor", async () => {
