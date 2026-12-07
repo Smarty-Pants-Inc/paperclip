@@ -23,6 +23,7 @@ import {
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
+import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -441,7 +442,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         eq(statusDecisions.issueId, nativeRunFinalizations.issueId),
         eq(statusDecisions.runId, nativeRunFinalizations.runId),
         eq(statusDecisions.applicationState, "applied"),
-        inArray(statusDecisions.reasonCode, ["board_response_waiting", "board_response_wait_superseded"])))
+        inArray(statusDecisions.reasonCode, ["board_response_waiting", "board_response_wait_superseded", "response_wake_waiting_for_input"])))
       .where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, succeededRunIds),
         eq(nativeRunFinalizations.phase, "committed"))) : []).map(row => row.runId));
     const blockActivityByIssue = new Map(rowsOf<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(blockActivity)
@@ -491,9 +492,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         latestRun: latest ? {
           id: latest.id, status: latest.status, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           boardResponseWaiting: boardWaitRunIds.has(latest.id) && issue.status === "in_progress" && latest.status === "succeeded"
-            && latest.agentId === issue.assigneeAgentId && await hasCommittedNativeBoardResponseWait(database, {
+            && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
               companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
-            }),
+            }) || await hasCommittedNativeResponseWakeWait(database, {
+              companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
+            })),
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
