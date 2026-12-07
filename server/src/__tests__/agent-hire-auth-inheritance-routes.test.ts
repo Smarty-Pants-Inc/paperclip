@@ -957,12 +957,18 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(responseAgent.adapterConfig).toMatchObject(expected);
   });
 
-  it.each([undefined, null, "", " \t", "fable/gpt-6.1-sol"])("pi_rpc caller-runtime hire preserves settings or rejects a missing caller model (%j)", async callerModel => {
+  it.each([
+    ...[undefined, null, "", " \t", "fable/gpt-6.1-sol"].map(callerModel => ({ callerModel, saved: { piRpcThinkingLevel: "xhigh" } as Record<string, string>, level: "xhigh" })),
+    // PATCH saves each of these as written; the Pi runtime resolves it to `level`.
+    { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "none" }, level: "off" },
+    { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "auto" }, level: "medium" },
+    { callerModel: "fable/gpt-6.1-sol", saved: { modelReasoningEffort: "high" }, level: "high" },
+  ])("pi_rpc caller-runtime hire preserves settings or rejects a missing caller model ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
     const companyId = await seedCompany();
     await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
     await db.update(agents).set({ adapterConfig: {
-      provider: "pi_rpc", model: callerModel, piRpcThinkingLevel: "xhigh",
+      provider: "pi_rpc", model: callerModel, ...saved,
     } }).where(eq(agents.id, parent.id));
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
@@ -975,7 +981,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    const expected = { piRpcThinkingLevel: "xhigh", model: callerModel };
+    const expected = { piRpcThinkingLevel: level, model: callerModel };
     expect(child!.adapterConfig).toMatchObject(expected);
     expect(res.body.agent.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
