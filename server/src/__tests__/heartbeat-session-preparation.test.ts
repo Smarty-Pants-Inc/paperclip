@@ -2687,7 +2687,6 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     }
   });
 
-  // Real PATCH/reminted bindings and real secret resolution; only provider dispatch is substituted.
   it("starts fresh when effective model configuration changes and persists the reason", async () => {
     const f = await seed();
     await execute(f);
