@@ -2763,7 +2763,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? task.issueId : null;
       },
       enabled: Boolean(companyId),
-      retry: false,
+      retry: retryTransientOnly(0),
       retryOnMount: false,
       // Deletion is permanent; activity bursts and remounts must not repeat this read.
       staleTime: Infinity,
