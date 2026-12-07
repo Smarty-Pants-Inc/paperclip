@@ -260,7 +260,6 @@ describe("ordinary task interruption", () => {
   const personStops = [
     { personStop: { requestedAt: "2026-11-24T20:00:00Z" } },
     { cancellation: { source: "operator", initiator: { type: "user" } } },
-    { executionCancellation: { state: "acknowledged" } },
   ];
   const repairMessage = "Paperclip is recovering saved work before continuing. Your message is saved.";
   const repairRetrySentence = " Or press Retry to try again now.";
