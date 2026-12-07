@@ -1631,6 +1631,7 @@ export function createPostgresRunDispatchAdapter(
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };
     }, "ownership");
+    }, "ownership");
   }
 
   return {

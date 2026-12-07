@@ -77,9 +77,12 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * no lease row exists), so a bounded fresh attempt re-proves every check.
  * `attach` must therefore only write through `tx`.
  */
-export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
+export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null; issueId?: string | null },
   attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
+    // Take the task row first, in a checkout's order (task, then run), so the lease insert's
+    // key-share lock on it cannot close the cycle described above; the workspace still can.
+    if (scope.issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId))).for("key share");
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
       .where(and(eq(sandboxCreationOperations.id, id), eq(sandboxCreationOperations.companyId, scope.companyId),
@@ -1541,7 +1544,7 @@ export function environmentService(db: Db) {
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
+        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId, issueId: input.issueId },
           tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
       }
       const now = new Date();
