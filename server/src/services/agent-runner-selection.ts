@@ -136,7 +136,6 @@ function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?
   const levels = ["piThinkingLevel", "piRpcThinkingLevel", "thinking"].flatMap(key => {
     const value = config[key];
     if (value == null || (typeof value === "string" && !value.trim())) return [];
-    if (typeof value !== "string" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(value.trim())) unsupported.push(key);
     return [{ key, value: typeof value === "string" ? value.trim() : value }];
   });
   if (new Set(levels.map(level => level.value)).size > 1) unsupported.push(...levels.map(level => level.key));
@@ -149,8 +148,8 @@ function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?
     { code: "agent_runner_config_incompatible", fields: ["model"] },
   );
   const nativeConfig = { ...translated, ...paperclipRunnerProfileForHarness("pi_rpc"), model,
-    piRpcThinkingLevel: levels[0]?.value ?? "medium", lifecycleMode: config.lifecycleMode ?? "per_turn" };
-  try { resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: nativeConfig }); }
+    piRpcThinkingLevel: levels[0]?.value, lifecycleMode: config.lifecycleMode ?? "per_turn" };
+  try { const input = resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: nativeConfig }); if (input.provider === "pi_rpc" && input.piRpcThinkingLevel) nativeConfig.piRpcThinkingLevel = input.piRpcThinkingLevel; }
   catch (error) {
     if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
     throw error;
