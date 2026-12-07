@@ -16,7 +16,7 @@ vi.mock("../chat-completion-delivery.js", async importOriginal => ({
   offerHeldChatCompletions: heldCompletionOffers.invoke,
 }));
 import * as resetWakeQueue from "../../modules/wake-queue/index.js";
-import { closeHeldNativeTurn, forgetDestroyedWarmNativeSessions } from "./native-session-executor.js";
+import { closeHeldNativeTurn } from "./native-session-executor.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
@@ -15016,8 +15016,10 @@ describe("native warm session supervision", () => {
       const label = args[2] ?? "";
       sandbox.labels.push(label);
       if (label === "paperclip-runner-port-holders") {
+        const compact = { runnerInstanceId, runId: input.runId, outbox: [], pendingTerminalDelivery: null };
+        const rows = `${stateDirectory}/runner-process.identity\t${encode(identity)}\t${encode(JSON.stringify(compact))}\n`;
         return { exitCode: 0, timedOut: false, stderr: "",
-          stdout: `${stateDirectory}/runner-process.identity\t${encode(identity)}\t${encode(JSON.stringify(runnerState))}\n` };
+          stdout: `${rows}END\t1\t${createHash("sha256").update(rows).digest("hex")}\n` };
       }
       if (label === "paperclip-runner-port-holder-check" || label === "paperclip-runner-exit-check") {
         const signal = args[8];
@@ -15596,75 +15598,6 @@ describe("native warm session supervision", () => {
       expect((attachmentFailure as Error).message).toBe("synthetic attachment rejected");
       expect(firstLog).not.toHaveBeenCalled();
       expect(nextLog).toHaveBeenCalledWith("stderr", expect.stringContaining("synthetic attachment failed before onSession"));
-    });
-
-    it.each(["restoredFromSnapshotAt", "rebootedAt"] as const)("keeps the HELD run's live Runner after a handled %s and another server restart", async marker => {
-      const { base } = fixture(`sticky-restart-${marker}`);
-      const first = "2026-11-25T12:00:00.000Z";
-      let root: string;
-      let identity: Record<string, unknown>;
-      const owner = { close: vi.fn(async () => undefined), detachControllerForRestart: vi.fn(async () => undefined),
-        identity: () => ({ ...base.binding, sessionId: base.session.normalizedSessionId }),
-        snapshot: vi.fn(async () => ({ identity: { ...base.binding, sessionId: base.session.normalizedSessionId } })) };
-      const receipt = { outcome: "resumed" as const, providerLeaseId: "sticky-box", [marker]: first };
-      const runner = { execute: vi.fn(async (request: { args?: string[] }) => ({ exitCode: 0, signal: null, timedOut: false,
-        stdout: request.args?.[1]?.includes("base64") ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "running" })).toString("base64")
-          : request.args?.[1]?.includes("cat --") ? "nonce\n123\n2026-09-19T10:00:00.000Z\nsticky-runner\nlinux:abcd-1234:100\n" : "",
-        stderr: "", pid: null, startedAt: first })) };
-      const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: "sticky-environment",
-        leaseId: "sticky-lease", remoteCwd: "/workspace", runner, sandboxLeaseAcquisition: receipt };
-      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
-      state.execute.mockReset().mockImplementationOnce(async options => {
-        expect(options.input.binding.runId).toBe(base.binding.runId);
-        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
-        const factory = state.createTransport.mock.calls.at(-1)![0];
-        root = factory.stateDirectory!;
-        identity = { ...factory.prpIdentity, normalizedSessionId: base.session.normalizedSessionId };
-        await mkdir(join(root, "control-plane"), { recursive: true });
-        await mkdir(join(root, "runner"), { recursive: true });
-        await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
-        await writeFile(join(root, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "running")));
-        await options.onSession?.(owner);
-        return { ...result, normalizedSessionId: base.session.normalizedSessionId };
-      });
-      await executePaperclipNativeSession({ db: leaseDb(base, {}, {}, updates), execution: base, runnerInstanceId: "sticky-runner",
-        useRunnerd: true, runnerExecutionTarget: target });
-      const persisted = updates.filter(update => update.table === environmentLeases && update.values.metadata)
-        .flatMap(update => new PgDialect().sqlToQuery(update.values.metadata as SQL).params)
-        .find(value => typeof value === "string" && value.includes("handledProcessRestartKey"));
-      expect(persisted).toBeTypeOf("string");
-      const metadata = { [marker]: first, ...JSON.parse(persisted as string) };
-      expect(metadata.handledProcessRestartKey).toBe(JSON.stringify(marker === "rebootedAt" ? [null, first] : [first, null]));
-      // Simulate losing only server-local owner bookkeeping: this forgetter
-      // detaches the local controller, and never closes the sandbox Runner.
-      await forgetDestroyedWarmNativeSessions({ companyId: base.binding.companyId,
-        environmentId: target.environmentId, providerLeaseId: receipt.providerLeaseId });
-      expect(owner.detachControllerForRestart).toHaveBeenCalledOnce();
-      const controller = await import("./native-restart-recovery.js").then(module => module.currentNativeControllerIdentity());
-      const leaseOwner = "sticky-controller";
-      const heldDb = leaseDb(base, { phase: "held", leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000),
-        controllerBootId: controller.bootId, controllerPid: controller.pid, controllerGeneration: 2, attempt: 1,
-        recoveryState: "awaiting_runner_reattach", recoveryHistory: [{ disposition: "reattach_remote_runner", controllerGeneration: 2, providerAttempt: 1 }] });
-      const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
-      onTestFinished(() => restore.mockRestore());
-      state.execute.mockImplementationOnce(async options => {
-        expect(options.retainedRunnerReattachment).toBe(true);
-        expect(options.input.binding.runId).toBe(base.binding.runId);
-        expect(options.input.session.normalizedSessionId).toBe(base.session.normalizedSessionId);
-        await options.onSession?.(owner);
-        return { ...result, normalizedSessionId: base.session.normalizedSessionId };
-      });
-      const answer = await executePaperclipNativeSession({ db: heldDb, execution: base, runnerInstanceId: "sticky-runner",
-        useRunnerd: true, backend: {} as never, leaseOwner,
-        runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { ...receipt, ...sandboxRestartMetadata({ metadata }) } },
-        restartRecovery: { kind: "reattach_remote_runner", runId: base.binding.runId, leaseOwner, controllerGeneration: 2,
-          providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
-          remote: { providerLeaseId: "sticky-box", remoteCwd: "/workspace" } } });
-      expect(answer.summary).toBe("completed");
-      expect(state.execute).toHaveBeenCalledTimes(2);
-      expect(owner.close).not.toHaveBeenCalled();
-      expect(sandboxRestartMetadata({ metadata: { ...metadata, [marker]: "2026-11-25T13:00:00.000Z" } }))
-        .toMatchObject({ [marker]: "2026-11-25T13:00:00.000Z" });
     });
 
     it.each(["closed", "closed-missing-checkpoint", "rebootedAt", "restoredFromSnapshotAt", "healthy"] as const)("handles a dead cached owner without silently starting a fresh session: %s", async mode => {
@@ -16534,14 +16467,46 @@ describe("native warm session supervision", () => {
     expect(onGoalCheckpoint).toHaveBeenCalledOnce();
   });
 
+  it("visits most-recently-used owners first and stops a retirement sweep between owners after abort", async () => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const abort = new AbortController();
+    const closes: ReturnType<typeof vi.fn>[] = [];
+    vi.useFakeTimers();
+    try {
+      for (let index = 0; index < 3; index++) {
+        vi.advanceTimersByTime(1);
+        const name = `restart-abort-${index}`;
+        const current = { ...execution, binding: { ...execution.binding, runId: name,
+          agentId: "restart-abort-agent", issueId: name, executionWorkspaceId: name },
+          session: { ...execution.session, normalizedSessionId: name,
+            lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } } as NativeExecutionInputV1;
+        const close = vi.fn(async () => { abort.abort(); });
+        closes.push(close);
+        state.execute.mockReset().mockImplementationOnce(async options => {
+          await options.onSession?.({ close });
+          return { result: { summary: "Completed" }, terminal: { runTerminalState: "succeeded" },
+            turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+            nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+        });
+        await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name });
+      }
+      expect(await closeIdleWarmNativeSessionsForRestart({ abort: abort.signal })).toMatchObject({ closed: 1 });
+      expect(closes[2]).toHaveBeenCalledOnce();
+      expect(closes[1]).not.toHaveBeenCalled();
+      expect(closes[0]).not.toHaveBeenCalled();
+    } finally { await closeIdleWarmNativeSessionsForRestart(); vi.useRealTimers(); }
+  });
+
   it("closes idle warm sessions of different agents in parallel and one at a time within an agent", async () => {
     await closeIdleWarmNativeSessionsForRestart();
     const owners = [["agent-close-a", "first"], ["agent-close-a", "second"], ["agent-close-b", "only"]] as const;
     const finishers = new Map<string, () => void>();
     let released = false;
     const closes = new Map<string, ReturnType<typeof vi.fn<() => Promise<void>>>>();
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      for (const [agentId, label] of owners) {
+      for (const [index, [agentId, label]] of owners.entries()) {
+        vi.setSystemTime(Date.UTC(2026, 0, 1, 0, 0, index));
         const name = `parallel-close-${agentId}-${label}`;
         const close = vi.fn(() => released ? Promise.resolve() : new Promise<void>(resolve => { finishers.set(name, resolve); }));
         closes.set(name, close);
@@ -16556,8 +16521,10 @@ describe("native warm session supervision", () => {
         });
         await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: name });
       }
-      const first = closes.get("parallel-close-agent-close-a-first")!;
-      const second = closes.get("parallel-close-agent-close-a-second")!;
+      // Restart fairness visits the newest local owner first; keep the same
+      // per-agent exclusion and cross-agent overlap assertions below.
+      const first = closes.get("parallel-close-agent-close-a-second")!;
+      const second = closes.get("parallel-close-agent-close-a-first")!;
       const other = closes.get("parallel-close-agent-close-b-only")!;
       const closing = closeIdleWarmNativeSessionsForRestart();
       await vi.waitFor(() => {
@@ -16566,15 +16533,16 @@ describe("native warm session supervision", () => {
       });
       await new Promise(resolve => setTimeout(resolve, 50));
       expect(second).not.toHaveBeenCalled();
-      finishers.get("parallel-close-agent-close-a-first")!();
-      await vi.waitFor(() => expect(second).toHaveBeenCalledOnce());
       finishers.get("parallel-close-agent-close-a-second")!();
+      await vi.waitFor(() => expect(second).toHaveBeenCalledOnce());
+      finishers.get("parallel-close-agent-close-a-first")!();
       finishers.get("parallel-close-agent-close-b-only")!();
       expect(await closing).toEqual({ closed: 3, busy: 0, failed: 0, failures: [] });
     } finally {
       released = true;
       for (const finish of finishers.values()) finish();
       await closeIdleWarmNativeSessionsForRestart();
+      vi.useRealTimers();
     }
   });
 

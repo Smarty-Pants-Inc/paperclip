@@ -870,6 +870,25 @@ export type WarmNativeSessionCloseResult = {
   failures: WarmNativeSessionCloseFailure[];
 };
 
+// Conversation checkpoints are session-scoped; stopped instruction saves merge
+// into one company+agent directory. Queue only that shared step, including warm
+// closes initiated outside the restart sweep. The DB/directory locks still fence
+// other controllers, and a rejected save must not poison the next owner's turn.
+const warmNativeInstructionCollections = new Map<string, Promise<void>>();
+async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveInstructionsForRunId?: string): Promise<void> {
+  const key = canonicalJson([entry.companyId, entry.agentId]);
+  const previous = warmNativeInstructionCollections.get(key);
+  const collecting = Promise.resolve(previous).catch(() => undefined).then(async () => {
+    await entry.instructionWorkingCopy?.collectStopped();
+    if (entry.instructionCopy?.runId !== preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
+  });
+  warmNativeInstructionCollections.set(key, collecting);
+  try { await collecting; }
+  finally {
+    if (warmNativeInstructionCollections.get(key) === collecting) warmNativeInstructionCollections.delete(key);
+  }
+}
+
 async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, options?: {
   preserveInstructionsForRunId?: string;
   discardUnsettledSession?: boolean;
@@ -913,8 +932,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         throw error;
       }
     }
-    await entry.instructionWorkingCopy?.collectStopped();
-    if (entry.instructionCopy?.runId !== options?.preserveInstructionsForRunId) await entry.instructionCopy?.collectStopped();
+    await collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
   }
   finally { await stopping; }
 }
@@ -1282,7 +1300,8 @@ async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession):
 }
 
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
-async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb): Promise<boolean> {
+async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
+  allowUnsettledStop = true): Promise<boolean> {
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
@@ -1304,7 +1323,7 @@ async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: 
     logger.warn({ err: proofError, runId: entry.runId }, "could not read the warm session's sandbox lease");
     return false;
   }
-  return db ? stopRetainedRunnerOfFinishedOwner(entry, error, db) : false;
+  return db && allowUnsettledStop ? stopRetainedRunnerOfFinishedOwner(entry, error, db) : false;
 }
 
 function warmCloseFailureEvidence(entry: WarmNativeSession, error: unknown, inspection: SandboxSessionRunnerInspection | null) {
@@ -1371,11 +1390,15 @@ function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): voi
 
 /** Detach released owners and checkpoint unreleased owners before a controller
  * exits. Active turns keep their separate authenticated restart handoff. */
-export async function closeIdleWarmNativeSessionsForRestart(): Promise<WarmNativeSessionCloseResult> {
+export async function closeIdleWarmNativeSessionsForRestart(input: {
+  abort?: AbortSignal;
+} = {}): Promise<WarmNativeSessionCloseResult> {
   return closeIdleWarmNativeSessions({
     reason: "controller restart",
     closeBusyOnRelease: true,
     detachReleased: true,
+    parallelSandboxes: true,
+    abort: input.abort,
   });
 }
 
@@ -1387,9 +1410,12 @@ export async function prepareIdleWarmNativeSessionsForSleep(input: {
 
 async function closeIdleWarmNativeSessions(input: {
   environmentId?: string;
+  providerLeaseId?: string;
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
+  parallelSandboxes?: boolean;
+  abort?: AbortSignal;
   canRetire?: () => boolean;
   forceStopUnsettled?: boolean;
   db?: Db;
@@ -1399,8 +1425,7 @@ async function closeIdleWarmNativeSessions(input: {
   let failed = 0;
   const failures: WarmNativeSessionCloseFailure[] = [];
   const retryIdleCloseAfterSweep: [string, WarmNativeSession][] = [];
-  let stopped = false;
-  const closeEntry = async (sessionId: string, entry: WarmNativeSession) => {
+  const closeEntry = async (sessionId: string, entry: WarmNativeSession, detach: boolean) => {
     if (entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(sessionId)
       || (input.canRetire && (entry.instructionPreparationRunId || closingWarmNativeSessions.has(sessionId)))) {
       // A busy turn can complete while another idle session is checkpointing.
@@ -1412,7 +1437,6 @@ async function closeIdleWarmNativeSessions(input: {
     }
     // The host owns retention after release; a quiet local handle needs no retirement for sleep.
     if (input.canRetire && entry.released && !entry.closeOnReleaseReason) return;
-    const detach = input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
     if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
     // Keep a fenced owner until both retirement and stopped collection succeed.
     // Failure must not make a live directory eligible for a replacement owner.
@@ -1436,7 +1460,8 @@ async function closeIdleWarmNativeSessions(input: {
         busy += 1;
         return;
       }
-      if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb)) {
+      if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb,
+        input.forceStopUnsettled !== false)) {
         logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
           providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, closeFailure: describeWarmCloseFailure(error) },
         "warm native session's Runner or sandbox is gone; released its owner");
@@ -1458,27 +1483,73 @@ async function closeIdleWarmNativeSessions(input: {
       releaseIdleSessionToolAuthority(sessionId);
     }
   };
-  const agentQueues = new Map<string, [string, WarmNativeSession][]>();
-  for (const [sessionId, entry] of [...warmNativeSessions]) {
-    if (input.environmentId !== undefined && entry.environmentId !== input.environmentId) continue;
-    const agentKey = `${entry.companyId}:${entry.agentId}`;
-    const queue = agentQueues.get(agentKey);
-    if (queue) queue.push([sessionId, entry]); else agentQueues.set(agentKey, [[sessionId, entry]]);
-  }
-  const pendingAgents = [...agentQueues.values()];
-  const closeAgentQueues = async () => {
-    for (let queue = pendingAgents.shift(); queue; queue = pendingAgents.shift()) {
-      for (const [sessionId, entry] of queue) {
-        if (stopped || (input.canRetire && !input.canRetire())) {
-          stopped = true;
-          return;
-        }
-        await closeEntry(sessionId, entry);
-      }
+  const owners = [...warmNativeSessions].filter(([, entry]) =>
+    (input.environmentId === undefined || entry.environmentId === input.environmentId)
+    && (input.providerLeaseId === undefined || entry.providerLeaseId === input.providerLeaseId));
+  if (input.parallelSandboxes || input.abort) {
+    // Restart admission is fair: each agent's newest owner first, round-robin
+    // across company+agent groups ordered by their newest activity; then each
+    // agent's next newest, and so on. Do not drain one agent's allocations first.
+    owners.sort((a, b) => b[1].lastActivityAt.localeCompare(a[1].lastActivityAt));
+    const byAgent = new Map<string, [string, WarmNativeSession][]>();
+    for (const owner of owners) {
+      const key = canonicalJson([owner[1].companyId, owner[1].agentId]);
+      const queue = byAgent.get(key);
+      if (queue) queue.push(owner); else byAgent.set(key, [owner]);
     }
-  };
+    const count = owners.length;
+    owners.length = 0;
+    for (let rank = 0; owners.length < count; rank++) {
+      for (const queue of byAgent.values()) if (queue[rank]) owners.push(queue[rank]!);
+    }
+  }
+  const unreached = new Map(owners);
+  const shouldDetach = (entry: WarmNativeSession) =>
+    input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
+  // Decide the action at dispatch, then derive its exclusion key. Released
+  // owners with a close fence still do full closes on their allocation. A fence
+  // can change while another close is awaited, so never cache this at snapshot.
+  const closeKey = (entry: WarmNativeSession, detach: boolean) => canonicalJson([
+    entry.companyId, entry.agentId,
+    input.parallelSandboxes && entry.providerLeaseId && !detach
+      ? [entry.environmentId, entry.providerLeaseId] : null,
+  ]);
+  // The outer shutdown deadline stops waiting before admitted closes settle.
+  // Report at abort, not after their I/O, so a slow save cannot hide queue tails.
+  const reportUnreached = () => logger.warn({ reason: input.reason, unreachedCount: unreached.size,
+    unreached: [...unreached.values()].map(entry => ({ companyId: entry.companyId, agentId: entry.agentId,
+      runId: entry.runId, issueId: entry.issueId, normalizedSessionId: entry.normalizedSessionId,
+      environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null })) },
+  "idle warm native session sweep budget exhausted; owners unreached");
+  const activeKeys = new Set<string>();
+  const activeCloses = new Set<Promise<void>>();
   const concurrency = input.canRetire ? 1 : WARM_NATIVE_SESSION_CLOSE_CONCURRENCY;
-  await Promise.all(Array.from({ length: Math.min(concurrency, pendingAgents.length) }, closeAgentQueues));
+  input.abort?.addEventListener("abort", reportUnreached, { once: true });
+  try {
+    if (input.abort?.aborted) reportUnreached();
+    for (const [sessionId, entry] of owners) {
+      // Wait for the next fair owner's key, rather than skipping it and letting
+      // another agent consume its turn. Refill the pool after any close settles.
+      while (activeCloses.size >= concurrency || activeKeys.has(closeKey(entry, shouldDetach(entry)))) {
+        await Promise.race(activeCloses);
+      }
+      if (input.abort?.aborted || (input.canRetire && !input.canRetire())) break;
+      const detach = shouldDetach(entry);
+      const key = closeKey(entry, detach);
+      activeKeys.add(key);
+      unreached.delete(sessionId);
+      const closing = closeEntry(sessionId, entry, detach).finally(() => {
+        activeKeys.delete(key);
+        activeCloses.delete(closing);
+      });
+      activeCloses.add(closing);
+    }
+    await Promise.all(activeCloses);
+  } finally {
+    // Even an unexpected admission/cleanup error must join already-started saves.
+    await Promise.allSettled(activeCloses);
+    input.abort?.removeEventListener("abort", reportUnreached);
+  }
   if (failures.length > 0) logger.warn({ reason: input.reason, failures }, "idle warm native sessions did not close");
   for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
   return { closed, busy, failed, failures };
@@ -8419,7 +8490,8 @@ async function restoreWarmRunnerdController(input: {
   await restoreDurableHarnessForExecution(input.db, input.execution, root);
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
-  if (!idleWarmNativeSessionOwnerRunId(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
+  // With no retained owner, the server's canonical checkpoint decides first: a supervisor file can name an older run.
+  if (!idleWarmNativeSessionOwnerRunId(input)) {
     if (await restoreNativeControllerProjections(input.db, input.execution, root)) {
       await restoreRemoteSuspendedRunnerCheckpoint(input, root);
       return;

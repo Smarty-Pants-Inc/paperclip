@@ -87,6 +87,7 @@ export async function pendingRunCleanupRunIds(
   db: Db,
   companyId: string,
   runIds: readonly string[],
+  options?: { ignoreHeldReusableLease?: boolean },
 ): Promise<Set<string>> {
   const uniqueIds = [...new Set(runIds)];
   const pending = new Set<string>();
@@ -129,6 +130,10 @@ export async function pendingRunCleanupRunIds(
         OR EXISTS (SELECT 1 FROM ${environmentLeases}
           WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
             ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map((id) => sql`${id}`), sql`, `)})` : sql``}
+            ${options?.ignoreHeldReusableLease ? sql`AND NOT (${environmentLeases.releasedAt} IS NULL
+              AND ${environmentLeases.status} IN ('active', 'retained') AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+              AND COALESCE(${environmentLeases.cleanupStatus}, 'success') = 'success'
+              AND COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false')` : sql``}
             AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
                 ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
                   AND ${environmentLeases.cleanupStatus} = 'success', false))
@@ -153,8 +158,21 @@ export async function pendingRunCleanupRunIds(
   return pending;
 }
 
-export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
-  return (await pendingRunCleanupRunIds(db, companyId, [runId])).has(runId);
+/**
+ * `ignoreHeldReusableLease` is for one caller, the queue's claim of a run that
+ * continues a SUCCEEDED run which is not the task's execution owner. It leaves
+ * out one kind of lease row and nothing else: a `reuse_by_environment` lease
+ * the run merely still holds (active or retained, not released) with no
+ * cleanup pending, failed or in flight. That lease is the box the task's next
+ * run takes over, so nothing releases it before that run starts. Every other
+ * hold stays: the manual-admission hold, the finalization owner, an owned or
+ * open finalization row, and any lease in `pending_cleanup`, with a pending or
+ * failed cleanup, or with a cleanup in flight.
+ */
+export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
+  ignoreHeldReusableLease?: boolean;
+}): Promise<boolean> {
+  return (await pendingRunCleanupRunIds(db, companyId, [runId], options)).has(runId);
 }
 
 const restoreHoldCausesSql = sql.join(

@@ -643,6 +643,24 @@ owner as quiet or launch a replacement over it. The next retirement attempt uses
 the same owner and must finish provider closure and stopped-file collection.
 The existing explicit-reset exception still requires its typed retirement proof.
 
+The restart sweep uses at most four close workers. Admission visits each agent's
+newest owner first, round-robin across company-and-agent groups ordered by that
+newest owner's activity, then each agent's next newest, and so on. If the next
+owner's serialization key is in flight, admission waits rather than skipping its
+turn. Distinct sandbox allocations can suspend and save their session-scoped
+harness backups concurrently, even for one agent. Full closes still serialize by
+company and agent for local owners, and by company, agent, environment and
+allocation for remote owners, including released owners with a close fence. The
+action and its key are decided together at dispatch, after any wait; genuinely
+released, unfenced owners keep their existing detach-only behavior. Local owners
+serialize with other local owners, not with distinct remote allocations. Stopped
+instruction collection queues by company and agent, after each owner's complete
+close, with the existing database and directory locks still authoritative. An
+expired budget stops admission, not an admitted owner's checkpoint. At expiry the
+sweep logs one warning with
+`unreachedCount` and every unreached owner's company, agent, run, issue,
+conversation, environment and provider lease ids, before awaiting in-flight saves.
+
 `heartbeatService(...).prepareIdleWarmNativeSessionsForSleep({ canRetire })`
 delegates to the native owner's retirement path for idle owners. Its caller owns
 the admission hold and supplies a synchronous

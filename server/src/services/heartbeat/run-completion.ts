@@ -44,6 +44,7 @@ import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-resto
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { environmentProviderWaitHonoursUnavailableUntil } from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -1790,8 +1791,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // status (HTTP 5xx/429/timeout) before dispatch. Each retry is a new,
     // separately owned creation attempt; an unconfirmed provisional allocation
     // stays with its creation record and the cleanup reconciler.
-    const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
+    const thrownEnvironmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    // A provider that names a new time at every attempt is waited for up to a
+    // total bound. Past it the time is not honoured: the run records an
+    // ordinary temporary refusal (no time, the ordinary message), and the
+    // provider wait lane ends the task by its ordinary ceiling.
+    const environmentProviderUnavailable = thrownEnvironmentProviderUnavailable?.unavailableUntil
+      && !environmentProviderWaitHonoursUnavailableUntil(run, thrownEnvironmentProviderUnavailable.environmentId, new Date())
+      ? thrownEnvironmentProviderUnavailable.withoutUnavailableUntil() : thrownEnvironmentProviderUnavailable;
+    const recordedProviderFailure = environmentProviderUnavailable && environmentProviderUnavailable !== thrownEnvironmentProviderUnavailable
+      && providerFailure?.retryAt === thrownEnvironmentProviderUnavailable?.unavailableUntil
+      ? environmentProviderUnavailable.providerFailure : providerFailure;
     const repositoryCatalogUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findRepositoryCatalogUnavailableError(outerErr) : null;
     const reviewedChatBindingNotReady = !providerDispatchStarted && run.runtimeMode === "legacy"
@@ -1890,12 +1901,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
       } : {}),
-      ...(providerFailure ? { providerFailure: { ...providerFailure,
-        message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
+      ...(recordedProviderFailure ? { providerFailure: { ...recordedProviderFailure,
+        message: redactCurrentUserText(identityRedactor.redact(recordedProviderFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
       ...(environmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: environmentProviderUnavailable.environmentId,
-        environmentName: environmentProviderUnavailable.environmentName } } : {}),
+        environmentName: environmentProviderUnavailable.environmentName,
+        ...(environmentProviderUnavailable.unavailableUntil ? { unavailableUntil: environmentProviderUnavailable.unavailableUntil } : {}) } } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),

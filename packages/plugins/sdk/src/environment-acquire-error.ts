@@ -58,5 +58,6 @@ export function readEnvironmentAcquireErrorDiagnostic(error: unknown): PluginEnv
   const schema = field(data, "schema");
   if (schema !== SCHEMA && schema !== CLEANUP_SCHEMA) return null;
   const diagnostic = field(data, "providerDiagnostic");
-  return sanitizeProviderErrorDiagnostic({ httpStatus: field(diagnostic, "httpStatus"), errorCode: field(diagnostic, "errorCode") });
+  return sanitizeProviderErrorDiagnostic({ httpStatus: field(diagnostic, "httpStatus"), errorCode: field(diagnostic, "errorCode"),
+    unavailableUntil: field(diagnostic, "unavailableUntil") });
 }

@@ -1502,7 +1502,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // A fresh continuation replaced the predecessor: its writes are revoked
         // and it shares no workspace with this run (a fenced remote epoch or a
         // new isolated workspace), so its cleanup continues without holding it.
-        if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId)) {
+        // A succeeded run named only as this run's source (a continuation of a
+        // finished turn, not the task's execution owner) is not an attempt
+        // this run replaces. The reusable sandbox lease it merely still holds
+        // is the box the task's next run takes over, and nothing else
+        // releases it: waiting for it here waited for this run's own start,
+        // so the run stayed queued for good. Only that lease is left out.
+        // The source's finalization and any lease cleanup that is pending,
+        // failed or in flight hold this run as they hold any other.
+        const continuesFinishedTurn = previousRunId !== executionOwnerId && previous?.status === "succeeded";
+        if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId,
+          { ignoreHeldReusableLease: continuesFinishedTurn })) {
           return declined("predecessor_cleanup_pending", previousRunId);
         }
       }

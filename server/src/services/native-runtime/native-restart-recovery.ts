@@ -38,6 +38,7 @@ import {
   issues,
   issueRecoveryActions,
   nativeRunFinalizations,
+  nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -930,6 +931,45 @@ export async function hasNativeExecutionStartEvidence(
     ))
     .limit(1);
   return executionEvent !== undefined;
+}
+
+/** A sandbox on which no run ever launched holds no task's conversation.
+ * Leave it untouched when this task has a committed conversation elsewhere,
+ * so acquisition can create a sandbox and use the existing backup restore. */
+export async function nativeSandboxNeverLaunched(db: Db, input: {
+  companyId: string; issueId: string; currentRunId: string;
+  lease: { provider: string | null; providerLeaseId: string | null };
+}): Promise<boolean> {
+  const { lease } = input;
+  if (!lease.provider || !lease.providerLeaseId) return false;
+  const [committed] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+    eq(nativeRunFinalizations.phase, "committed"), isNotNull(nativeRunFinalizations.resultId),
+  )).limit(1);
+  if (!committed) return false;
+  // Include every lease ever written for this box, across all tasks and statuses.
+  const rows = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, lease.provider),
+    eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+  ));
+  const runIds = [...new Set(rows.map(row => row.runId))];
+  if (!runIds.length || runIds.some(id => !id || id === input.currentRunId)) return false;
+  const runs = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
+    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt, resultId: nativeRunFinalizations.resultId,
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, runIds as string[])));
+  if (runs.length !== runIds.length) return false;
+  for (const run of runs) {
+    if (!["failed", "cancelled", "timed_out", "interrupted"].includes(run.status) || run.resultId !== null
+      || run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null
+      || await hasNativeExecutionStartEvidence(db, run)
+      || (await db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
+        eq(nativeRunnerCheckpoints.companyId, input.companyId), eq(nativeRunnerCheckpoints.runId, run.id),
+      )).limit(1)).length) return false;
+  }
+  return true;
 }
 
 function historyEntry(input: {

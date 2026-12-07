@@ -12,7 +12,7 @@ import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1491,10 +1491,32 @@ export function environmentService(db: Db) {
       environmentId: string,
       filters: {
         status?: string;
+        reusableScope?: {
+          executionWorkspaceId: string | null;
+          issueId: string | null;
+          agentId: string;
+          heartbeatRunId: string;
+        };
       } = {},
     ): Promise<EnvironmentLease[]> => {
       const conditions = [eq(environmentLeases.environmentId, environmentId)];
       if (filters.status) conditions.push(eq(environmentLeases.status, filters.status));
+      if (filters.reusableScope) {
+        const scope = filters.reusableScope;
+        conditions.push(
+          eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+          scope.executionWorkspaceId === null
+            ? isNull(environmentLeases.executionWorkspaceId)
+            : eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId),
+          sql`${environmentLeases.metadata}->'agentId' = ${JSON.stringify(scope.agentId)}::jsonb`,
+          or(
+            inArray(environmentLeases.status, ["released", "retained"]),
+            and(eq(environmentLeases.status, "active"), eq(environmentLeases.heartbeatRunId, scope.heartbeatRunId)),
+          )!,
+        );
+        if (scope.executionWorkspaceId === null) conditions.push(scope.issueId === null
+          ? isNull(environmentLeases.issueId) : eq(environmentLeases.issueId, scope.issueId));
+      }
       const rows = await db
         .select()
         .from(environmentLeases)

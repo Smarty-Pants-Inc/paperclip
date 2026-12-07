@@ -1,4 +1,4 @@
-import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
+import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 
@@ -20,7 +20,32 @@ export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unava
  * control-plane database query failed while the lease was taken.
  */
 type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error";
-type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason };
+type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason;
+  /** The provider said it starts no sandbox before this time (ISO 8601). */
+  unavailableUntil?: string };
+
+/**
+ * The longest provider-declared wait honoured in one step: a day window plus
+ * slack. A later time is probed again at this horizon, so a wrong or hostile
+ * time cannot park a task for good.
+ */
+export const ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_MAX_MS = 25 * 60 * 60_000;
+
+/**
+ * The longest provider-declared times are honoured in total, counted from the
+ * start of one provider wait. The horizon above bounds each step only: a
+ * provider that names a new time at every attempt would otherwise keep a task
+ * waiting with no end. Past this the wait lane ignores the time and its
+ * ordinary ceiling and attempt limit end the task.
+ */
+export const ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS = 48 * 60 * 60_000;
+
+/** A provider-declared time that is still ahead, bounded by the horizon. */
+export function boundedProviderUnavailableUntil(value: unknown, nowMs = Date.now()): string | null {
+  const untilMs = typeof value === "string" ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return null;
+  return new Date(Math.min(untilMs, nowMs + ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_MAX_MS)).toISOString();
+}
 
 function own(value: unknown, key: string): unknown {
   try {
@@ -45,10 +70,32 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
     const httpStatus = typeof statusValue === "number" && isRetryableEnvironmentHttpStatus(statusValue) ? statusValue : undefined;
     const errorCode = typeof codeValue === "string" && isRetryableEnvironmentErrorCode(codeValue) ? codeValue : undefined;
     if (httpStatus !== undefined || errorCode !== undefined) {
-      return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}) };
+      const unavailableUntil = boundedProviderUnavailableUntil(envelope?.unavailableUntil);
+      return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(unavailableUntil ? { unavailableUntil } : {}) };
     }
     // A definite non-transient status is authoritative for this layer.
     if (typeof statusValue === "number" && statusValue >= 400) return null;
+  }
+  return null;
+}
+
+/**
+ * A refused resume of a preserved sandbox whose provider named when it starts
+ * sandboxes again (for example a start quota that reopens then). Repeating the
+ * call before that time cannot pass and a new sandbox would be refused too, so
+ * the run waits for that time and resumes the same lease. Only the validated
+ * plugin RPC envelope counts, and only with a retryable status or none: a
+ * definite refusal (401, 403, 404) keeps its own classification.
+ */
+export function readProviderUnavailableWindow(error: unknown, nowMs = Date.now()): { httpStatus?: number; unavailableUntil: string } | null {
+  for (let cause = error, depth = 0; cause && depth < 5; cause = own(cause, "cause"), depth++) {
+    const envelope = readEnvironmentResumeErrorDiagnostic(cause);
+    if (!envelope) continue;
+    const unavailableUntil = boundedProviderUnavailableUntil(envelope.unavailableUntil, nowMs);
+    if (!unavailableUntil) return null;
+    if (envelope.httpStatus === undefined) return { unavailableUntil };
+    return isRetryableEnvironmentHttpStatus(envelope.httpStatus) ? { httpStatus: envelope.httpStatus, unavailableUntil } : null;
   }
   return null;
 }
@@ -154,8 +201,11 @@ export class EnvironmentProviderUnavailableError extends Error {
   readonly errorCode: string | null;
   readonly environmentId: string | null;
   readonly environmentName: string;
+  /** When the provider said it starts sandboxes again; the wait lane continues the run then. */
+  readonly unavailableUntil: string | null;
   /** Read by the setup-failure path and shown on the task as the reason. */
   readonly providerFailure: ProviderFailure;
+  readonly #input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown };
 
   constructor(input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown }) {
     const status = input.evidence.httpStatus !== undefined ? `HTTP ${input.evidence.httpStatus}`
@@ -164,24 +214,39 @@ export class EnvironmentProviderUnavailableError extends Error {
       ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
       : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
     this.name = "EnvironmentProviderUnavailableError";
+    this.#input = input;
     this.httpStatus = input.evidence.httpStatus ?? null;
     this.errorCode = input.evidence.errorCode ?? null;
     this.environmentId = input.environmentId ?? null;
     this.environmentName = input.environmentName;
+    this.unavailableUntil = input.evidence.unavailableUntil ?? null;
     const providerCode = input.evidence.errorCode ?? (input.evidence.httpStatus === undefined ? input.evidence.reason : undefined);
     this.providerFailure = {
       schema: "paperclip.provider-failure.v1",
       provider: /^[a-zA-Z0-9_.:/-]{1,80}$/.test(input.driver) ? input.driver : "environment",
       phase: "startup",
       category: category(input.evidence),
-      message: (status
-        ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
-        : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
-        + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
+      message: this.unavailableUntil
+        ? `The provider for "${input.environmentName}" starts no sandbox before ${this.unavailableUntil}${status ? ` (${status})` : ""}. `
+          + "No agent work had started. Paperclip continues this task automatically at that time."
+        : (status
+          ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
+          : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
+          + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
       ...(input.evidence.httpStatus !== undefined ? { httpStatus: input.evidence.httpStatus } : {}),
       ...(providerCode !== undefined ? { providerCode } : {}),
+      ...(this.unavailableUntil ? { retryAt: this.unavailableUntil } : {}),
       retryability: "transient",
     };
+  }
+
+  /**
+   * The same refusal as an ordinary one, for a wait that no longer honours the
+   * provider's time: no time, and the message of a plain temporary refusal.
+   */
+  withoutUnavailableUntil(): EnvironmentProviderUnavailableError {
+    const { unavailableUntil: _ignored, ...evidence } = this.#input.evidence;
+    return new EnvironmentProviderUnavailableError({ ...this.#input, evidence });
   }
 }
 
