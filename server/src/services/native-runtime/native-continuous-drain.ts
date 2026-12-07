@@ -2,12 +2,9 @@ import { and, eq } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
-import { createSteerQueuedComment } from "../../modules/wake-queue/application/queued-comment-use-cases.js";
-import { createQueuedCommentSteeringAdapter, readBoardQueuedComments } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { logActivity } from "../activity-log.js";
 import { resolveSessionContinuity } from "./continued-session.js";
 import { reconcileContinuousSessionInput } from "./continuous-session-input.js";
-import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../../modules/wake-queue/domain/policy.js";
 
 // Final publication can be replayed or observed concurrently. The queue mutation
 // still owns durable idempotence; this only serializes local drain attempts.
@@ -39,6 +36,7 @@ export async function drainPersonCommentAtPost(db: Db, scope: { companyId: strin
 
 async function drain(db: Db, scope: { companyId: string; issueId: string; runId: string; agentId: string },
   options: { beforeFirstReply?: boolean }) {
+  const { createQueuedCommentSteeringAdapter, createSteerQueuedComment, isAutomaticSteeringComment, isAutomaticSteeringWake, readBoardQueuedComments } = await import("../../modules/wake-queue/index.js");
   await reconcileContinuousSessionInput(db, scope);
   const steer = createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { requireQueueHead: true }));
   const actor = { actorType: "agent" as const, actorId: scope.agentId, agentId: scope.agentId,
