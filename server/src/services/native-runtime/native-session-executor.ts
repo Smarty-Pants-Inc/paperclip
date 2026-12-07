@@ -16269,7 +16269,7 @@ export async function stageRemoteRunnerFile(input: {
 }): Promise<void> {
   const runner = input.runner;
   if (runner.syncIn) {
-    const byteSize = (await stat(input.sourcePath)).size;
+    const byteSize = (await stat(input.sourcePath).catch(() => undefined))?.size;
     await runner.syncIn([
       {
         operationId: `runner-stage-${randomUUID()}`,
