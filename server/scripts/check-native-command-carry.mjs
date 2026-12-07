@@ -17,7 +17,7 @@ const modes = ["retained-turn-start", "fresh-bootstrap", "failed-resume-bootstra
 if (process.argv[2] === "--child") {
   const [, , , root, label, mode, fixtureFile, out] = process.argv;
   const fixture = JSON.parse(readFileSync(fixtureFile, "utf8"));
-  const { buildNativeExecutionInput, budgetNativeFreshFallback } = await load(root, "server/src/services/native-runtime/native-execution-input.ts");
+  const { buildNativeExecutionInput, assertNativeFreshFallbackCoverage } = await load(root, "server/src/services/native-runtime/native-execution-input.ts");
   const { renderFirstTurnQueuedInput } = await load(root, "server/src/services/native-runtime/first-turn-queued-input.ts");
   const { renderNativeSessionHandoff } = await load(root, "server/src/services/native-runtime/native-session-handoff.ts");
   const { executeNativeSession } = await load(root, "packages/paperclip-runner/src/native-session-runtime.ts");
@@ -39,9 +39,7 @@ if (process.argv[2] === "--child") {
       normalizedSessionId: identity.sessionId, turnId: "turn-carry", itemId: identity.issueId },
     expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
   budget?.guardNativeTurnCommands(core);
-  let captured = null, preSealBound = null, handoff = "";
-  const originalPrompt = input.task.prompt;
-  const staleEnvelope = buildNativeModelEnvelope(input);
+  let captured = null, preSealBound = null, handoff = "", freshReplacement = false;
   const constraints = nativeTaskConstraints(input);
   const session = { identity: () => identity,
     async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
@@ -76,19 +74,16 @@ if (process.argv[2] === "--child") {
       prepareWakeAttachmentPrompt: async () => fixture.attachments,
       getFirstTurnQueuedInput: async () => {
         if (budget) {
-          const freshEnvelope = buildNativeModelEnvelope(input);
-          const selected = resumed ? buildNativeModelEnvelope(input, { resumedSession: true }) : freshEnvelope;
-          const additions = { freshEnvelope, handoff, attachmentPrompt: fixture.attachments, constraints, workingDirectory: input.workspace.cwd, skillInvocation: false };
-          preSealBound = budget.nativeQueuedTurnUpperBound(identity.runId, selected, queued, additions);
-          budget.assertNativeQueuedTurnBound(identity.runId, selected, queued, additions);
+          const selected = resumed && !freshReplacement ? buildNativeModelEnvelope(input, { resumedSession: true }) : buildNativeModelEnvelope(input);
+          const additions = { handoff, attachmentPrompt: fixture.attachments, constraints, workingDirectory: input.workspace.cwd, skillInvocation: false };
+          preSealBound = budget.nativeQueuedTurnUpperBound(selected, queued, additions);
+          budget.assertNativeQueuedTurnBound(selected, queued, additions);
         }
         return queued;
       },
       onContinuityBreak: async () => {
-        if (budgetNativeFreshFallback) {
-          budgetNativeFreshFallback(input, fixture.input.wakePayload, fixture.input.continuationReadState);
-          budget?.registerNativeFreshFallback(identity.runId, originalPrompt, input.task.prompt, staleEnvelope, buildNativeModelEnvelope(input));
-        }
+        assertNativeFreshFallbackCoverage?.(input, fixture.input.wakePayload);
+        freshReplacement = true;
       },
       runnerInstanceId: "runner-carry", controlPlaneInstanceId: "controller-carry",
     }), /carry-captured-command/);
@@ -103,7 +98,7 @@ if (process.argv[2] === "--child") {
     assert(JSON.parse(captured).payload.text.includes("$& $' $` $$"), "literal person-authored dollar tokens survive");
     writeFileSync(join(out, `${label}-${mode}.command.json`), captured);
     writeFileSync(join(out, `${label}-${mode}.admission.json`), JSON.stringify({ preSealBound, actual: Buffer.byteLength(captured) }));
-  } finally { budget?.clearNativeFreshFallback(identity.runId); await core.stop(); rmSync(directory, { recursive: true, force: true }); }
+  } finally { await core.stop(); rmSync(directory, { recursive: true, force: true }); }
 } else {
   const [, , base, patched, output] = process.argv;
   assert(base && patched && output, "usage: check-native-command-carry.mjs BASE_ROOT PATCHED_ROOT OUT");
@@ -123,9 +118,8 @@ if (process.argv[2] === "--child") {
     issue: { id: "task", identifier: "CARRY-1", title: "Preserve the request", description: "Same task description.", workMode: "standard" },
     taskPrompt: 'Task assignment: preserve "quotes", 日本語 and 🦖.\nSame task description.',
     workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-    runtimeContext: nativeRuntimeContextFixture(), boundCommandBytes: true,
+    runtimeContext: nativeRuntimeContextFixture(),
     wakePayload: { reason: "issue_commented", commentIds: [messages[2].id], executionContinuation: continuation },
-    continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(message => message.id) },
     completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1",
       contract: { revision: "1", objective: "Preserve", criteria: [{ id: "output", requirement: "Preserve the whole input." }] } } },
     queued: [{ id: "queued-person", body: 'Whole person input: "quoted" 日本語 🦖 $& $\' $` $$. END OF QUEUED PERSON INPUT', createdAt: "2026-01-03T00:00:00Z" }],

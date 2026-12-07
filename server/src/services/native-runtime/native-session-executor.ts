@@ -11344,7 +11344,7 @@ export function resolveNativeCancellationStatus(input: {
 export async function executePaperclipNativeSession(input: {
   casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
-  getFreshSessionHandoff?: (maxBytes?: number) => Promise<string | null>;
+  getFreshSessionHandoff?: () => Promise<string | null>;
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
@@ -13722,7 +13722,7 @@ async function executePaperclipNativeSessionAttempt(
                 const selectedEnvelope = persistedWarmSession && !freshReplacement
                   ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : freshEnvelope;
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
-                return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
+                return assertNativeQueuedTurnBound(selectedEnvelope, queuedInput, {
                   ...stockAdditions,
                   attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
                   constraints: turnBudgetBackend?.preparedTaskConstraints,

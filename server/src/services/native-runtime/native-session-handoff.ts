@@ -7,7 +7,7 @@ import { fastResponseHistoryBody, type ExecutionContinuationEnvelope } from "@pa
 import { nativeFinalReplyKey } from "../heartbeat-run-summary.js";
 
 import { commandTextBytes, nativePromptRefusalRemedies, NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError } from "./native-turn-budget.js";
-export { NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES, NATIVE_HANDOFF_COMMAND_MAX_BYTES, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES, nativeSessionHandoffMaxBytes } from "./native-turn-budget.js";
+export { NATIVE_HANDOFF_MAX_BYTES, NATIVE_WHOLE_HANDOFF_MAX_BYTES } from "./native-turn-budget.js";
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
 
@@ -15,12 +15,9 @@ export type HandoffEntry = { kind: string; id: string; body: string; truncated?:
 type HandoffMode = "bounded" | "whole";
 const isConversationEntry = (entry: HandoffEntry) => ["original_request", "message", "agent_reply"].includes(entry.kind);
 
-export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): (maxBytes?: number) => Promise<string | null> {
-  const packets = new Map<number, Promise<string | null>>();
-  return (maxBytes = input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES) => {
-    if (!packets.has(maxBytes)) packets.set(maxBytes, buildNativeSessionHandoff({ ...input, maxBytes }));
-    return packets.get(maxBytes)!;
-  };
+export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): () => Promise<string | null> {
+  let packet: Promise<string | null> | undefined;
+  return () => packet ??= buildNativeSessionHandoff({ ...input, maxBytes: input.maxBytes ?? NATIVE_WHOLE_HANDOFF_MAX_BYTES });
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */

@@ -6,7 +6,8 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { createHeartbeatQueueTestDependencies } from "../__tests__/helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "./heartbeat/queue.js";
 import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
-import { guardNativeTurnCommands, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { assertNativeTurnCommandBound, guardNativeTurnCommands, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
 import { nativeInputRefusalEvidence } from "./native-input-refusal.js";
 
@@ -30,14 +31,13 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running", runtimeMode: "native", issueId: issue.id, nativeIssueId: issue.id, responsibleUserId: user, contextSnapshot: { issueId: issue.id, nativeInputRevision: revision }, startedAt: now }).returning();
   const build = (runId: string, text: string) => buildNativeExecutionInput({
     companyId: company.id, agentId: agent.id, runId, issue: { ...issue, workMode: "standard" }, taskPrompt: text,
-    inputRevision: revision, provider: "pi_rpc", boundCommandBytes: true, normalizedSessionId: null,
+    provider: "pi_rpc", normalizedSessionId: null,
     workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
     runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Answer", criteria: [{ id: "answer", requirement: "Answer the request" }] } },
   });
-  let error: unknown;
-  try { build(run.id, message.body); } catch (caught) { error = caught; }
-  expect(error).toMatchObject({ code: "native_turn_prompt_exceeds_command_bound" });
-  await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", finishedAt: new Date(), resultJson: await nativeInputRefusalEvidence(db, run, error, "native_turn_prompt_exceeds_command_bound") }).where(eq(heartbeatRuns.id, run.id));
+  const payload = { text: JSON.stringify(buildNativeModelEnvelope(build(run.id, message.body))) };
+  expect(() => assertNativeTurnCommandBound("turn.start", payload)).toThrow(expect.objectContaining({ code: "native_turn_prompt_exceeds_command_bound" }));
+  await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", finishedAt: new Date(), resultJson: await nativeInputRefusalEvidence(db, run, "native_turn_prompt_exceeds_command_bound") }).where(eq(heartbeatRuns.id, run.id));
   const deps = createHeartbeatQueueTestDependencies(db);
   deps.getAgent.mockResolvedValue(agent); deps.instanceSettings.getExperimental.mockResolvedValue({} as never);
   const queue = createHeartbeatQueue(db, deps);
@@ -70,7 +70,7 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   const [short] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user, body: "Please answer ready." }).returning();
   const next = await queue.enqueueWakeup(agent.id, { source: "on_demand", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: user, payload: { issueId: issue.id, commentId: short.id }, contextSnapshot: { issueId: issue.id, wakeReason: "issue_commented", wakeCommentId: short.id } });
   expect(next).not.toBeNull();
-  const input = build(next!.id, short.body), sent: unknown[] = [];
+  const input = buildNativeModelEnvelope(build(next!.id, short.body)), sent: unknown[] = [];
   const authority = { store: { state: { identity: { runId: next!.id } } }, queueCommand: async (_type: string, payload: unknown) => { sent.push(payload); return payload; } };
   guardNativeTurnCommands(authority as never);
   await authority.queueCommand("turn.start", { text: JSON.stringify(input) });

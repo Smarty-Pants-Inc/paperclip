@@ -9545,7 +9545,7 @@ describe("native turn budget executor metadata", () => {
           async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; } },
         getFirstTurnQueuedInput: async () => {
           const additions = backend.nativeTurnBudgetAdditions?.();
-          assertNativeQueuedTurnBound(current.binding.runId, { task: current.task }, null,
+          assertNativeQueuedTurnBound({ task: current.task }, null,
             { ...additions, unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(current.provider.kind, current.schema, additions) });
           return null;
         }, runnerInstanceId: "runner", controlPlaneInstanceId: "controller",
@@ -9579,7 +9579,7 @@ describe("native turn budget executor metadata", () => {
       expect(additions).toMatchObject({ unmeasuredPayload: false, workingDirectory: '/actual/"日本語"',
         skillInputs: [{ type: "skill", name: "assigned", path: expect.stringContaining("/codex-home/skills/assigned/SKILL.md") }] });
       expect(nativeQueuedTurnCompositionMeasured(current.provider.kind, current.schema, additions)).toBe(true);
-      expect(assertNativeQueuedTurnBound(current.binding.runId, { task: { prompt: "request" }, requestedSkills: ["assigned"] }, "whole queued input", additions)).toBeUndefined();
+      expect(assertNativeQueuedTurnBound({ task: { prompt: "request" }, requestedSkills: ["assigned"] }, "whole queued input", additions)).toBeUndefined();
       expect(snapshotCalls).toBe(1);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR; else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;

@@ -1421,7 +1421,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, false);
-    const promptRefusalEvidence = await nativeInputRefusalEvidence(db, run, err, failureErrorCode);
+    const promptRefusalEvidence = await nativeInputRefusalEvidence(db, run, failureErrorCode);
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
@@ -1809,7 +1809,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
-      ...await nativeInputRefusalEvidence(db, run, outerErr, setupFailureErrorCode),
+      ...await nativeInputRefusalEvidence(db, run, setupFailureErrorCode),
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
       ...(failureCause ? { failureCause } : {}),

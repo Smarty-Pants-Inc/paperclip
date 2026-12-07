@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { NativeTurnPromptExceedsCommandBoundError, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { nativeInputRevision } from "./native-runtime/native-turn-budget.js";
 
 type Scope = { companyId: string; issueId: string };
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
@@ -21,19 +21,16 @@ async function currentInputRevision(db: Db, scope: Scope) {
     authorType: message.authorType ?? (message.authorUserId ? "user" : "system"),
     updatedAt: message.updatedAt.toISOString(), deleted: message.deletedAt !== null })));
 }
-/** Persist the attempted revisions, never a person's later repair. Late command
- * guards use the revision carried by the run before consulting current input. */
+/** Prefer the attempted revision carried by the run over a person's later edit.
+ * Only consult current input when the run carries no revision. */
 export async function nativeInputRefusalEvidence(db: Db, run: { companyId: string; issueId?: string | null;
-  nativeIssueId?: string | null; contextSnapshot: unknown }, error: unknown, code: string) {
+  nativeIssueId?: string | null; contextSnapshot: unknown }, code: string) {
   if (!isNativeInputSizeRefusal(code)) return {};
-  const issueId = run.nativeIssueId ?? run.issueId ?? object(run.contextSnapshot).issueId;
-  const carriedRevision = object(run.contextSnapshot).nativeInputRevision;
-  const revision = error instanceof NativeTurnPromptExceedsCommandBoundError && error.inputRevision
-    ? error.inputRevision : carriedRevision ?? (typeof issueId === "string" ? await currentInputRevision(db, { companyId: run.companyId, issueId }) : null);
-  // The cause names one part. Keep the whole turn's size and each located
-  // part's bytes too, so a refusal can be read without rebuilding the turn.
-  const measure = error instanceof NativeTurnPromptExceedsCommandBoundError ? error.promptMeasure : undefined;
-  return { ...(revision ? { nativeTurnPromptRefusalInput: revision } : {}), ...(measure ? { nativeTurnPromptRefusalMeasure: measure } : {}) };
+  const context = object(run.contextSnapshot);
+  const issueId = run.nativeIssueId ?? run.issueId ?? context.issueId;
+  const revision = context.nativeInputRevision
+    ?? (typeof issueId === "string" ? await currentInputRevision(db, { companyId: run.companyId, issueId }) : null);
+  return revision ? { nativeTurnPromptRefusalInput: revision } : {};
 }
 /** Cheap latest-terminal classification before the full refusal/revision read.
  * Keep coalesce precedence while exposing each existing task index to the planner. */

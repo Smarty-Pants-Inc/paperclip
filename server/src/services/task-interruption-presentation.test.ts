@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
-import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError, nativePromptRefusalCause, nativePromptRefusalRemedies, assertNativeTurnCommandBound, assertNativeQueuedTurnBound, nativeQueuedTurnUpperBound, nativeSessionHandoffMaxBytes, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, type NativePromptRefusalCause } from "./native-runtime/native-turn-budget.js";
+import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError, nativePromptRefusalCause, nativePromptRefusalRemedies, assertNativeTurnCommandBound, assertNativeQueuedTurnBound, nativeQueuedTurnUpperBound, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, type NativePromptRefusalCause } from "./native-runtime/native-turn-budget.js";
 import { renderNativeSessionHandoff } from "./native-runtime/native-session-handoff.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
@@ -65,14 +65,11 @@ describe("C31 v10 refusal measures and supported exits", () => {
     expect(projectCause(cause)?.failure?.detail).toContain("serialized command measured by the guard");
   });
 
-  it.each(["prompt", "envelope"] as const)("names the encoded %s measurement when no handoff room remains", measure => {
-    const text = '"'.repeat(140_000);
-    const cause = refusal(() => nativeSessionHandoffMaxBytes(measure === "prompt" ? text : { task: { prompt: text } }));
-    const bytes = Buffer.byteLength(JSON.stringify(JSON.stringify(measure === "prompt" ? text : { task: { prompt: text } }))) - (measure === "prompt" ? 6 : 2);
-    expect(cause).toEqual({ kind: "command", bytes, measure, remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
-    expect(projectCause(cause)?.failure?.detail).toContain(measure === "prompt" ? "encoded prompt" : "encoded envelope");
-    expect(projectCause(cause)?.failure?.detail).not.toContain("complete encoded turn");
-    expect(nativePromptCauseFromError(new Error(String(new NativeTurnPromptExceedsCommandBoundError(cause))))).toEqual(cause);
+  it.each(["prompt", "envelope"] as const)("names the encoded %s measurement in historical refusals", measure => {
+    const cause = nativePromptCauseFromError(new Error(`native_prompt_cause=command:560000:measure=${measure}:remedies=edit_task_description,new_followup_task,report_defect`));
+    expect(cause).toEqual({ kind: "command", bytes: 560_000, measure, remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
+    expect(projectCause(cause!)?.failure?.detail).toContain(measure === "prompt" ? "encoded prompt" : "encoded envelope");
+    expect(projectCause(cause!)?.failure?.detail).not.toContain("complete encoded turn");
   });
 
   it("names a handoff note as a note, not a complete turn", () => {
@@ -85,8 +82,8 @@ describe("C31 v10 refusal measures and supported exits", () => {
 
   it("names the pre-seal whole-command upper bound, including its reserves", () => {
     const envelope = { task: { prompt: "x".repeat(510_000) } };
-    const cause = refusal(() => assertNativeQueuedTurnBound("run", envelope, "short queued message"));
-    expect(cause).toEqual({ kind: "command", bytes: nativeQueuedTurnUpperBound("run", envelope, "short queued message"), measure: "command_upper_bound", remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
+    const cause = refusal(() => assertNativeQueuedTurnBound(envelope, "short queued message"));
+    expect(cause).toEqual({ kind: "command", bytes: nativeQueuedTurnUpperBound(envelope, "short queued message"), measure: "command_upper_bound", remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
     expect(projectCause(cause)?.failure?.detail).toContain("command upper bound, including reserved room");
     expect(nativePromptCauseFromError(new Error(String(new NativeTurnPromptExceedsCommandBoundError(cause))))).toEqual(cause);
   });

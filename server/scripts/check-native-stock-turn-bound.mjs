@@ -75,12 +75,12 @@ for (const [provider, skillCount, fixture] of cases) {
   const additions = { attachmentPrompt, constraints, workingDirectory: cwd, skillInvocation: provider === "codex", skillInputs: mappedSkills,
     ...(fixture === "fresh-cwd-effort-timing" ? { effort: input.provider.reasoningEffort } : {}) };
   if (fixture.startsWith("admitted-")) {
-    const over = nativeQueuedTurnUpperBound("run", selected(), queued, additions) - 500000;
+    const over = nativeQueuedTurnUpperBound(selected(), queued, additions) - 500000;
     input.task.prompt = input.task.prompt.slice(over);
   }
-  const bound = nativeQueuedTurnUpperBound("run", selected(), queued, additions);
+  const bound = nativeQueuedTurnUpperBound(selected(), queued, additions);
   let admitted = true;
-  try { assertNativeQueuedTurnBound("run", selected(), queued, additions); } catch { admitted = false; }
+  try { assertNativeQueuedTurnBound(selected(), queued, additions); } catch { admitted = false; }
   let captured, core, journalAdmitted = false;
   const originalQueue = DurablePrpControlPlane.prototype.queueCommand;
   const storeDescriptor = Object.getOwnPropertyDescriptor(DurablePrpControlPlane.prototype, "store");
