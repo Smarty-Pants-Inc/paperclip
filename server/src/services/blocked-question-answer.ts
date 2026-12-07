@@ -1,5 +1,5 @@
 import { and, eq, exists, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueQuestionResponseDeliveries, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { ordinaryQuestionCondition } from "./issue-question-context.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
@@ -14,7 +14,7 @@ export type AgentBlockingQuestionState = { lastStatusDecisionId: string; statusV
 export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string | null | undefined; reasonCode: string | null;
   toStatus: string; unblockOwner: unknown; blockerOwnerKind?: string;
-  answeredQuestionProof?: { startedAt: Date; firstTurnInteractionIds: string[] };
+  answeredQuestionProof?: { acceptedAt: string; interactionId: string; firstTurnInteractionIds: string[] };
 }): Promise<string[]> {
   const personResolves = input.blockerOwnerKind === undefined || BOARD_BOUND_BLOCKER_REASON_CODES.includes(input.reasonCode ?? "")
     ? input.unblockOwner === "board"
@@ -22,6 +22,7 @@ export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input
   if (!input.agentId || input.toStatus !== "blocked" || !personResolves
     || !AGENT_REPORTED_BLOCKER_REASON_CODES.includes(input.reasonCode ?? "")) return [];
   const proof = input.answeredQuestionProof;
+  const responseKey = sql`'question-response:' || ${issueThreadInteractions.id}::text`;
   const rows = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId),
     eq(issueThreadInteractions.issueId, input.issueId),
@@ -32,19 +33,33 @@ export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input
       eq(issueThreadInteractions.status, "pending"),
       proof ? and(
         eq(issueThreadInteractions.status, "answered"),
-        gte(issueThreadInteractions.resolvedAt, proof.startedAt),
-        exists(db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, issueThreadInteractions.companyId),
-          eq(agentWakeupRequests.agentId, input.agentId),
-          eq(agentWakeupRequests.idempotencyKey, sql`'question-response:' || ${issueThreadInteractions.id}::text`),
-          eq(agentWakeupRequests.status, "deferred_issue_execution"),
-          eq(agentWakeupRequests.reason, "issue_execution_deferred"),
-          isNull(agentWakeupRequests.runId),
-          eq(agentWakeupRequests.requestedByActorType, "user"),
-          eq(agentWakeupRequests.requestedByActorId, issueThreadInteractions.resolvedByUserId),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueThreadInteractions.issueId}::text`,
-          sql`${agentWakeupRequests.payload}->>'interactionId' = ${issueThreadInteractions.id}::text`,
-        ))),
+        eq(issueThreadInteractions.id, proof.interactionId),
+        gte(issueThreadInteractions.resolvedAt, sql`${proof.acceptedAt}::timestamptz`),
+        // A user's answer can carry run attribution without being agent-authored.
+        isNotNull(issueThreadInteractions.resolvedByUserId),
+        isNull(issueThreadInteractions.resolvedByAgentId),
+        or(
+          exists(db.select({ id: issueQuestionResponseDeliveries.id }).from(issueQuestionResponseDeliveries).where(and(
+            eq(issueQuestionResponseDeliveries.companyId, issueThreadInteractions.companyId),
+            eq(issueQuestionResponseDeliveries.issueId, issueThreadInteractions.issueId),
+            eq(issueQuestionResponseDeliveries.interactionId, issueThreadInteractions.id),
+            eq(issueQuestionResponseDeliveries.correlationId, responseKey),
+            sql`${issueQuestionResponseDeliveries.sourceRunId} IS NOT DISTINCT FROM ${issueThreadInteractions.sourceRunId}`,
+            inArray(issueQuestionResponseDeliveries.status, ["pending", "delivering"]),
+          ))),
+          exists(db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, issueThreadInteractions.companyId),
+            eq(agentWakeupRequests.agentId, input.agentId),
+            eq(agentWakeupRequests.idempotencyKey, responseKey),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            eq(agentWakeupRequests.reason, "issue_execution_deferred"),
+            isNull(agentWakeupRequests.runId),
+            eq(agentWakeupRequests.requestedByActorType, "user"),
+            eq(agentWakeupRequests.requestedByActorId, issueThreadInteractions.resolvedByUserId),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${issueThreadInteractions.issueId}::text`,
+            sql`${agentWakeupRequests.payload}->>'interactionId' = ${issueThreadInteractions.id}::text`,
+          ))),
+        ),
         ...(proof.firstTurnInteractionIds.length
           ? [notInArray(issueThreadInteractions.id, proof.firstTurnInteractionIds)]
           : []),
