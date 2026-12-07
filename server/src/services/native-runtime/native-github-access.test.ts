@@ -250,7 +250,7 @@ it.each(fileFallbackSettings)("retains authorized file fallback with duplex sett
   const starting = broker(undefined, true, false, undefined, options, { deferTransportCheck: options.deferTransportCheck, holdProbe });
   // A deferred check is not awaited: the access is returned while its probe is still held.
   const b = await Promise.race([starting, new Promise<never>((_, reject) => {
-    if (holdProbe) setTimeout(() => reject(new Error("GitHub access waited for its transport check")), 5_000).unref();
+    if (holdProbe) setTimeout(() => reject(new Error("GitHub access waited for its transport check")), 5_000).unref(); // test-budget:allow-sleep: a deadline, not a wait; it fires only when the access wrongly waits for its check
   })]).catch(async error => { releaseProbe(); await starting.catch(() => undefined); throw error; });
   expect(b.bridgeModes).toEqual(["queue_v1"]);
   expect(b.openDuplexChannel).toHaveBeenCalledTimes(options.opens);
