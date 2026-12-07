@@ -113,6 +113,8 @@ import {
   approvals,
   assets,
   companies,
+  keepIssueNumberOf,
+  lockIssueNumbers,
   reserveIssueNumbers,
   companyMemberships,
   documentRevisions,
@@ -11131,8 +11133,8 @@ export function issueService(db: Db) {
         let issueNumber: number | null = null;
         let identifier: string | null = null;
         if (!issueData.conversationAgentId) {
-          // Self-correcting, on the company's own counter row: a number never
-          // falls below MAX(issue_number), preventing identifier collisions.
+          // The next number after the highest in use or the company's floor, read
+          // under the privacy lock above. Not written to the company row.
           issueNumber = await reserveIssueNumbers(tx, companyId);
           identifier = `${company.issuePrefix}-${issueNumber}`;
         }
@@ -11399,15 +11401,15 @@ export function issueService(db: Db) {
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
         const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).for("share");
+        await lockIssueNumbers(tx, companyId);
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
           parentIssueId: row.parentId && !newIssueIds.has(row.parentId) ? row.parentId : undefined,
           texts: [row.title, row.description ?? "", row.monitorNotes ?? ""], lock: true,
         });
-        // Self-correcting counter: floored at max(issue_number) so a drifted
-        // counter cannot mint colliding identifiers; the whole range is
-        // reserved in one bump instead of one-per-issue.
+        // The whole range follows the highest number in use or the company's
+        // floor, in one read instead of one-per-issue.
         if (!company) throw notFound("Target company not found");
         const base = (await reserveIssueNumbers(tx, companyId, rows.length))! - rows.length;
 
@@ -12782,8 +12784,10 @@ export function issueService(db: Db) {
       return cleared;
     },
 
-    remove: (id: string, actorAgentId?: string | null) =>
-      db.transaction(async (tx) => {
+    remove: async (id: string, actorAgentId?: string | null) => {
+      // On its own, before any lock of the delete: a number is not given out again.
+      await keepIssueNumberOf(db, id);
+      return db.transaction(async (tx) => {
         const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId,
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
@@ -12867,7 +12871,8 @@ export function issueService(db: Db) {
         if (!removedIssue) return null;
         const [enriched] = await withIssueLabels(tx, [removedIssue]);
         return enriched;
-      }),
+      });
+    },
 
     checkout: async (
       id: string,

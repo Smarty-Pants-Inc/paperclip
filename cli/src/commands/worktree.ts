@@ -39,6 +39,7 @@ import {
   assets,
   companies,
   currentIssueCounter,
+  lockIssueNumbers,
   reserveIssueNumbers,
   companyMemberships,
   createDb,
@@ -3830,6 +3831,7 @@ async function applyMergePlan(input: {
 
     let nextIssueNumber = 0;
     if (issueInserts.length > 0) {
+      await lockIssueNumbers(tx, companyId);
       nextIssueNumber = (await reserveIssueNumbers(tx, companyId, issueInserts.length))! - issueInserts.length + 1;
     }
 

@@ -25,6 +25,7 @@ import {
   goals,
   heartbeatRuns,
   issues,
+  keepIssueNumberOf,
   pluginManagedResources,
   plugins,
   projects,
@@ -2113,6 +2114,7 @@ export function routineService(
           await notifyApprovalWork(txDb, createdIssue.companyId);
           await notifyDecisionTargetIssueRemoval(txDb, createdIssue.id);
           await notifyStatusCardIssueChange(txDb, createdIssue.companyId);
+          await keepIssueNumberOf(txDb, createdIssue.id);
           await txDb.delete(issues).where(eq(issues.id, createdIssue.id));
         }
         const failureReason = error instanceof Error ? error.message : String(error);

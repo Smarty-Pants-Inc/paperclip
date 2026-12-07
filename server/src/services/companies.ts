@@ -17,7 +17,6 @@ import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizz
 import type { Db } from "@paperclipai/db";
 import {
   companies,
-  currentIssueCounter,
   companyLogos,
   assets,
   agents,
@@ -124,7 +123,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
     issuePrefix: companies.issuePrefix,
-    issueCounter: currentIssueCounter,
+    issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
     spentMonthlyCents: companies.spentMonthlyCents,
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
@@ -437,7 +436,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         }
         const [hydrated] = await hydrateCompanySpend([{
           ...updated,
-          issueCounter: existing.issueCounter,
           logoAssetId: logoAssetId === undefined ? existing.logoAssetId : logoAssetId,
         }], tx);
 
