@@ -560,7 +560,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
               companyId: issue.companyId, issueId: issue.id, authorType: "system",
               authorAgentId: null, authorUserId: null, createdByRunId: null,
               conversationSessionGeneration: issue.conversationSessionGeneration,
-              body: "New session · Earlier messages and files are still available.",
+              body: NATIVE_FRESH_SESSION_MARKER,
               presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
               metadata: { version: 1, sourceRunId: run.id, sections: [] }, createdAt: markerAt,
             });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -365,12 +365,17 @@ export async function buildExecutionContinuation(input: {
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
       sourceTrust: row.sourceTrust,
+      // The page-only marker written when a native session starts fresh (paperclip-control-plane-port.ts).
+      ...(!row.authorUserId && !row.authorAgentId && row.conversationSessionGeneration !== null &&
+        row.presentation?.kind === "system_notice" && typeof (row.metadata as { sourceRunId?: unknown } | null)?.sourceRunId === "string"
+        ? { freshSessionMarker: true as const } : {}),
     };
   });
   const previousRun = input.previousContextRunId
     ? (
         await db
           .select({ context: heartbeatRuns.contextSnapshot })
+          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
           .from(heartbeatRuns)
           .where(
             and(
@@ -386,6 +391,47 @@ export async function buildExecutionContinuation(input: {
   const deliveredMessages = Array.isArray(priorEnvelope.messages)
     ? priorEnvelope.messages.map(object)
     : null;
+  // Both the native delta and the read set need the same delivery witness,
+  // even when the caller does not request read-state budget metadata.
+  let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
+  if (!accepted && previousRun && input.nativeSessionId && input.nativeProviderSessionId && savingSessionId === input.nativeSessionId) {
+    // A refused preparation neither delivers its snapshot nor erases earlier
+    // delivery. Recover the last accepted snapshot even if saved reads have
+    // already collapsed. Bind the provider at that run's FIRST acceptance,
+    // not at a later replacement, and never look beyond the predecessor.
+    const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
+      .from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
+        sql`coalesce(${heartbeatRuns.nativeSessionId}::text, ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId') = ${input.nativeSessionId}`,
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+        lte(heartbeatRuns.createdAt, previousRun.createdAt),
+        input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
+        sql`(select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
+          from ${heartbeatRunEvents} generation
+          where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
+            and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+            and generation.seq <= (select first_accepted.seq from ${heartbeatRunEvents} first_accepted
+              where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
+                and first_accepted.event_type in ('turn.accepted', 'turn.started')
+              order by first_accepted.seq limit 1)
+          order by generation.seq desc limit 1) = ${input.nativeProviderSessionId}`,
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+  }
+  const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
+  const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
+  const readCoverage = object(readEnvelope?.coverage);
+  const readOmitted = readEnvelope === priorEnvelope ? omitted
+    : readCoverage.nativeSessionId === input.nativeSessionId && readCoverage.providerSessionId === input.nativeProviderSessionId
+      && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
+  const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
+    if (!readMessages) return false;
+    const prior = deliveredById.get(message.id);
+    return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
+      || !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
+      && prior.deleted === message.deleted && prior.authorId === message.authorId
+      && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust));
+  };
   const resumeDelta =
     deliveredMessages && input.previousContextRunId
       ? {
@@ -394,6 +440,7 @@ export async function buildExecutionContinuation(input: {
             (message) =>
               originCommentIds.includes(message.id) ||
               !deliveredMessages.some(
+              !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
                 (prior) =>
                   prior.id === message.id &&
                   prior.updatedAt === message.updatedAt &&
@@ -429,6 +476,14 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+    const read = new Set<string>();
+    for (const message of messages) if (acceptedSnapshotRevision(message)) read.add(message.id);
+    // Earlier-turn reads only need to resolve revisions not already proven read.
+    const unmarkedIds = messages.filter(message => !read.has(message.id)).map(message => message.id);
+    if (unmarkedIds.length) {
+      const earlierReads = await readByEarlierTurnCommentIds(db, { companyId, issueId, agentId: input.agentId,
+        commentIds: unmarkedIds, currentRunId: input.runId, retainedGeneration: generation });
+      for (const id of earlierReads) read.add(id);
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(
       ([receiptId, receipt]) => {

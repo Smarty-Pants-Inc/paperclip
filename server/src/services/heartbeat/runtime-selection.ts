@@ -94,6 +94,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@pap
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
+import { nativeContinuationProviderSessionId, nativeContinuationReadState, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -575,6 +576,19 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             beforeCreatedAt: run.createdAt,
           }))
         : null;
+    // The previous provider must be witnessed by the reading run itself, not
+    // context.nativeContinuationReadState (rebuilt for the selected provider).
+    const [previousNativeGeneration] = previousNativeRun ? await db.select({ providerSessionId: sql<string | null>`coalesce(
+      (select generation_event.payload->'prpEvent'->'payload'->>'providerSessionId'
+        from ${heartbeatRunEvents} generation_event
+        where generation_event.company_id = ${heartbeatRuns.companyId} and generation_event.run_id = ${heartbeatRuns.id}
+          and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+        order by generation_event.seq desc limit 1),
+      ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId',
+      ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId')` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId),
+        eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.id, previousNativeRun.id))).limit(1) : [];
+    const previousProviderSessionId = readNonEmptyString(previousNativeGeneration?.providerSessionId);
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
       previousNativeRun.nativeSessionId ===
@@ -877,6 +891,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
               wakePayload: context.paperclipWake,
+              continuationProviderSessionId: nativeContinuationProviderSessionId(previousNativeRun, normalizedSessionId, previousProviderSessionId),
               caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
@@ -942,6 +957,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               // The swarm's only instruction: the verified request, in its own field (never task.prompt).
               ...(antigravitySwarm ? { antigravitySwarmRequest: antigravitySwarm.request } : {}),
               lifecyclePolicy: effectiveLifecyclePolicy,
+              sessionContinuity: parseObject(agent.adapterConfig).sessionContinuity,
               interactionResponses,
               completionContract: {
                 id: completionContract.row.id,

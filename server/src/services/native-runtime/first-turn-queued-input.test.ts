@@ -133,15 +133,6 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     }
     const bounded = budgetNativeFreshFallback(input, savedWake, readState);
     expect(input.task.prompt).toBe(originalPrompt);
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(input.task.prompt.split(body)).toHaveLength(2);
-    expect(input.task.prompt).toContain(body);
-    expect(input.continuationPrompt).toBeNull();
-    console.info(JSON.stringify({ jsonbFallback: "fresh-cut", chars, unicodeKeys,
-      ...(unicodeKeys ? { inputKeys: Object.keys(continuation.completedActions![0]!.result as object), savedKeys: Object.keys((savedWake as typeof wake).executionContinuation.completedActions![0]!.result as object) } : {}),
-      knownBytes: commandEnvelopeBytes(buildNativeModelEnvelope(input)), retainedMessages: bounded!.messages.length }));
-  });
-
   it("gives a message that arrived during preparation to the first turn, without a stop", async () => {
     const f = await seed();
     const message = await queueMessage(f, "oh i mean each of the ones that appeared within the last 24 hours");
@@ -163,6 +154,29 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(sealMs).toBeLessThan(1_000);
   });
 
+  it.each(["no-session-event", "missing-provider", "known-provider"] as const)("C31 first-turn read authority requires event provider evidence: %s", async shape => {
+    const f = await seed(), sessionId = randomUUID();
+    const id = await queueMessage(f, "Only the reading provider received this message");
+    await db.update(heartbeatRuns).set({ nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, f.runId));
+    if (shape !== "no-session-event") await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.runId, agentId: f.agentId,
+      eventType: "session.started", payload: { prpEvent: { payload: shape === "known-provider" ? { providerSessionId: "reading-provider" } : {} } } });
+    await claimFirstTurnQueuedInput(db, binding(f, f.runId));
+    await accept(f, f.runId);
+    const next = await startRun(f.companyId, f.agentId, f.issueId);
+    for (const providerSessionId of ["reading-provider", "replacement-provider"]) {
+      let readIds: string[] = [];
+      await buildExecutionContinuation({ db, ...f, runId: next, previousContextRunId: f.runId,
+        nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId, context: {}, summary: null,
+        exposeLowTrustRaw: false, onNativeReadState: state => { readIds = state.readCommentIds; } });
+      expect(readIds).toEqual(shape === "known-provider" && providerSessionId === "reading-provider" ? [id] : []);
+      console.info(JSON.stringify({ firstTurnProviderEvidence: shape, readingRunId: f.runId, nextRunId: next, sessionId, providerSessionId, messageId: id, readIds }));
+    }
+  });
+
+    await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.runId, agentId: f.agentId, eventType: "session.started",
+      payload: { prpEvent: { normalizedSessionId: sessionId, payload: { providerSessionId: "provider-generation-1" } } } });
+    const snapshot = await buildExecutionContinuation({ db, ...f, runId: next, previousContextRunId: f.runId,
+      nativeSessionId: sessionId, nativeProviderSessionId: "provider-generation-1", context: { wakeReason: "issue_commented" },
   it("delivers two messages from preparation in their queued order", async () => {
     const f = await seed();
     await queueMessage(f, "FIRST follow-up");

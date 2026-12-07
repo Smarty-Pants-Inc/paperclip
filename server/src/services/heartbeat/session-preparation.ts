@@ -1,11 +1,13 @@
 import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, type Db, type agents, type agentTaskSessions, type heartbeatRuns, type issues, type projects } from "@paperclipai/db";
-import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding, AiRuntimeConnectionBinding, ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { decideNativeContinuation } from "../native-runtime/continued-session.js";
+import { deriveTaskKey } from "./run-preparation.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -204,12 +206,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
-  const resetTaskSession =
+  let resetTaskSession =
     context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
+  if (decideNativeContinuation({
+    provider: runtimeConfig.provider, sessionContinuity: runtimeConfig.sessionContinuity, hasSession: taskSession != null, wakeReset: true,
     resetRequired: context.explicitFreshSession === true || context.conversationReset === true ||
       (context.workspaceSelectionChanged === true && (agent.adapterType !== "paperclip_runner" || runtimeConfig.provider !== "pi_rpc")) ||
-      hasRequiredSmartyConfigReset(continuableConfigChange, taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
-        sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
+      sessionConfigFreshness.reasons.some(reason => reason !== wakeSessionResetReason) ||
       (context.wakeReason === "heartbeat_timer" && !deriveTaskKey(context, null)),
   }).continue) resetTaskSession = false;
   // Upstream (run content deletion): a run whose content was deleted never hands its session on, for any provider.
@@ -227,6 +230,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    continuation: context.executionContinuation as ExecutionContinuationEnvelope | undefined,
+    mode: resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous" ? "whole" : "bounded",
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
   }) : undefined;
   const previousSessionParams =
@@ -372,8 +377,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
     (!taskSessionForRun ||
       !taskSession?.sessionDisplayId ||
       runtimeForAdapter.sessionDisplayId !== taskSession.sessionDisplayId ||
-      resetTaskSession ||
-      context.forceFreshSession === true)
+      resetTaskSession)
   ) {
     delete executionContinuation.resumeDelta;
   }
