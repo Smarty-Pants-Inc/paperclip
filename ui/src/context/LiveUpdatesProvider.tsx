@@ -1096,16 +1096,15 @@ function activityChangesTaskIdentity(
 
 function refreshMentionPoolForActivity(
   queryClient: QueryClient,
-  companyId: string,
+  queryKey: readonly unknown[],
   entityId: string | null,
   identityChanged: boolean,
 ) {
-  const queryKey = queryKeys.issues.mentionPool(companyId);
   if (identityChanged) {
     queryClient.invalidateQueries({ queryKey });
     return;
   }
-  const pool = queryClient.getQueryData<Issue[]>(queryKey);
+  const pool = queryClient.getQueryData<Pick<Issue, "id" | "identifier">[]>(queryKey);
   if (!pool) return;
   const cache = queryClient.getQueryCache();
   const query = cache.find({ queryKey, exact: true });
@@ -1125,7 +1124,7 @@ function refreshMentionPoolForActivity(
   if (index >= 0) {
     if (index > 0) {
       // Keep the freshness clock: a reorder is not a fetch.
-      queryClient.setQueryData<Issue[]>(
+      queryClient.setQueryData<Pick<Issue, "id" | "identifier">[]>(
         queryKey,
         [pool[index], ...pool.slice(0, index), ...pool.slice(index + 1)],
         { updatedAt: query.state.dataUpdatedAt },
@@ -1138,8 +1137,9 @@ function refreshMentionPoolForActivity(
     refresh = new Map();
     mentionPoolRefreshes.set(cache, refresh);
   }
-  const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
-  refresh.set(companyId, state);
+  const poolId = JSON.stringify(queryKey);
+  const state = refresh.get(poolId) ?? { lastRequestedAt: 0, timer: null };
+  refresh.set(poolId, state);
   if (state.timer !== null) return;
   // Count both the last completed fetch and the last one requested here, so a
   // burst that arrives before the refetch finishes cannot start another.

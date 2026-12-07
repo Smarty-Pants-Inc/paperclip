@@ -242,6 +242,9 @@ export interface TaskChatToolItem {
   atMs?: number;
   eventSeq?: number;
   name: string;
+  /** Call window retained for task cards created inside script tools. */
+  startedAtMs?: number;
+  finishedAtMs?: number;
   /** Raw ACP tool name pre-collapse ("mcp__server__tool") for taxonomy lookup. */
   rawName?: string;
   /** The app tool a wrapper call runs (`paperclip_call_assigned_tool`'s `name`), for its progress. */
@@ -632,6 +635,7 @@ export type TaskChatTurnChildItem =
   | TaskChatUsageItem
   | TaskChatActivityPhaseItem
   | TaskChatPlanDocumentItem
+  | Extract<TaskChatItem, { kind: "task_handoff" }>
   | TaskChatProtocolItem;
 
 /**
@@ -729,7 +733,7 @@ export interface TaskChatBrowserItem {
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
-  | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
+  | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean; atMs?: number }
   | TaskChatBrowserItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem

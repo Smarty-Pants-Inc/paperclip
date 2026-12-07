@@ -32,6 +32,7 @@ import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from 
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
+import { recordedTaskHandoffs, type RecordedTaskHandoff } from "@/components/task-chat/task-creation-records";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useConnectivity } from "@/lib/connectivity";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -139,7 +140,7 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
-import { orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
+import { embedTaskHandoffsAtCreateBoundaries, orderTaskCreationItems, taskCreationSourceRunId, type TaskCreationAnchors } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
@@ -187,6 +188,7 @@ import {
 } from "@/lib/issue-artifacts";
 import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
+import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
@@ -2724,7 +2726,63 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // heavy assembly memo doesn't recompute on every parent render.
   const hasBrief = Boolean(issueBrief);
 
+  const recordedHandoffs = useMemo(() => conversationMode ? recordedTaskHandoffs(
+    [logTranscriptByRun, transcriptByRun], taskHandoffs.handoffs, props.creationActivity ?? [],
+  ) : [], [conversationMode, logTranscriptByRun, transcriptByRun, taskHandoffs.handoffs, props.creationActivity]);
+  const currentTaskIds = useMemo(() => new Set([
+    ...taskHandoffs.handoffs.map(task => task.issueId), ...(props.createdTasks ?? []).map(task => task.id),
+  ]), [taskHandoffs.handoffs, props.createdTasks]);
+  // Only a settled, complete current-task read can establish absence. A readable
+  // task needs no deletion read; absence alone (including denial) is not deletion.
+  const deletedTaskIds = useQueries({
+    queries: (taskHandoffs.isSuccess && !taskHandoffs.isFetching && !taskHandoffs.hasNextPage
+      ? recordedHandoffs.filter(task => !task.deleted && !currentTaskIds.has(task.issueId)) : []).map(task => ({
+      queryKey: ["task-card-deletion", companyId, currentUserId, task.issueId],
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const events = await activityApi.list(companyId!, { entityType: "issue", entityId: task.issueId, limit: 500 }, { signal, cache: "no-store" });
+        return events.some(event => event.action === "issue.deleted" && event.entityType === "issue" && event.entityId === task.issueId)
+          ? task.issueId : null;
+      },
+      enabled: Boolean(companyId),
+      retry: false,
+      retryOnMount: false,
+      // Deletion is permanent; activity bursts and remounts must not repeat this read.
+      staleTime: Infinity,
+    })),
+    combine: results => results.flatMap(result => result.isSuccess && result.data ? [result.data] : []),
+  });
+  const creationHistory = useRef<{ scope: string; records: Map<string, RecordedTaskHandoff>; observed: Set<string>; anchors: TaskCreationAnchors }>({ scope: "", records: new Map(), observed: new Set(), anchors: new Map() });
+  const creationScope = `${companyId}:${currentUserId}:${issueId}`;
+  if (creationHistory.current.scope !== creationScope) creationHistory.current = { scope: creationScope, records: new Map(), observed: new Set(), anchors: new Map() };
+  const taskHandoffItems = useMemo(() => {
+    if (!conversationMode) return [];
+    const records = creationHistory.current.records;
+    const deleted = new Set(deletedTaskIds);
+    for (const handoff of recordedHandoffs) {
+      const drawn = records.get(handoff.issueId);
+      records.set(handoff.issueId, { ...(drawn ?? handoff), status: handoff.status,
+        deleted: drawn?.deleted || handoff.deleted || deleted.has(handoff.issueId) });
+    }
+    if (taskHandoffs.isSuccess && !taskHandoffs.hasNextPage) {
+      const currentIds = new Set(taskHandoffs.handoffs.map(handoff => handoff.issueId));
+      for (const id of creationHistory.current.observed) {
+        const record = records.get(id);
+        if (record && !currentIds.has(id)) records.set(id, { ...record, deleted: true });
+      }
+      for (const id of currentIds) creationHistory.current.observed.add(id);
+    }
+    // History owns identity and placement; current server reads only decorate it.
+    const currentTasks = new Map(taskHandoffs.handoffs.map(task => [task.issueId, taskStatusIconProps({ ...task, id: task.issueId })]));
+    for (const task of props.createdTasks ?? []) currentTasks.set(task.id, taskStatusIconProps(task));
+    return standaloneChatHandoffs([...records.values()], interactions ?? [])
+      .filter(handoff => toMs(handoff.createdAt) >= conversationWindowStart)
+      .map(handoff => ({ id: handoff.id, kind: "task_handoff" as const,
+        handoff: { ...handoff, currentTask: currentTasks.get(handoff.issueId) ?? null },
+        animateEntry: liveHandoffIds.has(handoff.id) }));
+  }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
+    taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
   const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds } = useMemo(() => {
+    const embeddedHandoffIds = new Set<string>();
     // A native segment owns the same renderer in the chronological body while
     // streaming, after a steering bubble, and after persistence. No tail handoff.
     const runnerSegmentsById = new Map<string, ComponentProps<typeof TaskChatRunnerTurn>>();
@@ -2753,10 +2811,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       entriesWithFailures.push({ id: `decision-receipt:${receipt.id}`, ms: toMs(receipt.resolvedAt), order: 4,
         item: { id: `decision-receipt:${receipt.id}`, kind: "decision_receipt", receipt } });
     }
-    for (const handoff of standaloneChatHandoffs(taskHandoffs.handoffs, interactions ?? [])) {
-      if (toMs(handoff.createdAt) < conversationWindowStart) continue;
-      entriesWithFailures.push({ id: handoff.id, ms: toMs(handoff.createdAt), order: 4,
-        item: { id: handoff.id, kind: "task_handoff", handoff, animateEntry: liveHandoffIds.has(handoff.id) } });
+    for (const item of taskHandoffItems) {
+      entriesWithFailures.push({ id: item.id, ms: toMs(item.handoff.createdAt), order: 4, item });
     }
     // Settled turns for every terminal run whose transcript we have. Provider
     // commentary, grouped activity (including reasoning summaries), and
@@ -3281,15 +3337,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
       });
-      const projectedSegments = segments.map((segment, index) => {
-        const parsedTranscript = reconcileSegmentRuntimeRequests(transcriptToTaskChatItems(segment.entries, {
+      const handoffs = taskHandoffItems.filter(item => item.handoff.sourceRunId === source.id);
+      const parsedSegments = embedTaskHandoffsAtCreateBoundaries(segments.map((segment, index) =>
+        reconcileSegmentRuntimeRequests(transcriptToTaskChatItems(segment.entries, {
           runId: source.id,
           agentName: meta?.agentName,
           // A tool belongs to its call's segment, not the latest input. Only
           // its own result (or the run ending) settles that lifecycle.
           running: openSegments,
         }).map(item => index !== activeSegmentIndex && (item.kind === "thinking" || item.kind === "message")
-          ? { ...item, streaming: false } : item), segment.entries, runtimeRequests, openSegments);
+          ? { ...item, streaming: false } : item), segment.entries, runtimeRequests, openSegments)), handoffs, creationHistory.current.anchors);
+      handoffs.forEach(item => embeddedHandoffIds.add(item.id));
+      const projectedSegments = segments.map((segment, index) => {
+        const parsedTranscript = parsedSegments[index]!;
         const parsed =
           source.id === planDocumentSourceRunId && planTurnItem
             ? embedPlanDocumentAtWriteBoundary(parsedTranscript, planTurnItem)
@@ -3685,7 +3745,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       items: prependIssueBrief(
         attachSettledTurns(
           coalesceSettledTurns(
-            coordinatorEnabled ? orderTaskCreationItems(out, sourceRunByItemId) : out,
+            coordinatorEnabled
+              ? orderTaskCreationItems(out.filter(item => !embeddedHandoffIds.has(item.id)), sourceRunByItemId)
+              : out.filter(item => !embeddedHandoffIds.has(item.id)),
             turnMergeMetaById,
           ),
           turnMergeMetaById,
@@ -3700,6 +3762,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [
     orderedEntries,
+    taskHandoffItems,
     coveredAttemptIds,
     isUserStop,
     coordinatorEnabled,
@@ -3825,15 +3888,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : showSettlingTail
       ? settlingRun!.id
       : null;
-  // A running (or still settling) turn lives outside the chronological body.
-  // Its task cards follow that same tail until the complete turn takes over.
-  const [threadItems, tailTaskCreationItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
+  // Suggestions retain their stock tail; direct creations live inside turns.
+  const [threadItems, tailSuggestionItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
     if (!tailRunId) return [items, []];
     const body: TaskChatItem[] = [];
     const tail: TaskChatItem[] = [];
     for (const item of items) {
       if (item.kind === "turn" && !runnerSegmentsById.has(item.id) && (runChainIdsById.get(tailRunId) ?? [tailRunId])
         .some((id) => item.id.startsWith(`${id}:turn`) && !(id === liveRun?.id && isNativePaperclipRunnerRun(liveRun) && item.id.startsWith(`${id}:turn:`)))) continue;
+      if (item.kind === "task_handoff" && item.handoff.sourceRunId === tailRunId) continue;
       (coordinatorEnabled && taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
     return [body, tail];
@@ -4044,9 +4107,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         transcriptToTaskChatItems(transcriptByRun.get(id) ?? [], { runId: id, running: false })
           .map((item) => item.kind === "message" ? { ...item, channel: "progress" as const, interstitial: true } : item),
       ));
+      const cardSegments = embedTaskHandoffsAtCreateBoundaries(
+        tailSegments.map((segment, index) => index === tailSegmentIndex || !paperclipRunnerTail
+          ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, running: false })),
+        taskHandoffItems.filter(item => item.handoff.sourceRunId === tailRunId),
+        creationHistory.current.anchors,
+      );
+      const withCards = cardSegments[paperclipRunnerTail ? tailSegmentIndex : 0] ?? parsed;
       return [...history, ...(tailPlanItem
-        ? embedPlanDocumentAtWriteBoundary(parsed, tailPlanItem)
-        : parsed)];
+        ? embedPlanDocumentAtWriteBoundary(withCards, tailPlanItem)
+        : withCards)];
     },
     // tailEntries is a fresh array each render; tailContentKey tracks its content.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4058,6 +4128,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       tailStreaming,
       tailAgentName,
       tailPlanContentKey,
+      taskHandoffItems,
     ],
   );
   // A saved Stop reply can be drawn before the run's terminal receipt.
@@ -5386,11 +5457,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                 <TaskChatShimmerScope items={[]}><TaskChatRunnerHeader status="queued" startedAtMs={null}
                                   agentName={tailAgent?.name} agent={tailAgent} working={requestWorking} preparationLabel={requestLabel} /></TaskChatShimmerScope>
                               </div> : null}
-                              {tailTaskCreationItems.map(item => (
+                              {tailSuggestionItems.map(item => (
                                 <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
-                                  {item.kind === "task_handoff"
-                                    ? <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />
-                                    : item.kind === "interaction" ? renderInteraction(item) : null}
+                                  {item.kind === "interaction" ? renderInteraction(item) : null}
                                 </div>
                               ))}
                               {bottomBlockerLinks}

@@ -529,7 +529,7 @@ describe("MarkdownBody", () => {
     ]);
 
     expect(html).toContain('<a href="/issues/PAP-1271"');
-    expect(html).toContain('>PAP-1271</a>:');
+    expect(html).toContain('>PAP-1271</span></a>:');
     expect(html).toContain('<a href="/issues/PAP-1272"');
     expect(html).toContain('>/issues/PAP-1272</a>]');
     expect(html).toContain('<a href="/issues/PAP-1273"');

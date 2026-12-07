@@ -28,6 +28,7 @@ import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
+import { CoordinatorChatTaskHandoff } from "../coordinator/CoordinatorChatTaskHandoffs";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
 import {
@@ -48,6 +49,7 @@ function currentActivityStatusItems(
     if (
       item.kind === "message" ||
       item.kind === "plan_document" ||
+      item.kind === "task_handoff" ||
       (item.kind === "protocol" &&
         (item.surface === "runtime_request" ||
           item.surface === "run_result" ||
@@ -491,7 +493,6 @@ export function TaskChatRunnerTurn({
       : <Fragment key={group[0]!.key}>{group[0]!.content}</Fragment>);
   };
 
-    } else parts.push({ key: row.id, stay: row.kind !== "activity_phase", timeline: true, content: renderRow(row) });
   return (
     <RunnerReasoningDisplay><TaskChatShimmerScope items={items}><ToolCallProgressRunProvider runId={runId}><div
       className="flex min-w-0 flex-col"

@@ -255,6 +255,7 @@ export function isNestableLiveChild(
     item.kind === "usage" ||
     item.kind === "activity_phase" ||
     item.kind === "plan_document" ||
+    item.kind === "task_handoff" ||
     item.kind === "protocol"
   );
 }
@@ -720,6 +721,8 @@ function providerActivityItem(
     outputTruncated,
     transcriptIndex: index,
     startedAt: entry.ts,
+    startedAtMs: Date.parse(entry.ts),
+    updatedAtMs: Date.parse(entry.ts),
     ...(entry.family === "tool_execution"
       ? {
           activityId: stringValue(entry.payload.executionId),
@@ -804,6 +807,7 @@ function mergeProviderActivityItem(
     ...incoming,
     id: previous.id,
     startedAt: previous.startedAt ?? incoming.startedAt,
+    startedAtMs: previous.startedAtMs ?? incoming.startedAtMs,
     summary: meaningfulProviderToolSummary(incoming.summary)
       ? incoming.summary
       : previous.summary,
@@ -977,6 +981,7 @@ export function transcriptToTaskChatItems(
             // Each visible burst needs its own stable key, not the shared ID.
             id: `${runId}:think:${entry.itemId ?? "anonymous"}:${entry.eventSeq ?? i}`,
             kind: "thinking",
+            atMs: Date.parse(entry.ts),
             eventSeq: entry.eventSeq,
             lines: entry.text ? entry.text.split("\n") : [],
             streaming: running && entry.lifecycle !== "completed",
@@ -1078,6 +1083,7 @@ export function transcriptToTaskChatItems(
             kind: "tool",
             atMs: entry.authoredAtUnknown ? undefined : Date.parse(entry.firstSeenAt ?? entry.ts),
             eventSeq: transcriptAuthoredCursor(entry),
+            startedAtMs: Date.parse(entry.ts),
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
             target: summarizeToolInput(entry.input),
@@ -1100,6 +1106,7 @@ export function transcriptToTaskChatItems(
         if (idx != null) {
           const existing = items[idx];
           if (existing.kind === "tool") {
+            existing.finishedAtMs = Date.parse(entry.ts);
             existing.status = entry.delta
               ? "in_progress"
               : entry.isError
@@ -1701,6 +1708,7 @@ export function paperclipRunnerActivityItems(
       case "turn":
       case "brief":
       case "plan_document":
+      case "task_handoff":
         return false;
     }
   }));
@@ -1734,6 +1742,7 @@ export function paperclipRunnerTimelineItems(
         ? item.lines.some(line => line.trim()) || !activityIds.has(item.id)
         : activityIds.has(item.id)) ||
       item.kind === "plan_document" ||
+      item.kind === "task_handoff" ||
       (item.kind === "protocol" && item.surface === "runtime_request"),
   ));
 }
@@ -2392,7 +2401,7 @@ export function buildTurnTimelineRows(
     ) {
       current = null;
       rows.push(item);
-    } else if (item.kind === "plan_document") {
+    } else if (item.kind === "plan_document" || item.kind === "task_handoff") {
       current = null;
       rows.push(item);
     } else if (item.kind === "marker" && item.variant === "context_compacted") {
