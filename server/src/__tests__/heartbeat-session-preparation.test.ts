@@ -215,7 +215,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     { failure: "native_controller_recovery_missing_evidence:retained_sandbox_binding", fresh: true, org: "example-org", chat: false },
     { failure: "ordinary provider failure", fresh: false, org: "second-org", chat: false },
     { failure: "native_controller_recovery_missing_evidence:retained_sandbox_binding", fresh: true, org: "second-org", chat: true },
-  ])("a person's validated continuous-Pi Retry: $org, chat=$chat, fresh=$fresh", async ({ failure, fresh, org, chat }) => {
+  ])("a person's validated Pi Retry with a legacy saved setting: $org, chat=$chat, explicit fresh=$fresh", async ({ failure, fresh, org, chat }) => {
     const f = await seed(), sessionId = randomUUID();
     await db.update(companies).set({ name: org }).where(eq(companies.id, f.companyId));
     if (chat) await db.update(issues).set({ originKind: "chat_channel" }).where(eq(issues.id, f.issueId));
@@ -235,15 +235,15 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId!);
       await heartbeat.drainActiveRunExecutions();
       const retries = [...captured.values()].filter(input => input.context.taskRetryRequestId === receipt.requestId);
-      expect(retries.map(input => input.runtime.sessionId)).toEqual([fresh ? null : sessionId]);
+      expect(retries.map(input => input.runtime.sessionId)).toEqual([null]);
+      expect(retries.map(input => input.context.explicitFreshSession === true)).toEqual([fresh]);
     } finally { await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false }); }
   });
   it.each([
     { failure: "native_controller_recovery_missing_evidence:retained_sandbox_binding", fresh: true },
     { failure: "ordinary provider failure", fresh: false },
     { failure: "remote_warm_session_not_idle", fresh: false },
-  ])("task HTTP Retry matches the notice on continuous Pi: $failure, fresh=$fresh", async ({ failure, fresh }) => {
-    await instanceSettingsService(db).updateExperimental({ autoFreshSessionOnRecovery: false });
+  ])("task HTTP Retry preserves explicit fresh intent on Pi: $failure, explicit fresh=$fresh", async ({ failure, fresh }) => {
     const f = await seed(), sessionId = randomUUID();
     await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/model",
       sessionContinuity: "continuous", fixtureSessionId: sessionId } }).where(eq(agents.id, f.agentId));
@@ -264,12 +264,12 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       expect(response.status, JSON.stringify(response.body)).toBe(202);
       await heartbeat.drainActiveRunExecutions();
       const retries = [...captured.values()].filter(input => input.runId !== first.finished.id && input.context.issueId === f.issueId);
-      expect(retries.map(input => input.runtime.sessionId)).toEqual([fresh ? null : sessionId]);
+      expect(retries.map(input => input.runtime.sessionId)).toEqual([null]);
       expect(retries.map(input => input.context.explicitFreshSession === true)).toEqual([fresh]);
       const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retries[0]!.runId));
       expect(finished.status).toBe("succeeded");
       process.stdout.write(`RECOVERY_HTTP_RETRY ${JSON.stringify({ route: "issues", failure, sourceRunId: first.finished.id,
-        successorRunId: finished.id, startsNewSession: fresh, resumes: retries[0]!.runtime.sessionId,
+        successorRunId: finished.id, resumes: retries[0]!.runtime.sessionId,
         explicitFreshSession: retries[0]!.context.explicitFreshSession === true })}\n`);
     } finally { await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false }); }
   }, 60_000);
