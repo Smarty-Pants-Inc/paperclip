@@ -372,6 +372,7 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
   && find /provider-pack-large -exec touch -h -d @0 {} +
 
 FROM base AS production
+RUN echo ROAD_PROOF_5FA0_INTENTIONAL_BUILD_FAILURE >&2; exit 42
 ARG USER_UID=1000
 ARG USER_GID=1000
 # Refreshes the tool layer below when it changes (CI stamps an ISO week, so
