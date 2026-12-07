@@ -12237,7 +12237,7 @@ describe("native session same-turn steering", () => {
       { source: "instance default", delivery: "queued", busy: false },
       { source: "agent env", delivery: "queued", busy: true },
       { source: "instance default", delivery: "queued", busy: true },
-    ] as const)("v11/v12 $source save preserves $delivery person input and the Pi session, answered exactly once (busy=$busy)", async ({ source, delivery, busy }) => {
+    ] as const)("v11/v12 $source save answers $delivery person input exactly once (busy=$busy)", async ({ source, delivery, busy }) => {
       const { agentService } = await import("../agents.js");
       const { secretService } = await import("../secrets.js");
       const { companyMemberships, environments, agentTaskSessions } = await import("@paperclipai/db");
@@ -12251,6 +12251,8 @@ describe("native session same-turn steering", () => {
       const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), userId = randomUUID(), sessionId = randomUUID();
       const scope = { companyId, agentId, issueId, runId };
       const settings = instanceSettingsService(db), originalSettings = await settings.get();
+      const freshSession = source === "instance default";
+      const nextSessionId = freshSession ? randomUUID() : sessionId;
       const selectedEnvironments = source === "instance default" ? await db.insert(environments).values([
         { name: `V11 old ${companyId}`, driver: "sandbox", status: "active", config: { provider: "fixture" }, envVars: { CONTEXT_NOTE: "old" } },
         { name: `V11 current ${companyId}`, driver: "sandbox", status: "active", config: { provider: "fixture" }, envVars: { CONTEXT_NOTE: "current" } },
@@ -12379,26 +12381,25 @@ describe("native session same-turn steering", () => {
           expect(prepared.configuredTaskEnvironment.CONTEXT_NOTE).toBe("current");
           const retained = (await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, savedSession.id)))[0];
           const resumed = await sessionPreparation(prepared.resolvedConfig, selectedEnvironments[1] ?? null, retained);
-          expect(resumed.resetTaskSession).toBe(false);
-          expect(resumed.taskSessionForRun?.id).toBe(savedSession.id);
-          expect(resumed.previousSessionParams?.sessionId).toBe(sessionId);
+          expect(resumed.resetTaskSession).toBe(freshSession);
+          expect(resumed.taskSessionForRun).toEqual(freshSession ? null : expect.objectContaining({ id: savedSession.id }));
+          expect(resumed.previousSessionParams).toEqual(freshSession ? null : expect.objectContaining({ sessionId }));
           const nextExecution: NativeExecutionInputV1 = { ...piExecution, binding: { ...piExecution.binding, runId: next.id },
-            session: { ...piExecution.session, normalizedSessionId: String(resumed.previousSessionParams?.sessionId) } };
-          expect(nextExecution.session.normalizedSessionId).toBe(sessionId);
-          await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeSessionId: sessionId, nativeIssueId: issueId }).where(eq(heartbeatRuns.id, next.id));
+            session: { ...piExecution.session, normalizedSessionId: nextSessionId } };
+          await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeSessionId: nextSessionId, nativeIssueId: issueId }).where(eq(heartbeatRuns.id, next.id));
           state.release = null;
           ({ running } = await startActiveSession(nextExecution, leaseDb(nextExecution, {}, {})));
-          const answer = final(nextExecution.binding, "queued-answer", prepared.configuredTaskEnvironment.CONTEXT_NOTE, [comment.id]);
+          const answer = { ...final(nextExecution.binding, "queued-answer", prepared.configuredTaskEnvironment.CONTEXT_NOTE, [comment.id]), normalizedSessionId: nextSessionId };
           await publish({ db, execution: nextExecution, cursor: 100, event: answer });
           await publish({ db, execution: nextExecution, cursor: 100, event: answer });
           (state.release as (() => void) | null)?.(); await running; running = undefined;
-          await db.update(heartbeatRuns).set({ status: "succeeded", sessionIdAfter: sessionId }).where(eq(heartbeatRuns.id, next.id));
+          await db.update(heartbeatRuns).set({ status: "succeeded", sessionIdAfter: nextSessionId }).where(eq(heartbeatRuns.id, next.id));
         }
         const answers = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).filter(row => row.authorAgentId === agentId);
         expect(answers).toHaveLength(busy ? 2 : 1);
         expect(answers.map(answer => answer.body).sort()).toEqual(busy ? ["current", "old"] : [delivery === "queued" ? "current" : "old"]);
         const afterRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-        expect(afterRuns.every(row => row.nativeSessionId === sessionId)).toBe(true);
+        expect(afterRuns.every(row => row.nativeSessionId === (row.id === runId ? sessionId : nextSessionId))).toBe(true);
         expect(afterRuns.every(row => row.contextSnapshot?.newSession === undefined && row.contextSnapshot?.sessionReset === undefined)).toBe(true);
         process.stdout.write(`V11_PERSON_CONTINUATION ${JSON.stringify({ source, delivery, busy, sessionId, runs: afterRuns.map(row => row.id), answers: answers.map(row => row.body), answerCount: answers.length })}\n`);
       } finally {
