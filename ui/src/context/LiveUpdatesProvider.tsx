@@ -76,6 +76,7 @@ const RECONNECT_SUPPRESS_MS = 2000;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
+const SOCKET_PROBE_INTERVAL_MS = 8_000; // Longer than the server's 5 s delivery deadline.
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const TERMINAL_RUN_STATUSES = new Set([
@@ -2586,6 +2587,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     let reconnectTimer: number | null = null;
     let pollTimer: number | null = null;
     let socket: WebSocket | null = null;
+    let waitingForDelivery = false;
+    let checkDelivery: (() => void) | null = null;
 
     const clearReconnect = () => {
       if (reconnectTimer !== null) {
@@ -2645,8 +2648,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           closeSocketQuietly(nextSocket, "stale_connection");
           return;
         }
-        setConnectedScopeKey(socketScopeKey);
-        stopPolling();
+        if (!waitingForDelivery) {
+          setConnectedScopeKey(socketScopeKey);
+          stopPolling();
+        }
         connectivity.reportSocketStatus("open");
         transcripts.open(nextSocket);
         if (reconnectAttempt > 0) {
@@ -2671,6 +2676,26 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         reconnectAttempt = 0;
       };
 
+      let lastMessage = performance.now();
+      let probePending = false;
+      checkDelivery = () => {
+        if (nextSocket.readyState !== SOCKET_OPEN || (!waitingForDelivery && !transcripts.snapshot().healthy) || !getPageVisibility().visible ||
+          !/^\/(chats|issues)\/[^/]+/.test(toCompanyRelativePath(pathnameRef.current))) {
+          probePending = false;
+          return;
+        }
+        if (!waitingForDelivery && performance.now() - lastMessage < SOCKET_PROBE_INTERVAL_MS) return;
+        if (waitingForDelivery || !probePending) {
+          probePending = true;
+          nextSocket.send(JSON.stringify({ type: "live.hello", version: 1, capabilities: ["run-interests"] }));
+          return;
+        }
+        // A negotiated peer answers hello even on an idle feed. Reopen for a
+        // history reconcile; keep the fallback until the replacement delivers.
+        waitingForDelivery = true;
+        closeSocketQuietly(nextSocket, "unanswered_hello");
+        handleDisconnect();
+      };
       nextSocket.onmessage = (message) => {
         if (closed || socket !== nextSocket) return;
         const raw = typeof message.data === "string" ? message.data : "";
@@ -2678,6 +2703,15 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
+          lastMessage = performance.now();
+          probePending = false;
+          if (waitingForDelivery) {
+            waitingForDelivery = false;
+            // The replacement's first capability reply may itself have been missed.
+            if ((parsed as { type: string }).type !== "live.capabilities") transcripts.open(nextSocket);
+            setConnectedScopeKey(socketScopeKey);
+            stopPolling();
+          }
           if (transcripts.receive(parsed, recoverQueries)) {
             if ((parsed as { type: string }).type === "live.resync") {
               refreshPendingTaskBrowserReads(queryClient);
@@ -2715,6 +2749,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       const handleDisconnect = () => {
         if (socket !== nextSocket) return;
         recoveryActive = false;
+        checkDelivery = null;
         socket = null;
         transcripts.close();
         if (closed) return;
@@ -2739,11 +2774,13 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     // cleanup fires before the WebSocket is created, avoiding the
     // "WebSocket closed before connection established" dev-mode error.
     const connectTimer = window.setTimeout(connect, 0);
+    const probeTimer = window.setInterval(() => checkDelivery?.(), SOCKET_PROBE_INTERVAL_MS);
 
     return () => {
       closed = true;
       setConnectedScopeKey((current) => current === socketScopeKey ? null : current);
       window.clearTimeout(connectTimer);
+      window.clearInterval(probeTimer);
       clearReconnect();
       stopPolling();
       const activeSocket = socket;
