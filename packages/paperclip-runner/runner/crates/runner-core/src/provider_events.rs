@@ -831,14 +831,44 @@ fn provider_status(value: &str, completed: bool) -> &'static str {
 
 fn bounded_output(value: &str, completed_bash: bool) -> Value {
     let (output, output_truncated) = if completed_bash {
-        // Completed output uses the tool event schema's character limit, not the progress preview.
+        // Leave room for the event envelope below the local log compactor's 64 KiChar limit.
+        const JSON_OUTPUT_BUDGET: usize = 48_000;
         let redacted = redact_sensitive_text_values(value);
-        let start = redacted
-            .char_indices()
-            .rev()
-            .nth(65_535)
-            .map_or(0, |(i, _)| i);
-        (redacted[start..].to_owned(), start > 0)
+        let suffix_start = |budget| {
+            let mut size = 0;
+            redacted
+                .char_indices()
+                .rev()
+                .find_map(|(i, c)| {
+                    size += match c {
+                        '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                        '\0'..='\x1f' => 6,
+                        _ => c.len_utf16(),
+                    };
+                    (size > budget).then_some(i + c.len_utf8())
+                })
+                .unwrap_or(0)
+        };
+        if suffix_start(JSON_OUTPUT_BUDGET) == 0 {
+            (redacted, false)
+        } else {
+            let notice = "Partial: first ";
+            let reserve =
+                format!("{notice}{} lines and part of the next omitted\\n", redacted.len()).len();
+            let mut start = suffix_start(JSON_OUTPUT_BUDGET - reserve);
+            if !redacted[..start].ends_with('\n') {
+                if let Some(next) = redacted[start..].trim_end_matches('\n').find('\n') {
+                    start += next + 1;
+                }
+            }
+            let omitted = redacted[..start].bytes().filter(|&byte| byte == b'\n').count();
+            let notice = match (omitted, redacted[..start].ends_with('\n')) {
+                (0, _) => "Partial: beginning of the first line omitted".to_owned(),
+                (n, true) => format!("{notice}{n} lines omitted"),
+                (n, false) => format!("{notice}{n} lines and part of the next omitted"),
+            };
+            (format!("{notice}\n{}", &redacted[start..]), true)
+        }
     } else {
         let preview = redact_text(value);
         let truncated = preview != value;
@@ -3491,12 +3521,16 @@ mod tests {
         assert_eq!(progress["output"].as_str().unwrap().chars().count(), 4_108);
         assert_eq!(progress["outputTruncated"], true);
 
-        let tail = "é".repeat(65_532) + "end\n";
-        let partial = bash(
-            "item/completed",
-            &("Authorization: Bearer top-secret\n".to_owned() + &tail),
+        let line = "é\"\\\n";
+        let partial = bash("item/completed", &line.repeat(12_000));
+        let (notice, body) = partial["output"].as_str().unwrap().split_once('\n').unwrap();
+        let retained = body.lines().count();
+        assert_eq!(
+            notice,
+            format!("Partial: first {} lines omitted", 12_000 - retained)
         );
-        assert_eq!(partial["output"], tail);
+        assert_eq!(body, line.repeat(retained));
+        assert!(serde_json::to_string(body).unwrap().encode_utf16().count() <= 48_000);
         assert_eq!(partial["outputTruncated"], true);
         let masked = bash("item/completed", "Authorization: Bearer top-secret");
         assert!(!masked.to_string().contains("top-secret"));
