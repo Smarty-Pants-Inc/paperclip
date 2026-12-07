@@ -3,7 +3,6 @@ import { agentTaskSessions, agentWakeupRequests, agents, heartbeatRuns, issueCom
 import { parseObject } from "../../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
 import { hasRetainedSandboxBindingRefusal, resolveSessionContinuity } from "./continued-session.js";
-import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { queuedInteractionId, unansweredResolvedInteractionIds } from "../queued-interaction-response.js";
 import { instanceSettingsService } from "../instance-settings.js";
 
@@ -162,10 +161,10 @@ export async function answeredContinuousHeldRun(db: Db, scope: Scope): Promise<b
   return !response && [...pending].every(id => answered.has(id));
 }
 
-/** Continuous Pi retains chat sessions and, unless opted in to fresh-session
- * recovery, non-chat sessions too. Do not repeat that strategy after its current
- * retained-binding refusal. This only gates automatic recovery; a person's
- * Retry/comment uses normal admission. No provider I/O or historical-error inference. */
+/** Continuous Pi retains its session unless opted in to fresh-session
+ * recovery. Do not repeat that strategy after its current retained-binding
+ * refusal. This only gates automatic recovery; a person's Retry/comment uses
+ * normal admission. No provider I/O or historical-error inference. */
 export async function retainedChatSessionRecoveryBlocked(db: Db, scope: Scope): Promise<boolean> {
   const [row] = await db.select({ run: heartbeatRuns, config: agents.adapterConfig, adapterType: agents.adapterType,
     overrides: issues.assigneeAdapterOverrides }).from(heartbeatRuns)
@@ -178,8 +177,7 @@ export async function retainedChatSessionRecoveryBlocked(db: Db, scope: Scope): 
   if (!row || row.run.status !== "failed" || row.run.runtimeMode !== "native" || !hasRetainedSandboxBindingRefusal(row.run)) return false;
   const config = { ...row.config, ...parseObject(parseObject(row.overrides).adapterConfig) };
   if (config.provider !== "pi_rpc" || resolveSessionContinuity(config.provider, config.sessionContinuity) !== "continuous") return false;
-  if (!await isChatTask(db, scope.companyId, scope.issueId) &&
-      (await instanceSettingsService(db).getExperimentalReadOnly()).autoFreshSessionOnRecovery === true) return false;
+  if ((await instanceSettingsService(db).getExperimentalReadOnly()).autoFreshSessionOnRecovery === true) return false;
   const sessionId = row.run.nativeSessionId ?? row.run.sessionIdBefore;
   if (!sessionId) return false;
   const [session] = await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
