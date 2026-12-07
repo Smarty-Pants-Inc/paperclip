@@ -322,7 +322,7 @@ describe("commentsToTaskChatItems", () => {
 
   it("qualifies only the fresh-session marker in the unrecovered-files interval, independent of input order", () => {
     const marker = (id: string, at: string) => ({ id, authorType: "system", body: "New session · Earlier messages and files are still available.",
-      conversationSessionGeneration: 0, metadata: { version: 1, sourceRunId: id, sections: [] }, createdAt: at,
+      conversationSessionGeneration: 1, metadata: { version: 1, sourceRunId: id, sections: [] }, createdAt: at,
       updatedAt: id === "fresh-workspace" ? "2026-11-27T11:44:27Z" : at });
     const lost = { id: "lost", authorType: "system", body: "Paperclip could not recover the unsaved files from the previous run: the saved files are unavailable.",
       createdAt: "2026-11-27T11:44:26Z" };
@@ -373,7 +373,7 @@ describe("commentsToTaskChatItems", () => {
 
   it.each([false, true])("assigns a receipt to the following session, never the previous one (backdated=%s)", backdated => {
     const marker = (id: string, createdAt: string, updatedAt = createdAt) => ({ id, authorType: "system",
-      body: "New session · Earlier messages and files are still available.", conversationSessionGeneration: 0,
+      body: "New session · Earlier messages and files are still available.", conversationSessionGeneration: 1,
       metadata: { version: 1, sourceRunId: id, sections: [] }, createdAt, updatedAt });
     const previous = marker("previous", "2026-11-27T11:00:00Z");
     const fresh = marker("fresh", backdated ? "2026-11-27T11:44:00Z" : "2026-11-27T11:44:30Z", "2026-11-27T11:44:31Z");
