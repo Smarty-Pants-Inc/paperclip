@@ -1,4 +1,5 @@
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
+import { columnPlaceholder, preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -320,7 +321,8 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
  * reconciliation cause here, and its same-run resume is what settles it.
  * Strictly true or false, because callers negate it.
  */
-function ownNativeResumePredicate(runId: string) {
+function ownNativeResumePredicate() {
+  const runId = sql.placeholder("resumingNativeRunId");
   return sql`coalesce((${issueRecoveryActions.status} = 'active'
     and ${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'
     and ${issueRecoveryActions.wakePolicy}->>'runId' = ${runId}
@@ -341,6 +343,30 @@ const blockerIssueFields = {
   status: issues.status, assigneeAgentId: issues.assigneeAgentId, statusVersion: issues.statusVersion,
   executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
 };
+
+function commonBlockerFilters() {
+  return [executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate())] as const;
+}
+
+const restoreHoldStatement = preparedStatement(db => db.select().from(issueRecoveryActions).where(and(
+  eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+  eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")),
+  ...commonBlockerFilters(),
+  restoreHoldPredicate(),
+)).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1).prepare("execution_blocker_restore_hold"));
+
+type BlockerFallbackShape = "default" | "boundary" | "resume" | "boundary_resume";
+
+const blockerFallbackStatements = preparedStatements((db, shape: BlockerFallbackShape) => db.select().from(issueRecoveryActions).where(and(
+  eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+  eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")),
+  ...commonBlockerFilters(),
+  shape === "boundary" || shape === "boundary_resume" ? or(
+    gt(issueRecoveryActions.createdAt, columnPlaceholder("boundaryCreatedAt", issueRecoveryActions.createdAt)),
+    nativeExecutionRecoveryActionPredicate(),
+  ) : undefined,
+  shape === "resume" || shape === "boundary_resume" ? not(ownNativeResumePredicate()) : undefined,
+)).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1).prepare(`execution_blocker_${shape}_action`));
 
 export async function getExecutionOwnershipBlocker(db: Db, companyId: string, issueId: string): Promise<ExecutionBlocker | null> {
   const ownership = await getConversationOwnershipBlocker(db, companyId, issueId);
@@ -363,13 +389,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     )).limit(1))[0];
   // Resetting model context cannot repair or recover a workspace. This hold
   // survives conversation boundaries until the existing repair/reconciliation path clears it.
-  const [restoreHold] = await db.select().from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId),
-    eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
-    not(restoreHoldReleasedForCurrentOwnerPredicate()),
-    restoreHoldPredicate(),
-  )).orderBy(desc(issueRecoveryActions.updatedAt)).limit(1);
+  const [restoreHold] = await restoreHoldStatement(db).execute({ companyId, issueId });
   // A persisted user /new is an ordered context command, not a retry of uncertain work.
   // The normal issue execution lock still serializes it behind any active turn.
   if (!restoreHold && conversation?.conversationAgentId && options?.conversationResetCommentId) {
@@ -387,14 +407,18 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
 
   const ownership = options?.recoveryHoldOnly ? null : await getExecutionOwnershipBlocker(db, companyId, issueId);
   if (ownership) return ownership;
-  const [action] = restoreHold ? [restoreHold] : await db.select().from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId),
-    eq(issueRecoveryActions.sourceIssueId, issueId),
-    executionBlockerPredicate(),
-    not(restoreHoldReleasedForCurrentOwnerPredicate()),
-    boundary ? or(gt(issueRecoveryActions.createdAt, boundary.createdAt), nativeExecutionRecoveryActionPredicate()) : undefined,
-    options?.resumingNativeRunId ? not(ownNativeResumePredicate(options.resumingNativeRunId)) : undefined,
-  )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1);
+  let action = restoreHold;
+  if (!action) {
+    const resumingNativeRunId = options?.resumingNativeRunId;
+    const shape = boundary
+      ? (resumingNativeRunId ? "boundary_resume" : "boundary")
+      : (resumingNativeRunId ? "resume" : "default");
+    [action] = await blockerFallbackStatements(db, shape).execute({
+      companyId, issueId,
+      ...(boundary ? { boundaryCreatedAt: boundary.createdAt } : {}),
+      ...(resumingNativeRunId ? { resumingNativeRunId } : {}),
+    });
+  }
   if (!action) return null;
   const parsedRunId = z.string().guid().safeParse(action.evidence.runId ?? action.evidence.sourceRunId);
   const runId = parsedRunId.success ? parsedRunId.data : null;

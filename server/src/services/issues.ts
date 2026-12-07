@@ -95,6 +95,7 @@ import {
   notInArray,
   or,
   sql,
+  type Placeholder,
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
@@ -3376,8 +3377,23 @@ function issueListOrderBy(
   ];
 }
 
+function issueLabelsQuery(dbOrTx: Db | DbTransaction, issueIds: (string | Placeholder)[]) {
+  return dbOrTx
+    .select({
+      issueId: issueLabels.issueId,
+      label: labels,
+    })
+    .from(issueLabels)
+    .innerJoin(labels, eq(issueLabels.labelId, labels.id))
+    .where(inArray(issueLabels.issueId, issueIds))
+    .orderBy(asc(labels.name), asc(labels.id));
+}
+
+const issueLabelsForOneStatement = preparedStatement((dbOrTx: Db | DbTransaction) =>
+  issueLabelsQuery(dbOrTx, [sql.placeholder("issueId")]).prepare("issue_labels_for_one"));
+
 async function labelMapForIssues(
-  dbOrTx: any,
+  dbOrTx: Db | DbTransaction,
   issueIds: string[],
 ): Promise<Map<string, IssueLabelRow[]>> {
   const map = new Map<string, IssueLabelRow[]>();
@@ -3386,15 +3402,9 @@ async function labelMapForIssues(
     issueIds,
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
   )) {
-    const rows = await dbOrTx
-      .select({
-        issueId: issueLabels.issueId,
-        label: labels,
-      })
-      .from(issueLabels)
-      .innerJoin(labels, eq(issueLabels.labelId, labels.id))
-      .where(inArray(issueLabels.issueId, issueIdChunk))
-      .orderBy(asc(labels.name), asc(labels.id));
+    const rows = await (issueIdChunk.length === 1
+      ? issueLabelsForOneStatement(dbOrTx).execute({ issueId: issueIdChunk[0] })
+      : issueLabelsQuery(dbOrTx, issueIdChunk));
 
     for (const row of rows) {
       const existing = map.get(row.issueId);
@@ -3426,8 +3436,29 @@ async function withIssueLabels(
   });
 }
 
+function issueWatchdogsQuery(
+  dbOrTx: Db | DbTransaction,
+  companyId: string | Placeholder,
+  issueIds: (string | Placeholder)[],
+) {
+  return dbOrTx
+    .select()
+    .from(issueWatchdogs)
+    .where(
+      and(
+        eq(issueWatchdogs.companyId, companyId),
+        inArray(issueWatchdogs.issueId, issueIds),
+        eq(issueWatchdogs.status, "active"),
+      ),
+    );
+}
+
+const issueWatchdogsForOneStatement = preparedStatement((dbOrTx: Db | DbTransaction) =>
+  issueWatchdogsQuery(dbOrTx, sql.placeholder("companyId"), [sql.placeholder("issueId")])
+    .prepare("issue_watchdogs_for_one"));
+
 async function watchdogMapForIssues(
-  dbOrTx: any,
+  dbOrTx: Db | DbTransaction,
   rows: IssueRow[],
 ): Promise<Map<string, IssueWatchdogSummary>> {
   const map = new Map<string, IssueWatchdogSummary>();
@@ -3443,16 +3474,9 @@ async function watchdogMapForIssues(
       [...new Set(issueIds)],
       ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
     )) {
-      const watchdogRows = await dbOrTx
-        .select()
-        .from(issueWatchdogs)
-        .where(
-          and(
-            eq(issueWatchdogs.companyId, companyId),
-            inArray(issueWatchdogs.issueId, issueIdChunk),
-            eq(issueWatchdogs.status, "active"),
-          ),
-        );
+      const watchdogRows = await (issueIdChunk.length === 1
+        ? issueWatchdogsForOneStatement(dbOrTx).execute({ companyId, issueId: issueIdChunk[0] })
+        : issueWatchdogsQuery(dbOrTx, companyId, issueIdChunk));
       for (const row of watchdogRows) {
         map.set(row.issueId, summarizeIssueWatchdog(row));
       }

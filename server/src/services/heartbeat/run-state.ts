@@ -6,6 +6,7 @@ import { conversationEventCondition, conversationEventColumns } from "./conversa
 import { deriveTaskKey } from "./run-preparation.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { preparedStatement } from "../prepared-statements.js";
 import fs from "node:fs/promises";
 import {
   and,
@@ -359,6 +360,12 @@ const heartbeatRunReadAccessColumns = {
   scopeKind: heartbeatRuns.scopeKind,
   issueId: heartbeatRuns.issueId,
 } as const;
+
+const heartbeatRunReadAccessStatement = preparedStatement(db => db
+  .select(heartbeatRunReadAccessColumns)
+  .from(heartbeatRuns)
+  .where(eq(heartbeatRuns.id, sql.placeholder("runId")))
+  .prepare("heartbeat_run_read_access"));
 
 const heartbeatRunLogAccessColumns = {
   ...heartbeatRunReadAccessColumns,
@@ -1092,6 +1099,13 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+const heartbeatRunEventPageStatement = preparedStatement(db => db
+  .select(getTableColumns(heartbeatRunEvents)).from(heartbeatRunEvents)
+  .where(and(eq(heartbeatRunEvents.runId, sql.placeholder("runId")), gt(heartbeatRunEvents.seq, sql.placeholder("afterSeq"))))
+  .orderBy(asc(heartbeatRunEvents.seq))
+  .limit(sql.placeholder("limit"))
+  .prepare("heartbeat_run_event_page"));
+
 /** Run retrieval and session persistence bound to one service database. */
 export function createHeartbeatRunState(db: Db) {
   let unsafeTextProjectionPromise: Promise<boolean> | null = null;
@@ -1219,11 +1233,8 @@ export function createHeartbeatRunState(db: Db) {
   }
 
   async function getRunReadAccess(runId: string) {
-    return db
-      .select(heartbeatRunReadAccessColumns)
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null);
+    const [run] = await heartbeatRunReadAccessStatement(db).execute({ runId });
+    return run ?? null;
   }
 
   async function getRunLogAccess(runId: string) {
@@ -1999,19 +2010,22 @@ export function createHeartbeatRunState(db: Db) {
       };
     },
 
-    listEvents: (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) =>
-      db
+    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) => {
+      const pageLimit = Math.max(1, Math.min(limit, 1000));
+      if (!conversationOnly && !Number.isNaN(pageLimit)) {
+        return heartbeatRunEventPageStatement(db).execute({ runId, afterSeq, limit: pageLimit });
+      }
+      return db
         .select(conversationOnly ? conversationEventColumns(runId) : getTableColumns(heartbeatRunEvents))
         .from(heartbeatRunEvents)
-        .where(
-          and(
-            eq(heartbeatRunEvents.runId, runId),
-            gt(heartbeatRunEvents.seq, afterSeq),
-            conversationOnly ? conversationEventCondition(runId) : undefined,
-          ),
-        )
+        .where(and(
+          eq(heartbeatRunEvents.runId, runId),
+          gt(heartbeatRunEvents.seq, afterSeq),
+          conversationOnly ? conversationEventCondition(runId) : undefined,
+        ))
         .orderBy(asc(heartbeatRunEvents.seq))
-        .limit(Math.max(1, Math.min(limit, 1000))),
+        .limit(pageLimit);
+    },
 
     getRetryExhaustedReason: async (runId: string) => {
       const row = await db

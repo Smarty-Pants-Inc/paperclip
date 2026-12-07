@@ -10,7 +10,7 @@ import {
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
-import { eq, sql, type SQL } from "drizzle-orm";
+import { eq, fillPlaceholders, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -27,25 +27,36 @@ import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNA
 // the PostgreSQL tests below exercise the session queries and transactions.
 function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
   const scopes: unknown[][] = [];
+  const preparedBindings: Record<string, unknown>[] = [];
   const columns: Record<string, unknown>[] = [];
   const execute = vi.fn(async () => [{ server_encoding: serverEncoding }]);
   const select = vi.fn((projection: Record<string, unknown> = {}) => {
     columns.push(projection);
-    const rows = results.shift() ?? [];
+    let params: unknown[] = [];
     const query = {
       from: () => query,
       leftJoin: () => query,
       where: (condition: SQL) => {
-        scopes.push(new PgDialect().sqlToQuery(condition).params);
+        params = new PgDialect().sqlToQuery(condition).params;
         return query;
       },
       orderBy: () => query,
       limit: () => query,
-      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+      prepare: () => ({
+        execute: async (bindings: Record<string, unknown>) => {
+          preparedBindings.push(bindings);
+          scopes.push(fillPlaceholders(params, bindings));
+          return results.shift() ?? [];
+        },
+      }),
+      then: (resolve: (rows: unknown[]) => unknown) => {
+        scopes.push(params);
+        return Promise.resolve(results.shift() ?? []).then(resolve);
+      },
     };
     return query;
   });
-  return { db: { execute, select } as unknown as Db, execute, select, columns, scopes };
+  return { db: { execute, select } as unknown as Db, execute, select, columns, scopes, preparedBindings };
 }
 
 describe("heartbeat run state module", () => {
@@ -134,12 +145,13 @@ describe("heartbeat run state module", () => {
     expect(await state.getRunReadAccess("run")).toEqual(binding);
     expect(await state.getRunReadAccess("missing")).toBeNull();
     expect(reader.execute).not.toHaveBeenCalled();
-    expect(reader.columns).toEqual(Array(2).fill({
+    expect(reader.columns).toEqual([{
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       scopeKind: heartbeatRuns.scopeKind,
       issueId: heartbeatRuns.issueId,
-    }));
+    }]);
+    expect(reader.preparedBindings).toEqual([{ runId: "run" }, { runId: "missing" }]);
     expect(reader.scopes).toEqual([["run"], ["missing"]]);
   });
 });

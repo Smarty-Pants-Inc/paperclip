@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql, type Placeholder, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
@@ -10,7 +10,7 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
     and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))`;
 }
 
-export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
+export function liveExecutionOwnerCondition(companyId: string | Placeholder, issueId: SQL | string) {
   return sql`${heartbeatRuns.status} in ('queued', 'running') and ${heartbeatRuns.id} = (select ${issues.executionRunId} from ${issues}
     where ${issues.companyId} = ${companyId} and ${issues.id} = ${issueId})`;
 }

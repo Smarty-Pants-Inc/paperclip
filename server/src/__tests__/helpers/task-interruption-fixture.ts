@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { fillPlaceholders } from "drizzle-orm";
 import { agents, companies, issues, type Db } from "@paperclipai/db";
 import type { taskInterruptionPresentations } from "../../services/task-interruption-presentation.js";
 
@@ -9,6 +10,10 @@ export async function captureInterruptionQuery(db: Db, reader: InterruptionReade
   companyId: string, input: Parameters<InterruptionReader>[2]) {
   let captured: CapturedQuery | undefined;
   const stop = new Error("captured interruption query");
+  const capture = (query: CapturedQuery) => {
+    if (query.sql.includes('"heartbeat_runs"')) captured = query;
+    throw stop;
+  };
   const captureDb = new Proxy(db, { get(target, key) {
     if (key !== "select" && key !== "selectDistinctOn") return Reflect.get(target, key);
     return (...args: unknown[]) => {
@@ -16,10 +21,17 @@ export async function captureInterruptionQuery(db: Db, reader: InterruptionReade
       const from = builder.from.bind(builder);
       builder.from = (...tables: unknown[]) => {
         const selection = from(...tables);
-        selection.execute = async () => {
-          const query = selection.toSQL() as CapturedQuery;
-          if (query.sql.includes('"heartbeat_runs"')) captured = query;
-          throw stop;
+        selection.execute = async () => capture(selection.toSQL() as CapturedQuery);
+        const prepare = selection.prepare.bind(selection);
+        selection.prepare = (...prepareArgs: unknown[]) => {
+          const prepared = prepare(...prepareArgs);
+          return new Proxy(prepared, { get(target, key, receiver) {
+            if (key !== "execute") return Reflect.get(target, key, receiver);
+            return async (values: Record<string, unknown> = {}) => {
+              const query = selection.toSQL() as CapturedQuery;
+              return capture({ sql: query.sql, params: fillPlaceholders(query.params, values) });
+            };
+          }});
         };
         return selection;
       };

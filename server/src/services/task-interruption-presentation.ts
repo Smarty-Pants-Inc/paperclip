@@ -32,6 +32,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } f
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait, runStopPresentationJson } from "./run-cancellation.js";
 import { heldRetryOffersRetry, liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { exhaustedNativeFinalizationCondition, savedResultRetryPendingCondition } from "./native-runtime/exhausted-finalization-retry.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
@@ -489,16 +490,9 @@ async function quarantineCleanupSettling(db: Db, companyId: string,
   return settling;
 }
 
-/** A scheduled retry has no outcome yet, so its provider failure is read from
- * the predecessor it retries: the countdown keeps its reason.
- * Batch list reads rather than doing seven queries per row. Keep run logs and
- * large result bodies out of this projection. */
-export async function taskInterruptionPresentations(db: Db, companyId: string, input: ProjectionIssue[]) {
-  const selected = input.filter(issue => issue.companyId === companyId);
-  const result = new Map<string, TaskInterruptionPresentation | null>();
-  if (!selected.length) return result;
-  const ids = selected.map(issue => issue.id);
-  const requested = sql`unnest(${sql.param([...new Set(ids)])}::text[]) as requested_interruption_issues(requested_issue_id)`;
+const latestInterruptionRunsStatement = preparedStatement(db => {
+  const companyId = sql.placeholder("companyId");
+  const requested = sql`unnest(${sql.placeholder("issueIds")}::text[]) as requested_interruption_issues(requested_issue_id)`;
   const requestedIssueId = sql<string>`"requested_interruption_issues"."requested_issue_id"`;
   const requestedUuid = sql<string>`case when ${requestedIssueId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     then ${requestedIssueId}::uuid else null end`;
@@ -518,13 +512,8 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   ).as("interruption_run_candidates");
   const latestRuns = db.select({ id: candidates.id }).from(candidates)
     .orderBy(desc(candidates.executionOwner), desc(candidates.createdAt), desc(candidates.id)).limit(1).as("latest_interruption_runs");
-  const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
-  const agentIds = selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []);
-  const projectIds = selected.flatMap(issue => issue.projectId ? [issue.projectId] : []);
-  const startingIssueIds = selected.filter(issue => issue.status === "todo" && issue.assigneeAgentId).map(issue => issue.id);
-  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows, admissionWaits] = await Promise.all([
-    db.select({ issueId: requestedIssueId, id: heartbeatRuns.id, status: heartbeatRuns.status,
+  return db
+    .select({ issueId: requestedIssueId, id: heartbeatRuns.id, status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId,
       nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode, startedAt: heartbeatRuns.startedAt,
       processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
@@ -608,7 +597,26 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
               and predecessor.error_code = 'setup_failed') end))`.as("result_json"),
     }).from(requested).innerJoinLateral(latestRuns, sql`true`).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latestRuns.id)))
       .leftJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
-      .orderBy(requestedIssueId),
+      .orderBy(requestedIssueId)
+      .prepare("task_interruption_latest_runs");
+});
+
+/** A scheduled retry has no outcome yet, so its provider failure is read from
+ * the predecessor it retries: the countdown keeps its reason.
+ * Batch list reads rather than doing seven queries per row. Keep run logs and
+ * large result bodies out of this projection. */
+export async function taskInterruptionPresentations(db: Db, companyId: string, input: ProjectionIssue[]) {
+  const selected = input.filter(issue => issue.companyId === companyId);
+  const result = new Map<string, TaskInterruptionPresentation | null>();
+  if (!selected.length) return result;
+  const ids = selected.map(issue => issue.id);
+  const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+  const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
+  const agentIds = selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []);
+  const projectIds = selected.flatMap(issue => issue.projectId ? [issue.projectId] : []);
+  const startingIssueIds = selected.filter(issue => issue.status === "todo" && issue.assigneeAgentId).map(issue => issue.id);
+  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows, admissionWaits] = await Promise.all([
+    latestInterruptionRunsStatement(db).execute({ companyId, issueIds: [...new Set(ids)] }),
     // Keep at most two candidates per task: latest Retry and latest other input.
     // A new message must not hide an existing Retry's admission explanation.
     db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
