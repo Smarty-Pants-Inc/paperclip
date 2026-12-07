@@ -8,7 +8,6 @@ import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompati
 import { prepareContinuousManagedAiPersonCarry } from "./continuous-person-carry.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { decideNativeContinuation, isWarmRecoveryRefusal, resolveSessionContinuity, sessionCannotContinue } from "../native-runtime/continued-session.js";
-import { isChatTask } from "../fresh-continuation-retry-fold.js";
 import { issueService } from "../issues.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -252,8 +251,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   let warmRecoveryReplacementSessionId: string | null = null;
   if (continuousPi && issueRef && context.forceFreshSession === true &&
       context.explicitFreshSession !== true && context.conversationReset !== true &&
-      (context.source === "execution.reconciled" || context.wakeReason === "issue_recovery_action_restored") &&
-      !(await isChatTask(db, agent.companyId, issueRef.id))) {
+      (context.source === "execution.reconciled" || context.wakeReason === "issue_recovery_action_restored")) {
     // The first fresh attempt can fail BEFORE publishing a task-session
     // pointer. Keep the bound on its durable run, not that lagging/empty pointer
     // or a recovery action (which stock may replace on every retry).
