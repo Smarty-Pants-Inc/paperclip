@@ -8275,6 +8275,7 @@ async function restoreNativeControllerProjections(db: Db, execution: NativeExecu
 
 function nativeHarnessEnvironmentFingerprint(
   execution: NativeExecutionInput,
+  provider: NativeExecutionInput["provider"] | Record<string, unknown> = execution.provider,
 ): string {
   return `sha256:${createHash("sha256")
     .update(
@@ -8290,7 +8291,7 @@ function nativeHarnessEnvironmentFingerprint(
           repoRef: execution.workspace.repoRef,
           branchName: execution.workspace.branchName,
         },
-        provider: execution.provider,
+        provider,
         driverKind: execution.session.driverKind,
       }),
     )
@@ -8856,11 +8857,96 @@ export function shouldRestoreNativeHarnessBackupIntoSandbox(input: {
   );
 }
 
+const CONTINUOUS_PI_MODEL_KEYS = ["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant"] as const;
+
+function nativeHarnessBackupFingerprintMatches(
+  execution: NativeExecutionInput, fingerprint: string, sourceExecution?: NativeExecutionInput,
+): boolean {
+  if (fingerprint === nativeHarnessEnvironmentFingerprint(execution)) return true;
+  if (execution.provider.kind !== "pi_rpc" || execution.provider.sessionContinuity === undefined) return false;
+  // New turns stamp paperclip. Compare the historical Pi wire shapes only
+  // here, keeping the current session, workspace, driver and binding in the hash.
+  const { sessionContinuity, ...unstamped } = execution.provider;
+  const continuous = { ...unstamped, sessionContinuity: "continuous" as const };
+  const retained: Record<string, unknown> = { ...continuous };
+  for (const key of CONTINUOUS_PI_MODEL_KEYS) delete retained[key];
+  if (fingerprint === nativeHarnessEnvironmentFingerprint(execution, retained) ||
+      (sessionContinuity === "paperclip" && [unstamped, continuous].some(provider =>
+        fingerprint === nativeHarnessEnvironmentFingerprint(execution, provider)))) return true;
+  if (sourceExecution?.provider.kind !== "pi_rpc" ||
+      sourceExecution.provider.sessionContinuity !== "continuous") return false;
+  // BASE froze the effective provider in the source run row. Only these two
+  // exempt keys reach native Pi's provider contract. Keep CURRENT everything
+  // else (including a runtime-bound agentKeyId), then require the exact old
+  // full-config hash. Never rewrite the stamped manifest or waive a fence.
+  const provider = { ...continuous, model: sourceExecution.provider.model };
+  delete provider.piRpcThinkingLevel;
+  if (sourceExecution.provider.piRpcThinkingLevel !== undefined) {
+    provider.piRpcThinkingLevel = sourceExecution.provider.piRpcThinkingLevel;
+  }
+  return fingerprint === nativeHarnessEnvironmentFingerprint(execution, provider);
+}
+
+async function recordedNativeHarnessBackupExecutions(input: {
+  db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string;
+}): Promise<ReadonlyMap<string, NativeExecutionInput>> {
+  const executions = new Map<string, NativeExecutionInput>();
+  if (input.execution.provider.kind !== "pi_rpc" || input.execution.provider.sessionContinuity === undefined) return executions;
+  // At most current/previous: one bounded state read and indexed source-run
+  // lookup for each legacy miss, not a scan of mutable agent config history.
+  for (const candidateRoot of harnessBackupCandidates(input.root)) {
+    let state: Record<string, unknown>;
+    try {
+      if (!isSafeNativeStateDirectory(candidateRoot) || !isSafeNativeStateDirectory(resolve(candidateRoot, "runner"))) continue;
+      const manifest = record(JSON.parse(readBoundedNativeFile(resolve(candidateRoot, "manifest.json"),
+        NATIVE_RUNNER_STATE_MAX_BYTES, "native_harness_backup_manifest_too_large").toString("utf8")));
+      if (manifest.schema !== "paperclip.native-harness-backup.v1" ||
+          manifest.normalizedSessionId !== nativeSessionKey(input.execution) ||
+          manifest.runnerInstanceId !== input.runnerInstanceId || manifest.providerKind !== "pi_rpc" ||
+          typeof manifest.environmentFingerprint !== "string" ||
+          nativeHarnessBackupFingerprintMatches(input.execution, manifest.environmentFingerprint)) continue;
+      state = record(JSON.parse(readBoundedNativeFile(resolve(candidateRoot, "runner", "runner-state.json"),
+        NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+      if (state.schema !== RUNNERD_STATE_SCHEMA || state.lifecycle !== "suspended" ||
+          state.runnerInstanceId !== input.runnerInstanceId ||
+          state.normalizedSessionId !== manifest.normalizedSessionId || typeof state.runId !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(state.runId)) continue;
+    } catch {
+      continue; // Missing/invalid candidate evidence cannot authorize a waiver.
+    }
+    // Use the run named by THIS candidate, never the lease tip/last run. BASE
+    // runtime-selection persisted nativeExecutionInput before provider work.
+    // Let database failures hold admission, rather than retire saved state.
+    const [run] = await input.db.select({ runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, state.runId as string),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, input.execution.binding.issueId),
+        eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
+        eq(heartbeatRuns.runnerInstanceId, input.runnerInstanceId))).limit(1);
+    if (!run) continue;
+    try {
+      const execution = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput);
+      if (execution.binding.runId !== state.runId || execution.binding.companyId !== input.execution.binding.companyId ||
+          execution.binding.agentId !== input.execution.binding.agentId || execution.binding.issueId !== input.execution.binding.issueId ||
+          nativeSessionKey(execution) !== nativeSessionKey(input.execution) ||
+          execution.session.driverKind !== input.execution.session.driverKind || execution.provider.kind !== "pi_rpc") continue;
+      const thinking = execution.provider.piRpcThinkingLevel;
+      if (thinking !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(thinking)) continue;
+      executions.set(candidateRoot, execution);
+    } catch {
+      // Unknown saved input schemas cannot prove the historical hash.
+    }
+  }
+  return executions;
+}
+
 function compatibleNativeHarnessBackupManifests(input: {
   root: string;
   execution: NativeExecutionInput;
   runnerInstanceId: string;
   mismatchedFields?: Set<string>;
+  sourceExecutions?: ReadonlyMap<string, NativeExecutionInput>;
 }, candidateRoots?: string[]): Array<{ root: string; manifest: NativeHarnessBackupManifest }> {
   const profile = resolveNativeHarnessPersistenceProfile(input.execution);
   const expectedNames = profile.directories
@@ -8887,7 +8973,8 @@ function compatibleNativeHarnessBackupManifests(input: {
       ["runnerInstanceId", manifest.runnerInstanceId !== input.runnerInstanceId],
       ["providerKind", manifest.providerKind !== profile.providerKind],
       ["driverKind", manifest.driverKind !== profile.driverKind],
-      ["environmentFingerprint", manifest.environmentFingerprint !== nativeHarnessEnvironmentFingerprint(input.execution)],
+      ["environmentFingerprint", !nativeHarnessBackupFingerprintMatches(input.execution, manifest.environmentFingerprint,
+        input.sourceExecutions?.get(candidateRoot))],
       ["runnerContractVersion", manifest.runnerContractVersion !== RUNNERD_BINARY_CONTRACT_VERSION],
       ["providerSessionIdentity", !providerSessionIdentityIsPresent(manifest.providerSessionIdentity)],
       ["directories", !Array.isArray(manifest.directories) || canonicalJson(expectedNames) !==
@@ -8908,7 +8995,8 @@ async function recordedCompatibleNativeHarnessBackupManifests(input: {
   db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string;
 }) {
   const mismatchedFields = new Set<string>();
-  const compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields });
+  const sourceExecutions = await recordedNativeHarnessBackupExecutions(input);
+  const compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields, sourceExecutions });
   if (mismatchedFields.size) {
     const fields = [...mismatchedFields].sort();
     const { binding } = input.execution;
