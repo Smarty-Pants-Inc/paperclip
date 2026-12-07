@@ -13675,7 +13675,7 @@ async function executePaperclipNativeSessionAttempt(
               execution: runnerExecution, wakePayload: input.wakePayload, handoff: turnHandoff, overflowBytes,
               attachmentPrompt: turnAttachmentPrompt, queuedInput: turnQueuedInput ?? null,
               resumedSession: Boolean(persistedWarmSession && !freshReplacement),
-            }), () => executeNativeSession({
+            }), async () => executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
