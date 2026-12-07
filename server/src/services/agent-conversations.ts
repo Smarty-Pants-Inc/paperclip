@@ -659,6 +659,7 @@ export async function deliverConversationComments(
       triggerDetail: "manual";
       reason: string;
       idempotencyKey: string;
+      allowRunCoalescing?: boolean;
       requestedByActorType: "user";
       requestedByActorId: string | null;
       payload: Record<string, unknown>;
@@ -705,6 +706,7 @@ export async function deliverConversationComments(
             triggerDetail: "manual",
             reason: "issue_commented",
             idempotencyKey: `conversation-comment:${comment.id}`,
+            ...(comment.metadata?.chatDelivery ? { allowRunCoalescing: false } : {}),
             requestedByActorType: "user",
             requestedByActorId: comment.authorUserId,
             payload: { issueId: issue.id, commentId: comment.id },
@@ -714,6 +716,7 @@ export async function deliverConversationComments(
               commentId: comment.id,
               wakeCommentId: comment.id,
               wakeCommentIds: [comment.id],
+              ...(comment.metadata?.chatDelivery ? { afterRunId: comment.metadata.chatDelivery.targetRunId } : {}),
               source: "issue.comment",
             },
           });
