@@ -5,7 +5,7 @@ describe("execution-backed task status", () => {
   it.each([
     ["todo", "Todo"],
     ["in_review", "In Review"],
-    ["blocked", "Blocked · waiting"],
+    ["blocked", "Waiting"],
     ["monitoring", "Monitoring"],
     ["in_progress", "In Progress"],
   ])("uses server presentation %s for a task whose lifecycle is in_progress", (displayStatus, label) => {

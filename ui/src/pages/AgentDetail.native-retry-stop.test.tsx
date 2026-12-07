@@ -42,7 +42,7 @@ it("C10: Tasks touched does not invent a person from a sparse blocked response",
       </ToastProvider></PanelProvider></MemoryRouter></QueryClientProvider>));
       const link = element.querySelector('a[href$="/issues/PAP-1"]');
       expect(element.textContent).toContain("Tasks Touched (1)");
-      expect(link?.textContent).toContain("Blocked · waiting");
+      expect(link?.textContent).toContain("Waiting");
       expect(link?.textContent).not.toContain("Person:");
       expect(link?.querySelector<SVGElement>(".status-chip svg")?.style.color).toBe("var(--status-task-icon-in_queue)");
     } finally { await act(async () => root.unmount()); client.clear(); element.remove(); }
