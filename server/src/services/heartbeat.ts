@@ -1,3 +1,4 @@
+import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { resolveSessionContinuity } from "./native-runtime/continued-session.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
@@ -2556,9 +2557,10 @@ export function heartbeatService(
       let issueAssigneeOverrides =
         issueContext && issueContext.assigneeAgentId === agent.id
           ? parseIssueAssigneeAdapterOverrides(
-              issueContext.assigneeAdapterOverrides,
+              normalizePiIssueModelSelection(agent, issueContext.assigneeAdapterOverrides),
             )
           : null;
+      validatePiRunSelection(agent, issueAssigneeOverrides);
       const experimentalInstanceSettings =
         await timePreparation("instance_settings", () => instanceSettings.getExperimental());
       const isolatedWorkspacesEnabled =

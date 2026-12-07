@@ -265,6 +265,7 @@ export function projectPaperclipRunnerTaskConfig(
 ): Record<string, unknown> {
   const base = asRecord(agentConfig);
   const task = asRecord(taskOverrides);
+  if (backend === "pi_rpc") piRpcThinking(task);
   const config = { ...base };
   // The server resolves a connection's model namespace after task overrides.
   // Carry that model into durable input without allowing routing to change the harness.
@@ -278,17 +279,38 @@ export function projectPaperclipRunnerTaskConfig(
     delete config.modelReasoningEffort;
     delete config.reasoningEffort;
     delete config.effort;
+    if (backend === "pi_rpc") {
+      if (effortKey !== undefined) delete config.piRpcThinkingLevel;
+      // Changing only the model must retain the agent's effective alias-derived level.
+      else config.piRpcThinkingLevel = piRpcThinking(base);
+    }
   }
   if (model !== null) config.model = model;
   if (effortKey !== undefined) config[grok ? "reasoningEffort" : "modelReasoningEffort"] = task[effortKey];
-  if (backend === "pi_rpc" && "piRpcThinkingLevel" in task) config.piRpcThinkingLevel = task.piRpcThinkingLevel;
+  if (backend === "pi_rpc" && isPresentPiReasoning(task.piRpcThinkingLevel)) config.piRpcThinkingLevel = task.piRpcThinkingLevel;
   return config;
 }
 
 // doc/runner-internals.md: native Pi defaults to low thinking.
-function piRpcThinking(config: Record<string, unknown>): unknown {
+function isPresentPiReasoning(value: unknown): boolean {
+  return value !== undefined && value !== null && !(typeof value === "string" && value.trim() === "");
+}
+
+/** Unset Pi reasoning inherits the agent selection, or defaults to medium. */
   const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? "low";
   return config.piRpcThinkingLevel !== undefined ? config.piRpcThinkingLevel : effort === "auto" ? "low" : effort === "none" ? "off" : effort;
+export function piRpcThinking(config: Record<string, unknown>): "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" {
+  let selected: ReturnType<typeof piRpcThinking> | undefined;
+  for (const key of ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"]) {
+    const value = config[key];
+    if (!isPresentPiReasoning(value)) continue;
+    const level = value === "auto" ? "medium" : value === "none" ? "off" : value;
+    if (level !== "off" && level !== "minimal" && level !== "low" && level !== "medium" && level !== "high" && level !== "xhigh" && level !== "max") {
+      throw new PaperclipRunnerProviderProfileError("pi_thinking_level_invalid", `pi_thinking_level_invalid: ${JSON.stringify(value)} (${key}); choose off, minimal, low, medium, high, xhigh or max`);
+    }
+    selected ??= level;
+  }
+  return selected ?? "medium";
 }
 
 function positiveNumberOrNull(
@@ -557,6 +579,7 @@ export function resolvePaperclipRunnerProviderProfile(
   }
 
   if (candidate === "pi_rpc") {
+    piRpcThinking(config);
     if (config.homeMode === "preconfigured") {
       throw new PaperclipRunnerProviderProfileError("paperclip_runner_pi_rpc_policy_invalid", "Pi requires a fresh isolated resource home and does not support per-tool permission modes. Refused homeMode=preconfigured.");
     }

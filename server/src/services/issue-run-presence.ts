@@ -56,6 +56,7 @@ export function issueRunPresenceService(
       .select({
         id: heartbeatRuns.id,
         runtimeMode: heartbeatRuns.runtimeMode,
+        runModel: runModelColumn,
         wakeupRequestId: heartbeatRuns.wakeupRequestId,
         status: heartbeatRuns.status,
         invocationSource: heartbeatRuns.invocationSource,

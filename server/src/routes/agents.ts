@@ -329,12 +329,14 @@ import {
 } from "../services/heartbeat-run-privacy.js";
 import {
   PaperclipRunnerProviderProfileError,
+  piRpcThinking,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
   validatePaperclipRunnerGrokConfig,
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
+import { validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -2522,6 +2524,8 @@ export function agentRoutes(
     } };
   }
 
+    validatePiReasoningSelection({ adapterType, adapterConfig: { ...requestedConfig, provider: "pi_rpc" } });
+      piRpcThinkingLevel: piRpcThinking(requestedConfig),
   function applyCreateDefaultsByAdapterType(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown>,
@@ -5978,6 +5982,10 @@ export function agentRoutes(
           rawEffectiveAdapterConfig,
         );
       }
+      validatePiReasoningSelection({ adapterType: requestedAdapterType, adapterConfig: rawEffectiveAdapterConfig });
+      await validatePiGatewayModelSelection(db, { ...existing, adapterType: requestedAdapterType,
+        adapterConfig: rawEffectiveAdapterConfig, runtimeConfig: requestedRuntimeConfig ?? existing.runtimeConfig,
+      }, responsibleUserForAiRequest(req));
       const existingRunnerProvider =
         existing.adapterType === "paperclip_runner"
           ? existingAdapterConfig.provider
