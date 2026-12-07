@@ -37,6 +37,7 @@ import {
   routineTriggers,
   routineWebhookTestReceipts,
   userWorkspacePreferences,
+  withDedicatedDbConnection,
 } from "@paperclipai/db";
 import type {
   CreateRoutine,
@@ -1877,7 +1878,8 @@ export function routineService(
     const idempotentRunId = input.routineIdempotency && input.idempotencyKey
       ? routineScopedRunId(input.routine.id, input.source, input.idempotencyKey) : null;
     let reusedExistingRun = false;
-    const run = await db.transaction(async (tx) => {
+    // The lock-holding dispatch transaction needs its own owner while issue creation and wakeup commit separately.
+    const run = await withDedicatedDbConnection(db, connection => connection.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
@@ -2141,7 +2143,7 @@ export function routineService(
         }, txDb);
         return failed ?? createdRun;
       }
-    });
+    }));
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
