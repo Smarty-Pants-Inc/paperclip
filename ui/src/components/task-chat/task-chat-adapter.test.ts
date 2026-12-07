@@ -317,6 +317,14 @@ describe("commentsToTaskChatItems", () => {
     expect(items[0]).toHaveProperty("agentIcon", undefined);
   });
 
+      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace." });
+    expect(items.find(item => item.id === "later-session")).toMatchObject({ kind: "marker", detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+    expect(ordinary[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+    expect(deleted[0]).toMatchObject({ detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+        detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace." });
+        detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
+      detail: "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages and files are still here." });
   it("keeps an agent comment with message presentation as an agent bubble", () => {
     const [item] = commentsToTaskChatItems([
       {

@@ -481,6 +481,7 @@ type ActionableIssueThreadInteraction =
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
 type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
+  serverCreatedAt?: Date | string;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -494,6 +495,10 @@ type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
   conversationAnchorSequence?: number;
 };
 
+    const canonical = { ...saved, ...(clientId ? {
+      clientId, createdAt: echo!.createdAt,
+      serverCreatedAt: saved.serverCreatedAt ?? (!saved.id.startsWith("optimistic-") ? saved.createdAt : undefined),
+    } : {}) };
 function isPlanConfirmationInteraction(
   interaction: IssueThreadInteraction,
 ): interaction is RequestConfirmationInteraction {
@@ -4429,6 +4434,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           commentRenderKeys.current.set(comment.id, comment.clientId);
         const clientId = commentRenderKeys.current.get(comment.id);
         return clientId ? { ...comment, clientId } : comment;
+        return clientId ? { ...comment, clientId,
+          serverCreatedAt: comment.serverCreatedAt ?? (!comment.id.startsWith("optimistic-") ? comment.createdAt : undefined),
+          createdAt: commentSubmissionTimes.current.get(clientId) ?? comment.createdAt,
+        } : comment;
       }),
     [comments, optimisticComments],
   );
