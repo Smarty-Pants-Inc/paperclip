@@ -2325,8 +2325,7 @@ export async function commitNativeStatusDecision(input: {
         (match) => match[1]!.toLowerCase()));
       const [interactionId] = citedIds;
       if (interactionId && citedIds.size === 1) {
-        // The block result arrives after the answer in this race. Use the
-        // exact turn's acceptance, or its start if the runner emits only that.
+        // The result can arrive after the answer; use its turn's acceptance, or its start if only that was recorded.
         const [turn] = await tx.select({ acceptedAt: sql<string>`${heartbeatRunEvents.createdAt}::text` })
           .from(nativeRunResults)
           .innerJoin(heartbeatRunEvents, and(
