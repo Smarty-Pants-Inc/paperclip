@@ -9,7 +9,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 it("projects the continuous Pi open-turn default while preserving configured overrides and stock modes", () => {
   const project = (provider: unknown, setting: unknown, environment: NodeJS.ProcessEnv = {}) =>
     configuredEnvironmentProjection(withPiOpenTurnDefault(provider, setting, environment));
-  for (const setting of [undefined, "continuous"]) {
+  for (const setting of ["continuous"]) {
     const projected = project("pi_rpc", setting, { CUSTOM_VALUE: "kept" });
     expect(projected.PAPERCLIP_PI_OPEN_TURN_MS).toBe("600000");
     expect(projected.CUSTOM_VALUE).toBe("kept");
@@ -17,8 +17,10 @@ it("projects the continuous Pi open-turn default while preserving configured ove
     expect(project("pi_rpc", setting, { PAPERCLIP_PI_OPEN_TURN_MS: "0" }).PAPERCLIP_PI_OPEN_TURN_MS).toBe("0");
   }
   const configured = { CUSTOM_VALUE: "kept" };
-  expect(project("pi_rpc", "paperclip", configured)).toEqual(configuredEnvironmentProjection(configured));
-  expect(project("pi_rpc", "paperclip", configured)).not.toHaveProperty("PAPERCLIP_PI_OPEN_TURN_MS");
+  for (const setting of [undefined, "paperclip"]) {
+    expect(project("pi_rpc", setting, configured)).toEqual(configuredEnvironmentProjection(configured));
+    expect(project("pi_rpc", setting, configured)).not.toHaveProperty("PAPERCLIP_PI_OPEN_TURN_MS");
+  }
   for (const provider of ["codex", "acpx", "openai_dot"]) {
     expect(project(provider, "continuous", configured)).toEqual(configuredEnvironmentProjection(configured));
   }
@@ -59,9 +61,9 @@ it("honors explicit fresh-session resets under continuous", () => {
 it.each(["truncated", "fallbackFetchNeeded", "bodyTruncated"])("keeps stock framing for %s", (flag) => {
   const comment = { id: "comment", body: "Cut text", author: { type: "user", id: "board" } };
   const wakePayload = { reason: "issue_commented", commentIds: [comment.id], comments: [comment] };
-  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, wakePayload }).promptOnly).toBe(true);
+  expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, wakePayload }).promptOnly).toBe(true);
   const cutWake = flag === "bodyTruncated" ? { ...wakePayload, comments: [{ ...comment, bodyTruncated: true }] } : { ...wakePayload, [flag]: true };
-  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, wakePayload: cutWake })).toEqual({ continue: true, promptOnly: false });
+  expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, wakePayload: cutWake })).toEqual({ continue: true, promptOnly: false });
 });
 it.each([1, 9])("delivers %i whole 5,000-character comments on a continued session", async (count) => {
   const query = { from: () => query, innerJoin: () => query, leftJoin: () => query, where: () => query, orderBy: () => query, limit: () => query, then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([]).then(resolve) };
@@ -72,7 +74,7 @@ it.each([1, 9])("delivers %i whole 5,000-character comments on a continued sessi
   for (const conversationMode of [false, true]) {
     const wakePayload = await buildPaperclipWakePayload({ db: { select: () => query } as unknown as Db, companyId: "company", retainFullCommentBodies: true, wakeCommentRows: rows,
       contextSnapshot: { issueId: task.id, wakeReason: "issue_commented", wakeCommentIds: rows.map(row => row.id), conversationMode }, issueSummary: { ...task, status: "in_progress", priority: "medium" } });
-    expect(buildNativeExecutionInput({ companyId: "company", runId: "next", agentId: "agent", issue: task, taskPrompt: "OLD_BRIEF", provider: "pi_rpc", normalizedSessionId: "session", resumedSession: true,
+    expect(buildNativeExecutionInput({ companyId: "company", runId: "next", agentId: "agent", issue: task, taskPrompt: "OLD_BRIEF", provider: "pi_rpc", sessionContinuity: "continuous", normalizedSessionId: "session", resumedSession: true,
       previousTurn: { runId: "prior", task }, workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(), wakePayload, conversationMode,
       completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Reply", criteria: [{ id: "reply", requirement: "Reply" }] } },
     }).continuationPrompt).toBe(rows.map(row => row.body).join("\n\n"));
@@ -85,11 +87,11 @@ it("retains recovery history, sends exact comments, and preserves other unseen e
     coverage: { kind: "full_task_history", throughCommentId: "comment", summaryThroughCommentId: null },
     resumeDelta: { baseRunId: "prior", messages } } };
   const args: Parameters<typeof buildNativeExecutionInput>[0] = {
-    companyId: "company", runId: "next", agentId: "agent", issue: task, taskPrompt: "OLD_BRIEF", provider: "pi_rpc", normalizedSessionId: "session", resumedSession: true, previousTurn: { runId: "prior", task },
+    companyId: "company", runId: "next", agentId: "agent", issue: task, taskPrompt: "OLD_BRIEF", provider: "pi_rpc", sessionContinuity: "continuous", normalizedSessionId: "session", resumedSession: true, previousTurn: { runId: "prior", task },
     workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(), wakePayload,
     completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Reply", criteria: [{ id: "reply", requirement: "Reply" }] } },
   };
-  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, wakeReset: shouldResetTaskSessionForWake({ forceFreshSession: true }) }).continue).toBe(true);
+  expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, wakeReset: shouldResetTaskSessionForWake({ forceFreshSession: true }) }).continue).toBe(true);
   for (const conversationMode of [false, true]) expect(buildNativeExecutionInput({ ...args, conversationMode }).continuationPrompt).toBe(messages[0].body);
   expect(buildNativeExecutionInput({ ...args, previousTurn: { runId: "different", task } }).continuationPrompt).toBeNull();
   const mixed = { ...wakePayload, executionContinuation: { ...wakePayload.executionContinuation, resumeDelta: { baseRunId: "prior", messages: [...messages, { ...messages[0], id: "other", body: "Unseen event" }] } } };
@@ -98,19 +100,19 @@ it("retains recovery history, sends exact comments, and preserves other unseen e
 });
 it("keeps a reopened task's next prompt bare when only the agent's own reply is new", () => {
   const wake = (authorId: string) => { const messages = [{ id: "r", body: "Reply", authorType: "agent", authorId }, { id: "c", body: "Next", authorType: "user", authorId: "board" }]; return { reason: "issue_reopened_via_comment", commentIds: ["c"], comments: [], executionContinuation: { version: 1, messages, resumeDelta: { baseRunId: "prior", messages } } }; };
-  for (const [authorId, expected] of [["agent", true], ["other", false]] as const) expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: wake(authorId) }).promptOnly).toBe(expected);
-  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: { ...wake("agent"), reason: "issue_continuation_needed" } }).promptOnly).toBe(true);
+  for (const [authorId, expected] of [["agent", true], ["other", false]] as const) expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: wake(authorId) }).promptOnly).toBe(expected);
+  expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: { ...wake("agent"), reason: "issue_continuation_needed" } }).promptOnly).toBe(true);
   const withNote = (body: string, extra: Record<string, unknown> = { freshSessionMarker: true }) => { const w = wake("agent"); const note = { id: "n", body, authorType: "system", authorId: null, ...extra };
     return { ...w, executionContinuation: { ...w.executionContinuation, resumeDelta: { baseRunId: "prior", messages: [note, ...w.executionContinuation.resumeDelta.messages] } } }; };
   for (const [body, expected] of [[NATIVE_FRESH_SESSION_MARKER, true], ["Saved work recovered.", false]] as const)
-    expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: withNote(body) }).promptOnly).toBe(expected);
+    expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: withNote(body) }).promptOnly).toBe(expected);
   // Only a session that is already loaded may skip the marker; a fresh turn always gets the history.
-  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: false, agentId: "agent", previousRunId: "prior", wakePayload: withNote(NATIVE_FRESH_SESSION_MARKER) }).promptOnly).toBe(false);
+  expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: false, agentId: "agent", previousRunId: "prior", wakePayload: withNote(NATIVE_FRESH_SESSION_MARKER) }).promptOnly).toBe(false);
   // A person's comment with the same words is input, not the marker.
   const personSaid = withNote(NATIVE_FRESH_SESSION_MARKER);
   personSaid.executionContinuation.resumeDelta.messages[0] = { id: "n", body: NATIVE_FRESH_SESSION_MARKER, authorType: "user", authorId: "board" } as never;
-  expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: personSaid }).promptOnly).toBe(false);
+  expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: personSaid }).promptOnly).toBe(false);
   // Same words without the server's marker provenance (an external or plug-in system comment), or with an author: input.
   for (const extra of [{}, { freshSessionMarker: true, authorId: "plugin" }])
-    expect(decideNativeContinuation({ provider: "pi_rpc", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: withNote(NATIVE_FRESH_SESSION_MARKER, extra) }).promptOnly).toBe(false);
+    expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, agentId: "agent", previousRunId: "prior", wakePayload: withNote(NATIVE_FRESH_SESSION_MARKER, extra) }).promptOnly).toBe(false);
 });
