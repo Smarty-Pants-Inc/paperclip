@@ -46,7 +46,7 @@ describe("GitHub App installation routing metadata and token scope", () => {
       expect(requests).toEqual([
         { url: "https://api.github.com/app/installations/456", body: undefined },
         { url: "https://api.github.com/app/installations/456/access_tokens", body: {
-          ...(selection === "selected" ? { repositories: ["saved"] } : {}),
+          repositories: ["saved"],
           permissions: { contents: "write", pull_requests: "write", issues: "read" },
         } },
       ]);
