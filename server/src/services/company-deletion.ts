@@ -123,6 +123,9 @@ export async function deleteCompany(db: Db, id: string) {
         await notifyCancelledWorkspacePreservation(tx, { companyId: id });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: id });
         await executionAdmissionCompanyDeletion.deleteCompanyData(tx, id);
+        // Task before run, in a checkout's order: a start or a checkout check holds its task row
+        // while it waits for its run, and deleting the runs first closes a lock cycle with it.
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.companyId, id)).orderBy(issues.id).for("update");
         await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id));
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));
