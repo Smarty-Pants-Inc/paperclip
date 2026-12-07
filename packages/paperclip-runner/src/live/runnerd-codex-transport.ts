@@ -4179,6 +4179,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #lostRunnerHandle: RunnerProcessHandle | null = null;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
   #adoptedRunnerAuthenticated = false;
+  /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
+  #runnerExitCommitted = false;
   /** Events are delivered only between session start and release, retirement, failure or close. */
   #pumpActive = false;
   #pumpWake: NodeJS.Immediate | null = null;
@@ -9221,6 +9223,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#stopFollowingCore = core.onReadableStateChange(() => {
       if (this.#core === core) this.#wakePump();
     });
+    // Verify the committed exit now instead of on a later poll.
+    core.onRunnerExitCommitted(() => {
+      this.#runnerExitCommitted = true;
+      this.#handle?.requestExitVerification?.(true);
+    });
   }
 
   #startPump(): void {
@@ -9310,6 +9317,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let unverifiedSince: number | null = null;
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
+      // A connected Runner reports its own end: probe only while it cannot,
+      // or once its exit result is committed. A closed socket is not that proof.
+      if (!this.#runnerExitCommitted && (this.#core?.activeRunnerConnectionCount() ?? 0) > 0) return;
       checking = true;
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {

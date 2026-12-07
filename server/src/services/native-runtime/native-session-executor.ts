@@ -17549,9 +17549,12 @@ export function createRemoteRunnerProcessLauncher(input: {
     const relaunch = launches++ > 0;
     let exitConfirmed = false;
     let verificationRequested = false;
+    // The Runner committed its exit result: verify until the process is gone.
+    let exitCommitted = false;
     let wakeVerification: (() => void) | null = null;
-    const requestExitVerification = () => {
+    const requestExitVerification = (committed?: boolean) => {
       verificationRequested = true;
+      if (committed === true) exitCommitted = true;
       wakeVerification?.();
     };
     // Set immediately before the launch RPC. Until then no sandbox command
@@ -17610,7 +17613,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             "stderr",
             "Remote runner signal failed; process termination is not confirmed.\n",
           );
-        }).then(requestExitVerification, requestExitVerification);
+        }).then(() => requestExitVerification(), () => requestExitVerification());
         return true;
       },
     };
@@ -17811,15 +17814,22 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
         supervisionUnknownSince = null;
         if (observed.exitCode === 0 && !observed.timedOut) {
-          if (!verificationRequested) await new Promise<void>((resolve) => {
-            const wake = () => {
-              clearTimeout(timer);
-              wakeVerification = null;
-              resolve();
-            };
-            const timer = setTimeout(wake, REMOTE_RUNNER_PROCESS_POLL_MS);
-            wakeVerification = wake;
-          });
+          // A connected Runner reports its own end, so it is not probed again
+          // until its last connection closes, its exit result is committed or
+          // it is signalled. While it cannot report, each interval ends in the
+          // bounded fallback probe.
+          while (!verificationRequested) {
+            await new Promise<void>((resolve) => {
+              const wake = () => {
+                clearTimeout(timer);
+                wakeVerification = null;
+                resolve();
+              };
+              const timer = setTimeout(wake, REMOTE_RUNNER_PROCESS_POLL_MS);
+              wakeVerification = wake;
+            });
+            if (spec.isRunnerConnected?.() !== true || exitCommitted || pendingSignal !== null) break;
+          }
           continue;
         }
         if (observed.exitCode !== 45) {

@@ -346,6 +346,7 @@ export interface DurablePrpControlPlaneOptions {
   ) => void;
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
+  /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
   onAuthenticatedDisconnect?: () => void;
   connectionLeaseTtlMs?: number;
 }
@@ -972,7 +973,8 @@ export interface RunnerProcessHandle {
   processGroupId?: number | null;
   startedAt?: string;
   isExitConfirmed?(): boolean;
-  requestExitVerification?(): void;
+  /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
+  requestExitVerification?(exitCommitted?: boolean): void;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
