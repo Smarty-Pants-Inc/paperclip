@@ -4,17 +4,18 @@ import request from "supertest";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
+import { buildConfigSnapshot } from "../lib/agent-records.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, nativeRunFinalizations, issueComments,
+import { activityLog, agentConfigRevisions, agents, agentWakeupRequests, authUsers, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, nativeRunFinalizations, issueComments,
   issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { NativePredecessorRetirementUnprovenError } from "../services/native-runtime/predecessor-retirement.js";
 import { NativeProviderArtifactTransferTimeoutError } from "../services/native-runtime/native-provider-artifacts.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { runFailureMessage, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { describe, expect, it, vi } from "vitest";
 import { logger } from "../middleware/logger.js";
@@ -176,13 +177,13 @@ describe.skipIf(!support.supported)("heartbeat native pre-dispatch failure retry
   const fixture = nativeRestartFixture({});
 
   async function startTask(db: ReturnType<typeof createDb>, heartbeat: ReturnType<typeof heartbeatService>,
-    status: "in_progress" | "blocked" = "in_progress", provider: "codex" | "pi_rpc" = "codex") {
+    status: "in_progress" | "blocked" = "in_progress", provider: "codex" | "pi_rpc" | null = "codex") {
     const { companyId, agentId } = fixture.current;
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
       createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
-    await db.update(agents).set({ status: "idle", adapterConfig: { provider } }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ status: "idle", ...(provider ? { adapterConfig: { provider } } : {}) }).where(eq(agents.id, agentId));
     await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
     const [issue] = await db.insert(issues).values({ companyId, title: "Survive a database fault", status,
       assigneeAgentId: agentId, responsibleUserId: userId, conversationAgentId: agentId, conversationUserId: userId,
@@ -201,6 +202,54 @@ describe.skipIf(!support.supported)("heartbeat native pre-dispatch failure retry
     await waitForCondition("the first run to settle", () => heartbeat.getTaskDrainStatus().quiescent);
     return { issueId: issue!.id, runId: run!.id, userId };
   }
+
+  it.each(["old row", "rollback", "Codex PATCH", "saved Pi run"] as const)("settles after removing continuous Pi mode: %s", async scenario => {
+    const { companyId, agentId } = fixture.current;
+    const db = createDb(fixture.current.temporary.connectionString);
+    const turnSubmissions: string[] = [];
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: nativeBackend(db, { turnSubmissions }) });
+    const provider = scenario === "Codex PATCH" ? "codex" : "pi_rpc";
+    const defaultConfig = { provider, model: provider === "pi_rpc" ? "openai/gpt-5" : "gpt-5" };
+    const legacyConfig = { ...defaultConfig, sessionContinuity: "continuous" };
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] }; next(); });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const [before] = await db.update(agents).set({ adapterConfig: scenario === "old row" ? legacyConfig : defaultConfig })
+      .where(eq(agents.id, agentId)).returning();
+    if (scenario === "rollback") {
+      const [revision] = await db.insert(agentConfigRevisions).values({ companyId, agentId,
+        beforeConfig: buildConfigSnapshot(before), afterConfig: buildConfigSnapshot({ ...before, adapterConfig: legacyConfig }) }).returning();
+      const response = await request(app).post(`/api/agents/${agentId}/config-revisions/${revision.id}/rollback`);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    } else if (scenario === "Codex PATCH") {
+      const response = await request(app).patch(`/api/agents/${agentId}`).send({ adapterConfig: { sessionContinuity: "continuous" } });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    }
+    if (scenario !== "saved Pi run") {
+      const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+      expect(row.adapterConfig).toMatchObject(legacyConfig);
+    }
+    const { issueId, runId } = await startTask(db, heartbeat, "in_progress", null);
+    const run = await heartbeat.getRun(runId);
+    expect(run).toMatchObject({ status: "succeeded", error: null });
+    expect(turnSubmissions).toContain(runId);
+    const input = run!.runnerProfileJson!.nativeExecutionInput as { binding: { runId: string }; provider: Record<string, unknown> };
+    expect(input.provider).toMatchObject({ kind: provider });
+    expect(input.provider.sessionContinuity).toBe(provider === "pi_rpc" ? "paperclip" : undefined);
+    if (scenario !== "saved Pi run") return;
+
+    const rejectedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: rejectedRunId, companyId, agentId, status: "queued", runtimeMode: "native",
+      nativeIssueId: issueId, invocationSource: "on_demand", triggerDetail: "manual", contextSnapshot: { issueId, taskKey: issueId },
+      runnerProfileJson: { nativeExecutionInput: { ...input, binding: { ...input.binding, runId: rejectedRunId },
+        provider: { ...input.provider, sessionContinuity: "continuous" } } } });
+    await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+    await waitForCondition("the saved-input run to settle", () => heartbeat.getTaskDrainStatus().quiescent);
+    const response = await request(app).get(`/api/heartbeat-runs/${rejectedRunId}`).expect(200);
+    expect(response.body).toMatchObject({ status: "failed", finishedAt: expect.any(String) });
+    expect(runFailureMessage(response.body)).toContain("input.provider.sessionContinuity must be paperclip");
+    expect(turnSubmissions).not.toContain(rejectedRunId);
+  });
 
   it.each(["local", "borrowed", "staged"] as const)("warm Pi session survives Stop before dispatch and answers two later messages in the same session (%s)", async mode => {
     const { companyId, agentId } = fixture.current;
