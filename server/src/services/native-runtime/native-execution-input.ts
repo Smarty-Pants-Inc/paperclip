@@ -5,7 +5,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
-import { decideNativeContinuation } from "./continued-session.js";
+import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
 import {
   caseExecutionMarkdown,
   caseProjectionBootstrapPrefix,
@@ -300,6 +300,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       ? readCaseProjectionMarker(previousExecution) : null;
   const workflowCase = input.caseContext && previousCaseProjection
     ? projectCaseContinuation(input.caseContext, previousCaseProjection) : null;
+  const continuity = resolveSessionContinuity(input.provider, input.sessionContinuity);
   const piConversation = input.provider === "pi_rpc" && input.conversationMode === true && input.issue.conversationAgentId === input.agentId;
   const continuationDecision = decideNativeContinuation({ ...input, hasSession: input.resumedSession === true && !!input.previousTurn,
     taskChanged: !!input.previousTurn && (input.issue.title !== input.previousTurn.task.title || input.issue.description !== input.previousTurn.task.description),
@@ -412,6 +413,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       : input.provider === "pi_rpc"
         ? { kind: "pi_rpc", model: input.model, ...(piConversation ? { conversationMode: true } : {}),
+            ...(continuity === "paperclip" ? { sessionContinuity: "paperclip" } : {}),
             ...(input.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: input.piRpcThinkingLevel }) }
       : input.provider === "opencode"
         ? {

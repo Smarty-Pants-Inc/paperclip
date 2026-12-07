@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { resolveSessionContinuity } from "./continued-session.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
@@ -532,6 +533,11 @@ export function nativeSessionProvidersMatch(
   previous: NativeExecutionInput["provider"],
   current: NativeExecutionInput["provider"],
 ): boolean {
+  if (previous.kind === "pi_rpc" && current.kind === "pi_rpc" &&
+      resolveSessionContinuity(previous.kind, previous.sessionContinuity) === "continuous" &&
+      resolveSessionContinuity(current.kind, current.sessionContinuity) === "continuous")
+    return isDeepStrictEqual({ ...previous, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined },
+      { ...current, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined });
   return JSON.stringify(previous) === JSON.stringify(current);
 }
 
@@ -652,9 +658,21 @@ export function nativeRuntimeContextsMatch(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
+  instructionRefreshOnResume = false,
+  packPromptRefreshOnResume = false,
+  skillRefreshOnResume = false,
 ): boolean {
   return previous.aggregateDigest === current.aggregateDigest ||
-    (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
+    ((instructionRefreshOnResume || packPromptRefreshOnResume || skillRefreshOnResume || toolRefreshOnResume === true) && canonicalNativeRuntimeContextDigest({
+      ...previous,
+      ...(instructionRefreshOnResume ? { instructions: current.instructions } : {}),
+      // Pack-owned execution framing may advance; account instructions and
+      // tool assignments are still retained-session compatibility inputs.
+      ...(packPromptRefreshOnResume ? { prompt: current.prompt } : {}),
+      // A continuous Pi session takes a new skill list at its next launch.
+      ...(skillRefreshOnResume ? { skills: current.skills } : {}),
+      ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+    }) === current.aggregateDigest);
 }
 
 /**
@@ -699,6 +717,8 @@ export function rebindNativeSessionCheckpoint(input: {
   const checkpointIdentity = record(rawCheckpoint.identity);
   const current = input.currentExecution;
   const normalizedSessionId = current.session.normalizedSessionId;
+  const continuousPi = current.provider.kind === "pi_rpc" &&
+    resolveSessionContinuity(current.provider.kind, current.provider.sessionContinuity) === "continuous";
   if (
     !isNativeSessionId(normalizedSessionId) ||
     input.previousRun.companyId !== current.binding.companyId ||
@@ -744,9 +764,8 @@ export function rebindNativeSessionCheckpoint(input: {
     !nativeSessionProvidersMatch(previousExecution.provider, current.provider) ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    ("runtimeContext" in previousExecution &&
-      "runtimeContext" in current &&
-      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume))
+    ("runtimeContext" in previousExecution && "runtimeContext" in current &&
+      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi))
   )
     return null;
 

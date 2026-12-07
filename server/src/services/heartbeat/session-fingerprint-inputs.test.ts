@@ -190,6 +190,35 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
   });
 });
 
+describe("continuous Pi per-key session compatibility", () => {
+  it.each(["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant", "env"])(
+    "exempts only the next-turn %s key in continuous Pi, including issue overrides", async key => {
+      for (const [provider, sessionContinuity, continues] of [
+        ["pi_rpc", "continuous", true], ["pi_rpc", undefined, true],
+        ["pi_rpc", "paperclip", false], ["codex", "continuous", false],
+      ] as const) {
+        const config = { ...baseInput.effectiveAdapterConfig, provider, sessionContinuity };
+        const oldValue = key === "env" ? { CONTEXT_NOTE: "old" } : "old";
+        const newValue = key === "env" ? { CONTEXT_NOTE: "new" } : "new";
+        const metadata = (value: unknown) => buildEffectiveRunSessionConfigMetadata({ ...baseInput,
+          effectiveAdapterConfig: { ...config, [key]: value }, issueOverrides: { adapterConfig: { [key]: value } },
+        });
+        const saved = await metadata(oldValue), next = await metadata(newValue);
+        expect(next.fingerprint === saved.fingerprint, `${provider}/${sessionContinuity}/${key}`).toBe(continues);
+      }
+    },
+  );
+
+  it.each(["lifecycleMode", "idleTimeoutMs", "instructionsFilePath", "instructionsRootPath", "instructionsEntryFile", "fixtureOption"])(
+    "keeps %s even alongside an allowed environment change", async key => {
+      const config = { ...baseInput.effectiveAdapterConfig, provider: "pi_rpc", sessionContinuity: "continuous" };
+      const saved = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, effectiveAdapterConfig: { ...config, [key]: "old" } });
+      const next = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, effectiveAdapterConfig: {
+        ...config, [key]: "new", env: { CONTEXT_NOTE: "new" },
+      } });
+      expect(next.categoryFingerprints.adapterConfig).not.toBe(saved.categoryFingerprints.adapterConfig);
+    },
+  );
 
   const routing = { kind: "gateway", protocol: "responses", baseUrl: "https://gateway.example/v1", auth: "bearer", region: "us-east-1",
     models: [{ id: "model-a", label: "Model A" }] };
@@ -220,6 +249,28 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
     const next = await routedMetadata("pi_rpc", "continuous", { ...routing, [key]: value, models: [] });
     expect(next.categoryFingerprints.adapterConfig).not.toBe(saved.categoryFingerprints.adapterConfig);
   });
+
+  it("accepts a session saved while the model list was still hashed, for the same routing only", async () => {
+    const input = (managedAiRouting: Record<string, unknown>): MetadataInput => ({ ...baseInput,
+      effectiveAdapterConfig: { ...baseInput.effectiveAdapterConfig, provider: "pi_rpc", sessionContinuity: "continuous", managedAiRouting } });
+    const saved = await buildEffectiveRunSessionConfigMetadata({ ...input(routing), retainManagedAiRoutingModels: true });
+    expect(saved.fingerprint).not.toBe((await buildEffectiveRunSessionConfigMetadata(input(routing))).fingerprint);
+    const decide = async (next: Record<string, unknown>) => {
+      const previous = [await buildEffectiveRunSessionConfigMetadata({ ...input(next), retainManagedAiRoutingModels: true })];
+      return resolveTaskSessionConfigFreshness({
+        hasTaskSession: true, configuredModel: "model-a", configMetadata: await buildEffectiveRunSessionConfigMetadata(input(next)),
+        compatibleConfigMetadata: previous, compatibleCategoryMetadata: previous,
+        taskSessionParams: {
+          __paperclipConfiguredModel: "model-a", __paperclipConfigFingerprint: saved.fingerprint,
+          __paperclipConfigFingerprintVersion: saved.version, __paperclipConfigCategoryFingerprints: saved.categoryFingerprints,
+        },
+      });
+    };
+    expect(await decide(routing)).toMatchObject({ reset: false, changedCategories: [] });
+    expect(await decide({ ...routing, baseUrl: "https://other.example/v1" })).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+  });
+});
+
 describe("session fingerprint still resets for thread changes", () => {
   it.each<[string, Partial<MetadataInput>]>([
     ["the model", withAdapterConfig({ model: "model-b" })],

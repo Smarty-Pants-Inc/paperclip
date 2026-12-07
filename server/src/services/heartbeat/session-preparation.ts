@@ -5,8 +5,9 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding, ExecutionContinua
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { prepareContinuousManagedAiPersonCarry } from "./continuous-person-carry.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { decideNativeContinuation } from "../native-runtime/continued-session.js";
+import { decideNativeContinuation, resolveSessionContinuity } from "../native-runtime/continued-session.js";
 import { deriveTaskKey } from "./run-preparation.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -17,7 +18,7 @@ import {
 import {
   buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams,
   readConfiguredModelFromAdapterConfig, resolveTaskSessionConfigFreshness,
-  stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
+  stripPaperclipSessionMetadataFromSessionParams,
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
@@ -68,6 +69,7 @@ export interface HeartbeatSessionPreparationInput {
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
     reusableExistingExecutionWorkspace: WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"];
+    requestedShouldReuseExisting?: boolean;
   };
   environment: Pick<WorkspaceInput["environment"], "environmentResolution" | "selectedEnvironmentId" | "selectedEnvironmentForConfig">;
   getLatestAgentConfigRevision: RunState["getLatestAgentConfigRevision"];
@@ -181,12 +183,32 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...(importedManagedInstructions ? [{ ...sessionConfigMetadataInput, ...candidate, retainManagedInstructionPaths: true }] : []),
     ]));
   }
+  const continuousPi = runtimeConfig.provider === "pi_rpc" &&
+    resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous";
+  const historicalInputs: SessionMetadataInput[] = [];
+  if (storedFingerprintDiffers && agent.adapterType === "paperclip_runner" && continuousPi) {
+    const previousCompositions = [
+      // Every shape before the connection's model list left the hash kept it.
+      { retainManagedAiRoutingModels: true },
+      { retainSkillKeys: true, retainManagedAiRoutingModels: true },
+      { retainAdapterConfigEnvironment: true, retainSkillKeys: true, retainManagedAiRoutingModels: true },
+      { continuousPiFingerprintComposition: "issue_overrides" as const, retainAdapterConfigEnvironment: true, retainSkillKeys: true, retainManagedAiRoutingModels: true },
+      { continuousPiFingerprintComposition: "model_inputs" as const },
+    ];
+    // Category compatibility uses only old shapes of the current inputs, never
+    // alternate account/revision candidates that could mask a real change.
+    historicalInputs.push(...previousCompositions.map(composition => ({ ...sessionConfigMetadataInput, ...composition })));
+    compatibleInputs.push(...compatibleInputs.flatMap(candidate =>
+      previousCompositions.map(composition => ({ ...candidate, ...composition })),
+    ));
+  }
   const legacyInputs = storedFingerprintDiffers
-    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
+    ? [sessionConfigMetadataInput, ...compatibleInputs, ...historicalInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
-  const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    [...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
-  );
+  const [compatibleConfigMetadata, historicalConfigMetadata] = await Promise.all([
+    Promise.all([...compatibleInputs, ...legacyInputs].map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))),
+    Promise.all(historicalInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))),
+  ]);
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
@@ -198,14 +220,27 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
     configuredModel,
+    preserveSessionOnModelChange: runtimeConfig.provider === "pi_rpc" && resolveSessionContinuity(runtimeConfig.provider, runtimeConfig.sessionContinuity) === "continuous",
     taskSessionParams:
       taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
     configMetadata: sessionConfigMetadata,
-    compatibleConfigMetadata,
+    compatibleConfigMetadata: [...compatibleConfigMetadata, ...historicalConfigMetadata],
+    compatibleCategoryMetadata: historicalConfigMetadata,
     wakeResetReason: wakeSessionResetReason,
     preserveLegacySessionWithoutConfigMetadata:
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
+  // Adapter config exemptions are per-key in the fingerprint, never per-category.
+  // Instruction content, environment/binding/secret revisions and skill lists may advance here;
+  // each run resolves current values; missing/versioned metadata and mixed changes still reset.
+  const continuableConfigChange = continuousPi && sessionConfigFreshness.changedCategories.length > 0 &&
+    sessionConfigFreshness.changedCategories.every(category =>
+      ["instructions", "environment", "envBindings", "secrets", "runtimeSkills"].includes(category));
+  const workspaceConfigCarry = await carrySmartyWorkspaceConfig(
+    db, input, continuousPi, sessionConfigFreshness, sessionConfigMetadataInput,
+    sessionConfigMetadata.version, wakeSessionResetReason);
+  // Independent carries, ordered: workspace-only first, then person-only proof.
+  const personCarry = await prepareContinuousManagedAiPersonCarry(db, input, sessionConfigMetadataInput, sessionConfigFreshness);
       (context.source === "execution.reconciled" || context.wakeReason === "issue_recovery_action_restored")) {
   let resetTaskSession =
     context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
@@ -213,7 +248,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     provider: runtimeConfig.provider, sessionContinuity: runtimeConfig.sessionContinuity, hasSession: taskSession != null, wakeReset: true,
     resetRequired: context.explicitFreshSession === true || context.conversationReset === true ||
       (context.workspaceSelectionChanged === true && (agent.adapterType !== "paperclip_runner" || runtimeConfig.provider !== "pi_rpc")) ||
-      sessionConfigFreshness.reasons.some(reason => reason !== wakeSessionResetReason) ||
+      hasRequiredSmartyConfigReset(continuableConfigChange, taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
+        sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
       (context.wakeReason === "heartbeat_timer" && !deriveTaskKey(context, null)),
   }).continue) resetTaskSession = false;
   // Upstream (run content deletion): a run whose content was deleted never hands its session on, for any provider.
@@ -221,7 +257,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
-  const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
+  const taskSessionCredentialCompatible = personCarry.carried || !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
     managedAiRuntime.sessionIdentity,
     managedAiRuntime.identity,
@@ -257,7 +293,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, taskSessionForRun,
+  return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, workspaceConfigCarry, resetTaskSession, sessionResetReason, taskSessionForRun,
     taskSessionCredentialCompatible, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
@@ -390,6 +426,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       reset: resetTaskSession,
       resetReasons: sessionConfigFreshness.reasons,
       changedCategories: sessionConfigFreshness.changedCategories,
+      ...(prepared.workspaceConfigCarry ? { workspaceConfigCarry: prepared.workspaceConfigCarry } : {}),
       taskSessionAvailable: taskSession != null,
       taskSessionReused: taskSessionForRun != null,
       storedFingerprintPresent: Boolean(
