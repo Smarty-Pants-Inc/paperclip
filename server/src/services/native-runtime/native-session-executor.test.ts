@@ -21184,6 +21184,9 @@ describe("runnerd provider runtime wiring", () => {
         let reads = 0;
         target.runner.execute.mockImplementation(async (request: { args: string[] }) => {
           const script = request.args[1]!;
+          // First: the holder inventory's own script says base64 too, and must not get the state read below.
+          if (request.args[2] === "paperclip-runner-port-holders") return { exitCode: 0, timedOut: false, stderr: "",
+            stdout: `END\t0\t${createHash("sha256").update("").digest("hex")}\n` };
           if (script.includes("base64")) {
             const late = ++reads > 2;
             return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify({
@@ -21193,8 +21196,6 @@ describe("runnerd provider runtime wiring", () => {
               ...(late && mode === "identity-mismatch" ? { runnerInstanceId: "foreign-runner" } : {}),
             })).toString("base64") };
           }
-          if (request.args[2] === "paperclip-runner-port-holders") return { exitCode: 0, timedOut: false, stderr: "",
-            stdout: `END\t0\t${createHash("sha256").update("").digest("hex")}\n` };
           return { exitCode: 0, timedOut: false, stderr: "", stdout: script.includes("cat --")
             ? "nonce\n123\n2026-09-19T10:00:00.000Z\nretained-runner\nlinux:abcd-1234:100\n" : "" };
         });
