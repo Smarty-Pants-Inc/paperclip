@@ -470,7 +470,7 @@ fn semantic_result_event(
 /// meanwhile is a restart interruption the controller may continue once. A
 /// Cursor Cloud agent runs remotely; its lost turn is not a process restart.
 fn restart_lost_turn_is_continuable(provider: &str) -> bool {
-    matches!(provider, "codex" | "opencode")
+    matches!(provider, "codex" | "opencode" | "pi_rpc")
 }
 
 /// Longest wait, at a failed provider launch, for the process and process
