@@ -410,6 +410,7 @@ import { stalledReviewDecisionService } from "../services/stalled-review-decisio
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
+import { privateRequestActor } from "./private-request-actor.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -5646,7 +5647,7 @@ export function issueRoutes(
   }
 
   async function assertCanManageIssuePrivacy(
-    req: Request,
+    req: Pick<Request, "actor">,
     res: Response,
     issue: { companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null },
   ) {
@@ -5695,9 +5696,10 @@ export function issueRoutes(
       responsibleUserId: string | null;
       createdByUserId: string | null;
     },
+    privacyActor = req.actor,
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return null;
-    if (!(await assertCanManageIssuePrivacy(req, res, issue))) return null;
+    if (!(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, issue))) return null;
     // Management is scoped to this exact task; an ancestor privacy root is
     // inheritance provenance, never authority to mutate its grants.
     return issue;
@@ -13599,6 +13601,10 @@ export function issueRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
+      // Inherited privacy remains the issue service's responsibility.
+      if (req.body.visibility === "private") {
+        await privateRequestActor(db, req.actor, companyId, "task");
+      }
       if (isSkillTestScopedActor(req)) {
         res.status(403).json({
           error: "Skill-test run tokens cannot create issues.",
@@ -14221,6 +14227,9 @@ export function issueRoutes(
         "Parent issue not found",
       );
       if (!parent) return;
+      if (req.body.visibility === "private") {
+        await privateRequestActor(db, req.actor, parent.companyId, "task");
+      }
       if (
         !isTaskBridgeKeyActor(req) &&
         !(await assertIssueWriteInfluenceAllowed(req, res, parent))
@@ -14531,6 +14540,10 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!sourceIssue) return;
+      // Preflight the whole set before creating any child or decomposition claim.
+      if (req.body.children.some((child: { visibility?: string }) => child.visibility === "private")) {
+        await privateRequestActor(db, req.actor, sourceIssue.companyId, "task");
+      }
       if (!(await assertAgentIssueMutationAllowed(req, res, sourceIssue)))
         return;
 
@@ -15381,9 +15394,10 @@ export function issueRoutes(
           return;
         }
       }
-      // An authorized agent may restrict a task; widening access remains an owner/admin action.
-      if (req.body.visibility !== undefined && !(req.actor.type === "agent" && req.body.visibility === "private")
-        && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
+      const privacyActor = req.body.visibility === "private"
+        ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
+      if (req.body.visibility !== undefined
+        && !(await resolveManagedIssueForPrivacy(req, res, existing, privacyActor))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
