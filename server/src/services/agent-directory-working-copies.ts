@@ -32,6 +32,10 @@ export class AgentDirectoryReuseInvalidatedError extends Error {}
 export class AgentDirectoryOperationBusyError extends HttpError {
   constructor() { super(409, "Agent directory operation is already active"); }
 }
+const prepareDeadlineOverride = process.env.PAPERCLIP_AGENT_FILES_PREPARE_DEADLINE_MS?.trim();
+const AGENT_FILES_PREPARE_DEADLINE_MS = prepareDeadlineOverride ? Number(prepareDeadlineOverride) : 600_000;
+if (!Number.isSafeInteger(AGENT_FILES_PREPARE_DEADLINE_MS) || AGENT_FILES_PREPARE_DEADLINE_MS <= 0 || AGENT_FILES_PREPARE_DEADLINE_MS > 2_147_483_647)
+  throw new Error("PAPERCLIP_AGENT_FILES_PREPARE_DEADLINE_MS must be a whole number of milliseconds between 1 and 2147483647");
 const completed = new Set(["saved", "unchanged", "resolved", "unavailable"]);
 const transports = new Map<string, PreparedAdapterExecutionTargetRuntime>();
 const key = (row: Pick<Copy, "companyId" | "runId">) => `${row.companyId}:${row.runId}`;
@@ -174,7 +178,16 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       : localRoot;
     const location = input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local";
     if (row && ((!disposableRemoteCopy(row) && row.localRoot !== localRoot) || row.executionRoot !== executionRoot || row.agentId !== input.agentId || row.location !== location)) throw conflict("Agent directory belongs to a different execution environment");
-    if (row && !serialHeld) {
+    // A restart re-attach finds its run's copy intact: live, no stop recorded and
+    // kept on this server. Binding it again resets no receipt, creates no host
+    // byte and does not call the sandbox, so it needs no lock. Every run of the
+    // agent shares that lock, and another run can hold it across its own sandbox
+    // collection, checkpoint or cleanup for longer than the lock wait.
+    const rebindsLiveCopy = row !== null && !disposableRemoteCopy(row) && !row.processStoppedAt
+      && !completed.has(row.state) && row.state !== "preparing"
+      // A warm successor reuses this copy's roots and writes them under the lock.
+      && row.state !== "warm_saved" && row.state !== "superseded";
+    if (row && !serialHeld && !rebindsLiveCopy) {
       // Restart preparation can replace a completed copy under the same run ID.
       // Join cleanup's lock before resetting its receipt or creating new bytes.
       // Interrupted admission may have registered the row before making this root.
@@ -200,24 +213,72 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!, ...preparing });
       row = (await get(input.companyId, input.runId))!;
     }
-    const { snapshot, storageWarning } = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, canonical) => {
-      // Storage quotas govern saves, never admission to a future run. Restore
-      // existing bytes so the agent can work normally and remove excess files.
-      // Path/link validation remains mandatory even for an over-quota folder.
-      const inspected = await inspectAgentDirectory(canonical, false);
-      // A stopped lifecycle has already accounted for all its bytes. No live
-      // or pending candidate ever enters this replacement path.
-      await fs.rm(localRoot, { recursive: true, force: true });
-      await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+    const cancellation = new AbortController();
+    let filesystemWork: Promise<Awaited<ReturnType<typeof inspectAgentDirectory>>> | undefined;
+    // Copies the canonical files into this run's private root, then snapshots
+    // the copy itself, so the baseline always describes the copied bytes.
+    const copyCanonical = async (canonical: string) => {
+      // A connection can close before this callback resumes. Never start more
+      // filesystem work after the outside failure handler runs.
+      cancellation.signal.throwIfAborted();
+      const interrupted = new Promise<never>((_, reject) => {
+        cancellation.signal.addEventListener("abort", () => reject(cancellation.signal.reason), { once: true });
+      });
+      const deadline = setTimeout(() => cancellation.abort(Object.assign(
+        new Error("Agent files preparation exceeded its deadline"), { code: "AGENT_FILES_PREPARE_DEADLINE" },
+      )), AGENT_FILES_PREPARE_DEADLINE_MS);
       try {
-        await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
-        return inspected;
-      } catch (error) {
+        filesystemWork = (async () => {
+          // A stopped lifecycle has already accounted for all its bytes. No live
+          // or pending candidate ever enters this replacement path.
+          await fs.rm(localRoot, { recursive: true, force: true });
+          cancellation.signal.throwIfAborted();
+          await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
+          cancellation.signal.throwIfAborted();
+          await fs.cp(canonical, localRoot, { recursive: true, preserveTimestamps: true });
+          cancellation.signal.throwIfAborted();
+          // Storage quotas govern saves, never admission to a future run. Restore
+          // existing bytes so the agent can work normally and remove excess files.
+          // Path/link validation remains mandatory even for an over-quota folder.
+          return inspectAgentDirectory(localRoot, false);
+        })();
+        // End at the deadline, not after fs.cp drains.
+        return await Promise.race([filesystemWork, interrupted]);
+      } finally { clearTimeout(deadline); }
+    };
+    const { snapshot, storageWarning } = await (async () => {
+      // The agent-row lock excludes every canonical writer. Hold it only for two
+      // short transactions, never across the copy: the first authorizes and
+      // restores the canonical files, the second proves the finished copy equal
+      // to the canonical files at an instant when no writer was active.
+      const canonical = await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) => root);
+      const copied = await copyCanonical(canonical).catch(error => {
+        // A concurrent writer can make an unlocked copy fail. The deadline cannot.
+        if (cancellation.signal.aborted) throw error;
+        return null;
+      });
+      if (copied && await store.locked(input.companyId, input.agentId, bound, false, async (_tx, _agent, root) =>
+        // A manifest that cannot be taken proves nothing: copy under the lock.
+        cachedAgentFileManifest(root).then(manifest => directorySnapshotSha256(checkpointSnapshot(manifest)) === directorySnapshotSha256(copied.snapshot), () => false))) return copied;
+      // A canonical writer ran during the copy, so the copy may mix two states.
+      // Only then copy again under the lock, as every preparation did before.
+      await filesystemWork?.catch(() => undefined);
+      logger.info({ companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "Agent files changed during preparation; copying under the agent lock");
+      return store.locked(input.companyId, input.agentId, bound, false, async (tx, _agent, root) => {
+        const [settings] = await tx.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        // End renewal and the transaction at the deadline, not after fs.cp drains.
+        return withWorkspaceLockKeepalive(tx as unknown as Db, Number(settings?.idle_timeout_ms), () => copyCanonical(root));
+      });
+    })().catch(async error => {
+      cancellation.abort(error);
+      // Postgres may reject a transaction while the copy is still running.
+      // fs.cp cannot be cancelled; join it before cleanup.
+      await filesystemWork?.catch(() => undefined);
+      try {
         await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
-        throw error;
+      } catch (cleanupError) {
+        logger.warn({ err: cleanupError, runId: input.runId }, "Agent files prepare cleanup failed after transaction failure");
       }
-    }).catch(async error => {
-      await fs.rm(path.dirname(localRoot), { recursive: true, force: true });
       throw error;
     });
     const loadedEntry = snapshot.entries.get(deriveBundleState(agent).entryFile);
