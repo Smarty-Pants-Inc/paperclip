@@ -22,6 +22,7 @@ import {
   prependIssueBrief,
   settledRunChildren,
   splitTranscriptAtAnchors,
+  steeringDeliveryPoints,
   toolDisplayName,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
@@ -39,6 +40,53 @@ import { providerActivityPresentation } from "./task-chat-activity-presentation"
 import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
 
 const TS = "2026-07-31T12:00:00.000Z";
+
+// Input identity must survive native projection before delivery is paired.
+describe("steering input identity", () => {
+  function delivery(items: string[], turnIds?: string[]) {
+    const events = items.map((itemId, index) => {
+      const seq = index + 1;
+      const eventType = "item.completed";
+      return {
+        id: seq, seq, runId: "run", companyId: "company", agentId: "agent",
+        eventType, stream: "system", level: "info", color: null, message: null,
+        createdAt: new Date(TS),
+        payload: { prpEvent: {
+          schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: "run",
+          eventType, sourceEventId: `event-${seq}`, sourceSeq: seq,
+          sourceInstanceId: "runner", sourceKind: "runner",
+          normalizedSessionId: "session", emittedAt: TS, turnId: turnIds?.[index] ?? "turn", itemId,
+          payload: { kind: itemId.includes(":steer:") ? "steering_acknowledgement" : "userMessage", content: [] },
+        } },
+      } satisfies HeartbeatRunEvent;
+    });
+    const result = steeringDeliveryPoints(nativeRunEventsToTranscript(events));
+    return { heard: Object.fromEntries([...result.byQuestion].map(([id, point]) => [id, point.afterEventSeq])),
+      opening: result.opening?.afterEventSeq };
+  }
+
+  it.each([
+    { name: "no opening", items: ["turn:steer:m2", "turn:input:m2"], heard: { m2: 2 }, opening: undefined },
+    { name: "opening last", items: ["turn:steer:m2", "turn:input:m2", "turn:input:opening"], heard: { m2: 2 }, opening: 3 },
+    { name: "normal order", items: ["turn:input:opening", "turn:steer:m2", "turn:input:m2"], heard: { m2: 3 }, opening: 1 },
+    { name: "mixed consumes an ack once", items: ["turn:input:opening", "turn:steer:m2", "turn:steer:m3", "turn:input:m3", "legacy-read"], heard: { m3: 4, m2: 5 }, opening: 1 },
+    { name: "legacy read cannot claim a reserved named ack", items: ["turn:input:opening", "turn:steer:m2", "turn:steer:m3", "legacy-read", "turn:input:m2"], heard: { m3: 4, m2: 5 }, opening: 1 },
+    { name: "unknown id cannot consume next ack", items: ["turn:input:opening", "turn:steer:m2", "turn:input:unknown"], heard: {}, opening: 1 },
+    { name: "exact comment id", items: ["turn:input:opening", "turn:steer:m2", "turn:input:m2-extra"], heard: {}, opening: 1 },
+    { name: "ack in another turn is not enough", items: ["turn:input:opening", "other:steer:m2", "turn:input:m2"], turnIds: ["turn", "other", "turn"], heard: {}, opening: 1 },
+    { name: "exact turn prefix", items: ["turn:input:opening", "turn:steer:m2", "other:input:m2"], heard: { m2: 3 }, opening: 1 },
+    { name: "two reads in one message end", items: ["turn:input:opening", "turn:steer:m2", "turn:steer:m3", "turn:input:m3", "turn:input:m2"], heard: { m3: 4, m2: 5 }, opening: 1 },
+    { name: "one coalesced read hears only its named comment", items: ["turn:input:opening", "turn:steer:m2", "turn:steer:m3", "turn:input:m2"], heard: { m2: 4 }, opening: 1 },
+    { name: "named read before its ack", items: ["turn:input:m2", "turn:steer:m2"], heard: { m2: 1 }, opening: undefined },
+    { name: "legacy first is opening and remaining reads FIFO", items: ["legacy-opening", "turn:steer:m2", "turn:steer:m3", "legacy-read-1", "legacy-read-2"], heard: { m2: 4, m3: 5 }, opening: 1 },
+    { name: "legacy no opening still treats first read as opening", items: ["turn:steer:m2", "legacy-first"], heard: {}, opening: 2 },
+    { name: "ack alone is not a read point", items: ["turn:steer:m2"], heard: {}, opening: undefined },
+    { name: "duplicate input cannot hear another comment", items: ["turn:input:opening", "turn:steer:m2", "turn:steer:m3", "turn:input:m2", "turn:input:m2"], heard: { m2: 4 }, opening: 1 },
+    { name: "id-less read after a named followup uses remaining acks", items: ["turn:steer:m2", "turn:steer:m3", "turn:input:m3", "legacy-read"], heard: { m3: 3, m2: 4 }, opening: undefined },
+  ])("$name", ({ items, heard, opening, turnIds }) => {
+    expect(delivery(items, turnIds)).toEqual({ heard, opening });
+  });
+});
 
 describe("runtime requests across steering sections", () => {
   it("selects the newer request when an older pending permission crosses steering", () => {
@@ -2991,6 +3039,22 @@ describe("assembleThreadItems (PAP-367)", () => {
       { turn: settledTurn("run-x:turn"), startMs: 2_500 },
     ]);
     expect(out.map((i) => i.id)).toEqual(["u1", "a1", "run-x:turn", "u2"]);
+  });
+
+  it.each([false, true])("keeps a files-lost notice before the answer, not below a whole early-opening turn (anchored=%s)", anchored => {
+    const notice = entry("lost", 4_000, { author: "system",
+      text: "Paperclip could not recover the unsaved files from the previous run: saved files unavailable.",
+      createdAtIso: new Date(4_000).toISOString() });
+    const turn = { ...settledTurn("fresh:turn"), finalResponse: { id: "answer", kind: "message" as const, author: "agent" as const,
+      text: "The fresh session's answer.", createdAtIso: new Date(5_000).toISOString() } };
+    const backbone = [entry("stopped", 1_000), entry("session", 1_999), entry("person", 2_000), notice, entry("later", 6_000)];
+    const out = assembleThreadItems(backbone, anchored ? new Map([["person", [turn]]]) : noAnchors,
+      anchored ? [] : [{ turn, startMs: 3_000 }]);
+    expect(out.map(item => item.id)).toEqual(["stopped", "session", "person", "lost", "fresh:turn", "later"]);
+    // An ordinary system update keeps the existing opening-time placement.
+    const ordinary = assembleThreadItems([backbone[2], entry("lost", 4_000, { author: "system", text: "Workspace ready." })],
+      noAnchors, [{ turn, startMs: 3_000 }]);
+    expect(ordinary.map(item => item.id)).toEqual(["person", "fresh:turn", "lost"]);
   });
 
   it("does not append a comment-less turn after the newest user message (the P11 bug)", () => {

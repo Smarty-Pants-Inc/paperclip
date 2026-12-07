@@ -116,6 +116,23 @@ const OPENCODE_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NORMALIZED_SESSION_ID",
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
+const PI_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
+    "PAPERCLIP_PI_RUNTIME_DIR",
+    "PAPERCLIP_PI_RESOURCES_DIR",
+    "PAPERCLIP_PI_THINKING_LEVEL",
+    "PAPERCLIP_AI_PROVIDER_URL",
+    "PAPERCLIP_AI_PROVIDER_KEY",
+    "PAPERCLIP_AI_PROVIDER_PROTOCOL",
+    "PAPERCLIP_AI_PROVIDER_AUTH",
+    "PAPERCLIP_AI_PROVIDER_HEADERS",
+    "PAPERCLIP_AGENT_KEY_ID",
+    "PAPERCLIP_AGENT_PUBLIC_KEY",
+    "PAPERCLIP_AGENT_PRIVATE_KEY",
+    "PAPERCLIP_RUNNER_INSTANCE_ID",
+    "PAPERCLIP_RUN_ID",
+    "PAPERCLIP_NORMALIZED_SESSION_ID",
+    "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
+];
 const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "CURSOR_API_KEY",
     "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
@@ -225,8 +242,8 @@ struct ProviderCompletionContract {
 ///
 /// The completion contract is run-scoped and changes with each follow-up.
 /// Codex app-server never receives it (runnerd validates the claim), and the
-/// OpenCode proxy receives the current contract with each turn/start, so a
-/// replaced contract needs no cold resume for them. Other providers, a changed
+/// OpenCode and Pi proxies receive the current contract with each turn/start,
+/// so a replaced contract needs no cold resume for them. Other providers, a changed
 /// tool set, and adding or removing a contract keep the cold-resume boundary.
 fn warm_attachment_keeps_provider(
     provider: &str,
@@ -238,7 +255,9 @@ fn warm_attachment_keeps_provider(
         return false;
     }
     current == next
-        || (current.is_some() && next.is_some() && matches!(provider, "codex" | "opencode"))
+        || (current.is_some()
+            && next.is_some()
+            && matches!(provider, "codex" | "opencode" | "pi_rpc"))
 }
 
 /// Run-scoped identity a retained OpenCode proxy needs on each turn/start: its
@@ -588,7 +607,9 @@ impl CodexProviderConfig {
         if !matches!(
             self.conversation_mode.as_deref(),
             None | Some("task" | "prepared")
-        ) {
+        ) && !(self.provider == "pi_rpc"
+            && self.conversation_mode.as_deref() == Some("conversation"))
+        {
             return Err(LocalRunnerError::invalid(
                 "unsupported provider context mode",
             ));
@@ -597,10 +618,11 @@ impl CodexProviderConfig {
             (self.provider.as_str(), self.driver.as_str()),
             ("codex", "codex_app_server")
                 | ("opencode", "opencode_server")
+                | ("pi_rpc", "pi_rpc")
                 | ("cursor_cloud", "cursor_cloud_api")
         ) {
             return Err(LocalRunnerError::invalid(
-                "runner facade provider/driver pair must be codex/codex_app_server, opencode/opencode_server, or cursor_cloud/cursor_cloud_api",
+                "runner facade provider/driver pair must be codex/codex_app_server, opencode/opencode_server, pi_rpc/pi_rpc, or cursor_cloud/cursor_cloud_api",
             ));
         }
         if self.provider_version.trim().is_empty() || self.provider_version.len() > 120 {
@@ -612,6 +634,11 @@ impl CodexProviderConfig {
             return Err(LocalRunnerError::invalid(format!(
                 "OpenCode providerVersion must equal the qualified {QUALIFIED_OPENCODE_VERSION} release",
             )));
+        }
+        if self.provider == "pi_rpc" && (self.provider_version != "pi-rpc-v1" || self.read_only) {
+            return Err(LocalRunnerError::invalid(
+                "Pi RPC requires pi-rpc-v1, an explicit provider/model and sandbox-owned permissions",
+            ));
         }
         if self.provider == "cursor_cloud"
             && (self.provider_version != CURSOR_CLOUD_PROXY_VERSION
@@ -728,6 +755,8 @@ pub enum CodexProviderEvent {
         completion_reconciles_exit: bool,
         process_generation: u64,
         completed_turn_process_generation: Option<u64>,
+        /// Diagnostic: the Unix signal that ended the provider, when one did.
+        signal: Option<i32>,
     },
 }
 
@@ -896,6 +925,8 @@ pub struct CodexProvider {
     /// The latest stdout receive returned nothing because its own timeout
     /// passed, not because stdout closed or the reader disconnected.
     last_receive_timed_out: bool,
+    /// Diagnostic only: when the provider last wrote a stdout line.
+    last_stdout_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]
@@ -1156,6 +1187,7 @@ impl CodexProvider {
         ];
         let provider_environment_keys = match config.provider.as_str() {
             "opencode" => OPENCODE_PROVIDER_ENVIRONMENT_KEYS,
+            "pi_rpc" => PI_PROVIDER_ENVIRONMENT_KEYS,
             "cursor_cloud" => CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS,
             _ => CODEX_PROVIDER_ENVIRONMENT_KEYS,
         };
@@ -1202,6 +1234,10 @@ impl CodexProvider {
                 launch_args.splice(position..position, extra);
             }
         }
+        // Pi's checked startup (including thinking policy) gets 25s, below
+        // the outer 30s request bound, not OpenCode's 10s health deadline.
+        let startup_deadline = (config.provider == "pi_rpc")
+            .then(|| std::time::Instant::now() + Duration::from_secs(25));
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
@@ -1267,6 +1303,16 @@ impl CodexProvider {
                     child_exit: None,
                     no_reply: false,
                 });
+                if config.provider == "pi_rpc" {
+                    let failure = crate::provider_failure::codex_startup_failure(
+                        &json!({ "message": error.to_string() }),
+                    )
+                    .map(|mut failure| {
+                        failure["provider"] = json!("pi_rpc");
+                        failure
+                    });
+                    return Err(error.with_provider_failure(failure));
+                }
                 return Err(error);
             }
         };
@@ -1339,25 +1385,29 @@ impl CodexProvider {
             }),
             permission_profile,
             exit_drain: None,
+            last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
-            let initialized = provider.request(
-                "initialize",
-                json!({
-                    "clientInfo": {
-                        "name": "paperclip-runnerd",
-                        "title": "Paperclip Runner",
-                        "version": "1",
-                    },
-                    "capabilities": {
-                        "experimentalApi": true,
-                        "requestAttestation": false,
-                    },
-                }),
-            )?;
+            let initialized = provider
+                .request_classified_until(
+                    "initialize",
+                    json!({
+                        "clientInfo": {
+                            "name": "paperclip-runnerd",
+                            "title": "Paperclip Runner",
+                            "version": "1",
+                        },
+                        "capabilities": {
+                            "experimentalApi": true,
+                            "requestAttestation": false,
+                        },
+                    }),
+                    startup_deadline,
+                )
+                .map_err(ProviderRequestError::into_inner)?;
             provider.send_frame(&json!({"method": "initialized"}))?;
 
             let mut params = json!({
@@ -1392,7 +1442,10 @@ impl CodexProvider {
             } else {
                 params_object.insert("permissions".to_owned(), json!(provider.permission_profile));
             }
-            if matches!(config.provider.as_str(), "opencode" | "cursor_cloud") {
+            if matches!(
+                config.provider.as_str(),
+                "opencode" | "pi_rpc" | "cursor_cloud"
+            ) {
                 if let Some(mode) = &config.conversation_mode {
                     params_object.insert("conversationMode".to_owned(), json!(mode));
                 }
@@ -1420,7 +1473,9 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
-            let opened = provider.request(method, params)?;
+            let opened = provider
+                .request_classified_until(method, params, startup_deadline)
+                .map_err(ProviderRequestError::into_inner)?;
             provider.thread_id = opened
                 .pointer("/thread/id")
                 .or_else(|| opened.get("threadId"))
@@ -2171,7 +2226,7 @@ impl CodexProvider {
             .expect("Codex turn parameters are an object");
         // The retained proxy's launch environment belongs to its first run.
         // Only runnerd's rotated authority supplies the current run identity.
-        if self.config.provider == "opencode" {
+        if matches!(self.config.provider.as_str(), "opencode" | "pi_rpc") {
             for (key, value) in
                 opencode_turn_identity_params(run_id, self.completion_contract.as_ref())
             {
@@ -2429,6 +2484,7 @@ impl CodexProvider {
                 }
                 continue;
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line)?;
             if self
@@ -2456,7 +2512,11 @@ impl CodexProvider {
         }
     }
 
-    pub fn steer_turn(&mut self, message: &str) -> Result<Value, LocalRunnerError> {
+    pub fn steer_turn(
+        &mut self,
+        message: &str,
+        correlation_id: Option<&str>,
+    ) -> Result<Value, LocalRunnerError> {
         let turn_id = self
             .active_provider_turn_id
             .clone()
@@ -2466,26 +2526,30 @@ impl CodexProvider {
                 "Codex steering text is empty or oversized",
             ));
         }
-        self.request(
-            "turn/steer",
-            json!({
-                "threadId": self.thread_id,
-                "expectedTurnId": turn_id,
-                "input": [{"type": "text", "text": message, "text_elements": []}],
-            }),
-        )
+        let mut params = json!({
+            "threadId": self.thread_id,
+            "expectedTurnId": turn_id,
+            "input": [{"type": "text", "text": message, "text_elements": []}],
+        });
+        // Seam 0265: our Pi proxy maps a steer back to its comment by this id; Codex's app-server never sees it.
+        if let (Some(id), "pi_rpc") = (correlation_id, self.config.provider.as_str()) {
+            params["correlationId"] = json!(id);
+        }
+        self.request("turn/steer", params)
     }
 
-    pub fn interrupt_turn(&mut self) -> Result<Value, LocalRunnerError> {
+    pub fn interrupt_turn(&mut self, reason: Option<&str>) -> Result<Value, LocalRunnerError> {
         let turn_id = self
             .active_provider_turn_id
             .clone()
             .ok_or_else(|| LocalRunnerError::invalid("Codex has no active provider turn"))?;
         self.cancel_pending_requests()?;
-        self.request(
-            "turn/interrupt",
-            json!({"threadId": self.thread_id, "turnId": turn_id}),
-        )
+        let mut params = json!({"threadId": self.thread_id, "turnId": turn_id});
+        // Seam 0241: our Pi proxy needs the reason to tell a person's Stop from a cancel; Codex's app-server never sees it.
+        if let (Some(reason), "pi_rpc") = (reason, self.config.provider.as_str()) {
+            params["reason"] = json!(reason);
+        }
+        self.request("turn/interrupt", params)
     }
 
     pub(crate) fn cursor_cloud_terminal_delivery(
@@ -2794,6 +2858,25 @@ impl CodexProvider {
         }))
     }
 
+    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
+    /// The provider's own stderr buffer is the one this provider fills; after an
+    /// exit, read the lines still queued (bounded wait, ends at stderr close).
+    pub(crate) fn recent_stderr_tail(&mut self) -> String {
+        self.drain_provider_diagnostics(Duration::from_millis(200));
+        let joined = self.stderr_tail.snapshot().lines.join("\n");
+        let mut start = joined.len().saturating_sub(4096);
+        while !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        joined[start..].to_owned()
+    }
+
+    /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
+    pub(crate) fn last_output_age_ms(&self) -> Option<u64> {
+        self.last_stdout_at
+            .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
     fn exit_event(&self, exit: ProcessExitFact, drain_timed_out: bool) -> CodexProviderEvent {
         // A recorded terminal remains authoritative even if its reusable
         // process later fails. Only a completion from this exact generation
@@ -2809,6 +2892,7 @@ impl CodexProvider {
                 .is_some_and(|authority| authority.process_generation == self.process_generation);
         CodexProviderEvent::Exited {
             exit_code: exit.exit_code,
+            signal: exit.signal,
             success: !self.quarantined
                 && !drain_timed_out
                 && exit.success
@@ -2827,6 +2911,13 @@ impl CodexProvider {
                 .filter(|_| !self.quarantined)
                 .map(|authority| authority.process_generation),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn event_source(&self) -> crate::process_supervisor::ProviderEventSource<'_> {
+        self.process
+            .event_source()
+            .with_buffered(!self.pending_messages.is_empty())
     }
 
     pub fn poll(&mut self) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
@@ -2917,7 +3008,11 @@ impl CodexProvider {
                         method: "configWarning".to_owned(),
                         params: json!({
                             "code": "provider_stdout_drain_timeout",
-                            "message": "Provider exited before stdout was fully drained within shutdown grace; the session cannot be safely reused.",
+                            "message": format!(
+                                "Provider exited before stdout was fully drained within shutdown grace; the session cannot be safely reused. Exit code {}, signal {}.",
+                                exit.exit_code.map_or("none".to_owned(), |code| code.to_string()),
+                                exit.signal.map_or("none".to_owned(), |signal| signal.to_string()),
+                            ),
                         }),
                     }));
                 }
@@ -2943,6 +3038,7 @@ impl CodexProvider {
                 .try_wait()?
                 .map(|exit| CodexProviderEvent::Exited {
                     exit_code: exit.exit_code,
+                    signal: exit.signal,
                     success: false,
                     completed_turn_authoritative: false,
                     completed_turn_observed_by_process: false,
@@ -2972,6 +3068,7 @@ impl CodexProvider {
                     Ok(None)
                 };
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line).map_err(|error| {
                 if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
@@ -3758,6 +3855,7 @@ impl CodexProvider {
             let Some(line) = self.process.receive_stdout_line(wait)? else {
                 break;
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line)?;
             let bytes = json_size(&message, "buffered Codex provider message")?;
@@ -4032,6 +4130,7 @@ impl CodexProvider {
                     message,
                 )));
             };
+            self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
             let message = parse_provider_message(&line).map_err(|error| {
                 if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
@@ -4073,7 +4172,13 @@ impl CodexProvider {
                             redact_text(&error.to_string())
                         ))
                         .with_provider_failure(
-                            if self.config.provider == "codex"
+                            if self.config.provider == "pi_rpc"
+                                && matches!(method, "initialize" | "thread/start" | "thread/resume")
+                            {
+                                crate::provider_failure::validated_provider_failure(
+                                    error.pointer("/data/providerFailure").cloned(),
+                                )
+                            } else if self.config.provider == "codex"
                                 && matches!(method, "initialize" | "thread/start" | "thread/resume")
                             {
                                 crate::provider_failure::codex_startup_failure(error)

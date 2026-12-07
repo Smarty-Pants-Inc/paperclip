@@ -2,6 +2,7 @@ export const MODEL_HIDDEN_RUN_ID_KEYS: ReadonlySet<string> = new Set([
   "runId",
   "baseRunId",
   "createdByRunId",
+  "currentRunId",
   "executionRunId",
   "failedRunId",
   "interruptedRunId",

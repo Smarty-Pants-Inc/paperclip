@@ -1,3 +1,6 @@
+import { deferManualPauseForAcceptedResult } from "../pause-turn-before-cancel.js";
+import { requeueContinuousUnanswered } from "../native-runtime/native-continuous-unanswered.js";
+import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -13,6 +16,7 @@ import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -36,6 +40,7 @@ import {
 } from "../native-runtime/native-cancellation-request.js";
 import {
   canContinueCancelledRun,
+  isAcknowledgedLegacyUserStop,
   readRunCancellation,
   requestedRunCancellation,
   userStopBoundaryAt,
@@ -226,10 +231,54 @@ export function leaseReleaseStatusForRunStatus(
   return status === "failed" || status === "timed_out" ? "failed" : "released";
 }
 
+/** The lifecycle a run selected, read back from its own row (`getRunCleanupState`).
+ * Runtime selection saves `nativeExecutionInput` and `nativeResourceDisposition`
+ * in one write; `stop_and_retain` is saved only for `stop_and_reuse`. */
+export function savedPerTurnLifecycle(run: { nativeLifecycleMode?: string | null;
+  nativeResourceDisposition?: string | null } | null | undefined) {
+  return run?.nativeLifecycleMode === "per_turn" && run.nativeResourceDisposition === "stop_and_retain"
+    ? { lifecycleMode: "per_turn" as const, sandboxResource: "stop_and_reuse" as const } : undefined;
+}
+
+/**
+ * Whether the release of a run's leases may defer the per-turn stop.
+ *
+ * The answer must not depend on which road releases the lease. A native run's
+ * terminal write notifies the native environment settlement work in the same
+ * transaction, and that work releases the run's still-active lease at once
+ * (`respectCleanupDeadlines`, no lifecycle passed). It reaches the lease before
+ * the run's own teardown whenever that teardown still has work to do between
+ * the terminal write and its release (GitHub launchers, instruction and
+ * agent-file copies), which is every run that does file work. So the lifecycle
+ * is read from the run row when the caller passes none, and
+ * `respectCleanupDeadlines` does not refuse: the deadline governs leases that
+ * are already stopping, and the runtime defers only a lease that is still
+ * `active` with no stop prepared.
+ */
+export function shouldOfferPerTurnKeepUp(input: {
+  status: string | null | undefined;
+  providerResourceDisposition: ProviderResourceDisposition | undefined;
+  respectCleanupDeadlines?: boolean;
+  cancelled?: boolean;
+  nativeLifecycleTelemetry?: { lifecycleMode: "per_turn" | "warm"; sandboxResource: string };
+}): boolean {
+  return input.status === "succeeded" && input.providerResourceDisposition === "stop_and_retain"
+    && input.nativeLifecycleTelemetry?.lifecycleMode === "per_turn"
+    && input.nativeLifecycleTelemetry.sandboxResource === "stop_and_reuse"
+    && input.cancelled !== true;
+}
+
 export function providerResourceDispositionForTerminalRun(
   desired: ProviderResourceDisposition | undefined,
   status: string | null | undefined,
+  errorCode?: string | null,
 ): ProviderResourceDisposition | undefined {
+  // The provider process crashed on a signal while it resumed the saved
+  // session. The cause can be the sandbox's machine, so the sandbox is always
+  // stopped and kept (never kept warm, never destroyed): the next run's
+  // acquisition resumes it wherever its provider restores it. Read from the
+  // run's durable error code, so it also holds after a server restart.
+  if (errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && status !== "succeeded") return "stop_and_retain";
   if (desired !== "keep_running") return desired;
   return status === "succeeded" ? desired : "stop_and_retain";
 }
@@ -401,10 +450,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       sandboxResource: "keep_running" | "stop_and_reuse" | "destroy_after_turn";
     };
   }) {
-    let leaseOwnerRun = await getRunCleanupState(input.runId);
+    const cleanupState = await getRunCleanupState(input.runId);
+    let leaseOwnerRun: Omit<NonNullable<typeof cleanupState>, "nativeLifecycleMode" | "nativeResourceDisposition"> | null = cleanupState;
     if (leaseOwnerRun && isNativeRunnerOwnershipHeld(leaseOwnerRun)) return;
-    const cancelledRun = leaseOwnerRun?.runtimeMode === "native" && leaseOwnerRun.status === "cancelled"
-      ? await getRun(input.runId) : null;
+    const cancelledRun = leaseOwnerRun?.status === "cancelled" ? await getRun(input.runId) : null;
     if (cancelledRun) leaseOwnerRun = cancelledRun;
     if (leaseOwnerRun && isNativeRunnerOwnershipHeld(leaseOwnerRun)) return;
     // Recovery can finish workspace copy-back outside the executor's finally.
@@ -413,7 +462,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let providerResourceDisposition = providerResourceDispositionForTerminalRun(
       input.providerResourceDisposition,
       status,
+      leaseOwnerRun?.errorCode,
     );
+    // The preparation owner proved the dispatch gate never opened. Do not
+    // close the prior warm owner: runtime returns only reusable leases untouched.
+    if (cancelledRun?.resultJson?.preDispatchCancellationSettledAt &&
+        !parseObject(cancelledRun.usageJson?.budgetDispatch).handedOffAt) providerResourceDisposition = undefined;
     let neverLaunched: boolean | undefined;
     const runnerNeverLaunched = async () => neverLaunched ??= leaseOwnerRun?.runtimeMode === "native"
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
@@ -504,6 +558,32 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return await defer(closeResult.busy > 0 ? "warm_session_busy" : "warm_session_close_failed");
       }
     }
+    // Per-turn keep-up is offered only to the ordinary end of a per-turn run
+    // that committed; the runtime still checks the deploy settings and the lease.
+    const savedLifecycle = input.nativeLifecycleTelemetry ? undefined : savedPerTurnLifecycle(cleanupState);
+    const perTurnKeepUp = shouldOfferPerTurnKeepUp({ ...input, status, providerResourceDisposition,
+      nativeLifecycleTelemetry: input.nativeLifecycleTelemetry ?? savedLifecycle, cancelled: cancelledRun !== null });
+    // Names the road on the journal (info is dropped in production): a release
+    // that beat the run's own teardown to the lease, and what it decided.
+    if (savedLifecycle && status === "succeeded" && providerResourceDisposition === "stop_and_retain") {
+      logger.warn({ runId: input.runId, offered: perTurnKeepUp,
+        road: input.respectCleanupDeadlines ? "native_environment_settlement" : input.trigger ?? "not_run_teardown" },
+        "per-turn keep-up decided from the run's saved lifecycle (release road is not the run's own teardown)");
+    }
+    // A run that ended well with a stop_and_retain release and is not offered
+    // keep-up names the failing input at WARN (warm runs never are; skip them).
+    const offeredLifecycle = input.nativeLifecycleTelemetry ?? savedLifecycle;
+    if (!perTurnKeepUp && status === "succeeded" && providerResourceDisposition === "stop_and_retain"
+      && offeredLifecycle?.lifecycleMode !== "warm" && cleanupState?.nativeLifecycleMode !== "warm") {
+      logger.warn({ runId: input.runId, trigger: input.trigger ?? null,
+        road: input.respectCleanupDeadlines ? "native_environment_settlement" : input.trigger ?? "run_teardown_or_retry",
+        reason: !offeredLifecycle ? (cleanupState?.nativeLifecycleMode === "per_turn" ? "saved_disposition_not_stop_and_retain" : "lifecycle_unknown")
+          : offeredLifecycle.sandboxResource !== "stop_and_reuse" ? "not_stop_and_reuse"
+          : cancelledRun !== null ? "cancelled" : "unknown",
+        savedLifecycleMode: cleanupState?.nativeLifecycleMode ?? null,
+        savedResourceDisposition: cleanupState?.nativeResourceDisposition ?? null },
+        "per-turn keep-up not offered to a succeeded run");
+    }
     const releaseResult = await envOrchestrator
       .releaseForRun({
         heartbeatRunId: input.runId,
@@ -513,6 +593,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         failureReason: input.failureReason ?? undefined,
         providerResourceDisposition,
         ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}),
+        ...(perTurnKeepUp ? { perTurnKeepUp: true } : {}),
         nativeLifecycleTelemetry: input.nativeLifecycleTelemetry,
       })
       .catch((err) => {
@@ -690,19 +771,36 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!issueId) return;
     const currentRun = run.runtimeMode === "native" ? await readNativeStopExecutionEvidence(db, run.companyId, run.id) : null;
     const [coordinator] = currentRun ? await db.select({ phase: nativeRunFinalizations.phase,
-      leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
+      resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
     )) : [];
-    // The ordinary path still enforces task holds, ownership, and native session
-    // cleanup before starting a provider.
+    // A Pi startup Stop can retain its idle session without terminating a
+    // process. Once its executor has unwound, the durable admission fence and
+    // absence of turn events prove that no input was dispatched. Re-enter
+    // ordinary admission for post-press input, not execution-recovery admission
+    // (which requires a terminated process and would strand that saved input).
+    const [startup] = currentRun ? await db.select({ beforeFirstTurn: sql<boolean>`
+      ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.finishedAt} is not null
+      and ${heartbeatRuns.resultJson}->'personStop' is not null
+      and ${heartbeatRuns.resultJson}#>>'{startupCancellation,requestedAt}' is not null
+      and ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is null
+      and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'
+      and not exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${run.companyId}
+        and ${heartbeatRunEvents.runId} = ${run.id} and ${heartbeatRunEvents.eventType} like 'turn.%')` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))) : [];
+    const stoppedBeforeFirstTurn = startup?.beforeFirstTurn && !coordinator?.resultId;
+    // Ordinary admission still enforces task holds, ownership and session
+    // cleanup. Neither branch may promote while the old executor owns work.
     const stoppedNativeExecution = currentRun && isAcknowledgedNativeStop(currentRun) &&
       !activeRunExecutions.has(run.id) && !coordinator?.leaseOwner &&
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
-      await acknowledgedNativeStopExecutionHasStopped(db, currentRun);
+      (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
     if (stoppedNativeExecution) await observeStoppedWorkspaceRecovery(db, { companyId: run.companyId, issueId, runId: run.id });
     const stoppedNativeContinuation = stoppedNativeExecution && !(await getExecutionBlocker(db, run.companyId, issueId));
+    // A confirmed Stop of a cancelled preparation left no provider work to reconcile.
     const legacyContinuation = run.runtimeMode === "legacy" &&
-      hasConversationContinuationPolicy((await getRunExecutionWait(run.companyId, run.id))?.resultJson) &&
+      ((cancelledPreparation && isAcknowledgedLegacyUserStop(run)) ||
+        hasConversationContinuationPolicy((await getRunExecutionWait(run.companyId, run.id))?.resultJson)) &&
       !(await getExecutionBlocker(db, run.companyId, issueId));
     if (run.runtimeMode !== "native" && run.runtimeMode !== "legacy") return;
     const pending = await db.select().from(agentWakeupRequests).where(and(
@@ -728,6 +826,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         } else await recordInterruptedPreparationContinuation(db, run, "deferred");
       }
     }
+    // A later run that owns the issue drains its deferred comments itself when it releases.
+    // Re-enqueueing a plain comment now would add a second copy beside the original.
+    const [owner] = await db.select({ status: heartbeatRuns.status }).from(issues)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issues.executionRunId))
+      .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
+    const ownerLive = Boolean(owner && !isHeartbeatRunTerminalStatus(owner.status));
     for (const wake of pending) {
       if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
@@ -769,7 +873,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"),
           eq(issueComments.authorUserId, requestedByActorId), isNull(issueComments.deletedAt),
           isNull(issueComments.createdByRunId),
-          gt(issueComments.createdAt, userStopBoundaryAt(run)!),
+          sql`${issueComments.createdAt} > coalesce(${typeof parseObject(run.resultJson?.personStop).requestedAt === "string"
+            ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
       } else {
@@ -785,6 +890,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           continue;
         }
       }
+      if (ownerLive) break;
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
@@ -1034,9 +1140,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         resultJson: sql<Record<string, unknown>>`jsonb_build_object(
           'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete'
         )`,
+        issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
       }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
       ));
+      if (isUuidLike(source?.issueId)) await requeueContinuousUnanswered(db, run);
       const sourceHandoff = await pendingCaseHandoffForRun(db, run.id, run.companyId);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
@@ -1351,11 +1459,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const supersedesCaseHandoff = options.resultJson?.cancelledByActorType === "user" || options.errorCode === "issue_reassigned";
     let cancellationClaimed = false;
     let caseHandoffRetryClaimed = false;
+    let completionWon = false;
     if (handoffIssueId && supersedesCaseHandoff && options.resultJson?.caseHandoffYieldStop !== true) {
       const publications: ActivityPublication[] = [];
       let taskRowLocked = false;
       const applySupersession = () => db.transaction(async tx => {
         taskRowLocked = false;
+        completionWon = false;
         // As in legacy terminalization, wait at most 1s for the task row so a
         // board Stop never queues behind a slow task writer. Later locks keep
         // the transaction's previous timeout.
@@ -1370,6 +1480,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           eq(heartbeatRuns.companyId, run!.companyId))).for("update");
         if (!current || (options.expectedStatus && current.status !== options.expectedStatus)) return false;
         run = current;
+        // Result publication/event append takes this run lock too. A finished
+        // provider has no Stop to dispatch; leave its existing finalizer alone.
+        if (options.resultJson?.cancelledByActorType === "user" &&
+            current.runtimeMode === "native" && ["running", "succeeded"].includes(current.status)) {
+          const [terminal] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+            eq(heartbeatRunEvents.companyId, current.companyId), eq(heartbeatRunEvents.runId, runId),
+            eq(heartbeatRunEvents.eventType, "run.terminal"), isNotNull(heartbeatRunEvents.sourceEventId),
+            sql`${heartbeatRunEvents.payload}#>>'{prpEvent,sourceKind}' = 'control_plane'`,
+            nativeTerminalEventSucceededSql(heartbeatRunEvents.payload),
+          )).limit(1);
+          if (current.status === "succeeded" || nativeRunSavedSucceeded(current.resultJson) || terminal) { completionWon = true; return true; }
+        }
         if (options.cancellationRequestId) {
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,
             options.cancellationRequestedByUserId ?? null);
@@ -1450,6 +1572,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       publications.forEach(publishActivity);
       if (!supersessionApplied) return null;
+      if (completionWon) return run;
     }
     if (options.cancellationRequestId && !cancellationClaimed) {
       run = await claimCancellationRequest(db, runId, run.companyId, options.cancellationRequestId, options.cancellationRequestedByUserId ?? null);
@@ -1845,7 +1968,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ),
       );
 
-    for (const run of runs) await cancelRunInternal(run.id, reason, { errorCode });
+    for (const run of runs) {
+      if (await deferManualPauseForAcceptedResult(db, run.id, reason)) continue;
+      await cancelRunInternal(run.id, reason, { errorCode });
+    }
 
     return runs.length;
   }

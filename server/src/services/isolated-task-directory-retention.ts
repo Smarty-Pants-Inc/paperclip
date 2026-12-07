@@ -15,6 +15,7 @@ import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "
 import { logActivity } from "./activity-log.js";
 import {
   captureTaskDirectorySnapshot,
+  checkTaskDirectorySnapshot,
   createEmptyTaskDirectorySnapshot,
   inspectTaskDirectory,
   materializeTaskDirectorySnapshot,
@@ -88,6 +89,30 @@ export function readTaskDirectoryRetention(workspace: { metadata?: Record<string
 export function hasPendingTaskDirectoryRetention(workspace: Pick<Workspace, "metadata" | "status">) {
   const state = readTaskDirectoryRetention(workspace);
   return Boolean(state && !state.removed && ["archived", "cleanup_failed"].includes(workspace.status));
+}
+
+// A dry run deletes nothing and decides nothing. The sweep stores on the row
+// that it looked, for which task, directory and closing of the task tree
+// (`cycle`, the time the directory became due). So it reads a task directory
+// once each time the tree closes, and not again after a restart, a hint or an
+// unrelated write to the row. A real run never reads the mark.
+export const TASK_DIRECTORY_DRY_RUN_KEY = "taskDirectoryDryRunInspection";
+
+export function readTaskDirectoryDryRunMark(workspace: Pick<Workspace, "metadata" | "cwd" | "sourceIssueId">, cycle: string) {
+  const mark = workspace.metadata?.[TASK_DIRECTORY_DRY_RUN_KEY] as { issueId?: unknown; cwd?: unknown; cycle?: unknown; retryAt?: unknown } | undefined;
+  if (!mark || typeof mark !== "object" || mark.issueId !== workspace.sourceIssueId || mark.cwd !== workspace.cwd || mark.cycle !== cycle) return null;
+  const retryAt = mark.retryAt === null ? null : typeof mark.retryAt === "string" ? Date.parse(mark.retryAt) : Number.NaN;
+  return retryAt === null || Number.isFinite(retryAt) ? { retryAt } : null;
+}
+
+/** Stores the mark without moving `updatedAt`, so the sweep's own write does not change the row's version. */
+export async function recordTaskDirectoryDryRunMark(db: Db, workspace: Pick<Workspace, "id" | "cwd" | "sourceIssueId">, cycle: string, checkedAt: Date,
+  retryAt: number | null) {
+  const mark = { issueId: workspace.sourceIssueId, cwd: workspace.cwd, cycle, checkedAt: checkedAt.toISOString(),
+    retryAt: retryAt === null ? null : new Date(retryAt).toISOString() };
+  await db.update(executionWorkspaces)
+    .set({ metadata: sql`coalesce(${executionWorkspaces.metadata}, '{}'::jsonb) || jsonb_build_object(${TASK_DIRECTORY_DRY_RUN_KEY}::text, ${JSON.stringify(mark)}::jsonb)` })
+    .where(eq(executionWorkspaces.id, workspace.id));
 }
 
 export function isRetryableTaskDirectorySkip(reason: string | null) {
@@ -250,9 +275,15 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         if (!state) {
           if (!present) throw new Error("missing_task_directory");
           result.candidateBytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; });
+          // A dry run only reports. It applies a capture's limits and skip reasons but must not read the
+          // directory into memory: a capture holds every file (up to maxTotalBytes) twice, once per sweep row.
+          if (options.dryRun) {
+            await checkTaskDirectorySnapshot(cwd, { limits: options.restorePoint?.limits, signal: options.signal });
+            result.candidate = true;
+            return result;
+          }
           const captured = await captureTaskDirectorySnapshot(cwd, { limits: options.restorePoint?.limits, signal: options.signal });
           result.candidate = true;
-          if (options.dryRun) return result;
           const generation = Number(workspace.metadata?.lifecycleGeneration ?? 0) + 1;
           const stored = await storeTaskDirectoryRestorePoint(db, options.restorePoint!.storage, workspace, generation, captured, options.signal);
           pending = stored.ledgerId;

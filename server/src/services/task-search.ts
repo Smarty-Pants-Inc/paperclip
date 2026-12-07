@@ -293,7 +293,7 @@ export function taskSearchCtes(
     return sql`
       WITH matched AS MATERIALIZED (
         SELECT issues.id, issues.identifier, issues.title,
-          issues.status, ${displayStatusExpr} AS display_status, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
+          issues.status, ${displayStatusExpr} AS display_status, issues.unblock_descriptor, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
           issues.project_id, issues.created_at, issues.updated_at,
           false AS ident_exact, false AS ident_starts, false AS ident_phrase, false AS ident_token,
           false AS title_exact, false AS title_starts, false AS title_phrase, false AS title_token,
@@ -343,7 +343,7 @@ export function taskSearchCtes(
     const combinedMask = sql`(${input.issueMaskExpr} | ${input.commentMaskExpr} | ${input.documentMaskExpr})`;
     return sql`
       SELECT issues.id, issues.identifier, issues.title,
-        issues.status, ${displayStatusExpr} AS display_status, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
+        issues.status, ${displayStatusExpr} AS display_status, issues.unblock_descriptor, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
         issues.project_id, issues.created_at, issues.updated_at,
         ${identExact} AS ident_exact, ${identStarts} AS ident_starts,
         ${phraseMatch(sql`issues.identifier`)} AS ident_phrase,

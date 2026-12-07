@@ -16,7 +16,7 @@ import { AgentChatPin, agentChatPinKey, useAgentChatPins } from "./AgentChatPin"
 const EMPTY_AGENTS: Agent[] = [];
 
 /** Account- and company-scoped data for the secondary chat navigation. */
-export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
+export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false, detailed = false }: { compact?: boolean; mobileSwitcher?: boolean; detailed?: boolean } = {}) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const agentChatPins = useAgentChatPins();
   const unreadMessageCounts = useMemo(() => new Map((chats.data ?? [])
@@ -69,8 +69,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   }, [chats.data, activeId]);
   const unreadAgentIds = useMemo(() => (chats.data ?? [])
     .flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : []), [chats.data]);
-  const previews = useMemo(() => Object.fromEntries((chats.data ?? []).filter(chat => chat.conversationState === "active")
-    .map(chat => [chat.conversationAgentId!, "Working…"])), [chats.data]);
+  // Prefer the latest visible message; chats without messages retain their title/role fallback.
+  const listed = useMemo(() => detailed ? chats.data ?? [] : [], [detailed, chats.data]);
+  const previews = useMemo(() => Object.fromEntries(listed.filter(chat => chat.latestMessagePreview != null || !chat.title.startsWith("Chat with ")).map(chat => [chat.conversationAgentId!, chat.latestMessagePreview || chat.title])), [listed]);
+  const chatActivity = useMemo(() => Object.fromEntries(listed.map(chat => [chat.conversationAgentId!, { at: chat.updatedAt }])), [listed]);
   const pinnedAgentIds = useMemo(() => {
     const prefix = `agent-chat:${companyId}:`;
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
@@ -81,7 +83,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     existingChatAgentIds={existingChatAgentIds}
     activeId={active?.id}
     activeAgent={active}
-    previews={previews}
+    previews={previews} chatActivity={chatActivity}
     unreadAgentIds={unreadAgentIds}
     unreadMessageCounts={unreadMessageCounts}
     pinnedAgentIds={pinnedAgentIds}

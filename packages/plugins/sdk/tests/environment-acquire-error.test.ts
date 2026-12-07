@@ -78,6 +78,14 @@ describe("environment acquisition refusal diagnostics", () => {
     expect(readEnvironmentAcquireErrorDiagnostic(plain)).toBeNull();
   });
 
+  it("carries the time the provider named for starting sandboxes again on a refused create", async () => {
+    // A create wrapped by the provider, refused because its start quota reopens at a known time.
+    const callError = await acquire(new PluginEnvironmentAcquisitionError("Sandbox acquisition failed.", { phase: "create", elapsedMs: 900, budgetMs: 90_000 },
+      Object.assign(new Error("start window paused for private-account"), { status: 429, unavailableUntil: "2026-12-05T15:20:00.000Z" })));
+    expect(readEnvironmentAcquireErrorDiagnostic(callError)).toEqual({ httpStatus: 429, unavailableUntil: "2026-12-05T15:20:00.000Z" });
+    expect(JSON.stringify(callError.data)).not.toContain("private");
+  });
+
   it("carries the observed step of a removed failed allocation without provider text", async () => {
     const callError = await acquire(new PluginEnvironmentAcquisitionError("Daytona could not start the sandbox.",
       { phase: "create", elapsedMs: 38_000, budgetMs: 90_000, providerState: "error" },

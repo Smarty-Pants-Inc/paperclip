@@ -187,9 +187,18 @@ export const REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT = [
 const fs = require("node:fs");
 const [pid, runnerId, expectedGeneration] = process.argv.slice(1);
 if (!/^[1-9][0-9]*$/.test(pid) || !Number.isSafeInteger(Number(pid))) process.exit(44);
+function bootGenerationChanged() {
+  try {
+    const saved = /^linux:([^:]+):[0-9]+$/.exec(expectedGeneration || "");
+    if (!saved) return false;
+    const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const validBoot = /^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$/;
+    return validBoot.test(saved[1]) && validBoot.test(boot) && saved[1].toLowerCase() !== boot.toLowerCase();
+  } catch { return false; }
+}
 function requireLiveProcess() {
   try { process.kill(Number(pid), 0); }
-  catch (error) { process.exit(error.code === "ESRCH" ? 45 : 46); }
+  catch (error) { process.exit(error.code === "ESRCH" ? 45 : bootGenerationChanged() ? 47 : 46); }
 }
 function verifyGeneration() {
   try {
@@ -198,12 +207,15 @@ function verifyGeneration() {
     const fields = stat.slice(end + 2).trim().split(/\s+/);
     const ticks = fields[19];
     const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    if (end < 0 || !stat.startsWith(pid + " (") || !/^[0-9]+$/.test(ticks || "") || !/^[-a-fA-F0-9]+$/.test(boot)) process.exit(46);
+    if (end < 0 || !stat.startsWith(pid + " (") || !/^[0-9]+$/.test(ticks || "") || !/^[-a-fA-F0-9]+$/.test(boot)) {
+      requireLiveProcess();
+      process.exit(bootGenerationChanged() ? 47 : 46);
+    }
     if ("linux:" + boot + ":" + ticks !== expectedGeneration) process.exit(47);
     if (fields[0] === "Z") process.exit(45);
   } catch (error) {
-    if (error.code === "ENOENT") requireLiveProcess();
-    process.exit(46);
+    requireLiveProcess();
+    process.exit(bootGenerationChanged() ? 47 : 46);
   }
 }
 function awaitExitingProcess() {
@@ -234,6 +246,7 @@ let args;
 try { args = fs.readFileSync(commandPath, "utf8").split("\0"); }
 catch (error) {
   requireLiveProcess();
+  if (bootGenerationChanged()) process.exit(47);
   if (error.code === "ENOENT" && expectedGeneration) verifyGeneration();
   process.exit(46);
 }

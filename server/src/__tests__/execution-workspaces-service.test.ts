@@ -614,7 +614,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
   });
 
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
-    await seedTerminalWorkspace();
+    const seed = await seedTerminalWorkspace();
     let clock = Date.now();
     const service = executionWorkspaceService(db, {
       workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000,
@@ -631,7 +631,13 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       clock += 240_000;
       expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 60_000);
       clock += 60_000;
-      await service.sweepTerminalWorkspaces();
+      // The backoff is over and the sweep visits the workspace again, but nothing
+      // its inspection read has changed, so the scan is not repeated.
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+      expect(scan).toHaveBeenCalledTimes(initial);
+      await runGit(seed.worktreePath, ["commit", "--allow-empty", "-m", "Later work"]);
+      clock += 300_000;
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
       expect(scan).toHaveBeenCalledTimes(initial * 2);
     } finally { scan.mockRestore(); }
   });

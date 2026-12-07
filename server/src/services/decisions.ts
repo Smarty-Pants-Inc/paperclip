@@ -3,7 +3,7 @@ import { decisionTargetService, notifyDecisionTargetWork } from "./decision-targ
 import { randomUUID } from "node:crypto";
 import { and, asc, count, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { databaseWorkScopeKey, companyMemberships, decisionBundles, decisionEffectExecutions, decisionRetention, decisions, decisionTargetIssues, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { databaseWorkScopeKey, companies, companyMemberships, decisionBundles, decisionEffectExecutions, decisionRetention, decisions, decisionTargetIssues, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, decisionEffectTargetIssueIds } from "@paperclipai/shared";
 import type { AttentionArchiveManifestEntry, DecisionEffect, DecisionInput, DecisionOption, DecisionStatsCounts, DecisionStatsResponse } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../errors.js";
@@ -434,6 +434,11 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         let execution = await tx.select().from(decisionEffectExecutions).where(and(eq(decisionEffectExecutions.decisionId, decision.id), eq(decisionEffectExecutions.effectIndex, effectIndex)))
           .then((rows) => rows[0] ?? null);
         if (execution && execution.status !== "claimed") return execution;
+        if (effect.type === "create_issue") {
+          // Match issueService.create's company-row then privacy-tree lock order before the claim's target foreign key takes a key-share lock.
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, decision.companyId)).for("no key update");
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${decision.companyId}`}, 0))`);
+        }
         if (!execution) {
           [execution] = await tx.insert(decisionEffectExecutions).values({ decisionId: decision.id, effectIndex, effectType: effect.type, targetIssueId: effect.targetIssueId }).onConflictDoNothing().returning();
           if (!execution) execution = await tx.select().from(decisionEffectExecutions).where(and(eq(decisionEffectExecutions.decisionId, decision.id), eq(decisionEffectExecutions.effectIndex, effectIndex))).then((rows) => rows[0] ?? null);
@@ -459,14 +464,14 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         const originActor: AuthorizationActor = { type: "agent", agentId: decision.originAgentId, companyId: decision.companyId,
           runId: decision.originRunId, onBehalfOfUserId: originResponsibleUserId, source: "agent_jwt" };
         const originAction = effect.type === "comment_on_issue" ? "issue:comment" : "issue:mutate";
-        const originAccess = await Promise.all(referencedIssues.map((item) => authz.decide({ actor: originActor, action: originAction, resource: resource(item) })));
+        const originAccess = await Promise.all(referencedIssues.map((item) => authorizationService(tx).decide({ actor: originActor, action: originAction, resource: resource(item) })));
         let userAccess: { allowed: boolean; reason: string };
         if (effect.type === "assign_issue" || (effect.type === "create_issue" && (effect.draft.assigneeAgentId || effect.draft.assigneeUserId))) {
           const assigneeAgentId = effect.type === "assign_issue" ? effect.assigneeAgentId : effect.draft.assigneeAgentId;
           const assigneeUserId = effect.type === "assign_issue" ? effect.assigneeUserId : effect.draft.assigneeUserId;
           const parentIssueId = effect.type === "create_issue" ? effect.draft.parentId ?? target.id : target.parentId;
           const projectId = effect.type === "create_issue" ? effect.draft.projectId ?? target.projectId : target.projectId;
-          userAccess = await authz.decide({ actor: userActor, action: "tasks:assign", resource: { ...resource(target), parentIssueId, projectId },
+          userAccess = await authorizationService(tx).decide({ actor: userActor, action: "tasks:assign", resource: { ...resource(target), parentIssueId, projectId },
             scope: { issueId: target.id, parentIssueId, projectId, assigneeAgentId, assigneeUserId } });
         } else {
           userAccess = boardCanActDirectly(userActor, decision.companyId)
@@ -552,7 +557,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           const created = await svc.create(decision.companyId, { title: draft.title, description: draft.description ?? null, parentId: draft.parentId ?? target.id,
             assigneeAgentId: draft.assigneeAgentId ?? null, assigneeUserId: draft.assigneeUserId ?? null, projectId: draft.projectId ?? target.projectId,
             goalId: draft.goalId ?? null, blockedByIssueIds: draft.blockedByIssueIds ?? [], createdByUserId: decidedByUserId, actorRunId: decision.originRunId,
-            idempotencyKey: `decision-effect:${decision.id}:${effectIndex}` });
+            idempotencyKey: `decision-effect:${decision.id}:${effectIndex}` }, tx);
           result = { issueId: created.id };
         } else {
           const cancelled = [target.id, ...cancellationDescendantIds!].reverse();

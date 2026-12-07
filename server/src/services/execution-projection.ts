@@ -20,7 +20,7 @@ import { workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { readTaskDrain } from "./task-admission.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
-import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
+import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
@@ -45,6 +45,11 @@ type Recovery = Pick<
     Pick<typeof issueRecoveryActions.$inferSelect, "status" | "evidence">
   >;
 
+type SetupExecutionProjection = ExecutionProjection & {
+  /** Only failed setup of queued, never-started work; bounded public copy. */
+  setupFailure?: Pick<ReturnType<typeof lifecycleSetupFailure>, "code" | "title">;
+};
+
 /** Batched reads; list consumers do not perform per-task polling. */
 export async function executionProjectionsForRuns(
   db: Db,
@@ -57,7 +62,7 @@ export async function executionProjectionsForRuns(
     timePhase?: <T>(phase: ExecutionProjectionPhase, work: () => Promise<T>) => Promise<T>;
   } = {},
 ) {
-  const projections = new Map<string, ExecutionProjection>();
+  const projections = new Map<string, SetupExecutionProjection>();
   if (!runIds.length) return projections;
   // Opt in only with a pooled Db outside a transaction. Issue enrichment also
   // calls this helper with a transaction, whose failed reads must not replay.
@@ -319,7 +324,8 @@ export async function executionProjectionsForRuns(
       ? agent.lifecycleOperation as unknown as Record<string, unknown>
       : null;
     const retryRequired = op?.retryRequired === true || op?.retryRequired === "true";
-    return [agent.id, { id: agent.id, lifecycleState: agent.lifecycleState, lifecycleHolds: agent.lifecycleHolds, retryRequired }] as const;
+    const failureCode = typeof op?.failureCode === "string" ? op.failureCode : null;
+    return [agent.id, { id: agent.id, lifecycleState: agent.lifecycleState, lifecycleHolds: agent.lifecycleHolds, retryRequired, failureCode }] as const;
   }));
   const runningByAgent = new Map(runningAgentRows.map((row) => [row.agentId, Number(row.count)]));
 
@@ -406,7 +412,7 @@ export async function executionProjectionForRun(
   companyId: string,
   runId: string,
   now = new Date(),
-): Promise<ExecutionProjection | null> {
+): Promise<SetupExecutionProjection | null> {
   return (
     (await executionProjectionsForRuns(db, companyId, [runId], now)).get(
       runId,
@@ -421,15 +427,15 @@ export function projectExecution(
   now = new Date(),
   waitingForProvider?: WaitingExternalProvider,
   waitingForPredecessor = false,
-  setupAgent?: { lifecycleState: string; lifecycleHolds: readonly string[]; retryRequired?: boolean },
+  setupAgent?: { lifecycleState: string; lifecycleHolds: readonly string[]; retryRequired?: boolean; failureCode?: string | null },
   responseWaitCurrent = false,
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
-): ExecutionProjection {
+): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
-  const projection: ExecutionProjection = {
+  const projection: SetupExecutionProjection = {
     // A live run is always stoppable by the board (POST /heartbeat-runs/:id/cancel);
     // a failed native run is stoppable only while its retry is still pending.
     canStop: run.status === "running" || run.status === "queued" || (
@@ -654,9 +660,11 @@ export function projectExecution(
     && isAgentAwaitingSetup(setupAgent)) {
     const needsRepair = setupAgent.retryRequired === true;
     projection.cause = needsRepair ? "agent_setup_failed" : "agent_setup_pending";
-    projection.nextAction = needsRepair
-      ? "Open the agent's Harness / Runtime settings to repair its configuration, then retry verification."
-      : "This turn starts automatically after the agent finishes setup and verification.";
+    if (needsRepair) {
+      const { code, title, nextAction } = lifecycleSetupFailure(setupAgent.failureCode);
+      projection.setupFailure = { code, title };
+      projection.nextAction = nextAction;
+    } else projection.nextAction = "This turn starts automatically after the agent finishes setup and verification.";
     return set("queued", needsRepair ? "Agent setup needs attention" : "Waiting for agent setup");
   }
   if (run.status === "queued" && !run.startedAt && readTaskDrain(now)) {

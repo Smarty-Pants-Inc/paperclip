@@ -55,6 +55,28 @@ it.each([
   await expect(restoreNativeHarnessArchive(file, join(root, "destination"))).rejects.toThrow("native_harness_archive_invalid");
   await expect(stat(join(root, "escaped"))).rejects.toMatchObject({ code: "ENOENT" });
 });
+it("never archives Langfuse's secret file left in a Pi agent dir by a run killed before Pi answered", async () => {
+  const root = await fixture(), source = join(root, "source"), agent = join(source, "runtime", "pi-sessions", "h", "pi-home", "agent");
+  await mkdir(agent, { recursive: true });
+  // The leftover state of a kill between the driver's write and its removal: the file (and a temp of its atomic write).
+  await writeFile(join(agent, "langfuse.json"), JSON.stringify({ secretKey: "sk-lf-archive-test-secret" }), { mode: 0o600 });
+  await writeFile(join(agent, "langfuse.json.3f1c2a9e-7b4d-4e8a-9c6f-0d2e5b7a1c3f.tmp"), JSON.stringify({ secretKey: "sk-lf-archive-test-secret" }), { mode: 0o600 });
+  await writeFile(join(agent, "settings.json"), "{}");
+  await writeFile(join(agent, "langfuse.jsonl"), "{\"trace\":1}\n"); // a similar name that is NOT the secret file stays
+  await writeFile(join(source, "runtime", "pi-sessions", "h", "session.jsonl"), "{\"type\":\"session\"}\n");
+  await writeFile(join(source, "manifest.json"), "{}");
+  const archive = join(root, "archive");
+  await captureNativeHarnessArchive(source, archive);
+  expect((await readFile(archive)).includes("sk-lf-archive-test-secret")).toBe(false);
+  const restored = join(root, "restored");
+  await restoreNativeHarnessArchive(archive, restored);
+  const restoredAgent = join(restored, "runtime", "pi-sessions", "h", "pi-home", "agent");
+  await expect(stat(join(restoredAgent, "langfuse.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(join(restoredAgent, "langfuse.json.3f1c2a9e-7b4d-4e8a-9c6f-0d2e5b7a1c3f.tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(join(restoredAgent, "settings.json"), "utf8")).toBe("{}");
+  expect(await readFile(join(restoredAgent, "langfuse.jsonl"), "utf8")).toContain("trace");
+  expect(await readFile(join(restored, "runtime", "pi-sessions", "h", "session.jsonl"), "utf8")).toContain("session");
+});
 it("rejects duplicate paths instead of overwriting a restored file", async () => {
   const root = await fixture(), file = await maliciousArchive(root, [{ name: "manifest.json", type: "file" }, { name: "manifest.json", type: "file" }]);
   await expect(restoreNativeHarnessArchive(file, join(root, "destination"))).rejects.toThrow("native_harness_archive_invalid");

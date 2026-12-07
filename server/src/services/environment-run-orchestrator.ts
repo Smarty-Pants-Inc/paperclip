@@ -22,7 +22,8 @@ import { environmentLeases, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
-import { EnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
+import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -251,7 +252,10 @@ export function environmentRunOrchestrator(
       // deadline, unfinished creation, database error) is retried by the setup
       // path with its bounded bootstrap budget. Saved-sandbox resume and
       // stopped-worker refusals keep their own, more specific classifications.
+      // A resume the provider refused until a named time is already classified
+      // by the runtime; it keeps that time and is not classified again.
       const transient = findReusableSandboxResumeError(err) || findPluginWorkerUnavailableError(err)
+        || findEnvironmentProviderUnavailableError(err)
         ? null : readTransientLeaseAcquisitionFailure(err, { id: input.heartbeatRunId, companyId: input.companyId });
       throw new EnvironmentRunError(
         "lease_acquire_failed",
@@ -449,7 +453,9 @@ export function environmentRunOrchestrator(
         if (resumed.metadata?.expired === true) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
-        sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId };
+        const restartMetadata = sandboxRestartMetadata(lease, resumed);
+        sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
     } else {
@@ -869,6 +875,8 @@ export function environmentRunOrchestrator(
     cancelActiveWork?: boolean;
 
     respectCleanupDeadlines?: boolean;
+    /** A per-turn run that ended well: a listed environment may defer its stop (per-turn keep-up). */
+    perTurnKeepUp?: boolean;
     /** Explicit paperclip_runner resource lifecycle. Omitted for legacy adapters. */
     providerResourceDisposition?: ProviderResourceDisposition;
     nativeLifecycleTelemetry?: {
@@ -894,6 +902,7 @@ export function environmentRunOrchestrator(
       ];
       if (input.cancelActiveWork) releaseArgs[4] = true;
       if (input.respectCleanupDeadlines) releaseArgs[5] = { respectCleanupDeadlines: true };
+      if (input.perTurnKeepUp) releaseArgs[5] = { ...releaseArgs[5], perTurnKeepUp: true };
       releasedLeases = await environmentRuntime.releaseRunLeases(...releaseArgs);
     } catch (err) {
       result.errors.push({ leaseId: "*", error: err });
@@ -923,7 +932,7 @@ export function environmentRunOrchestrator(
             cleanupStatus: released.lease.cleanupStatus,
             failureReason: input.failureReason ?? released.lease.failureReason,
             providerResourceDisposition:
-              input.providerResourceDisposition ?? "legacy_default",
+              released.providerResourceDisposition ?? input.providerResourceDisposition ?? "legacy_default",
           },
         });
       } catch {

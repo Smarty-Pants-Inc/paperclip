@@ -11,7 +11,8 @@ export type ProviderPackIdentity = {
   schema: string;
   digest: string;
   payload: {
-    compatibility?: { opencode: number; acpx: number };
+    compatibility?: { opencode: number; acpx: number; pi_rpc?: number };
+    pi_rpc?: { version: string; runtime: { path: string; sha256: string }; resources: { path: string; sha256: string } };
     contractDigest?: string;
     acpxProfileDigests?: Record<string, string>;
     providers?: Record<string, unknown>;
@@ -29,7 +30,7 @@ export function providerPackIncompatible(check: string, detail: string): Error &
 }
 
 export type ProviderPackInstallation = { root: string; manifest: unknown; immutable: boolean };
-export type PackProvider = { kind: "opencode" } | { kind: "acpx"; agent: string };
+export type PackProvider = { kind: "opencode" | "pi_rpc" } | { kind: "acpx"; agent: string };
 export type AdmittedProviderPackReceipt = {
   providerPackDigest: string;
   opencodeProxySha256: string;
@@ -46,6 +47,7 @@ export function toPackProvider(
 ): PackProvider | undefined {
   if (!provider) return undefined;
   if (provider.kind === "opencode") return { kind: "opencode" };
+  if (provider.kind === "pi_rpc") return { kind: "pi_rpc" };
   if (provider.kind === "acpx" && typeof provider.agent === "string" && provider.agent.length > 0) {
     return { kind: "acpx", agent: provider.agent };
   }
@@ -61,7 +63,8 @@ export function requiredProviderAssetNames(
   manifest?: Pick<ProviderPackIdentity, "payload">,
 ): string[] | null {
   if (!provider) return null;
-  if (provider.kind === "opencode") return [];
+  // Smarty seam (pi_rpc pack): no per-provider asset filter is defined for our Pi pack, so every declared tree is staged.
+  if (provider.kind !== "acpx") return provider.kind === "pi_rpc" ? null : [];
   const agent = provider.agent;
   if (!SAFE_PROVIDER_ASSET_NAME.test(agent)) return null;
   if (manifest) {
@@ -140,7 +143,7 @@ export function compatibleProviderPackInstallation<T extends ProviderPackIdentit
     : payload.contractDigest === undefined ? "contract_digest_missing"
     : payload.contractDigest !== expected.payload.contractDigest ? "contract_digest"
     : null;
-  if (failed || !actual || !payload || typeof payload.pins?.opencode !== "string") {
+  if (failed || !actual || !payload || !piRpcOnlyPackPayload(payload) && typeof payload.pins?.opencode !== "string") {
     throw providerPackIncompatible(failed ?? "opencode_pin_missing", "installed provider pack interface or installation is incompatible");
   }
   for (const [name, expectedArtifact] of Object.entries(expected.payload.artifacts)) {
@@ -170,4 +173,11 @@ export function compatibleProviderPackInstallation<T extends ProviderPackIdentit
     }
   }
   return structuredClone(actual);
+}
+
+/** Smarty seam (pack-declared providers, 11-28): a pack whose compatibility declares only pi_rpc. */
+export function piRpcOnlyPackPayload(payload: unknown): boolean {
+  const compatibility = payload && typeof payload === "object" ? (payload as { compatibility?: Record<string, unknown> }).compatibility : undefined;
+  return !!compatibility && compatibility.pi_rpc !== undefined
+    && canonicalProviderPackJson(compatibility) === canonicalProviderPackJson({ pi_rpc: compatibility.pi_rpc });
 }

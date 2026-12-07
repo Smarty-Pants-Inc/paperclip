@@ -123,6 +123,8 @@ export interface TaskChatTokenUsage {
 
 /** A human/agent/system message bubble. */
 export interface TaskChatMessageItem {
+  /** This answer's native final completion; independent of the run's tail. */
+  completedAtMs?: number;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -153,6 +155,8 @@ export interface TaskChatMessageItem {
   queueTargetRunId?: string | null;
   /** Run that wrote this agent reply; its MCP Apps views show with the reply. */
   sourceRunId?: string;
+  /** Provenance of a saved terminal notice (not an authored agent response). */
+  endStateRunId?: string;
   /** Non-blocking verification limitations attached to the run's durable reply. */
   verificationCaveats?: Array<{
     commandOrCheck: string;
@@ -172,6 +176,9 @@ export interface TaskChatMessageItem {
   interstitial?: boolean;
   /** Epoch ms of the message's first streamed chunk. */
   atMs?: number;
+  /** First authored event, independent of a later canonical completion. */
+  authoredAtMs?: number;
+  eventSeq?: number;
   /** Index of the latest transcript event folded into this logical block. */
   transcriptIndex?: number;
   /**
@@ -202,6 +209,9 @@ export interface TaskChatMessageItem {
 export interface TaskChatThinkingItem {
   id: string;
   kind: "thinking";
+  /** Authoring boundary for render-only saved-answer insertion. */
+  atMs?: number;
+  eventSeq?: number;
   lines: string[];
   streaming?: boolean;
   /** When true, render collapsed ("Worked for N") with an expand affordance. */
@@ -228,7 +238,13 @@ export interface TaskChatAutoReview {
 export interface TaskChatToolItem {
   id: string;
   kind: "tool";
+  /** First invocation, not its later result/update time. */
+  atMs?: number;
+  eventSeq?: number;
   name: string;
+  /** Call window retained for task cards created inside script tools. */
+  startedAtMs?: number;
+  finishedAtMs?: number;
   /** Raw ACP tool name pre-collapse ("mcp__server__tool") for taxonomy lookup. */
   rawName?: string;
   /** The app tool a wrapper call runs (`paperclip_call_assigned_tool`'s `name`), for its progress. */
@@ -619,6 +635,7 @@ export type TaskChatTurnChildItem =
   | TaskChatUsageItem
   | TaskChatActivityPhaseItem
   | TaskChatPlanDocumentItem
+  | Extract<TaskChatItem, { kind: "task_handoff" }>
   | TaskChatProtocolItem;
 
 /**
@@ -649,7 +666,12 @@ export interface TaskChatTurnItem {
   liveStatus?: TaskChatStatusItem;
   /** Animate the fold when settling (false = collapse instantly, e.g. history). */
   animateFold?: boolean;
-  /** New-runner turns keep Worked/Stopped fixed above their ordered timeline. */
+  /** The answer, not its identity header, owns the run's terminal notice. */
+  footerNotice?: TaskChatMarkerItem | TaskChatMessageItem;
+  footerRetryMarker?: TaskChatMarkerItem;
+  waitingLabel?: string | null;
+  finishedAtMs?: number | null;
+  /** New-runner turns keep identity above their ordered timeline. */
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
@@ -667,13 +689,14 @@ export interface TaskChatTurnItem {
     tokensLabel?: string;
     /** Failed/interrupted turns get a ✗ affordance instead of ✓. */
     failed?: boolean;
+    personStopped?: boolean;
   };
 }
 
 export interface TaskChatTaskCreatedItem {
   id: string;
   kind: "task_created";
-  task: Pick<Issue, "id" | "identifier" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention">;
+  task: Pick<Issue, "id" | "identifier" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "unblockDescriptor" | "blockedInboxAttention" | "interruption">;
   isSubtask: boolean;
   timestamp: string;
 }
@@ -710,7 +733,7 @@ export interface TaskChatBrowserItem {
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
-  | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
+  | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean; atMs?: number }
   | TaskChatBrowserItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem

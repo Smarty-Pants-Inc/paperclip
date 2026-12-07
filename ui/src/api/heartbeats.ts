@@ -4,6 +4,7 @@ import type { IssueRecoveryAction } from "@paperclipai/shared";
 import type {
   HeartbeatRun,
   HeartbeatRunEvent,
+  RunModel,
   WorkspaceOperation,
   ProviderTraceFrame,
   ProviderTraceMetadata,
@@ -20,7 +21,9 @@ export interface RunLivenessFields {
 }
 
 export interface ActiveRunForIssue {
+  resultJson?: HeartbeatRun["resultJson"];
   execution?: HeartbeatRun["execution"];
+  runModel: RunModel | null;
   id: string;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -57,7 +60,9 @@ export interface ActiveRunForIssue {
 }
 
 export interface LiveRunForIssue {
+  resultJson?: HeartbeatRun["resultJson"];
   execution?: HeartbeatRun["execution"];
+  runModel: RunModel | null;
   id: string;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;

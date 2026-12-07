@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,6 +27,20 @@ const MAX_RETAINED_TOOL_VALUE_BYTES: usize = 8 * 1024 * 1024;
 // long sequence of tiny results cannot accumulate unbounded identity and JSON
 // envelope overhead.
 const MAX_SETTLED_RESULT_BYTES: usize = 8 * 1024 * 1024;
+// With a result store attached, the exact body of a finished call moves to
+// one durable file per call ID and the in-memory receipt keeps only its size
+// and digest. The encoded and raw budgets above then count the receipt index
+// and every pending result reserve, not bodies the store already holds. A
+// body below the minimum stays inline: a file and two syncs buy nothing for a
+// tiny result, and 4,096 such bodies total under 4.2 MiB.
+const MIN_STORED_RESULT_BYTES: usize = 1024;
+// Whole-store bound for one durable run: 4,096 receipts (the receipt bound
+// below) of one full inline API page each fit. Past it, or when a file cannot
+// be written, a body stays in memory under the unchanged budgets above.
+const MAX_RESULT_STORE_BYTES: usize = 128 * 1024 * 1024;
+pub const RESULT_STORE_DIRECTORY: &str = "tool-result-bodies";
+const RESULT_BODY_UNAVAILABLE_MESSAGE: &str =
+    "durable provider tool result body is missing or does not match its receipt";
 pub(crate) const MAX_PENDING_CALLS: usize = 4_096;
 // Active-turn inputs and results are separately bounded. Settled identities
 // remain exact for a complete provider-process epoch so a delayed request
@@ -91,7 +108,62 @@ pub struct ToolResult {
 #[serde(rename_all = "camelCase")]
 struct CompletedToolCall {
     call: PendingToolCall,
+    // `result.result` is null when `stored_result` names the durable file
+    // that holds the exact body.
     result: ToolResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored_result: Option<StoredResultBody>,
+    #[serde(skip)]
+    checked_catalog: CheckedCatalog,
+}
+
+/// The digest of the catalog this process already checked a finished call
+/// against. A finished call never changes after it is recorded, and the
+/// digest names the catalog's exact content, so the same check gives the same
+/// answer and is not run again on every save. It is runtime bookkeeping,
+/// never serialized: a loaded state carries no mark, so recovery checks every
+/// call. It never makes two calls differ.
+#[derive(Clone, Debug, Default)]
+struct CheckedCatalog(std::sync::OnceLock<String>);
+
+impl PartialEq for CheckedCatalog {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl CheckedCatalog {
+    fn is(&self, catalog_digest: &str) -> bool {
+        self.0
+            .get()
+            .is_some_and(|checked| checked == catalog_digest)
+    }
+
+    fn record(&self, catalog_digest: &str) {
+        // A call checked against an earlier catalog keeps that mark and is
+        // checked again on each save, as before.
+        let _ = self.0.set(catalog_digest.to_owned());
+    }
+}
+
+/// The in-memory reference to a result body held by the result store: the
+/// byte length and SHA-256 of the exact file content.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct StoredResultBody {
+    sha256: String,
+    bytes: usize,
+}
+
+/// Where this bridge keeps result bodies. It is runtime wiring, not durable
+/// state: it is never serialized and never makes two bridges differ.
+#[derive(Clone, Debug, Default)]
+struct ResultStore(Option<PathBuf>);
+
+impl PartialEq for ResultStore {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -230,6 +302,8 @@ pub struct ProviderToolBridge {
         skip_serializing_if = "is_false"
     )]
     durable_run_receipt_limit_reached: bool,
+    #[serde(skip)]
+    result_store: ResultStore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -430,7 +504,7 @@ impl ProviderToolBridge {
         expected.prepare(AuthorizedToolSet {
             schema: TOOL_SET_SCHEMA.to_owned(),
             schema_version: 1,
-            catalog_digest,
+            catalog_digest: catalog_digest.clone(),
             operations: self.catalog_operations.clone(),
         })?;
         if self.authorized != expected.authorized {
@@ -492,13 +566,22 @@ impl ProviderToolBridge {
                     "recovered completed tool call identity is inconsistent",
                 ));
             }
-            let mut completed_validator = expected.clone();
-            completed_validator.begin_call(
-                completed.call.call_id.clone(),
-                completed.call.operation_id.clone(),
-                completed.call.input.clone(),
-            )?;
-            completed_validator.apply_result(completed.result.clone())?;
+            // The catalog above was just rebuilt and matched, so this digest
+            // names it. Checking one finished call against it copies the
+            // whole catalog and compiles the call's schemas; with hundreds of
+            // finished calls that was most of the cost of every save.
+            if !completed.checked_catalog.is(&catalog_digest) {
+                let mut completed_validator = expected.clone();
+                completed_validator.begin_call(
+                    completed.call.call_id.clone(),
+                    completed.call.operation_id.clone(),
+                    completed.call.input.clone(),
+                )?;
+                if completed.stored_result.is_none() {
+                    completed_validator.apply_result(completed.result.clone())?;
+                }
+                completed.checked_catalog.record(&catalog_digest);
+            }
         }
         for (call_id, settled) in &self.settled_results {
             if call_id != &settled.call.call_id
@@ -512,13 +595,23 @@ impl ProviderToolBridge {
                     "recovered settled tool result identity is inconsistent",
                 ));
             }
-            let mut settled_validator = expected.clone();
-            settled_validator.begin_call(
-                settled.call.call_id.clone(),
-                settled.call.operation_id.clone(),
-                settled.call.input.clone(),
-            )?;
-            settled_validator.apply_result(settled.result.clone())?;
+            if !settled.checked_catalog.is(&catalog_digest) {
+                let mut settled_validator = expected.clone();
+                settled_validator.begin_call(
+                    settled.call.call_id.clone(),
+                    settled.call.operation_id.clone(),
+                    settled.call.input.clone(),
+                )?;
+                if settled.stored_result.is_none() {
+                    settled_validator.apply_result(settled.result.clone())?;
+                }
+                settled.checked_catalog.record(&catalog_digest);
+            }
+        }
+        if self.stored_result_bytes() > MAX_RESULT_STORE_BYTES {
+            return Err(ProviderBridgeError::invalid(
+                "recovered provider tool result store exceeds its byte limit",
+            ));
         }
         let retained_bytes =
             retained_result_bytes(self.settled_results.iter().chain(self.completed.iter()))?;
@@ -658,9 +751,124 @@ impl ProviderToolBridge {
                     "provider replayed a completed tool call with different input",
                 ));
             }
-            return Ok(Some(completed.result.clone()));
+            return Ok(Some(self.retained_result(completed)?));
         }
         Ok(None)
+    }
+
+    /// Keep finished result bodies in `directory`, one durable file per call
+    /// ID. The owner of the bridge's durable state calls this before using a
+    /// new or recovered bridge, and `prune_result_store` after each save.
+    pub fn attach_result_store(&mut self, directory: impl Into<PathBuf>) {
+        self.result_store = ResultStore(Some(directory.into()));
+    }
+
+    /// Remove every stored file this bridge no longer references. Call it only
+    /// after the state that dropped the references is durable: until then the
+    /// saved state may still need those bodies for replay.
+    pub fn prune_result_store(&self) {
+        let Some(directory) = self.result_store.0.as_deref() else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        let referenced = self
+            .completed
+            .values()
+            .chain(self.settled_results.values())
+            .filter(|entry| entry.stored_result.is_some())
+            .map(|entry| stored_result_file_name(&entry.call.call_id))
+            .collect::<BTreeSet<_>>();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_none_or(|name| !referenced.contains(name))
+                && entry.file_type().is_ok_and(|kind| !kind.is_dir())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// The exact retained result: the inline value, or the stored body after
+    /// its length and digest were checked. A missing, changed or unreadable
+    /// body is an error, never an empty or re-executed result.
+    fn retained_result(
+        &self,
+        entry: &CompletedToolCall,
+    ) -> Result<ToolResult, ProviderBridgeError> {
+        let Some(stored) = &entry.stored_result else {
+            return Ok(entry.result.clone());
+        };
+        let body = self
+            .result_store
+            .0
+            .as_deref()
+            .and_then(|directory| read_stored_result(directory, &entry.call.call_id, stored))
+            .ok_or_else(|| ProviderBridgeError::invalid(RESULT_BODY_UNAVAILABLE_MESSAGE))?;
+        Ok(ToolResult {
+            result: body,
+            ..entry.result.clone()
+        })
+    }
+
+    fn duplicate_result(
+        &self,
+        existing: &CompletedToolCall,
+        incoming: &ToolResult,
+    ) -> Result<Value, ProviderBridgeError> {
+        if let Some(stored) = &existing.stored_result {
+            // The digest in memory proves an exact duplicate without the file.
+            if existing.result.operation_id == incoming.operation_id
+                && existing.result.is_error == incoming.is_error
+                && serde_json::to_vec(&incoming.result).is_ok_and(|bytes| {
+                    bytes.len() == stored.bytes && sha256_digest(&bytes) == stored.sha256
+                })
+            {
+                return Ok(incoming.result.clone());
+            }
+        }
+        let existing = self.retained_result(existing)?;
+        if &existing == incoming {
+            Ok(existing.result)
+        } else {
+            Err(conflicting_tool_result(&existing, incoming))
+        }
+    }
+
+    fn stored_result_bytes(&self) -> usize {
+        self.completed
+            .values()
+            .chain(self.settled_results.values())
+            .filter_map(|entry| entry.stored_result.as_ref())
+            .fold(0usize, |total, stored| total.saturating_add(stored.bytes))
+    }
+
+    /// Write this result body to the store and return its reference, or None
+    /// when the body stays inline (no store, a small body, a full store, a
+    /// value that does not read back exactly, or a failed write).
+    fn store_result_body(&self, result: &ToolResult) -> Option<StoredResultBody> {
+        let directory = self.result_store.0.as_deref()?;
+        let bytes = serde_json::to_vec(&result.result).ok()?;
+        if bytes.len() < MIN_STORED_RESULT_BYTES
+            || self
+                .stored_result_bytes()
+                .checked_add(bytes.len())
+                .is_none_or(|total| total > MAX_RESULT_STORE_BYTES)
+            || serde_json::from_slice::<Value>(&bytes).ok().as_ref() != Some(&result.result)
+        {
+            return None;
+        }
+        if let Err(error) = write_stored_result(directory, &result.call_id, &bytes) {
+            eprintln!(
+                "paperclip-runnerd: tool result body kept in memory, store write failed: {error}"
+            );
+            return None;
+        }
+        Some(StoredResultBody {
+            sha256: sha256_digest(&bytes),
+            bytes: bytes.len(),
+        })
     }
 
     pub fn has_completed_call(&self, call_id: &str) -> bool {
@@ -816,18 +1024,10 @@ impl ProviderToolBridge {
         validate_operation_id(&result.operation_id)?;
         bounded_json(&result.result, MAX_TOOL_VALUE_BYTES, "provider tool result")?;
         if let Some(existing) = self.completed.get(&result.call_id) {
-            return if existing.result == result {
-                Ok(existing.result.result.clone())
-            } else {
-                Err(conflicting_tool_result(&existing.result, &result))
-            };
+            return self.duplicate_result(existing, &result);
         }
         if let Some(existing) = self.settled_results.get(&result.call_id) {
-            return if existing.result == result {
-                Ok(existing.result.result.clone())
-            } else {
-                Err(conflicting_tool_result(&existing.result, &result))
-            };
+            return self.duplicate_result(existing, &result);
         }
         if self.has_settled_call_id(&result.call_id) {
             return Err(ProviderBridgeError::invalid(
@@ -876,12 +1076,14 @@ impl ProviderToolBridge {
                 "retained provider tool values exceed the 8 MiB aggregate limit",
             ));
         }
-        let completed = CompletedToolCall {
+        let mut completed = CompletedToolCall {
             call: pending,
             result: result.clone(),
+            stored_result: None,
+            checked_catalog: CheckedCatalog::default(),
         };
         let receipt_bytes = retained_result_entry_bytes(&result.call_id, &completed)?;
-        let next_retained_bytes = self
+        let mut next_retained_bytes = self
             .retained_result_bytes
             .checked_add(receipt_bytes)
             .ok_or_else(|| ProviderBridgeError::invalid("durable provider result size overflow"))?;
@@ -892,6 +1094,20 @@ impl ProviderToolBridge {
                 .filter(|(call_id, _)| *call_id != &result.call_id)
                 .map(|(_, call)| call),
         )?;
+        // The inline receipt fits, so keeping the body in memory is always a
+        // valid outcome. Move it to the store when one can take it: the file
+        // and its directory are synced before the receipt below exists, and
+        // the receipt then counts only its reference.
+        if let Some(stored) = self.store_result_body(&result) {
+            completed.result.result = Value::Null;
+            completed.stored_result = Some(stored);
+            next_retained_bytes = self
+                .retained_result_bytes
+                .checked_add(retained_result_entry_bytes(&result.call_id, &completed)?)
+                .ok_or_else(|| {
+                    ProviderBridgeError::invalid("durable provider result size overflow")
+                })?;
+        }
         self.pending.remove(&result.call_id);
         self.retained_result_bytes = next_retained_bytes;
         if self.turn_closed {
@@ -943,7 +1159,10 @@ impl ProviderToolBridge {
             .get(&result.call_id)
             .or_else(|| self.settled_results.get(&result.call_id))
             .is_some_and(|entry| {
-                let error = &entry.result.result["error"];
+                let Ok(retained) = self.retained_result(entry) else {
+                    return false;
+                };
+                let error = &retained.result["error"];
                 entry.result.is_error
                     && entry.result.operation_id == result.operation_id
                     && error["code"] == UNDELIVERABLE_RESULT_CODE
@@ -1122,11 +1341,79 @@ fn validate_retained_result(entry: &CompletedToolCall) -> Result<(), ProviderBri
         MAX_TOOL_VALUE_BYTES,
         "retained provider tool input",
     )?;
+    if let Some(stored) = &entry.stored_result {
+        if !entry.result.result.is_null()
+            || !is_sha256_digest(&stored.sha256)
+            || stored.bytes < MIN_STORED_RESULT_BYTES
+            || stored.bytes > MAX_TOOL_VALUE_BYTES
+        {
+            return Err(ProviderBridgeError::invalid(
+                "retained provider tool result store reference is invalid",
+            ));
+        }
+    }
     bounded_json(
         &entry.result.result,
         MAX_TOOL_VALUE_BYTES,
         "retained provider tool result",
     )
+}
+
+fn sha256_digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+// Call IDs are validated stable IDs, but two may differ only by letter case.
+// A digest name is one file per call ID on every filesystem.
+fn stored_result_file_name(call_id: &str) -> String {
+    format!("{:x}.json", Sha256::digest(call_id.as_bytes()))
+}
+
+fn write_stored_result(directory: &Path, call_id: &str, bytes: &[u8]) -> io::Result<()> {
+    let invalid = |error: crate::durable::DurableRunnerError| io::Error::other(error.to_string());
+    if !directory.is_dir() {
+        fs::create_dir_all(directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+            if let Some(parent) = directory.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+        }
+    }
+    crate::durable::verify_private_directory(directory).map_err(invalid)?;
+    let path = directory.join(stored_result_file_name(call_id));
+    let (temporary, mut file) =
+        crate::durable::create_private_temporary_file(&path).map_err(invalid)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
+        #[cfg(unix)]
+        fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn read_stored_result(directory: &Path, call_id: &str, stored: &StoredResultBody) -> Option<Value> {
+    let file = crate::durable::open_private_regular_file(
+        &directory.join(stored_result_file_name(call_id)),
+    )
+    .ok()?;
+    let mut bytes = Vec::with_capacity(stored.bytes.min(MAX_TOOL_VALUE_BYTES));
+    file.take(MAX_TOOL_VALUE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() != stored.bytes || sha256_digest(&bytes) != stored.sha256 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn validate_pending_tool_call(
@@ -1294,6 +1581,8 @@ fn pending_result_reserve_bytes(call: &PendingToolCall) -> Result<usize, Provide
             result: Value::Null,
             is_error: false,
         },
+        stored_result: None,
+        checked_catalog: CheckedCatalog::default(),
     };
     retained_result_entry_bytes(&call.call_id, &placeholder)?
         .checked_sub(json_size(&Value::Null, "provider tool result reserve")?)
@@ -1991,6 +2280,8 @@ mod tests {
                 result: Value::String("x".repeat(MAX_TOOL_VALUE_BYTES - 2)),
                 is_error: false,
             },
+            stored_result: None,
+            checked_catalog: CheckedCatalog::default(),
         };
 
         assert_eq!(
@@ -2092,6 +2383,8 @@ mod tests {
                         result: json!({"ok": true}),
                         is_error: false,
                     },
+                    stored_result: None,
+                    checked_catalog: CheckedCatalog::default(),
                 },
             );
         }
@@ -2681,5 +2974,398 @@ mod tests {
                 json!({}),
             )
             .expect("the fresh process generation remains live after bounded rotation");
+    }
+
+    fn result_store_directory(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-result-store-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        directory.join(RESULT_STORE_DIRECTORY)
+    }
+
+    fn get_task_result(call_id: &str, result_bytes: usize) -> ToolResult {
+        ToolResult {
+            call_id: call_id.to_owned(),
+            operation_id: "get_task".to_owned(),
+            result: json!({"body": "x".repeat(result_bytes), "callId": call_id}),
+            is_error: false,
+        }
+    }
+
+    // One provider turn of sequential reads, each answered before the next.
+    fn admitted_reads_in_one_turn(
+        bridge: &mut ProviderToolBridge,
+        reads: usize,
+        result_bytes: usize,
+    ) -> usize {
+        for index in 0..reads {
+            let call_id = format!("read-{index}");
+            match bridge.begin_call(call_id.clone(), "get_task".to_owned(), json!({"n": index})) {
+                Ok(_) => {}
+                Err(error) => {
+                    assert!(error.is_active_turn_receipt_limit(), "{error}");
+                    return index;
+                }
+            }
+            bridge
+                .apply_result(get_task_result(&call_id, result_bytes))
+                .unwrap();
+        }
+        reads
+    }
+
+    #[test]
+    fn stored_result_bodies_let_one_turn_take_400_large_reads() {
+        // Unchanged without a store: about 9.2 MB of results in one turn is
+        // stopped by the receipt budget (40 reads of 230 KB keep this fast).
+        let mut inline = get_task_bridge();
+        let refused_at = admitted_reads_in_one_turn(&mut inline, 40, 230_000);
+        assert!((30..40).contains(&refused_at), "{refused_at}");
+        assert!(inline.durable_run_receipt_limit_reached());
+        let directory = result_store_directory("b147-large");
+        let mut bridge = get_task_bridge();
+        bridge.attach_result_store(&directory);
+        assert_eq!(admitted_reads_in_one_turn(&mut bridge, 40, 230_000), 40);
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+
+        // B147: 400 sequential reads of about 23 KB each in one turn.
+        let directory = result_store_directory("b147");
+        let mut bridge = get_task_bridge();
+        bridge.attach_result_store(&directory);
+        assert_eq!(admitted_reads_in_one_turn(&mut bridge, 400, 23_000), 400);
+        assert!(!bridge.durable_run_receipt_limit_reached());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 400);
+        // The budgets count the receipt index, not the 9 MB the store holds.
+        assert!(bridge.retained_result_bytes < 256 * 1024);
+        assert!(bridge.retained_value_bytes().unwrap() < 64 * 1024);
+        assert!(bridge.stored_result_bytes() > 9_000_000);
+        bridge.validate_recovered().unwrap();
+        // The saved bridge carries references only.
+        assert!(serde_json::to_vec(&bridge).unwrap().len() < 512 * 1024);
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    // runner-b147's T1 as the bridge saw it: sequential `call_api` reads with a
+    // 97-byte input and a 23,626-byte result (smarty-dev#4605).
+    fn b147_t1_reads_in_one_turn(bridge: &mut ProviderToolBridge) -> usize {
+        let input = json!({"path": "p".repeat(86)});
+        let result = json!({"body": "x".repeat(23_615)});
+        assert_eq!(serde_json::to_vec(&input).unwrap().len(), 97);
+        assert_eq!(serde_json::to_vec(&result).unwrap().len(), 23_626);
+        for read in 1..=400 {
+            let call_id = (read + 2).to_string();
+            match bridge.begin_call(call_id.clone(), "get_task".to_owned(), input.clone()) {
+                Ok(_) => {}
+                Err(error) => {
+                    assert!(error.is_active_turn_receipt_limit(), "{error}");
+                    return read - 1;
+                }
+            }
+            bridge
+                .apply_result(ToolResult {
+                    call_id,
+                    operation_id: "get_task".to_owned(),
+                    result: result.clone(),
+                    is_error: false,
+                })
+                .unwrap();
+        }
+        400
+    }
+
+    #[test]
+    fn b147_t1_completes_400_reads_in_one_turn_with_a_result_store() {
+        let directory = result_store_directory("b147-t1");
+        let mut bridge = get_task_bridge_with_store(&directory);
+        assert_eq!(b147_t1_reads_in_one_turn(&mut bridge), 400);
+        assert!(!bridge.durable_run_receipt_limit_reached());
+        assert_eq!(bridge.stored_result_bytes(), 400 * 23_626);
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    // The same turn without a store, as on the unchanged build: T1 was refused
+    // at read 319. Slow in a debug build, because every call re-measures every
+    // retained body.
+    #[test]
+    #[ignore = "about a minute in a debug build"]
+    fn b147_t1_is_refused_near_read_320_without_a_result_store() {
+        let mut bridge = get_task_bridge();
+        let completed = b147_t1_reads_in_one_turn(&mut bridge);
+        println!(
+            "b147 t1 without a result store: {completed} reads completed, read {} refused",
+            completed + 1
+        );
+        assert!((315..=325).contains(&completed), "{completed}");
+        assert!(bridge.durable_run_receipt_limit_reached());
+    }
+
+    #[test]
+    fn a_stored_result_is_durable_before_its_receipt_and_replays_exactly_after_restart() {
+        let directory = result_store_directory("replay");
+        let mut bridge = get_task_bridge();
+        bridge.attach_result_store(&directory);
+        let input = json!({"taskId": "task-1"});
+        bridge
+            .begin_call("call-1".to_owned(), "get_task".to_owned(), input.clone())
+            .unwrap();
+        let result = get_task_result("call-1", 20_000);
+        bridge.apply_result(result.clone()).unwrap();
+        // The file holds the exact serialized value; the receipt holds its
+        // length and digest and no body.
+        let file = directory.join(stored_result_file_name("call-1"));
+        let stored = fs::read(&file).unwrap();
+        assert_eq!(stored, serde_json::to_vec(&result.result).unwrap());
+        let receipt = bridge.completed.get("call-1").unwrap();
+        assert!(receipt.result.result.is_null());
+        assert_eq!(
+            receipt.stored_result,
+            Some(StoredResultBody {
+                sha256: sha256_digest(&stored),
+                bytes: stored.len(),
+            })
+        );
+        // A small result stays inline and is not written.
+        bridge
+            .begin_call("call-2".to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        bridge.apply_result(get_task_result("call-2", 16)).unwrap();
+        assert!(bridge.completed["call-2"].stored_result.is_none());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+        // Restart: the durable JSON plus the store directory.
+        for settle_first in [false, true] {
+            let mut saved = bridge.clone();
+            if settle_first {
+                saved.settle_turn("provider_turn_terminated").unwrap();
+            }
+            let encoded = serde_json::to_string(&saved).unwrap();
+            assert!(encoded.len() < 4_096, "{}", encoded.len());
+            let mut recovered: ProviderToolBridge = serde_json::from_str(&encoded).unwrap();
+            recovered.attach_result_store(&directory);
+            recovered.attach_existing_run().unwrap();
+            assert_eq!(recovered.retained_result_bytes, saved.retained_result_bytes);
+            assert_eq!(
+                recovered
+                    .replay_result("call-1", "get_task", &input)
+                    .unwrap(),
+                Some(result.clone())
+            );
+            // Never reissued, and a different input or result is a conflict.
+            assert!(recovered
+                .begin_call("call-1".to_owned(), "get_task".to_owned(), input.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("reused a completed tool call id"));
+            assert!(recovered
+                .replay_result("call-1", "get_task", &json!({"taskId": "task-2"}))
+                .unwrap_err()
+                .to_string()
+                .contains("different input"));
+            assert_eq!(
+                recovered.apply_result(result.clone()).unwrap(),
+                result.result
+            );
+            assert!(recovered
+                .apply_result(get_task_result("call-1", 20_001))
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting duplicate tool result"));
+        }
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_changed_stored_result_fails_closed() {
+        let directory = result_store_directory("closed");
+        let mut bridge = get_task_bridge();
+        bridge.attach_result_store(&directory);
+        let result = get_task_result("call-1", 20_000);
+        bridge
+            .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        bridge.apply_result(result.clone()).unwrap();
+        let file = directory.join(stored_result_file_name("call-1"));
+        let original = fs::read(&file).unwrap();
+        let unavailable = |bridge: &ProviderToolBridge| {
+            let error = bridge
+                .replay_result("call-1", "get_task", &json!({}))
+                .unwrap_err();
+            assert_eq!(error.to_string(), RESULT_BODY_UNAVAILABLE_MESSAGE);
+            // The receipt still blocks a second execution of the call.
+            assert!(bridge.has_completed_call("call-1"));
+            assert!(bridge
+                .clone()
+                .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
+                .is_err());
+        };
+
+        // Same length, different bytes.
+        let mut changed = original.clone();
+        changed[20] ^= 1;
+        fs::write(&file, &changed).unwrap();
+        unavailable(&bridge);
+        // A different result cannot be accepted against a body that is gone.
+        assert_eq!(
+            bridge
+                .apply_result(get_task_result("call-1", 20_001))
+                .unwrap_err()
+                .to_string(),
+            RESULT_BODY_UNAVAILABLE_MESSAGE
+        );
+        // The exact result is still recognized by the digest in memory.
+        assert_eq!(bridge.apply_result(result.clone()).unwrap(), result.result);
+
+        fs::write(&file, &original[..original.len() - 1]).unwrap();
+        unavailable(&bridge);
+        fs::remove_file(&file).unwrap();
+        unavailable(&bridge);
+
+        // A recovered bridge without its store is the same closed failure.
+        let detached: ProviderToolBridge =
+            serde_json::from_str(&serde_json::to_string(&bridge).unwrap()).unwrap();
+        fs::write(&file, &original).unwrap();
+        unavailable(&detached);
+        // A body file other users can reach is not trusted either.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            unavailable(&bridge);
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            bridge
+                .replay_result("call-1", "get_task", &json!({}))
+                .unwrap(),
+            Some(result)
+        );
+
+        // A tampered reference is refused when the state is read.
+        let mut encoded = serde_json::to_value(&bridge).unwrap();
+        encoded["completed"]["call-1"]["storedResult"]["bytes"] = json!(MAX_TOOL_VALUE_BYTES + 1);
+        assert!(serde_json::from_value::<ProviderToolBridge>(encoded).is_err());
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_result_stays_in_memory_when_the_store_cannot_take_it() {
+        let directory = result_store_directory("fallback");
+        // The store path is a file, so no body can be written under it.
+        fs::write(&directory, b"not a directory").unwrap();
+        let mut bridge = get_task_bridge();
+        bridge.attach_result_store(&directory);
+        let result = get_task_result("call-1", 20_000);
+        bridge
+            .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        bridge.apply_result(result.clone()).unwrap();
+        assert!(bridge.completed["call-1"].stored_result.is_none());
+        assert_eq!(
+            bridge
+                .replay_result("call-1", "get_task", &json!({}))
+                .unwrap(),
+            Some(result)
+        );
+        // The receipt is the inline one, counted by the unchanged budgets.
+        let mut plain = get_task_bridge();
+        plain
+            .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        plain
+            .apply_result(get_task_result("call-1", 20_000))
+            .unwrap();
+        assert_eq!(bridge.retained_result_bytes, plain.retained_result_bytes);
+        assert_eq!(bridge, plain);
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    fn get_task_bridge_with_store(directory: &Path) -> ProviderToolBridge {
+        let mut bridge = get_task_bridge();
+        bridge.attach_result_store(directory);
+        bridge
+    }
+
+    #[test]
+    fn pruning_removes_only_unreferenced_stored_results() {
+        let directory = result_store_directory("prune");
+        let mut bridge = get_task_bridge_with_store(&directory);
+        for call_id in ["call-1", "call-2"] {
+            bridge
+                .begin_call(call_id.to_owned(), "get_task".to_owned(), json!({}))
+                .unwrap();
+            bridge
+                .apply_result(get_task_result(call_id, 20_000))
+                .unwrap();
+        }
+        fs::write(directory.join("orphan.json"), b"{}").unwrap();
+        bridge.prune_result_store();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+
+        // Bodies outlive the turn until the next turn is prepared and saved.
+        bridge.settle_turn("provider_turn_terminated").unwrap();
+        bridge.prune_result_store();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        assert!(bridge
+            .replay_result("call-2", "get_task", &json!({}))
+            .unwrap()
+            .is_some());
+        bridge.prepare_turn().unwrap();
+        assert_eq!(bridge.stored_result_bytes(), 0);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        bridge.prune_result_store();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_finished_call_is_checked_once_per_catalog_and_again_after_a_load() {
+        let mut bridge = get_task_bridge();
+        bridge
+            .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        bridge
+            .apply_result(ToolResult {
+                call_id: "call-1".to_owned(),
+                operation_id: "get_task".to_owned(),
+                result: json!({"ok": true}),
+                is_error: false,
+            })
+            .unwrap();
+        let digest = bridge.catalog_digest.clone().unwrap();
+        assert!(!bridge.completed["call-1"].checked_catalog.is(&digest));
+        bridge.validate_recovered().unwrap();
+        assert!(bridge.completed["call-1"].checked_catalog.is(&digest));
+        // A copy holds the same finished call, so it keeps the mark, and the
+        // mark never makes two bridges differ.
+        let copy = bridge.clone();
+        assert!(copy.completed["call-1"].checked_catalog.is(&digest));
+        assert_eq!(copy, bridge);
+        // The mark is not saved. A loaded state checks every call again and
+        // refuses one that does not fit the catalog.
+        let saved = serde_json::to_value(&bridge).unwrap();
+        assert!(!saved.to_string().contains("checkedCatalog"));
+        let loaded: ProviderToolBridge = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!loaded.completed["call-1"].checked_catalog.is(&digest));
+        loaded.validate_recovered().unwrap();
+        assert!(loaded.completed["call-1"].checked_catalog.is(&digest));
+        let changed = saved.to_string().replace(r#""input":{}"#, r#""input":[]"#);
+        assert_ne!(changed, saved.to_string());
+        let changed: ProviderToolBridge = serde_json::from_str(&changed).unwrap();
+        assert!(changed.validate_recovered().is_err());
+        // A call checked against another catalog is checked again.
+        let other = CheckedCatalog::default();
+        other.record("sha256:other");
+        assert!(!other.is(&digest));
     }
 }

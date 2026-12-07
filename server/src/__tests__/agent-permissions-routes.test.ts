@@ -2768,10 +2768,24 @@ describe("agent permission routes", () => {
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/agent-lifecycle.js")>();
-  return { ...actual, createAgentLifecycle: () => ({
+  return { ...actual,
+    requestAgentHireInTransaction: (_tx: unknown, _publications: unknown, ...args: unknown[]) => mockAgentService.create(...args),
+    createAgentLifecycle: () => ({
     requestHire: (...args: unknown[]) => mockAgentService.create(...args),
     approveHire: (...args: unknown[]) => mockAgentService.activatePendingApproval(...args),
     terminateAgent: (...args: unknown[]) => mockAgentService.terminate(...args),
     updateAndTransition: (...args: unknown[]) => mockAgentService.updateAndTransition(...args),
   }) };
+});
+
+// This suite mocks hire persistence; real transaction/privacy rows live in
+// agent-hire-auth-inheritance-routes.test.ts. Model the new agent-hire boundary too.
+vi.mock("../services/accounting-transaction.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/accounting-transaction.js")>();
+  return { ...actual, withAccountingTransaction: async (_db: unknown, _companyId: string,
+    work: (tx: unknown, publications: unknown[]) => Promise<unknown>) => work({
+      select: () => ({ from: () => ({ where: () => ({
+        for: async () => [{ adapterConfig: (await mockAgentService.getById())?.adapterConfig ?? {} }],
+      }) }) }),
+    }, []) };
 });

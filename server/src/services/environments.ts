@@ -12,7 +12,7 @@ import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -77,9 +77,12 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * no lease row exists), so a bounded fresh attempt re-proves every check.
  * `attach` must therefore only write through `tx`.
  */
-export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
+export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null; issueId?: string | null },
   attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
+    // Take the task row first, in a checkout's order (task, then run), so the lease insert's
+    // key-share lock on it cannot close the cycle described above; the workspace still can.
+    if (scope.issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId))).for("key share");
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
       .where(and(eq(sandboxCreationOperations.id, id), eq(sandboxCreationOperations.companyId, scope.companyId),
@@ -1488,10 +1491,32 @@ export function environmentService(db: Db) {
       environmentId: string,
       filters: {
         status?: string;
+        reusableScope?: {
+          executionWorkspaceId: string | null;
+          issueId: string | null;
+          agentId: string;
+          heartbeatRunId: string;
+        };
       } = {},
     ): Promise<EnvironmentLease[]> => {
       const conditions = [eq(environmentLeases.environmentId, environmentId)];
       if (filters.status) conditions.push(eq(environmentLeases.status, filters.status));
+      if (filters.reusableScope) {
+        const scope = filters.reusableScope;
+        conditions.push(
+          eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+          scope.executionWorkspaceId === null
+            ? isNull(environmentLeases.executionWorkspaceId)
+            : eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId),
+          sql`${environmentLeases.metadata}->'agentId' = ${JSON.stringify(scope.agentId)}::jsonb`,
+          or(
+            inArray(environmentLeases.status, ["released", "retained"]),
+            and(eq(environmentLeases.status, "active"), eq(environmentLeases.heartbeatRunId, scope.heartbeatRunId)),
+          )!,
+        );
+        if (scope.executionWorkspaceId === null) conditions.push(scope.issueId === null
+          ? isNull(environmentLeases.issueId) : eq(environmentLeases.issueId, scope.issueId));
+      }
       const rows = await db
         .select()
         .from(environmentLeases)
@@ -1541,7 +1566,7 @@ export function environmentService(db: Db) {
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
+        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId, issueId: input.issueId },
           tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
       }
       const now = new Date();
@@ -1728,12 +1753,19 @@ export function environmentService(db: Db) {
         failureReason?: string;
         cleanupStatus?: EnvironmentLeaseCleanupStatus;
         remoteExecutionTermination?: Record<string, unknown>;
+        /** Release only a row still in this status (compare-and-swap). */
+        expectedStatus?: EnvironmentLeaseStatus;
+        /** Merged into the lease metadata in the same write. */
+        mergeMetadata?: Record<string, unknown>;
       },
     ) => {
       const now = new Date();
-      const releaseMetadata = options?.remoteExecutionTermination
+      const baseReleaseMetadata = options?.remoteExecutionTermination
         ? sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: options.remoteExecutionTermination })}::jsonb`
         : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
+      const releaseMetadata = options?.mergeMetadata
+        ? sql`coalesce(${baseReleaseMetadata}, '{}'::jsonb) || ${JSON.stringify(options.mergeMetadata)}::jsonb`
+        : baseReleaseMetadata;
       const cleanupSettled = options?.expectedPendingCleanupAttemptId && options.cleanupStatus === "success"
         && status !== "pending_cleanup";
       const row = await db.transaction(async tx => {
@@ -1750,7 +1782,8 @@ export function environmentService(db: Db) {
         const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
-          : undefined);
+          : undefined,
+          options?.expectedStatus ? eq(environmentLeases.status, options.expectedStatus) : undefined);
         const [previous] = await tx.select({ companyId: environmentLeases.companyId, issueId: environmentLeases.issueId,
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
           cleanupStatus: environmentLeases.cleanupStatus, releasedAt: environmentLeases.releasedAt,

@@ -49,6 +49,8 @@ enum CommandLifecycle {
 const TERMINAL_RESULT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_PARK_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
 const CUMULATIVE_ACK_PERSIST_INTERVAL: usize = 16;
+#[cfg(unix)]
+const LIVE_PROVIDER_EVENT_WINDOW: u64 = 128;
 
 fn reconnect_delay(base: Duration, max_delay: Duration, attempt: &mut u32) -> Duration {
     let multiplier = 1_u128 << (*attempt).min(5);
@@ -397,8 +399,16 @@ pub trait CommandExecutor {
         Ok(())
     }
 
+    /// Whether polling can read an already-owned provider without restoration.
     fn provider_poll_is_live(&self) -> bool {
         false
+    }
+
+    /// Selectable output from an already-live provider, including any buffered
+    /// FIFO prefix. Returning None preserves control-first restoration polling.
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        None
     }
 
     /// Removes the prefix returned by `poll_events` after every event in that
@@ -1110,6 +1120,10 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
         }
         let mut control_frame_consumed = false;
         let mut quiet_through_source_seq = replayed_through_source_seq;
+        // A replayed suffix still requires the original ACK + quiet control
+        // read before ordinary provider ingress can resume.
+        #[cfg(unix)]
+        let mut replay_quiet_pending = replayed_through_source_seq > state.acked_source_seq;
         loop {
             if !config.max_runtime.is_zero() && started.elapsed() >= config.max_runtime {
                 break;
@@ -1208,29 +1222,65 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     }
                 }
             }
-            let control_message = if control_frame_consumed
-                && state.highest_source_seq() > quiet_through_source_seq
+            // Keep a bounded live window rather than a stop-and-wait ACK per
+            // provider event. One poll still commits its whole ready batch;
+            // existing outbox limits and terminal ACK fences remain in force.
+            #[cfg(unix)]
+            let provider_source = if !replay_quiet_pending
+                && state.pending_provider_cleanup.is_none()
+                && state
+                    .highest_source_seq()
+                    .saturating_sub(state.acked_source_seq)
+                    < LIVE_PROVIDER_EVENT_WINDOW
                 && executor.provider_poll_is_live()
             {
-                transport.receive_queued_json()
+                executor.provider_event_source()
             } else {
-                transport.receive_json()
+                None
             };
+            #[cfg(unix)]
+            let live_window = provider_source.is_some();
+            #[cfg(not(unix))]
+            let live_window = false;
+            #[cfg(unix)]
+            let ready_control =
+                provider_source.map(|source| transport.receive_json_or_provider(source));
+            #[cfg(not(unix))]
+            let ready_control: Option<Result<Option<Value>, DurableRunnerError>> = None;
+            let control_message = ready_control.unwrap_or_else(|| {
+                if control_frame_consumed
+                    && state.highest_source_seq() > quiet_through_source_seq
+                    && executor.provider_poll_is_live()
+                {
+                    transport.receive_queued_json()
+                } else {
+                    transport.receive_json()
+                }
+            });
             control_frame_consumed = matches!(control_message, Ok(Some(_)));
             let source_seq_before_poll = state.highest_source_seq();
+            let poll_ack_fence = if live_window {
+                state.acked_source_seq
+            } else {
+                sent_source_seq
+            };
             let polls_provider = matches!(control_message, Ok(None))
                 && state.pending_provider_cleanup.is_none()
-                && state.acked_source_seq >= sent_source_seq;
+                && state.acked_source_seq >= poll_ack_fence;
             poll_executor_events_when_control_idle(
                 &mut state,
                 &store,
                 &config,
                 &mut executor,
-                sent_source_seq,
+                poll_ack_fence,
                 &control_message,
             )?;
             if polls_provider {
                 quiet_through_source_seq = source_seq_before_poll;
+                #[cfg(unix)]
+                {
+                    replay_quiet_pending = false;
+                }
             }
             let message = match control_message {
                 Ok(Some(message)) => message,

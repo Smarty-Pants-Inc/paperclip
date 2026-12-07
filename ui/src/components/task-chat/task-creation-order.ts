@@ -1,5 +1,68 @@
 import type { TaskChatItem } from "./task-chat-model";
 
+type HandoffItem = Extract<TaskChatItem, { kind: "task_handoff" }>;
+export type TaskCreationAnchors = Map<string, { id: string; atMs: number }>;
+
+/** Resolve against the whole run so steering never resets creation ordinals. */
+export function embedTaskHandoffsAtCreateBoundaries(
+  segments: readonly (readonly TaskChatItem[])[],
+  cards: readonly HandoffItem[],
+  anchors: TaskCreationAnchors = new Map(),
+): TaskChatItem[][] {
+  const unique = [...new Map(cards.map(card => [card.handoff.issueId, card])).values()]
+    .sort((a, b) => Date.parse(a.handoff.createdAt) - Date.parse(b.handoff.createdAt));
+  const cardIds = new Set(unique.map(card => card.id));
+  const clean = segments.map(items => items.filter(item => !cardIds.has(item.id)));
+  const positions = clean.flatMap((items, segment) => items.map((item, index) => {
+    const activity = item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution" ? item : null;
+    const name = item.kind === "tool" ? item.rawName ?? item.name : activity?.details.find(detail => detail.label === "Name")?.value;
+    const start = "startedAtMs" in item ? item.startedAtMs : "atMs" in item ? item.atMs : undefined;
+    const end = item.kind === "tool" ? item.status === "in_progress" || item.status === "pending" ? undefined : item.finishedAtMs
+      : activity?.status === "running" ? undefined : activity?.updatedAtMs;
+    const authoredAt = "atMs" in item ? item.atMs : start;
+    return { id: item.id, segment, index, start, end, authoredAt, tool: item.kind === "tool" || !!activity,
+      creation: !!name?.replaceAll("-", "_").toLowerCase().match(/(^|[_.])create_task$/),
+      result: item.kind === "tool" ? item.detail ?? "" : activity?.output ?? "" };
+  }));
+  const calls = positions.filter(position => position.tool);
+  const creations = calls.filter(call => call.creation);
+  const keyFor = (card: HandoffItem) => `${card.handoff.sourceRunId}:${card.handoff.issueId}`;
+  const matched = unique.map(card => {
+    const retained = anchors.get(keyFor(card));
+    return retained ? calls.find(call => call.id === retained.id)
+      : calls.find(call => (call.start == null || call.start <= Date.parse(card.handoff.createdAt))
+        && call.result.includes(card.handoff.issueId));
+  });
+  const used = new Set(matched.filter(call => !!call));
+  const after = new Map<string, HandoffItem[]>();
+  unique.forEach((card, ordinal) => {
+    const retained = anchors.get(keyFor(card));
+    const at = Date.parse(card.handoff.createdAt);
+    let call = matched[ordinal];
+    if (!call && !retained) {
+      const available = creations.filter(candidate => !used.has(candidate) && (candidate.start == null || candidate.start <= at));
+      call = available.includes(creations[ordinal]) ? creations[ordinal] : available[0];
+      if (call) used.add(call);
+    }
+    const anchor = call ?? (!retained ? calls.find(candidate => candidate.start != null && candidate.start <= at && (candidate.end == null || candidate.end >= at)) : undefined)
+      ?? positions.findLast(position => position.start != null && position.start <= (retained?.atMs ?? at));
+    const segment = anchor?.segment ?? Math.max(0, clean.length - 1);
+    const index = anchor?.index ?? (clean[segment]?.length ?? 0) - 1;
+    const key = `${segment}:${index}`;
+    // Keep the card on the same heard-input side as its whole creating call,
+    // even when the result arrives after another input acknowledgement.
+    const atMs = retained?.atMs ?? call?.authoredAt ?? call?.start ?? at;
+    // A transcript substitution may change result text, never creation ownership.
+    if (!retained && anchor?.tool) anchors.set(keyFor(card), { id: anchor.id, atMs });
+    after.set(key, [...(after.get(key) ?? []), { ...card, atMs }]);
+  });
+  if (!clean.length) clean.push([]);
+  return clean.map((items, segment) => [
+    ...(after.get(`${segment}:-1`) ?? []),
+    ...items.flatMap((item, index) => [item, ...(after.get(`${segment}:${index}`) ?? [])]),
+  ]);
+}
+
 /** Suggestions retain this owner when acceptance morphs them into created tasks. */
 export function taskCreationSourceRunId(item: TaskChatItem): string | null {
   if (item.kind === "task_handoff") return item.handoff.sourceRunId ?? null;

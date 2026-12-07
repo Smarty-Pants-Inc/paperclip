@@ -1,5 +1,6 @@
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
+import { runModelColumn } from "./run-model.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
 import { conversationEventCondition, conversationEventColumns } from "./conversation-events.js";
 import { deriveTaskKey } from "./run-preparation.js";
@@ -401,6 +402,7 @@ const heartbeatRunIssueControlColumns = {
 const heartbeatRunIssueSummaryColumns = {
   id: heartbeatRuns.id,
   runtimeMode: heartbeatRuns.runtimeMode,
+  runModel: runModelColumn,
   wakeupRequestId: heartbeatRuns.wakeupRequestId,
   queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`.as("queuedCommentSourceWakeIds"),
   status: heartbeatRuns.status,
@@ -1196,6 +1198,10 @@ export function createHeartbeatRunState(db: Db) {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode, nativePhase: heartbeatRuns.nativePhase,
+      // The lifecycle the run selected, as saved on its row at runtime selection.
+      // Per-turn keep-up reads it on a release road that is not the run's own teardown.
+      nativeLifecycleMode: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,session,lifecyclePolicy,mode}'`,
+      nativeResourceDisposition: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'nativeResourceDisposition'`,
     }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0] ?? null);
   }
 
@@ -1566,6 +1572,7 @@ export function createHeartbeatRunState(db: Db) {
     explicitResumeSession: Awaited<
       ReturnType<typeof resolveExplicitResumeSessionOverride>
     > | null;
+    reader?: Pick<Db, "select">;
   }) {
     if (
       await hasResolvableSessionWorkspaceCwd(
@@ -1582,6 +1589,7 @@ export function createHeartbeatRunState(db: Db) {
       input.agent.id,
       input.agent.adapterType,
       input.taskKey,
+      input.reader,
     );
     const taskSessionParams = normalizeResumeParamsForAdapter(
       input.agent.adapterType,

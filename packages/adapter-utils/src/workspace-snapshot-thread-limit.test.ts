@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 
+// One entry per job posted to a (mocked) pooled worker.
 const control = vi.hoisted(() => ({ closing: false, onStart: undefined as undefined | (() => void), workers: [] as Array<{
   directory: string;
   requestId: string;
@@ -10,19 +11,16 @@ const control = vi.hoisted(() => ({ closing: false, onStart: undefined as undefi
 vi.mock("node:worker_threads", async () => {
   const { EventEmitter } = await import("node:events");
   return { Worker: class extends EventEmitter {
-    directory: string;
-    requestId: string;
-    constructor(_source: unknown, options: { env: { TMPDIR: string }; workerData: { rootDir: string } }) {
-      super();
-      this.directory = options.env.TMPDIR;
-      this.requestId = options.workerData.rootDir;
-      control.workers.push(this);
+    postMessage(job: { directory: string; request: { rootDir: string } }) {
+      control.workers.push({ directory: job.directory, requestId: job.request.rootDir, emit: (event, value) => this.emit(event, value) });
       control.onStart?.();
       if (control.closing) queueMicrotask(() => {
         this.emit("message", { error: { name: "Error", message: "cleanup" } });
         this.emit("exit", 0);
       });
     }
+    ref() {}
+    unref() {}
     async terminate() { return 0; }
   } };
 });

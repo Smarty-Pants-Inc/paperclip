@@ -1,5 +1,26 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+import type { Db } from "@paperclipai/db";
+import type { NativeExecutionInputV1, NativeSession, NativeSessionBackend } from "@paperclipai/paperclip-runner";
+
+const sweepRuntime = vi.hoisted(() => ({ execute: vi.fn() }));
+vi.mock("@paperclipai/paperclip-runner", async importOriginal => ({
+  ...await importOriginal<typeof import("@paperclipai/paperclip-runner")>(),
+  executeNativeSession: sweepRuntime.execute,
+}));
+vi.mock("./services/native-runtime/current-wake-comments.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./services/native-runtime/current-wake-comments.js")>(),
+  resolveCurrentWakeCommentsBinding: async () => null,
+  assertCurrentWakeCommentsRead: async () => undefined,
+}));
+vi.mock("./services/native-runtime/native-controller-recovery.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./services/native-runtime/native-controller-recovery.js")>(),
+  resolveNativeControllerRecovery: async () => ({ kind: "no_prior_execution" }),
+}));
+vi.mock("./services/usage-receipts.js", () => ({
+  createRunUsageRecorder: async () => ({ capture: async (receipt: unknown) => receipt,
+    complete: async () => ({ complete: true }), persistFailure: async () => undefined }),
+}));
 import {
   closeHttpListenerForShutdown,
   coordinateHeartbeatSchedulerShutdown,
@@ -10,6 +31,7 @@ import {
   finishServiceShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
   POST_DRAIN_SHUTDOWN_BUDGET_MS,
+  preDrainShutdownBudgetMs,
   runBoundedShutdownStep,
 } from "./shutdown.js";
 
@@ -522,6 +544,14 @@ describe("runBoundedShutdownStep", () => {
 });
 
 describe("createPreDrainShutdownBudget", () => {
+  it("reads its budget from PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS, else stock's 20 s", () => {
+    expect(preDrainShutdownBudgetMs({})).toBe(20_000);
+    expect(preDrainShutdownBudgetMs({ PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS: "180000" })).toBe(180_000);
+    expect(preDrainShutdownBudgetMs({ PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS: "700000" })).toBe(600_000);
+    for (const bad of ["", "0", "180", "0x10", "1.5", "abc"]) {
+      expect(preDrainShutdownBudgetMs({ PAPERCLIP_PRE_DRAIN_SHUTDOWN_BUDGET_MS: bad })).toBe(20_000);
+    }
+  });
   it("gives each step only the time that is left in the shared budget", async () => {
     vi.useFakeTimers();
     try {
@@ -807,4 +837,281 @@ describe("service shutdown failure isolation", () => {
       .rejects.toMatchObject({ errors: [stopFailure, cleanupFailure] });
     expect(cleanup).toHaveBeenCalledOnce();
   });
+});
+
+// Keep reason: BUGS-76; no forgotten owner before its checkpoint, no overlapping
+// saves to one agent directory. Exercise the real sweep, not a copied scheduler.
+describe("warm restart sweep custody and speed", () => {
+  async function fixture(count: number, input: {
+    close: (id: string) => Promise<void>;
+    collect: (id: string) => Promise<void>;
+    allocation?: (index: number) => string;
+    agent?: (index: number) => string;
+    activityAt?: (index: number) => number;
+  }) {
+    const runtime = await import("./services/native-runtime/native-session-executor.js");
+    const tables = await import("@paperclipai/db");
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const home = await mkdtemp(join(tmpdir(), "shutdown-sweep-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(home, "runner"));
+    await runtime.closeIdleWarmNativeSessionsForRestart();
+    const owners: Array<{ runId: string; issueId: string; agentId: string; normalizedSessionId: string }> = [];
+    try {
+      for (let index = 0; index < count; index++) {
+        if (input.activityAt) vi.setSystemTime(input.activityAt(index));
+        const id = `owner-${index}`;
+        const agentId = input.agent?.(index) ?? "one-agent-with-33-owners";
+        const execution = {
+          schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+          binding: { companyId: "sweep-company", agentId, runId: id, issueId: `task-${index}`, executionWorkspaceId: id },
+          task: { identifier: `TASK-${index}`, title: id, description: null, prompt: "Retain this conversation", workMode: "standard" },
+          workspace: { cwd: `/isolated/${id}`, repoUrl: null, repoRef: null, branchName: null },
+          session: { normalizedSessionId: `conversation-${index}`, driverKind: "codex_app_server", protocolVersion: 1,
+            lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
+          completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+            contract: { revision: "1", objective: "Retain conversation", criteria: [{ id: "done", requirement: "Complete" }] } },
+          interactionResponses: [], credentialBindings: [],
+        } as NativeExecutionInputV1;
+        const coordinator = { runId: id, companyId: "sweep-company", issueId: execution.binding.issueId,
+          phase: "observed", attempt: 0, leaseOwner: null, leaseExpiresAt: null, resultId: null };
+        const query = (rows: unknown[]) => {
+          const result = Object.assign(Promise.resolve(rows), {
+            where: () => result, orderBy: () => result, limit: () => result, for: () => result,
+            innerJoin: () => result, leftJoin: () => result,
+            returning: async () => rows, onConflictDoUpdate: () => result, onConflictDoNothing: () => result,
+          });
+          return result;
+        };
+        const database = {
+          select: () => ({ from: (table: unknown) => query(table === tables.nativeRunFinalizations ? [coordinator]
+            : table === tables.heartbeatRuns ? [{ id, agentId, companyId: "sweep-company", runtimeMode: "native", status: "running",
+              nativeIssueId: execution.binding.issueId, nativeSessionId: execution.session.normalizedSessionId,
+              completionContractId: "contract", completionContractSha256: "sha", resultJson: {}, runnerProfileJson: {} }]
+            : table === tables.issues ? [{ id: execution.binding.issueId, companyId: "sweep-company", assigneeAgentId: agentId,
+              status: "in_progress", executionRunId: id, checkoutRunId: null }]
+            : table === tables.budgetReservations ? [{ id: "held" }] : []) }),
+          update: () => ({ set: () => ({ where: () => query([{ runId: id, nextEventSeq: 2 }]) }) }),
+          insert: () => ({ values: (row: unknown) => query([row]) }),
+          transaction: async (work: (tx: Db) => Promise<unknown>) => work(database as unknown as Db),
+          execute: async () => [],
+        } as unknown as Db;
+        sweepRuntime.execute.mockImplementationOnce(async options => {
+          await options.onSession?.({ close: () => input.close(id),
+            snapshot: async () => ({ backendKind: "mock", sessionId: execution.session.normalizedSessionId!,
+              identity: { ...execution.binding, sessionId: execution.session.normalizedSessionId! } }),
+            identity: () => ({ ...execution.binding, sessionId: execution.session.normalizedSessionId! }),
+            capabilities: async () => ({ resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }),
+            async *events() { throw new Error("Unexpected provider event read in shutdown fixture"); },
+            startTurn: async () => { throw new Error("Unexpected provider turn in shutdown fixture"); },
+            result: async () => null,
+          } satisfies NativeSession);
+          return { result: { summary: "Completed" }, terminal: { runTerminalState: "succeeded" }, turnId: id,
+            normalizedSessionId: execution.session.normalizedSessionId, providerSessionId: id,
+            driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+        });
+        await runtime.executePaperclipNativeSession({ db: database, execution, runnerInstanceId: id,
+          backend: {} as NativeSessionBackend,
+          runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId: "sweep-environment", remoteCwd: "/workspace",
+            leaseId: `lease-${index}`, sandboxLeaseAcquisition: { providerLeaseId: input.allocation?.(index) ?? `box-${index}` } } as never,
+          instructionWorkingCopy: { runId: id, hasChanges: async () => false, collectStopped: () => input.collect(id) },
+        });
+        owners.push({ runId: id, issueId: execution.binding.issueId, agentId,
+          normalizedSessionId: execution.session.normalizedSessionId! });
+      }
+      return { runtime, owners, cleanup: async () => {
+        await runtime.closeIdleWarmNativeSessionsForRestart();
+        await rm(home, { recursive: true, force: true });
+        vi.unstubAllEnvs();
+      } };
+    } catch (error) {
+      await runtime.closeIdleWarmNativeSessionsForRestart();
+      await rm(home, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+      throw error;
+    }
+  }
+
+  it("saves all 33 remote owners on one agent without a serial suspend/save queue", async () => {
+    const saved = new Set<string>(), collected = new Set<string>();
+    let activeCloses = 0, maxCloses = 0, activeCollections = 0, maxCollections = 0;
+    const wait = () => new Promise<void>(resolve => setTimeout(resolve, 25));
+    const f = await fixture(33, {
+      close: async id => {
+        maxCloses = Math.max(maxCloses, ++activeCloses);
+        await wait(); // fixed fake suspension
+        await wait(); // fixed fake session-scoped harness save
+        saved.add(id);
+        activeCloses--;
+      },
+      collect: async id => {
+        expect(saved.has(id)).toBe(true);
+        maxCollections = Math.max(maxCollections, ++activeCollections);
+        await wait(); // protected canonical agent-directory save
+        collected.add(id);
+        activeCollections--;
+      },
+    });
+    try {
+      const started = performance.now();
+      const result = await f.runtime.closeIdleWarmNativeSessionsForRestart();
+      const wallMs = performance.now() - started;
+      console.info("SWEEP_SPEED_CELL", JSON.stringify({ owners: 33, agents: 1, phaseMs: 25,
+        wallMs: Math.round(wallMs), saved: saved.size, collected: collected.size, maxCloses, maxCollections }));
+      expect(result).toEqual({ closed: 33, busy: 0, failed: 0, failures: [] });
+      expect(saved).toEqual(new Set(f.owners.map(owner => owner.runId)));
+      expect(collected).toEqual(saved);
+      expect(maxCollections).toBe(1);
+      expect(maxCloses).toBeGreaterThan(1);
+      expect(maxCloses).toBeLessThanOrEqual(4);
+      // 33 * (25 ms suspend + 25 ms harness + 25 ms collection) >= 2475 ms
+      // before the split. Leave generous scheduling headroom above ~900 ms.
+      expect(wallMs).toBeLessThan(2_000);
+    } finally { await f.cleanup(); }
+  }, 90_000);
+
+  it("logs every unreached conversation at budget expiry while admitted saves finish", async () => {
+    const { logger } = await import("./middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const saveGate = deferred(), started = new Set<string>(), saved = new Set<string>(), collected = new Set<string>();
+    const f = await fixture(33, { agent: index => `budget-agent-${index % 6}`, allocation: index => `budget-box-${index % 6}`,
+      close: async id => { started.add(id); await saveGate.promise; saved.add(id); },
+      collect: async id => { expect(saved.has(id)).toBe(true); collected.add(id); },
+    });
+    let settled = false;
+    let sweep!: ReturnType<typeof f.runtime.closeIdleWarmNativeSessionsForRestart>;
+    const shutdown = runBoundedShutdownStep({ signal: "SIGTERM", step: "hot_restart_prepare", timeoutMs: 50,
+      log: stubLogger(), run: abort => {
+        sweep = f.runtime.closeIdleWarmNativeSessionsForRestart({ abort }).then(value => { settled = true; return value; });
+        return sweep;
+      } });
+    try {
+      expect(await shutdown).toMatchObject({ outcome: "timed_out" });
+      expect(started.size).toBe(4);
+      const unreached = f.owners.filter(owner => !started.has(owner.runId));
+      expect(unreached.length).toBeGreaterThan(0);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reason: "controller restart",
+        unreachedCount: unreached.length, unreached: expect.arrayContaining(unreached.map(owner => expect.objectContaining(owner))) }),
+      "idle warm native session sweep budget exhausted; owners unreached");
+      // The outer shutdown deadline has elapsed; this must already be logged,
+      // not deferred until one of these blocked checkpoint operations finishes.
+      expect(saved.size).toBe(0);
+      expect(settled).toBe(false);
+      saveGate.resolve();
+      expect(await sweep).toMatchObject({ closed: started.size, failed: 0 });
+      expect(saved).toEqual(started);
+      expect(collected).toEqual(started);
+      expect(unreached.every(owner => !saved.has(owner.runId))).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      console.info("SWEEP_BUDGET_CELL", JSON.stringify({ ...warn.mock.calls[0]![0] as object,
+        admitted: started.size, saved: saved.size, collected: collected.size }));
+    } finally { saveGate.resolve(); await shutdown; await sweep; await f.cleanup(); warn.mockRestore(); }
+  }, 30_000);
+
+  it("reports an already-exhausted budget without touching an owner", async () => {
+    const { logger } = await import("./middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const close = vi.fn(async () => undefined), collect = vi.fn(async () => undefined);
+    const f = await fixture(3, { close, collect });
+    try {
+      expect(await f.runtime.closeIdleWarmNativeSessionsForRestart({ abort: AbortSignal.abort() }))
+        .toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+      expect(close).not.toHaveBeenCalled();
+      expect(collect).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ unreachedCount: 3,
+        unreached: expect.arrayContaining(f.owners.map(owner => expect.objectContaining(owner))) }),
+      "idle warm native session sweep budget exhausted; owners unreached");
+    } finally { await f.cleanup(); warn.mockRestore(); }
+  }, 30_000);
+
+  // Keep reason: BUGS-76 fairness; an agent's many owners must not consume the
+  // restart budget before other agents get their newest conversation saved.
+  it("admits newest owners round-robin across agents when the budget admits six", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const abort = new AbortController(), gates = new Map<string, ReturnType<typeof deferred<void>>>();
+    const started: string[] = [], saved = new Set<string>(), collected = new Set<string>();
+    let budgeted = true;
+    const f = await fixture(18, {
+      agent: index => index < 12 ? "big-agent" : `small-agent-${Math.floor((index - 12) / 2)}`,
+      activityAt: index => Date.UTC(2026, 0, 1, 0, 0, index),
+      close: async id => {
+        if (budgeted) {
+          started.push(id);
+          const gate = deferred();
+          gates.set(id, gate);
+          await gate.promise;
+        }
+        saved.add(id);
+      },
+      collect: async id => { expect(saved.has(id)).toBe(true); collected.add(id); },
+    });
+    const sweep = f.runtime.closeIdleWarmNativeSessionsForRestart({ abort: abort.signal });
+    try {
+      await vi.waitFor(() => expect(started).toHaveLength(4));
+      gates.get(started[0]!)!.resolve();
+      await vi.waitFor(() => expect(started).toHaveLength(5));
+      gates.get(started[1]!)!.resolve();
+      await vi.waitFor(() => expect(started).toHaveLength(6));
+      abort.abort();
+      for (const gate of gates.values()) gate.resolve();
+      expect(await sweep).toMatchObject({ closed: 6, failed: 0 });
+      const expected = [17, 15, 13, 11, 16, 14].map(index => `owner-${index}`);
+      console.info("SWEEP_FAIRNESS_CELL", JSON.stringify({ actual: started, expected }));
+      expect(started).toEqual(expected);
+      expect(saved).toEqual(new Set(started));
+      expect(collected).toEqual(saved);
+    } finally {
+      budgeted = false;
+      for (const gate of gates.values()) gate.resolve();
+      await sweep;
+      await f.cleanup();
+      vi.useRealTimers();
+    }
+  }, 90_000);
+
+  it("keeps owners on the same sandbox serialized", async () => {
+    let active = 0, maxActive = 0;
+    const f = await fixture(5, { allocation: () => "same-box", collect: async () => undefined,
+      close: async () => { maxActive = Math.max(maxActive, ++active); await new Promise(resolve => setTimeout(resolve, 5)); active--; } });
+    try {
+      expect(await f.runtime.closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 5, failed: 0 });
+      expect(maxActive).toBe(1);
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  it("allows protected saves for different agents to overlap", async () => {
+    const gate = deferred();
+    let active = 0, maxActive = 0;
+    const f = await fixture(2, { agent: index => `independent-agent-${index}`, close: async () => undefined,
+      collect: async () => { maxActive = Math.max(maxActive, ++active); await gate.promise; active--; } });
+    const sweep = f.runtime.closeIdleWarmNativeSessionsForRestart();
+    try {
+      await vi.waitFor(() => expect(maxActive).toBe(2));
+      gate.resolve();
+      expect(await sweep).toMatchObject({ closed: 2, failed: 0 });
+    } finally { gate.resolve(); await sweep; await f.cleanup(); }
+  }, 30_000);
+
+  it("retains a failed agent save without poisoning later saves on that agent", async () => {
+    const collected = new Set<string>();
+    let fail = true, active = 0, maxActive = 0;
+    const f = await fixture(5, { close: async () => undefined, collect: async id => {
+      maxActive = Math.max(maxActive, ++active);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        if (id === "owner-0" && fail) throw new Error("agent file save failed");
+        collected.add(id);
+      } finally { active--; }
+    } });
+    try {
+      expect(await f.runtime.closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 4, failed: 1 });
+      expect(collected).toEqual(new Set(["owner-1", "owner-2", "owner-3", "owner-4"]));
+      expect(maxActive).toBe(1);
+      fail = false;
+      expect(await f.runtime.closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
+      expect(collected.size).toBe(5);
+    } finally { fail = false; await f.cleanup(); }
+  }, 30_000);
 });

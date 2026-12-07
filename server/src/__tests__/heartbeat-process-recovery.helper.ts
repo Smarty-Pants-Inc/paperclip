@@ -33,6 +33,7 @@ import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { executionProjectionForRun } from "../services/execution-projection.js";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { leaseFaultError } from "../services/environment-lease-fault-injection.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS, EnvironmentProviderUnavailableError } from "../services/environment-provider-unavailable-error.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { environmentService } from "../services/environments.js";
@@ -6378,6 +6379,182 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         waitingSince: new Date(Date.now() - ENVIRONMENT_PROVIDER_WAIT.ceilingMs - 1_000).toISOString() } } })
         .where(eq(heartbeatRuns.id, waiting!.id));
     }
+
+    it("waits until the time the provider named, past the 30-minute ceiling, and then continues without a Retry", async () => {
+      const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+      // What the environment runtime throws when a saved sandbox's resume is
+      // refused until a named time (a start quota that reopens in 20 minutes).
+      const until = () => new Date(Date.now() + 20 * 60_000).toISOString();
+      const named: string[] = [];
+      const lease = failLeaseAcquisition(2, input => {
+        named.push(until());
+        return new EnvironmentProviderUnavailableError({ environmentId: input.environment.id, environmentName: "Boat", driver: "sandbox",
+          evidence: { httpStatus: 429, unavailableUntil: named.at(-1)! }, cause: new JsonRpcCallError({ code: -32000, message: "resume refused",
+            data: { schema: "paperclip/environment-resume-error/v1", diagnostic: { httpStatus: 429, unavailableUntil: named.at(-1)! } } }) });
+      });
+      // The test cannot wait 20 minutes. The retry is due exactly at the named
+      // time, so move the recorded time into the past, as the clock reaching it
+      // would. (Promoted before that time, the run would be held until it by
+      // the existing provider-limit hold, which reads the same recorded time.)
+      const reachNamedTime = async () => {
+        for (const run of (await runsFor(agentId)).filter(row => row.status === "failed")) {
+          const result = run.resultJson as Record<string, unknown>;
+          await db.update(heartbeatRuns).set({ resultJson: { ...result, providerFailure: {
+            ...(result.providerFailure as Record<string, unknown>), retryAt: new Date(Date.now() - 1_000).toISOString() } } })
+            .where(eq(heartbeatRuns.id, run.id));
+        }
+      };
+      try {
+        const heartbeat = heartbeatService(db);
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+
+        // The first refusal goes straight to the provider wait, due at that time:
+        // no quick retries that the provider would refuse again.
+        const afterRefusal = await runsFor(agentId);
+        expect(afterRefusal.map(run => [run.status, run.errorCode, run.scheduledRetryReason])).toEqual([
+          ["failed", "environment_provider_unavailable", null],
+          ["scheduled_retry", null, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON],
+        ]);
+        expect(afterRefusal[0]!.resultJson).toMatchObject({ environmentProvider: { unavailableUntil: named[0] },
+          providerFailure: { httpStatus: 429, category: "rate_limit", retryability: "transient", retryAt: named[0] } });
+        expect(afterRefusal[1]).toMatchObject({ retryOfRunId: runId, scheduledRetryAttempt: 1 });
+        expect(afterRefusal[1]!.scheduledRetryAt!.toISOString()).toBe(named[0]);
+        expect(afterRefusal[1]!.contextSnapshot?.[ENVIRONMENT_PROVIDER_WAIT_KEY]).toMatchObject({ unavailableUntil: named[0] });
+        const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: afterRefusal[1]!.id });
+        expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+        expect(await taskInterruptionPresentation(db, waiting!)).toMatchObject({ state: "working", responsibility: "system",
+          canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } });
+        expect((await selectRecoveryActionsForIssue(issueId)).filter(action => action.status === "active")).toEqual([]);
+
+        // The wait is older than the 30-minute ceiling when the provider names
+        // a later time: the task keeps waiting and is not handed to a person.
+        await expireProviderWait(agentId);
+        await reachNamedTime();
+        await promoteLatestScheduledRetry(heartbeat, agentId);
+        const stillWaiting = await runsFor(agentId);
+        expect(stillWaiting.map(run => [run.status, run.errorCode, run.scheduledRetryReason])).toEqual([
+          ["failed", "environment_provider_unavailable", null],
+          ["failed", "environment_provider_unavailable", ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON],
+          ["scheduled_retry", null, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON],
+        ]);
+        expect(stillWaiting[2]).toMatchObject({ scheduledRetryAttempt: 2 });
+        expect(stillWaiting[2]!.scheduledRetryAt!.toISOString()).toBe(named[1]);
+        const [stillWorking] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(stillWorking!.status).toBe("in_progress");
+        expect(await taskInterruptionPresentation(db, stillWorking!)).toMatchObject({ state: "working", canRetry: false });
+        expect((await selectRecoveryActionsForIssue(issueId)).filter(action => action.status === "active")).toEqual([]);
+        expect(mockAdapterExecute).not.toHaveBeenCalled();
+
+        // At that time the provider starts the sandbox and the same task runs.
+        await reachNamedTime();
+        await promoteLatestScheduledRetry(heartbeat, agentId);
+        const settled = await runsFor(agentId);
+        expect(settled[2]).toMatchObject({ id: stillWaiting[2]!.id, status: "succeeded" });
+        expect(lease.acquisitions.refused).toBe(2);
+        expect(mockAdapterExecute).toHaveBeenCalled();
+        const [done] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(done!.status).not.toBe("blocked");
+      } finally {
+        lease.restore();
+        mockAdapterExecute.mockClear();
+      }
+    }, 60_000);
+
+    it("stops waiting for a provider that names a new time at every attempt 48 hours after the first wait, and offers a working Retry", async () => {
+      const { companyId, agentId, issueId } = await seedQueuedIssueRunFixture();
+      // Every attempt is refused with a new time 20 minutes ahead.
+      const named: string[] = [];
+      const lease = failLeaseAcquisition(3, input => {
+        named.push(new Date(Date.now() + 20 * 60_000).toISOString());
+        return new EnvironmentProviderUnavailableError({ environmentId: input.environment.id, environmentName: "Boat", driver: "sandbox",
+          evidence: { httpStatus: 429, unavailableUntil: named.at(-1)! }, cause: new JsonRpcCallError({ code: -32000, message: "resume refused",
+            data: { schema: "paperclip/environment-resume-error/v1", diagnostic: { httpStatus: 429, unavailableUntil: named.at(-1)! } } }) });
+      });
+      // The test cannot wait 48 hours: move the wait's first start back, and
+      // the recorded times into the past as the clock reaching them would.
+      const waitedFor = async (waitedMs: number) => {
+        const [waiting] = (await runsFor(agentId)).filter(run => run.status === "scheduled_retry");
+        expect(waiting).toMatchObject({ scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON });
+        const wait = waiting!.contextSnapshot?.[ENVIRONMENT_PROVIDER_WAIT_KEY] as Record<string, unknown>;
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...waiting!.contextSnapshot, [ENVIRONMENT_PROVIDER_WAIT_KEY]: { ...wait,
+          waitingSince: new Date(Date.now() - waitedMs).toISOString() } } }).where(eq(heartbeatRuns.id, waiting!.id));
+        for (const run of (await runsFor(agentId)).filter(row => row.status === "failed")) {
+          const result = run.resultJson as Record<string, unknown>;
+          const failure = result.providerFailure as Record<string, unknown>;
+          if (!failure.retryAt) continue;
+          await db.update(heartbeatRuns).set({ resultJson: { ...result, providerFailure: {
+            ...failure, retryAt: new Date(Date.now() - 1_000).toISOString() } } }).where(eq(heartbeatRuns.id, run.id));
+        }
+      };
+      try {
+        const heartbeat = heartbeatService(db);
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+
+        // 47 hours into the wait a new time is still honoured: the task keeps
+        // waiting for it, far past the 30-minute ceiling, with no Retry.
+        await waitedFor(47 * 60 * 60_000);
+        await promoteLatestScheduledRetry(heartbeat, agentId);
+        const stillWaiting = await runsFor(agentId);
+        expect(stillWaiting.map(run => [run.status, run.errorCode, run.scheduledRetryReason])).toEqual([
+          ["failed", "environment_provider_unavailable", null],
+          ["failed", "environment_provider_unavailable", ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON],
+          ["scheduled_retry", null, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON],
+        ]);
+        expect(stillWaiting[2]!.scheduledRetryAt!.toISOString()).toBe(named[1]);
+        expect(stillWaiting[1]!.resultJson).toMatchObject({ environmentProvider: { unavailableUntil: named[1] },
+          providerFailure: { retryAt: named[1], message: expect.stringContaining("continues this task automatically at that time") } });
+        const [stillWorking] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(stillWorking!.status).toBe("in_progress");
+        expect(await taskInterruptionPresentation(db, stillWorking!)).toMatchObject({ state: "working", canRetry: false });
+
+        // Past 48 hours plus the ordinary ceiling the next new time is not
+        // honoured: no further wait, and the run is an ordinary refusal.
+        await waitedFor(ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS + ENVIRONMENT_PROVIDER_WAIT.ceilingMs + 1_000);
+        await promoteLatestScheduledRetry(heartbeat, agentId);
+        const ended = await runsFor(agentId);
+        expect(ended.map(run => [run.status, run.errorCode])).toEqual(Array(3).fill(["failed", "environment_provider_unavailable"]));
+        expect(named).toHaveLength(3);
+        expect(lease.acquisitions.refused).toBe(3);
+        const lastResult = ended[2]!.resultJson as { environmentProvider?: Record<string, unknown>; providerFailure?: Record<string, unknown> };
+        expect(lastResult.environmentProvider).not.toHaveProperty("unavailableUntil");
+        expect(lastResult.providerFailure).not.toHaveProperty("retryAt");
+        expect(lastResult.providerFailure).toMatchObject({ httpStatus: 429, category: "rate_limit", retryability: "transient" });
+        expect(mockAdapterExecute).not.toHaveBeenCalled();
+
+        // The task ends as after any provider outage: blocked, with its cause and a Retry.
+        const blocked = await waitForValue(async () => {
+          const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+          return row?.status === "blocked" ? row : null;
+        });
+        expect(blocked).not.toBeNull();
+        const presentation = await taskInterruptionPresentation(db, blocked!);
+        expect(presentation).toMatchObject({ state: "failed", responsibility: "system", canRetry: true, observedRunId: ended[2]!.id,
+          providerFailure: { httpStatus: 429, phase: "startup", retryability: "transient" } });
+        expect(presentation?.providerFailure?.message).toContain("temporarily unavailable");
+        expect(presentation?.providerFailure?.message).not.toContain("automatically at that time");
+        expect(presentation?.retryWait).toBeUndefined();
+        const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        expect(notices.map(comment => (comment.presentation as { title?: string } | null)?.title))
+          .toContain("Environment provider was temporarily unavailable");
+        expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+
+        // A person's Retry starts a new wait and runs the task.
+        const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: "responsible-user",
+          idempotencyKey: randomUUID(), observedRunId: presentation!.observedRunId });
+        expect(receipt.accepted).toBe(true);
+        await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+        await heartbeat.drainActiveRunExecutions();
+        const retried = await waitForValue(async () => (await runsFor(agentId)).find(run => run.status === "succeeded") ?? null, 10_000);
+        expect(retried).not.toBeNull();
+        expect(lease.acquisitions.delegated).toBe(1);
+      } finally {
+        lease.restore();
+        mockAdapterExecute.mockClear();
+      }
+    }, 90_000);
 
     it("waits for the provider without a Retry, and offers a working Retry only after the 30-minute ceiling", async () => {
       const { companyId, agentId, issueId } = await seedQueuedIssueRunFixture();

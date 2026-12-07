@@ -898,7 +898,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
 
   async function seedReusablePluginSandboxLease(
     adapterType: string | null = null,
-    options: { timeoutMs?: number | null; defaultAcquireTimeoutMs?: number } = {},
+    options: { timeoutMs?: number | null; bridgeRequestTimeoutMs?: number; defaultAcquireTimeoutMs?: number } = {},
   ) {
     const pluginId = randomUUID();
     const { companyId, agentId, environment: baseEnvironment, runId } = await seedEnvironment();
@@ -906,6 +906,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       provider: "fake-plugin",
       image: "fake:test",
       ...(options.timeoutMs === null ? {} : { timeoutMs: options.timeoutMs ?? 1234 }),
+      ...(options.bridgeRequestTimeoutMs === undefined ? {} : { bridgeRequestTimeoutMs: options.bridgeRequestTimeoutMs }),
       reuseLease: true,
     };
     const environment: Environment = {
@@ -936,6 +937,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
             properties: {
               image: { type: "string" },
               timeoutMs: { type: "number" },
+              bridgeRequestTimeoutMs: { type: "number" },
               reuseLease: { type: "boolean" },
             },
           },
@@ -1011,13 +1013,45 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const input = { environment: seeded.environment, lease: seeded.reusableLease, operations: [] };
     await runtime[method]({ ...input, minimumTimeoutMs: 900_000 });
     expect(call.mock.calls[0]?.[1]).toBe(method === "syncIn" ? "environmentSyncIn" : "environmentSyncOut");
-    expect(call.mock.calls[0]?.[2]).toMatchObject({ config: { timeoutMs }, minimumTimeoutMs: 900_000 });
+    expect(call.mock.calls[0]?.[2]).toMatchObject({
+      config: { timeoutMs: method === "syncOut" ? Math.max(timeoutMs, 900_000) : timeoutMs },
+      minimumTimeoutMs: 900_000,
+    });
     expect(call.mock.calls[0]?.[3]).toBeGreaterThan(Math.max(900_000, timeoutMs));
     await runtime[method](input);
-    expect(call.mock.calls[1]?.[2]).toMatchObject({ config: { timeoutMs } });
+    expect(call.mock.calls[1]?.[2]).toMatchObject({
+      config: { timeoutMs: method === "syncOut" ? Math.max(timeoutMs, 300_000) : timeoutMs },
+    });
     expect(call.mock.calls[1]?.[2]).not.toHaveProperty("minimumTimeoutMs");
     expect(seeded.environment.config.timeoutMs).toBe(timeoutMs);
     expect((await environmentService(db).getById(seeded.environment.id))?.config.timeoutMs).toBe(timeoutMs);
+  });
+
+  it.each([
+    { method: "syncOut" as const, label: "no configured timeouts", bridgeRequestTimeoutMs: undefined, minimumTimeoutMs: undefined, configTimeoutMs: 300_000, rpcTimeoutMs: 330_000 },
+    { method: "syncOut" as const, label: "a larger bridge budget", bridgeRequestTimeoutMs: 600_000, minimumTimeoutMs: undefined, configTimeoutMs: 600_000, rpcTimeoutMs: 630_000 },
+    { method: "syncOut" as const, label: "a larger supplied minimum", bridgeRequestTimeoutMs: undefined, minimumTimeoutMs: 1_800_000, configTimeoutMs: 1_800_000, rpcTimeoutMs: 1_830_000 },
+    { method: "syncIn" as const, label: "no configured timeouts", bridgeRequestTimeoutMs: undefined, minimumTimeoutMs: undefined, configTimeoutMs: undefined, rpcTimeoutMs: 30_000 },
+  ])("applies the outbound-only timeout floor to $method with $label", async ({ method, bridgeRequestTimeoutMs, minimumTimeoutMs, configTimeoutMs, rpcTimeoutMs }) => {
+    const seeded = await seedReusablePluginSandboxLease(null, { timeoutMs: null, bridgeRequestTimeoutMs });
+    const call = vi.fn(async (..._args: unknown[]) => ({ operations: [] }));
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: vi.fn(() => true), call,
+      getWorker: vi.fn(() => ({ supportedMethods: ["environmentSyncIn", "environmentSyncOut"] })),
+    } as unknown as PluginWorkerManager });
+    await runtime[method]({ environment: seeded.environment, lease: seeded.reusableLease,
+      operations: [], ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }) });
+    const params = call.mock.calls[0]?.[2] as { config: Record<string, unknown> };
+    expect(call.mock.calls[0]?.[1]).toBe(method === "syncOut" ? "environmentSyncOut" : "environmentSyncIn");
+    expect({
+      configTimeoutMs: params.config.timeoutMs,
+      // An omitted RPC budget uses plugin-worker-manager's existing 30 s default.
+      rpcTimeoutMs: call.mock.calls[0]?.[3] ?? 30_000,
+    }).toEqual({ configTimeoutMs, rpcTimeoutMs });
+    if (method === "syncIn") expect(call.mock.calls[0]?.[3]).toBeUndefined();
+    expect(params.config.bridgeRequestTimeoutMs).toBe(bridgeRequestTimeoutMs);
+    expect(seeded.environment.config).not.toHaveProperty("timeoutMs");
+    expect((await environmentService(db).getById(seeded.environment.id))?.config).toEqual(seeded.environment.config);
   });
 
   it.each(["syncIn", "syncOut"] as const)("rejects invalid %s deadlines before a provider call", async method => {
@@ -1079,6 +1113,65 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(next.lease.providerLeaseId).not.toBe(first.lease.providerLeaseId);
     expect(workerManager.call).toHaveBeenCalledTimes(2);
     expect((await environmentService(db).getLeaseById(first.lease.id))?.status).toBe("failed");
+  });
+
+  it.each(["succeeded", "failed", "cancelled"])("passes the retained lease's last run outcome on acquisition reuse: %s", async status => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    const finishedAt = new Date("2026-01-02T03:04:05.000Z");
+    const call = vi.fn(async (_id: string, method: string) => {
+      if (method !== "environmentResumeLease" && method !== "environmentAcquireLease") throw new Error(`Unexpected plugin method: ${method}`);
+      return { providerLeaseId: seeded.reusableLease.providerLeaseId, metadata: { remoteCwd: "/workspace" } };
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+    } as unknown as PluginWorkerManager });
+    // Prime through real acquisition so the stored reuse identity matches the
+    // host-resolved runtime config, rather than a hand-constructed fingerprint.
+    await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
+    const input = { companyId: seeded.companyId, environment: seeded.environment,
+      issueId: null, agentId: seeded.agentId, adapterType: "paperclip_runner",
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" as const } };
+    const first = await runtime.acquireRunLease({ ...input, heartbeatRunId: seeded.runId });
+    await db.update(heartbeatRuns).set({ status, finishedAt }).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, first.lease.id));
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" });
+    const acquired = await runtime.acquireRunLease({ ...input, heartbeatRunId: nextRunId });
+    expect(acquired.lease.providerLeaseId).toBe(seeded.reusableLease.providerLeaseId);
+    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentResumeLease", expect.objectContaining({
+      leaseStatus: "retained", lastRun: { id: seeded.runId, status, finishedAt: finishedAt.toISOString() },
+    }), expect.any(Number));
+  });
+
+  it.each(["running", "failed"])("passes the active lease's own run during restart recovery: %s", async status => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    const finishedAt = status === "running" ? null : new Date("2026-01-02T03:04:05.000Z");
+    await db.update(heartbeatRuns).set({ status, finishedAt }).where(eq(heartbeatRuns.id, seeded.runId));
+    const call = vi.fn(async () => ({ providerLeaseId: seeded.reusableLease.providerLeaseId }));
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+    } as unknown as PluginWorkerManager });
+    await runtime.resumeRunLease({ environment: seeded.environment, lease: seeded.reusableLease });
+    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentResumeLease", expect.objectContaining({
+      leaseStatus: "active", lastRun: { id: seeded.runId, status, finishedAt: finishedAt?.toISOString() ?? null },
+    }), expect.any(Number));
+    expect((await environmentService(db).getLeaseById(seeded.reusableLease.id))?.status).toBe("active");
+  });
+
+  it("passes null lastRun when the resumed lease has no bound heartbeat run", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    await db.update(environmentLeases).set({ heartbeatRunId: null }).where(eq(environmentLeases.id, seeded.reusableLease.id));
+    const lease = (await environmentService(db).getLeaseById(seeded.reusableLease.id))!;
+    const call = vi.fn(async () => ({ providerLeaseId: lease.providerLeaseId }));
+    await environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+    } as unknown as PluginWorkerManager }).resumeRunLease({ environment: seeded.environment, lease });
+    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentResumeLease", expect.objectContaining({
+      leaseStatus: "active", lastRun: null,
+    }), expect.any(Number));
   });
 
   it("acquires and resumes a reusable lease after a task changes from per-turn to warm", async () => {
@@ -1532,6 +1625,145 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(next.lease.providerLeaseId).toBe(shouldResume ? "projectless-1" : "projectless-2");
     expect(acquisitions).toBe(shouldResume ? 1 : 2);
     expect(call.mock.calls.filter((entry) => entry[1] === "environmentResumeLease")).toHaveLength(shouldResume ? 1 : 0);
+  });
+
+  describe("per-turn keep-up", () => {
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    async function keepUpFixture(input: { minutes: string; listed: boolean; runStatus: string; echoLeaseMetadata?: boolean }) {
+      const seeded = await seedReusablePluginSandboxLease();
+      await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
+      vi.stubEnv("PAPERCLIP_PER_TURN_KEEPUP_MINUTES", input.minutes);
+      vi.stubEnv("PAPERCLIP_PER_TURN_KEEPUP_ENVIRONMENT_IDS", input.listed ? `other-env, ${seeded.environment.id}` : "other-env");
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Per-turn chat",
+        status: "in_progress", assigneeAgentId: seeded.agentId });
+      let acquisitions = 0;
+      const call = vi.fn(async (_pluginId: string, method: string, _params?: Record<string, unknown>) => {
+        if (method === "environmentAcquireLease") return {
+          providerLeaseId: `keepup-${++acquisitions}`, metadata: { remoteCwd: "/workspace" },
+        };
+        // Boat 0.3.0 spreads the lease metadata it was sent into its resume result.
+        if (method === "environmentResumeLease") return { providerLeaseId: "keepup-1", metadata: {
+          ...(input.echoLeaseMetadata ? _params?.leaseMetadata as Record<string, unknown> : {}), remoteCwd: "/workspace" } };
+        if (method === "environmentStopLease") return { providerLeaseId: "keepup-1", state: "stopped" };
+        throw new Error(`Unexpected keep-up lease method: ${method}`);
+      });
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+        isRunning: () => true, call,
+        getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
+      } as unknown as PluginWorkerManager });
+      const first = await runtime.acquireRunLease({
+        companyId: seeded.companyId, environment: seeded.environment, issueId,
+        agentId: seeded.agentId, heartbeatRunId: seeded.runId, persistedExecutionWorkspace: null,
+      });
+      await db.update(heartbeatRuns).set({ status: input.runStatus }).where(eq(heartbeatRuns.id, seeded.runId));
+      const methods = (method: string) => call.mock.calls.filter(entry => entry[1] === method);
+      const leaseRow = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
+      return { seeded, issueId, runtime, first, methods, leaseRow, acquisitions: () => acquisitions };
+    }
+
+    it.each([
+      ["N=0", "0", true],
+      ["environment not listed", "30", false],
+      ["invalid minutes", "thirty", true],
+    ] as const)("stops at the end of a per-turn run exactly as before: %s", async (_name, minutes, listed) => {
+      const f = await keepUpFixture({ minutes, listed, runStatus: "succeeded" });
+      const released = await f.runtime.releaseRunLeases(f.seeded.runId, "released", undefined, "stop_and_retain", undefined,
+        { perTurnKeepUp: true });
+      expect(f.methods("environmentStopLease")).toHaveLength(1);
+      expect(released.map(entry => entry.providerResourceDisposition)).toEqual(["stop_and_retain"]);
+      const row = await f.leaseRow(f.first.lease.id);
+      expect(row).toMatchObject({ status: "released", cleanupStatus: "success" });
+      expect(row.metadata?.perTurnKeepUp).toBeUndefined();
+      expect(row.metadata?.remoteExecutionTermination).toMatchObject({ state: "stopped" });
+    });
+
+    it("defers the stop of a per-turn run that ended well, and the next run takes the running box", async () => {
+      const f = await keepUpFixture({ minutes: "30", listed: true, runStatus: "succeeded" });
+      const before = Date.now();
+      const released = await f.runtime.releaseRunLeases(f.seeded.runId, "released", undefined, "stop_and_retain", undefined,
+        { perTurnKeepUp: true });
+      expect(f.methods("environmentStopLease")).toHaveLength(0);
+      expect(released.map(entry => entry.providerResourceDisposition)).toEqual(["keep_running"]);
+      const kept = await f.leaseRow(f.first.lease.id);
+      expect(kept).toMatchObject({ status: "retained", cleanupStatus: "success", leasePolicy: "reuse_by_environment" });
+      const keepUp = kept.metadata?.perTurnKeepUp as { dueAtMs: number; owner: string; stopOwed: boolean; runId: string };
+      expect(keepUp).toMatchObject({ owner: "server", stopOwed: true, runId: f.seeded.runId, keepUpMinutes: 30 });
+      expect(keepUp.dueAtMs).toBeGreaterThanOrEqual(before + 30 * 60_000);
+      expect(keepUp.dueAtMs).toBeLessThanOrEqual(Date.now() + 30 * 60_000);
+
+      const nextRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: f.seeded.companyId, agentId: f.seeded.agentId,
+        status: "running" });
+      const next = await f.runtime.acquireRunLease({
+        companyId: f.seeded.companyId, environment: f.seeded.environment, issueId: f.issueId,
+        agentId: f.seeded.agentId, heartbeatRunId: nextRunId, persistedExecutionWorkspace: null,
+      });
+      // Resumed as a running box: no new box, no stop, the resume saw it retained.
+      expect(next.lease.providerLeaseId).toBe("keepup-1");
+      expect(f.acquisitions()).toBe(1);
+      expect(f.methods("environmentResumeLease")).toHaveLength(1);
+      expect(f.methods("environmentResumeLease")[0]![2]).toMatchObject({ leaseStatus: "retained" });
+      expect(f.methods("environmentStopLease")).toHaveLength(0);
+      expect(next.lease.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "resumed" });
+      // The owed stop was cancelled by the take, and the old row handed over.
+      const old = await f.leaseRow(f.first.lease.id);
+      expect(old.status).toBe("expired");
+      expect(old.metadata?.perTurnKeepUp).toBeUndefined();
+      expect(old.metadata?.perTurnKeepUpTaken).toMatchObject({ runId: nextRunId, dueAt: (kept.metadata?.perTurnKeepUp as { dueAt: string }).dueAt });
+    });
+
+    it("renews keep-up on every follow-up: the next lease never carries the predecessor's owed stop (provider echo)", async () => {
+      const f = await keepUpFixture({ minutes: "30", listed: true, runStatus: "succeeded", echoLeaseMetadata: true });
+      await f.runtime.releaseRunLeases(f.seeded.runId, "released", undefined, "stop_and_retain", undefined, { perTurnKeepUp: true });
+      const nextRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: f.seeded.companyId, agentId: f.seeded.agentId,
+        status: "running" });
+      const next = await f.runtime.acquireRunLease({
+        companyId: f.seeded.companyId, environment: f.seeded.environment, issueId: f.issueId,
+        agentId: f.seeded.agentId, heartbeatRunId: nextRunId, persistedExecutionWorkspace: null,
+      });
+      // The server never sends its keep-up records to the provider, nor accepts them back.
+      const sent = f.methods("environmentResumeLease")[0]![2] as { leaseMetadata?: Record<string, unknown> };
+      expect(sent.leaseMetadata?.perTurnKeepUp).toBeUndefined();
+      expect(next.lease.metadata?.perTurnKeepUp).toBeUndefined();
+      expect(next.lease.metadata?.perTurnKeepUpTaken).toBeUndefined();
+      expect(next.lease.metadata?.perTurnKeepUpResumed).toEqual({ runId: nextRunId, road: "taken" });
+
+      // The follow-up ended well: it owes its OWN stop, N minutes after its own end.
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, nextRunId));
+      const released = await f.runtime.releaseRunLeases(nextRunId, "released", undefined, "stop_and_retain", undefined,
+        { perTurnKeepUp: true });
+      expect(released.map(entry => entry.providerResourceDisposition)).toEqual(["keep_running"]);
+      expect(f.methods("environmentStopLease")).toHaveLength(0);
+      const renewed = await f.leaseRow(next.lease.id);
+      expect(renewed.status).toBe("retained");
+      expect(renewed.metadata?.perTurnKeepUp).toMatchObject({ runId: nextRunId, stopOwed: true, owner: "server" });
+    });
+
+    it.each([
+      ["failed run", "failed", "failed", false],
+      ["timed-out run", "timed_out", "failed", false],
+      ["cancelled run", "cancelled", "expired", true],
+      ["run row not committed", "running", "released", false],
+      ["explicit stop of active work", "succeeded", "released", true],
+    ] as const)("stops now when the run did not end well: %s", async (_name, runStatus, releaseStatus, cancel) => {
+      const f = await keepUpFixture({ minutes: "30", listed: true, runStatus });
+      await f.runtime.releaseRunLeases(f.seeded.runId, releaseStatus, undefined, "stop_and_retain", cancel || undefined,
+        { perTurnKeepUp: true });
+      expect(f.methods("environmentStopLease")).toHaveLength(1);
+      const row = await f.leaseRow(f.first.lease.id);
+      expect(row.status).toBe("released");
+      expect(row.metadata?.perTurnKeepUp).toBeUndefined();
+    });
+
+    it("stops now when the release does not offer keep-up (any other release road)", async () => {
+      const f = await keepUpFixture({ minutes: "30", listed: true, runStatus: "succeeded" });
+      await f.runtime.releaseRunLeases(f.seeded.runId, "released", undefined, "stop_and_retain");
+      expect(f.methods("environmentStopLease")).toHaveLength(1);
+      expect((await f.leaseRow(f.first.lease.id)).status).toBe("released");
+    });
   });
 
   it.each(["pending", "inline", "foreign scope", "foreign environment", "foreign run", "malformed", "deleted environment", "forged error", "invalid diagnostic", "old worker"])("retains uncertain plugin creation for durable cleanup: %s", async (mode) => {

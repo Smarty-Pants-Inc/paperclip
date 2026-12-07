@@ -1,3 +1,4 @@
+import { TaskChatAnswerSlot, TaskChatPlacedAnswer, taskChatAuthoredAt } from "./TaskChatAnswerPlacement";
 import { useId, useState, type ReactNode } from "react";
 import { completedActivitySummary } from "./completed-activity-summary";
 import {
@@ -30,9 +31,12 @@ import {
 } from "./TaskChatProtocolActivityRow";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
+import { TaskChatThinking } from "./TaskChatThinking";
+import { useInlineReasoning } from "./reasoning-display";
 import { latestReasoningHeadline } from "./reasoning-summary";
 import { retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
+import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { useTaskReferenceLabel, withTaskReference } from "./task-reference";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -249,9 +253,13 @@ function ActivityRowContent({
   active: boolean;
   taskLabel?: string;
 }) {
-  const row = presentation(item, active, taskLabel);
+  const presented = presentation(item, active, taskLabel);
   const shimmer = useTaskChatShimmer(item.id);
-  if (!row) return null;
+  const dockRunId = useTaskChatSessionRun();
+  if (!presented) return null;
+  // The pinned line owns the live verb and motion; retain the icon and subject.
+  const row = dockRunId && presented.running ? { ...presented, running: false,
+    label: presented.target ? "" : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
   const exitCode = "exitCode" in row ? row.exitCode : null;
@@ -595,8 +603,43 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
   );
 }
 
+/** Keep reasoning in chronological prose while leaving tool history inspectable. */
+export function TaskChatRunnerActivityGroup(props: {
+  item: TaskChatActivityPhaseItem;
+  defaultExpanded?: boolean;
+}) {
+  const inline = useInlineReasoning();
+  const { item } = props;
+  if (!inline) return <FoldedActivityGroup {...props} />;
+  // Keep the inline tree's shape when the first reasoning line arrives: same wrapper, same key as flush() gives.
+  if (!item.items.some(activity => activity.kind === "thinking" && activity.lines.some(line => line.trim()))) {
+    const id = `${item.id}:${item.items[0]?.id ?? "commentary"}`;
+    return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...props} item={{ ...item, id }} /></div>;
+  }
+  const rows: ReactNode[] = [];
+  let pending: Activity[] = [];
+  let interstitial = item.interstitial;
+  const flush = () => {
+    if (!pending.length && !interstitial) return;
+    const id = `${item.id}:${pending[0]?.id ?? "commentary"}`;
+    rows.push(<FoldedActivityGroup key={id} {...props} item={{ ...item, id, interstitial, items: pending,
+      active: item.active && pending.at(-1) === item.items.at(-1) }} />);
+    pending = [];
+    interstitial = undefined;
+  };
+  for (const activity of item.items) {
+    if (activity.kind === "thinking" && activity.lines.some(line => line.trim())) {
+      flush();
+      rows.push(<TaskChatThinking key={activity.id} item={activity} inline
+        active={item.active && activity === item.items.at(-1) && Boolean(activity.streaming)} />);
+    } else pending.push(activity);
+  }
+  flush();
+  return <div className="flex min-w-0 flex-col gap-2">{rows}</div>;
+}
+
 /** One rolling activity between commentary messages, with persistent optional history. */
-export function TaskChatRunnerActivityGroup({
+function FoldedActivityGroup({
   item,
   defaultExpanded = false,
 }: {
@@ -608,10 +651,15 @@ export function TaskChatRunnerActivityGroup({
     defaultExpanded,
   );
   const historyId = useId();
+  const dockRunId = useTaskChatSessionRun();
   const activities = item.items.filter(
-    (activity) => presentation(activity, false) !== null,
+    (activity) => presentation(activity, false) !== null &&
+      !(dockRunId && activity.kind === "thinking" && !activity.lines.some(line => line.trim())),
   );
   const latest = activities.at(-1);
+  // Whole prose can leave finished work in the trailing live phase. Its
+  // expanded title still names that work; the collapsed live row is unchanged.
+  const showSummary = !item.active || (expanded && !activities.some((activity) => presentation(activity, true)?.running));
   const summary = completedActivitySummary(activities);
   const SummaryIcon = summary.icon;
   const countLabel = `${activities.length} ${activities.length === 1 ? "activity" : "activities"}`;
@@ -630,7 +678,7 @@ export function TaskChatRunnerActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <div
+        <TaskChatPlacedAnswer itemId={item.interstitial.id} atMs={taskChatAuthoredAt(item.interstitial)}><div
           className="min-w-0 px-1 text-sm text-foreground/90"
           data-testid="task-chat-phase-interstitial"
           data-reply-run={item.interstitial.channel === "final" ? item.interstitial.sourceRunId : undefined}
@@ -639,8 +687,9 @@ export function TaskChatRunnerActivityGroup({
           <MarkdownBody softBreaks linkIssueReferences>
             {item.interstitial.text}
           </MarkdownBody>
-        </div>
+        </div></TaskChatPlacedAnswer>
       ) : null}
+      <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />
       {latest ? (
         <div className="min-w-0">
           <button
@@ -650,9 +699,9 @@ export function TaskChatRunnerActivityGroup({
             onClick={() => setExpanded(!expanded)}
             aria-expanded={expanded}
             aria-controls={expanded ? historyId : undefined}
-            aria-label={`${expanded ? "Collapse" : "Expand"} ${item.active ? countLabel : `${summary.fullLabel.toLowerCase()} (${countLabel})`}`}
+            aria-label={`${expanded ? "Collapse" : "Expand"} ${showSummary ? `${summary.fullLabel.toLowerCase()} (${countLabel})` : countLabel}`}
           >
-            {!item.active ? (
+            {showSummary ? (
               <span
                 className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs"
                 data-completed-summary

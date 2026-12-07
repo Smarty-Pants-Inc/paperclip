@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -26,6 +26,11 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import { secretService } from "../services/secrets.js";
+import { piRpcThinking, resolvePaperclipRunnerNativeProviderInput } from "../services/native-runtime/provider-profile.js";
+import * as providerPack from "../services/native-runtime/remote-provider-pack.js";
+import { fingerprintEnvironmentSandboxProviderConfig, SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "../services/environment-custom-image-runtime.js";
+import { resolveEnvironmentDriverConfigForRuntime } from "../services/environment-config.js";
+import { environmentService } from "../services/environments.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -73,6 +78,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
   const secretsTmpDir = path.join(os.tmpdir(), `paperclip-agent-hire-auth-inheritance-${randomUUID()}`);
 
   beforeAll(async () => {
+    // These route rows exercise configuration persistence, not provider-pack installation.
+    vi.spyOn(providerPack, "installedNativePiDriverAvailable").mockResolvedValue(true);
     mkdirSync(secretsTmpDir, { recursive: true });
     process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = path.join(secretsTmpDir, "master.key");
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-agent-hire-auth-inheritance-");
@@ -96,6 +103,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
   });
 
   afterAll(async () => {
+    vi.restoreAllMocks();
     await tempDb?.cleanup();
     if (previousKeyFile === undefined) {
       delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
@@ -152,6 +160,178 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
   function childEnvOf(res: request.Response): Record<string, unknown> {
     return ((res.body.agent?.adapterConfig as { env?: Record<string, unknown> } | undefined)?.env) ?? {};
   }
+
+  // Keep reason: BUGS-78 privacy barrier; inspect the persisted hire before any lifecycle worker or task run.
+  describe("BUGS-78 privacy inheritance", () => {
+    it.each([false, true].flatMap(requireApproval => ["explicit-local", "explicit-native", "caller-native"].flatMap(road => ["string", "plain-binding"].map(binding => ({ requireApproval, road, binding })))))(
+      "persists false before first run ($road, approval=$requireApproval, $binding)", async ({ requireApproval, road, binding }) => {
+        const companyId = await seedCompany();
+        await db.update(companies).set({ requireBoardApprovalForNewAgents: requireApproval }).where(eq(companies.id, companyId));
+        const native = road !== "explicit-local";
+        const parent = await seedParentAgent(companyId, native ? "paperclip_runner" : "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? "false" : { type: "plain", value: "false" },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        if (native) await db.update(agents).set({ adapterConfig: {
+          ...parent.adapterConfig, provider: "pi_rpc", model: "paperclip/claude-opus-5-5",
+        } }).where(eq(agents.id, parent.id));
+
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Privacy child", role: "engineer", adapterType: native ? "paperclip_runner" : "codex_local",
+          ...(road === "caller-native" ? { inheritRuntimeFrom: "caller" } : native ? { adapterConfig: { provider: "pi_rpc" } } : {}),
+        });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe(requireApproval ? "pending_approval" : "preparing");
+        if (requireApproval) {
+          expect(res.body.approval.payload.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+          expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        }
+      },
+    );
+
+    // catch: BUGS-78 patch A — case/whitespace variants must be private at persistence, before run 1.
+    it.each(["False", " FALSE "].flatMap(value => ["string", "plain-binding"].flatMap(binding => [false, true].map(requireApproval => ({ value, binding, requireApproval })))))(
+      "patch A persists canonical false before run 1 ($value, $binding, approval=$requireApproval)", async ({ value, binding, requireApproval }) => {
+        const companyId = await seedCompany();
+        await db.update(companies).set({ requireBoardApprovalForNewAgents: requireApproval }).where(eq(companies.id, companyId));
+        const parent = await seedParentAgent(companyId, "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? value : { type: "plain", value },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Normalized privacy child", role: "engineer", adapterType: "codex_local",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe(requireApproval ? "pending_approval" : "preparing");
+        if (requireApproval) {
+          expect(res.body.approval.payload.adapterConfig.env).toEqual(child!.adapterConfig.env);
+          expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig.env).toEqual(child!.adapterConfig.env);
+        }
+      },
+    );
+
+    it.each(["true", "0", "off"].flatMap(value => ["string", "plain-binding"].map(binding => ({ value, binding }))))(
+      "patch A copies nothing for $value ($binding)", async ({ value, binding }) => {
+        const companyId = await seedCompany();
+        const parent = await seedParentAgent(companyId, "codex_local", {
+          LANGFUSE_TRACING_ENABLED: binding === "string" ? value : { type: "plain", value },
+          UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
+        });
+        const res = await hire(agentActor(companyId, parent.id), companyId, {
+          name: "Non-restricting privacy child", role: "engineer", adapterType: "codex_local",
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(201);
+        const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+        expect(child!.adapterConfig).not.toHaveProperty("env");
+        expect(child!.lastHeartbeatAt).toBeNull();
+        expect(child!.lifecycleState).toBe("preparing");
+      },
+    );
+
+    it.each([undefined, "true", true, false, "false ", { type: "plain", value: "true" }, { type: "plain", value: false }, { type: "secret_ref", secretId: randomUUID() }])("does not copy a non-restricting parent value %j or add an empty env", async value => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", value === undefined ? {} : { LANGFUSE_TRACING_ENABLED: value });
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Unchanged child", role: "engineer", adapterType: "codex_local",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      if (value === "false ") expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+      else expect(child!.adapterConfig).not.toHaveProperty("env");
+    });
+
+    it.each(["codex_local", "paperclip_runner"])("still refuses agent-supplied true for %s when the parent is false", async adapterType => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, adapterType, { LANGFUSE_TRACING_ENABLED: "false" });
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Refused child", role: "engineer", adapterType,
+        adapterConfig: { ...(adapterType === "paperclip_runner" ? { provider: "pi_rpc" } : {}), env: { LANGFUSE_TRACING_ENABLED: "true" } },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("host-executed local adapter settings (env)");
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+    });
+
+    it.each([undefined, "true", "false"])("leaves a board hire's own privacy value %j unchanged", async value => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      const res = await hire(userActor(), companyId, {
+        name: "Board child", role: "engineer", adapterType: "codex_local", reportsTo: parent.id,
+        ...(value === undefined ? {} : { adapterConfig: { env: { LANGFUSE_TRACING_ENABLED: value } } }),
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      if (value === undefined) expect(child!.adapterConfig).not.toHaveProperty("env");
+      else expect(child!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value } });
+    });
+
+    it.each(["true", "false"])("only tightens an already-allowed HTTP child's %s and preserves its other env", async value => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      // HTTP already permits agent-authored env. This does not relax the local/native guard.
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "HTTP privacy child", role: "engineer", adapterType: "http",
+        adapterConfig: { url: "https://fixture.example.test", env: { LANGFUSE_TRACING_ENABLED: value, KEEP_ME: "fixture" } },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      expect(child!.adapterConfig.env).toEqual({
+        LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" }, KEEP_ME: { type: "plain", value: "fixture" },
+      });
+    });
+
+    it("preserves the existing credential seam while adding privacy across harness choices", async () => {
+      const companyId = await seedCompany();
+      const secret = await createCompanySecret(companyId, "fixture-model-key");
+      const parent = await seedParentAgent(companyId, "codex_local", {
+        LANGFUSE_TRACING_ENABLED: "false", OPENAI_API_KEY: secretRef(secret.id),
+      });
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Private native Codex child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.4" },
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      const env = child!.adapterConfig.env as Record<string, unknown>;
+      expect(env.LANGFUSE_TRACING_ENABLED).toEqual({ type: "plain", value: "false" });
+      expect(env.OPENAI_API_KEY).toMatchObject({ type: "secret_ref", secretId: secret.id });
+    });
+
+    it("carries a saved child's canonical plain binding onward to its own hire", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      const child = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "First generation", role: "engineer", adapterType: "codex_local",
+      });
+      expect(child.status, JSON.stringify(child.body)).toBe(201);
+      await db.update(agents).set({ permissions: { canCreateAgents: true } }).where(eq(agents.id, child.body.agent.id));
+      const grandchild = await hire(agentActor(companyId, child.body.agent.id), companyId, {
+        name: "Second generation", role: "engineer", adapterType: "codex_local",
+      });
+      expect(grandchild.status, JSON.stringify(grandchild.body)).toBe(201);
+      const [saved] = await db.select().from(agents).where(eq(agents.id, grandchild.body.agent.id));
+      expect(saved!.adapterConfig.env).toEqual({ LANGFUSE_TRACING_ENABLED: { type: "plain", value: "false" } });
+    });
+
+    it("reads only the authenticated caller, not the reportsTo agent from the request", async () => {
+      const companyId = await seedCompany();
+      const other = await seedParentAgent(companyId, "codex_local", { LANGFUSE_TRACING_ENABLED: "false" });
+      const caller = await seedParentAgent(companyId, "codex_local", {});
+      const res = await hire(agentActor(companyId, caller.id), companyId, {
+        name: "Caller-owned child", role: "engineer", adapterType: "codex_local", reportsTo: other.id,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      expect(child!.adapterConfig).not.toHaveProperty("env");
+    });
+  });
 
   it("inherits the parent secret_ref for a codex_local hire with no env, and derives the child binding", async () => {
     const companyId = await seedCompany();
@@ -512,6 +692,308 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(Object.keys(childEnvOf(res))).toHaveLength(0);
   });
 
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
+    [
+      { provider: "codex", model: undefined, key: "modelReasoningEffort" },
+      { provider: "codex", model: "gpt-6.1-sol", key: "modelReasoningEffort" },
+      { provider: "acpx", acpxAgent: "claude", key: "modelReasoningEffort" },
+      { provider: "acpx", acpxAgent: "grok", key: "reasoningEffort" },
+    ].flatMap(kind => [undefined, null, "", "auto", "high", "unknown", 5].map(level => ({ endpoint, ...kind, level }))),
+  ))("$endpoint $provider/$acpxAgent persists or refuses $key=$level", async ({ endpoint, key, level, ...kind }) => {
+    const companyId = await seedCompany();
+    const res = await request(createApp(db, userActor())).post(`/api/companies/${companyId}/${endpoint}`).send({
+      name: "Reasoning Child", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { ...kind, [key]: level },
+    });
+    if (level === "unknown" || typeof level === "number") {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      return;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    const expected = level === "high" ? "high" : "medium";
+    expect(child!.adapterConfig[key]).toBe(expected);
+    expect(responseAgent.adapterConfig[key]).toBe(expected);
+    if (kind.provider === "codex") {
+      expect(child!.adapterConfig.model).toBe(kind.model ?? "claude-opus-5-5");
+      expect(responseAgent.adapterConfig.model).toBe(kind.model ?? "claude-opus-5-5");
+    }
+    const native = resolvePaperclipRunnerNativeProviderInput({ backend: kind.provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig });
+    const nativeKey = kind.acpxAgent === "claude" ? "claudeEffort" : kind.acpxAgent === "grok" ? "grokEffort" : "codexReasoningEffort";
+    expect(native).toMatchObject({ [nativeKey]: expected });
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint => [
+    { adapterType: "codex_local", key: "modelReasoningEffort" },
+    { adapterType: "claude_local", key: "effort" },
+    { adapterType: "grok_local", key: "reasoningEffort" },
+  ].flatMap(kind => [undefined, "high", "unknown"].map(level => ({ endpoint, ...kind, level })))))
+  ("legacy $endpoint $adapterType persists or refuses $key=$level", async ({ endpoint, adapterType, key, level }) => {
+    const companyId = await seedCompany();
+    const res = await request(createApp(db, userActor())).post(`/api/companies/${companyId}/${endpoint}`).send({
+      name: "Legacy Reasoning Child", role: "engineer", adapterType, runner: "legacy", adapterConfig: { [key]: level },
+    });
+    if (level === "unknown") {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      return;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    expect(child!.adapterConfig[key]).toBe(level ?? "medium");
+    if (adapterType === "codex_local" || adapterType === "claude_local") {
+      expect(child!.adapterConfig.model).toBe("claude-opus-5-5");
+      expect(responseAgent.adapterConfig.model).toBe("claude-opus-5-5");
+    }
+  });
+
+  it.each(["codex", "pi_rpc"] as const)("%s explicit hires inherit only an omitted environment", async provider => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    const environmentId = randomUUID();
+    await db.insert(environments).values({ id: environmentId, name: "Parent local", driver: "local" });
+    await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, parent.id));
+    for (const requestedEnvironment of [undefined, null, environmentId]) {
+      if (requestedEnvironment === environmentId) {
+        await db.update(agents).set({ defaultEnvironmentId: null }).where(eq(agents.id, parent.id));
+      }
+      const res = await hire(agentActor(companyId, parent.id), companyId, {
+        name: "Environment Child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider, ...(provider === "codex" && requestedEnvironment === environmentId ? { model: "gpt-6.1-sol" } : {}), ...(requestedEnvironment === environmentId
+          ? { [provider === "codex" ? "modelReasoningEffort" : "piRpcThinkingLevel"]: "high" } : {}) },
+        defaultEnvironmentId: requestedEnvironment,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+      const expectedEnvironment = requestedEnvironment === undefined ? environmentId : requestedEnvironment;
+      expect(child!.defaultEnvironmentId).toBe(expectedEnvironment);
+      expect(res.body.agent.defaultEnvironmentId).toBe(expectedEnvironment);
+      if (provider === "codex") expect(child!.adapterConfig.model)
+        .toBe(requestedEnvironment === environmentId ? "gpt-6.1-sol" : "claude-opus-5-5");
+      expect(child!.adapterConfig[provider === "codex" ? "modelReasoningEffort" : "piRpcThinkingLevel"])
+        .toBe(requestedEnvironment === environmentId ? "high" : "medium");
+    }
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
+    [undefined, "auto", "legacy"].flatMap(runner => ["sandbox", "local"].map(driver => ({ endpoint, runner, driver }))),
+  ))("Codex card $endpoint on $driver with runner $runner", async ({ endpoint, runner, driver }) => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    const environmentId = randomUUID();
+    await db.insert(environments).values({ id: environmentId, name: "Plugin computer", driver,
+      config: driver === "sandbox" ? { provider: "example-sandbox" } : {} });
+    await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, parent.id));
+    const res = await request(createApp(db, endpoint === "agents" ? userActor() : agentActor(companyId, parent.id)))
+      .post(`/api/companies/${companyId}/${endpoint}`).send({
+        name: "Codex card child", role: "engineer", adapterType: "codex_local", runner,
+        adapterConfig: { dangerouslyBypassApprovalsAndSandbox: true },
+        ...(endpoint === "agents" ? { defaultEnvironmentId: environmentId } : {}),
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    expect(child).toMatchObject({ defaultEnvironmentId: environmentId,
+      adapterType: runner === "legacy" ? "codex_local" : "paperclip_runner", adapterConfig: { modelReasoningEffort: "medium" } });
+    if (runner === "legacy") return expect(child!.adapterConfig.dangerouslyBypassApprovalsAndSandbox).toBe(true);
+    expect(child!.adapterConfig).toMatchObject({ provider: "codex", model: expect.stringMatching(/\S/) });
+    expect(child!.adapterConfig).not.toHaveProperty("dangerouslyBypassApprovalsAndSandbox");
+    expect(responseAgent.adapterConfig).not.toHaveProperty("dangerouslyBypassApprovalsAndSandbox");
+  });
+
+  it.each(["gpt-6.1-sol", undefined])("caller-runtime Codex preserves reasoning effort with caller model %s", async model => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    const environmentId = randomUUID();
+    await db.insert(environments).values({ id: environmentId, name: "Caller local", driver: "local" });
+    await db.update(agents).set({ adapterConfig: {
+      provider: "codex", model, modelReasoningEffort: "high",
+    }, defaultEnvironmentId: environmentId }).where(eq(agents.id, parent.id));
+    const res = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "Inherited Codex Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+    expect(child!.adapterConfig.modelReasoningEffort).toBe("high");
+    expect(child!.adapterConfig.model).toBe(model ?? "gpt-6.1-sol");
+    expect(child!.defaultEnvironmentId).toBe(environmentId);
+  });
+
+  it.each(["reasoningEffort", "effort"])("Codex uses a named %s alias and refuses a masked invalid alias", async key => {
+    const companyId = await seedCompany();
+    const payload = { name: "Alias Child", role: "engineer", adapterType: "paperclip_runner" };
+    const app = createApp(db, userActor());
+    const res = await request(app).post(`/api/companies/${companyId}/agents`).send({
+      ...payload, adapterConfig: { provider: "codex", [key]: "high" },
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.adapterConfig.modelReasoningEffort).toBe("high");
+    const invalid = await request(app).post(`/api/companies/${companyId}/agents`).send({
+      ...payload, adapterConfig: { provider: "codex", modelReasoningEffort: "low", [key]: "unknown" },
+    });
+    expect(invalid.status, JSON.stringify(invalid.body)).toBe(422);
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+  });
+
+  it.each([
+    { name: "defaults rather than copying the caller level", board: false, callerLevel: "xhigh", requestedLevel: undefined, expectedLevel: "medium" },
+    { name: "keeps an explicitly named level", board: false, callerLevel: "xhigh", requestedLevel: "low", expectedLevel: "low" },
+    { name: "defaults a board hire", board: true, callerLevel: "xhigh", requestedLevel: undefined, expectedLevel: "medium" },
+    { name: "defaults when the caller has no level", board: false, callerLevel: undefined, requestedLevel: undefined, expectedLevel: "medium" },
+  ])("pi_rpc hire thinking level: $name", async ({ board, callerLevel, requestedLevel, expectedLevel }) => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "pi_rpc", model: "openai-codex/gpt-5.6", ...(callerLevel ? { piRpcThinkingLevel: callerLevel } : {}),
+    } }).where(eq(agents.id, parent.id));
+    const res = await hire(board ? userActor() : agentActor(companyId, parent.id), companyId, {
+      name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "openai-codex/gpt-5.6", ...(requestedLevel ? { piRpcThinkingLevel: requestedLevel } : {}) },
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+    expect(child!.adapterConfig.piRpcThinkingLevel).toBe(expectedLevel);
+    expect(child!.adapterConfig.model).toBe("openai-codex/gpt-5.6");
+    expect(res.body.agent.adapterConfig.piRpcThinkingLevel).toBe(expectedLevel);
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
+    ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"].flatMap(key =>
+      ["high", "low", "off", 5, "unknown"].map(level => ({ endpoint, key, level })),
+    ),
+  ))("pi_rpc $endpoint honors or refuses $key=$level", async ({ endpoint, key, level }) => {
+    const companyId = await seedCompany();
+    const res = await request(createApp(db, userActor()))
+      .post(`/api/companies/${companyId}/${endpoint}`).send({
+        name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "pi_rpc", [key]: level },
+      });
+    if (typeof level !== "string" || level === "unknown") {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toContain(key);
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      return;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    expect(child!.adapterConfig.piRpcThinkingLevel).toBe(level);
+    expect(responseAgent.adapterConfig.piRpcThinkingLevel).toBe(level);
+    expect(resolvePaperclipRunnerNativeProviderInput({
+      backend: "pi_rpc", adapterConfig: child!.adapterConfig,
+    })).toMatchObject({ provider: "pi_rpc", piRpcThinkingLevel: level });
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint => [
+    { config: { piThinkingLevel: "high" }, expected: "high" },
+    { config: { thinking: "low" }, expected: "low" },
+    { config: { piRpcThinkingLevel: "auto", piThinkingLevel: "high" }, expected: "high" },
+    { config: {}, expected: "medium" },
+    { config: { extraArgs: ["--verbose"] }, expected: null },
+    { config: { args: ["--verbose"] }, expected: null },
+    { config: { command: "custom-pi" }, expected: null },
+    { config: { stdoutLogMode: "full" }, expected: null },
+    { config: { model: "unqualified" }, expected: null },
+    { config: { piThinkingLevel: "unknown" }, expected: null },
+    { config: { piRpcThinkingLevel: "low", thinking: "unknown" }, expected: null },
+  ].map(row => ({ endpoint, ...row }))))("direct pi_rpc $endpoint validates and stores $config", async ({ endpoint, config, expected }) => {
+    const companyId = await seedCompany();
+    const res = await request(createApp(db, userActor())).post(`/api/companies/${companyId}/${endpoint}`).send({
+      name: "Native Pi Child", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "paperclip/claude-opus-5-5", ...config },
+    });
+    const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(res.status, JSON.stringify(res.body)).toBe(expected === null ? 422 : 201);
+    if (expected === null) {
+      expect(rows).toHaveLength(0);
+      return;
+    }
+    expect(rows).toHaveLength(1);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    expect(rows[0]!.adapterConfig.piRpcThinkingLevel).toBe(expected);
+    expect(responseAgent.adapterConfig.piRpcThinkingLevel).toBe(expected);
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: rows[0]!.adapterConfig }))
+      .toMatchObject({ piRpcThinkingLevel: expected });
+  });
+
+  it.each(["agents", "agent-hires"])("pi_rpc %s refuses a masked invalid alias before persistence", async endpoint => {
+    const companyId = await seedCompany();
+    const res = await request(createApp(db, userActor())).post(`/api/companies/${companyId}/${endpoint}`).send({
+      name: "Masked Pi Child", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", piRpcThinkingLevel: "low", effort: "ultra" },
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("effort");
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+  });
+
+  it("pi_rpc defaults absent and auto effort to medium in native projection", () => {
+    expect(piRpcThinking({})).toBe("medium");
+    expect(piRpcThinking({ effort: "auto" })).toBe("medium");
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
+    [undefined, null, "", " \t\n"].map(unset => ({ endpoint, unset })),
+  ))("pi_rpc $endpoint persists defaults for unset $unset", async ({ endpoint, unset }) => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "pi_rpc", model: "openai-codex/gpt-5.6", piRpcThinkingLevel: "xhigh",
+    } }).where(eq(agents.id, parent.id));
+    const actor = endpoint === "agents" ? userActor() : agentActor(companyId, parent.id);
+    const res = await request(createApp(db, actor))
+      .post(`/api/companies/${companyId}/${endpoint}`).send({
+        name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "pi_rpc", model: unset, piRpcThinkingLevel: unset },
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    const expected = { piRpcThinkingLevel: "medium", model: "paperclip/claude-opus-5-5" };
+    expect(child!.adapterConfig).toMatchObject(expected);
+    expect(responseAgent.adapterConfig).toMatchObject(expected);
+  });
+
+  it.each([
+    ...[undefined, null, "", " \t", "fable/gpt-6.1-sol"].map(callerModel => ({ callerModel, saved: { piRpcThinkingLevel: "xhigh" } as Record<string, string>, level: "xhigh" })),
+    // PATCH saves each of these as written; the Pi runtime resolves it to `level`.
+    { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "none" }, level: "off" },
+    { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "auto" }, level: "medium" },
+    { callerModel: "fable/gpt-6.1-sol", saved: { modelReasoningEffort: "high" }, level: "high" },
+    // The other runtimes resolve modelReasoningEffort ?? reasoningEffort ?? effort. Create writes Grok's to reasoningEffort; PATCH can leave either.
+    ...([["gpt-6.1-sol", { provider: "codex" }], ["claude-sonnet-5", { provider: "acpx", acpxAgent: "claude" }], ["grok-4.7", { provider: "acpx", acpxAgent: "grok" }]] as const)
+      .flatMap(([callerModel, runtime]) => ["reasoningEffort", "effort"].map(key => ({ callerModel, saved: { ...runtime, [key]: "high" }, level: "high" }))),
+  ])("caller-runtime hire preserves settings or rejects a missing caller model ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
+    const companyId = await seedCompany();
+    await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "pi_rpc", model: callerModel, ...saved,
+    } }).where(eq(agents.id, parent.id));
+    const res = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
+    });
+    if (!callerModel?.trim()) {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: ["model"] } });
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+      return;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+    const { provider, acpxAgent } = saved as Record<string, string | undefined>;
+    const expected = provider ? { ...saved, model: callerModel } : { piRpcThinkingLevel: level, model: callerModel };
+    expect(child!.adapterConfig).toMatchObject(expected);
+    expect(res.body.agent.adapterConfig).toMatchObject(expected);
+    expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
+    expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig).toMatchObject(expected);
+    if (provider) expect(resolvePaperclipRunnerNativeProviderInput({ backend: provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig }))
+      .toMatchObject({ [acpxAgent ? `${acpxAgent}Effort` : "codexReasoningEffort"]: level });
+  });
+
   it("rejects native runtime inheritance for a board actor", async () => {
     const companyId = await seedCompany();
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -581,6 +1063,38 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
   });
 
+  it.each([
+    ["agent", "pi_local", undefined], ["agent", "codex_local", undefined],
+    ["board", "codex_local", undefined], ["agent", "codex_local", null], ["agent", "codex_local", "explicit"],
+  ] as const)("plain create environment: %s %s %s", async (actor, adapterType, selection) => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    const environmentId = randomUUID();
+    const config = { provider: "daytona", image: `example/runner@sha256:${"a".repeat(64)}`, reuseLease: false };
+    await db.insert(environments).values({ id: environmentId, name: "Creator sandbox", driver: "sandbox", config });
+    const environment = (await environmentService(db).getById(environmentId))!;
+    const runtime = await resolveEnvironmentDriverConfigForRuntime(db, companyId, environment, { applyCustomImageTemplate: true, readOnlyCustomImageTemplate: true });
+    await db.update(environments).set({ metadata: { [SANDBOX_PLATFORM_PROBE_METADATA_KEY]: { [companyId]: {
+      v: 1, companyId, image: config.image, template: null, baseConfigFingerprint: fingerprintEnvironmentSandboxProviderConfig(config),
+      runtimeConfigFingerprint: fingerprintEnvironmentSandboxProviderConfig(runtime.config as typeof config),
+      facts: { platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" },
+    } } } }).where(eq(environments.id, environmentId));
+    await db.update(agents).set({ defaultEnvironmentId: environmentId, adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, parent.id));
+    const explicitEnvironmentId = randomUUID();
+    if (selection === "explicit") await db.insert(environments).values({ id: explicitEnvironmentId, name: "Explicit local", driver: "local" });
+    const defaultEnvironmentId = selection === "explicit" ? explicitEnvironmentId : selection;
+    const res = await request(createApp(db, actor === "agent" ? agentActor(companyId, parent.id) : userActor()))
+      .post(`/api/companies/${companyId}/agents`).send({ name: "Plain child", adapterType,
+        ...(adapterType === "pi_local" ? { adapterConfig: { model: "paperclip/claude-opus-5-5" } } : {}),
+        ...(selection === undefined ? {} : { defaultEnvironmentId }) });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [child] = await db.select().from(agents).where(eq(agents.id, res.body.id));
+    const expectedEnvironmentId = actor === "agent" && selection === undefined ? environmentId : defaultEnvironmentId ?? null;
+    expect(child!.defaultEnvironmentId).toBe(expectedEnvironmentId);
+    expect(res.body.defaultEnvironmentId).toBe(expectedEnvironmentId);
+    expect(child!.adapterType).toBe("paperclip_runner");
+  });
+
   it("validates and preserves an inherited caller default environment", async () => {
     const companyId = await seedCompany();
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -614,7 +1128,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       version: 3,
     });
     // The response body carries the reference only, never a token value.
-    expect(JSON.stringify(res.body)).not.toContain("sk-");
+    expect(JSON.stringify(res.body).replaceAll(process.env.PAPERCLIP_HOME!, "<home>")).not.toContain("sk-");
 
     const declarations = await db
       .select()

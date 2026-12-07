@@ -1,3 +1,4 @@
+import { runModelColumn } from "./heartbeat/run-model.js";
 import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
 import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
@@ -59,6 +60,7 @@ export async function listCompanyLiveRuns(
   const columns = {
     id: heartbeatRuns.id,
     runtimeMode: heartbeatRuns.runtimeMode,
+    runModel: runModelColumn,
     companyId: heartbeatRuns.companyId,
     status: heartbeatRuns.status,
     invocationSource: heartbeatRuns.invocationSource,

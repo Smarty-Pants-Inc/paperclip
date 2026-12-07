@@ -29,6 +29,8 @@ type JsonObject = { [key: string]: JsonValue };
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "timed_out", "cancelled", "interrupted"]);
 
 export interface IssueChatComment extends IssueComment {
+  /** Canonical time retained when a sender keeps its optimistic drawing position. */
+  serverCreatedAt?: Date | string;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -47,6 +49,9 @@ export interface IssueChatComment extends IssueComment {
 }
 
 export interface IssueChatLinkedRun {
+  /** Existing first-turn receipt: these comments were folded into the opening input. */
+  firstTurnCommentIds?: string[] | null;
+  retryOfRunId?: string | null;
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
@@ -1074,6 +1079,7 @@ function normalizeLiveRuns(
     deduped.set(activeRun.id, {
       id: activeRun.id,
       status: activeRun.status,
+      runModel: activeRun.runModel,
       invocationSource: activeRun.invocationSource,
       triggerDetail: activeRun.triggerDetail,
       contextCommentId: activeRun.contextCommentId,

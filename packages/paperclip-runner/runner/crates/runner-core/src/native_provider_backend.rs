@@ -96,6 +96,15 @@ impl CommandExecutor for SelectedExecutor {
         }
     }
 
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        match self {
+            Self::LocalFacade(executor) => executor.provider_event_source(),
+            Self::Acpx(executor) => executor.provider_event_source(),
+            _ => None,
+        }
+    }
+
     fn provider_poll_is_live(&self) -> bool {
         match self {
             Self::LocalFacade(executor) => executor.provider_poll_is_live(),
@@ -326,7 +335,7 @@ impl NativeProviderCommandExecutor {
                 &self.config,
                 ExternalProviderCodec::Grok,
             )),
-            "codex" | "opencode" | "cursor_cloud" => SelectedExecutor::LocalFacade(
+            "codex" | "opencode" | "pi_rpc" | "cursor_cloud" => SelectedExecutor::LocalFacade(
                 CodexCommandExecutor::with_runner_config(&self.state_dir, &self.config),
             ),
             "acpx" => SelectedExecutor::Acpx(AcpxCommandExecutor::with_runner_config(
@@ -539,6 +548,13 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         self.selected
             .as_mut()
             .map_or(Ok(None), CommandExecutor::maintain_disconnected_provider)
+    }
+
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        self.selected
+            .as_ref()
+            .and_then(CommandExecutor::provider_event_source)
     }
 
     fn provider_poll_is_live(&self) -> bool {
