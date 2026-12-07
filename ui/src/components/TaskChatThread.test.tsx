@@ -2746,16 +2746,19 @@ describe("request-comment anchor", () => {
     assertOrder();
     expect(container.textContent!.indexOf(reply.body)).toBeGreaterThan(container.textContent!.indexOf(folded.body));
   });
-  it.each([false, true])("retains a later real opening-read slot (request loaded=%s)", async loaded => {
+  it.each([false, true])("retains the opening-read slot when a fresher log has no receipt (request loaded=%s)", async loaded => {
     nativeTranscriptState.hydratedRunIds = new Set([runId]);
     nativeTranscriptState.transcriptByRun.set(runId, entries(15, "Native"));
     const intervening = comment("intervening", "An unrelated message before the actual read.", 12);
-    render(<TaskChatThread issueId="issue" onAdd={async () => {}}
-      comments={[...(loaded ? [request] : []), intervening, reply, next]}
-      linkedRuns={[requestedRun]} />);
-    await settleThreadLayout();
-    expect(container.textContent!.indexOf(reply.body)).toBeGreaterThan(container.textContent!.indexOf(intervening.body));
-    expect(container.textContent!.indexOf(reply.body)).toBeLessThan(container.textContent!.indexOf(next.body));
+    const comments = [...(loaded ? [request] : []), intervening, reply, next];
+    for (const source of ["Native", "Log"]) {
+      if (source === "Log") transcriptState.transcriptByRun.set(runId, entries(15, source, 21).slice(1));
+      render(<TaskChatThread issueId="issue" onAdd={async () => {}} comments={comments} linkedRuns={[requestedRun]} />);
+      await settleThreadLayout();
+      expect(container.textContent).toContain(`${source} activity.`);
+      expect(container.textContent!.indexOf(reply.body)).toBeGreaterThan(container.textContent!.indexOf(intervening.body));
+      expect(container.textContent!.indexOf(reply.body)).toBeLessThan(container.textContent!.indexOf(next.body));
+    }
   });
 });
 
