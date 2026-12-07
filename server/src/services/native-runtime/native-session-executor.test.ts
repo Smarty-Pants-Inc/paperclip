@@ -15622,7 +15622,9 @@ describe("native warm session supervision", () => {
         environmentId: "environment", leaseId: "lease", providerKey: "boat", remoteCwd: isolatedHome,
         sandboxLeaseAcquisition: { outcome: signal ? "resumed" as const : "created" as const, providerLeaseId: "same-box",
           ...(signal && mode !== "closed" && mode !== "closed-missing-checkpoint" && mode !== "healthy" ? { [mode]: "2026-11-25T12:00:00.000Z" } : {}) },
-        runner: { execute: vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() })) } });
+        // An empty holder inventory is complete only with its END line (count and digest of the rows).
+        runner: { execute: vi.fn(async (request?: { args?: string[] }) => ({ exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null, startedAt: new Date().toISOString(),
+          stdout: request?.args?.[2] === "paperclip-runner-port-holders" ? `END\t0\t${createHash("sha256").update("").digest("hex")}\n` : "" })) } });
       const restore = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
       onTestFinished(() => restore.mockRestore());
       let attachmentAttempts = 0;
@@ -21191,6 +21193,8 @@ describe("runnerd provider runtime wiring", () => {
               ...(late && mode === "identity-mismatch" ? { runnerInstanceId: "foreign-runner" } : {}),
             })).toString("base64") };
           }
+          if (request.args[2] === "paperclip-runner-port-holders") return { exitCode: 0, timedOut: false, stderr: "",
+            stdout: `END\t0\t${createHash("sha256").update("").digest("hex")}\n` };
           return { exitCode: 0, timedOut: false, stderr: "", stdout: script.includes("cat --")
             ? "nonce\n123\n2026-09-19T10:00:00.000Z\nretained-runner\nlinux:abcd-1234:100\n" : "" };
         });
