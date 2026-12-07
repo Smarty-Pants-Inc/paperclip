@@ -61,7 +61,7 @@ import {
 import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
-import { unescapeProsePunctuation } from "../lib/punctuation-markdown";
+import { collectSourcePunctuationEscapes, unescapeProsePunctuation } from "../lib/punctuation-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
@@ -191,14 +191,14 @@ function prepareMarkdownForEditor(value: string): string {
  * Convert markdown exported by MDXEditor back into the form this product
  * stores. Strip transport escapes where safe: stored text also feeds agent prompts.
  */
-function toStoredMarkdown(markdown: string): string {
+function toStoredMarkdown(markdown: string, sourceEscapes: ReadonlySet<string>): string {
   const withTrailingSpaces = restoreTrailingMarkdownSpaces(markdown);
   // Unescape underscores and `=` first, on the exporter's exact text: removing `\<`
   // or `\>` can turn following lines into HTML or blockquotes and move code ranges.
   const restored = unescapeAngleBracketEscapes(unescapeBlockquoteMarkers(unescapeEqualsSigns(unescapeIntrawordUnderscores(withTrailingSpaces))));
   // Compare punctuation in its final context: `\* item` must not become a list
   // inside a blockquote that only appeared when `\>` was restored.
-  return unescapeProsePunctuation(restored);
+  return unescapeProsePunctuation(restored, sourceEscapes);
 }
 
 function escapeRegExp(value: string): string {
@@ -805,10 +805,27 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   onSubmitRef.current = onSubmit;
   const ref = useRef<MDXEditorMethods>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const valueRef = useRef(editorValue);
-  valueRef.current = editorValue;
+  const valueRef = useRef({ stored: value, editor: editorValue });
+  valueRef.current = { stored: value, editor: editorValue };
   const latestValueRef = useRef(editorValue);
   const initialChildOnChangeRef = useRef(true);
+  const sourcePunctuationRef = useRef<{ stored: string; escapes: Set<string> } | null>(null);
+  const sourcePunctuation = (sourcePunctuationRef.current ??= {
+    stored: value,
+    escapes: collectSourcePunctuationEscapes(value),
+  });
+  const syncSourcePunctuation = useCallback((source: string) => {
+    if (source === sourcePunctuation.stored) return;
+    sourcePunctuation.stored = source;
+    sourcePunctuation.escapes = collectSourcePunctuationEscapes(source);
+  }, [sourcePunctuation]);
+  const emitRichChange = useCallback((next: string) => {
+    // latestValueRef tracks editor space. Track the exact stored export too so
+    // a controlled echo never promotes exporter escapes to authored escapes.
+    sourcePunctuation.stored = next;
+    if (!next.trim()) sourcePunctuation.escapes.clear();
+    onChange(next);
+  }, [onChange, sourcePunctuation]);
   /**
    * After imperative `setMarkdown` (prop sync, mentions, image upload), MDXEditor may emit `onChange`
    * with the same markdown. Skip notifying the parent for that echo so controlled parents that
@@ -869,13 +886,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     if (!instance) {
       return;
     }
-    if (valueRef.current !== latestValueRef.current) {
+    const { stored, editor } = valueRef.current;
+    syncSourcePunctuation(stored);
+    if (editor !== latestValueRef.current) {
       // Re-apply the latest controlled value once MDXEditor exposes its imperative API.
-      echoIgnoreMarkdownRef.current = valueRef.current;
-      instance.setMarkdown(valueRef.current);
-      latestValueRef.current = valueRef.current;
+      echoIgnoreMarkdownRef.current = editor;
+      instance.setMarkdown(editor);
+      latestValueRef.current = editor;
     }
-  }, []);
+  }, [syncSourcePunctuation]);
 
   const filteredMentions = useMemo<AutocompleteOption[]>(() => {
     if (!mentionState) return [];
@@ -904,7 +923,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       // Inserted markdown reaches the same importer as the mounted document, so
       // it needs the same angle-bracket escaping to survive it.
       const editorMarkdown = escapeUnsupportedAngleBrackets(markdown);
-      editor.focus(() => editor.insertMarkdown(editorMarkdown), { defaultSelection: "rootEnd" });
+      editor.focus(() => {
+        collectSourcePunctuationEscapes(markdown, sourcePunctuation.escapes);
+        editor.insertMarkdown(editorMarkdown);
+      }, { defaultSelection: "rootEnd" });
       return;
     }
     const textarea = fallbackTextareaRef.current;
@@ -921,7 +943,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       const cursor = start + markdown.length;
       textarea.setSelectionRange(cursor, cursor);
     });
-  }, [onChange, readOnly, richEditorError, value]);
+  }, [onChange, readOnly, richEditorError, sourcePunctuation, value]);
 
   useImperativeHandle(forwardedRef, () => ({
     focus: () => {
@@ -933,12 +955,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     },
     insertMarkdown,
     clear: () => {
+      sourcePunctuation.stored = "";
+      sourcePunctuation.escapes.clear();
       latestValueRef.current = "";
       echoIgnoreMarkdownRef.current = "";
       ref.current?.setMarkdown("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError]);
+  }), [insertMarkdown, richEditorError, sourcePunctuation]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1034,7 +1058,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                 ref.current?.setMarkdown(updated);
                 // `updated` derives from `latestValueRef`, which is editor
                 // space; the parent only ever sees stored space.
-                onChange(toStoredMarkdown(updated));
+                emitRichChange(toStoredMarkdown(updated, sourcePunctuation.escapes));
                 requestAnimationFrame(() => {
                   ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
                 });
@@ -1072,6 +1096,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   // External transfers (Send/Stop) must reach the editor before the same paint
   // removes their source row or draws their thread echo.
   useLayoutEffect(() => {
+    // Include raw textarea changes: Retry mounts a fresh importer with this source.
+    syncSourcePunctuation(value);
     if (editorValue !== latestValueRef.current) {
       if (ref.current) {
         // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
@@ -1080,7 +1106,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         latestValueRef.current = editorValue;
       }
     }
-  }, [editorValue]);
+  }, [editorValue, syncSourcePunctuation, value]);
 
   const decorateProjectMentions = useCallback(() => {
     const editable = containerRef.current?.querySelector('[contenteditable="true"]');
@@ -1268,7 +1294,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         ref.current?.setMarkdown(next);
         // `next` derives from `latestValueRef`, which is editor space; the
         // parent only ever sees stored space.
-        onChange(toStoredMarkdown(next));
+        emitRichChange(toStoredMarkdown(next, sourcePunctuation.escapes));
       }
 
       const restoreSelection = (attemptsRemaining: number) => {
@@ -1299,13 +1325,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       mentionStateRef.current = null;
       skillEnterArmedRef.current = false;
       setMentionState(null);
-      if (isExactActionCommand(option, toStoredMarkdown(next))) {
+      if (isExactActionCommand(option, toStoredMarkdown(next, sourcePunctuation.escapes))) {
         // Let the parent render the inserted command before submitting it.
         requestAnimationFrame(() => onSubmitRef.current?.());
       }
       return true;
     },
-    [decorateProjectMentions, onChange],
+    [decorateProjectMentions, emitRichChange, sourcePunctuation],
   );
 
   const handleAutocompletePress = useCallback((
@@ -1378,8 +1404,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     // Lexical also handles paste on the editable element. Once Markdown is
     // inserted here, prevent that handler from inserting the plain text again.
     event.stopPropagation();
+    collectSourcePunctuationEscapes(rawText, sourcePunctuation.escapes);
     ref.current.insertMarkdown(escapeUnsupportedAngleBrackets(normalizeMarkdown(rawText)));
-  }, []);
+  }, [sourcePunctuation]);
 
   const handleRichEditorRenderError = useCallback((error: unknown) => {
     setRichEditorError({ code: "MDE-RENDER", message: richEditorErrorMessage(error) });
@@ -1624,7 +1651,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             // as `\>` (so a `>`-prefixed line the user typed survives even when
             // the WYSIWYG shortcut didn't fire), and the `\<` transport escaping
             // that keeps bare angle brackets off the HTML parser.
-            const next = toStoredMarkdown(rawNext);
+            const next = toStoredMarkdown(rawNext, sourcePunctuation.escapes);
             const echo = echoIgnoreMarkdownRef.current;
             if (echo !== null) {
               echoIgnoreMarkdownRef.current = null;
@@ -1632,7 +1659,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               // space while `next` is in stored space. Accept either form —
               // otherwise every prop sync of a value containing an escaped
               // bracket reads as a real edit and notifies the parent.
-              if (next === echo || next === toStoredMarkdown(echo)) {
+              if (next === echo || next === toStoredMarkdown(echo, sourcePunctuation.escapes)) {
                 latestValueRef.current = echo;
                 return;
               }
@@ -1658,7 +1685,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             // an escaped bracket look like a pending prop sync and trigger a
             // redundant `setMarkdown` that resets the caret.
             latestValueRef.current = prepareMarkdownForEditor(next);
-            onChange(next);
+            emitRichChange(next);
           }}
           onBlur={() => onBlur?.()}
           onError={(payload) => {

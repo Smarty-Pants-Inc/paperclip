@@ -11,14 +11,25 @@ function markdownTree(markdown: string): string {
     key === "position" ? undefined : value);
 }
 
+/** Record up to four spellings before Markdown import discards escape provenance. */
+export function collectSourcePunctuationEscapes(markdown: string, escapes = new Set<string>()): Set<string> {
+  if (escapes.size === 4) return escapes;
+  for (const match of markdown.matchAll(ESCAPED_PUNCTUATION_RE)) {
+    if (!isEscaped(markdown, match.index!)) escapes.add(match[0]);
+    if (escapes.size === 4) break;
+  }
+  return escapes;
+}
+
 /** Remove redundant MDXEditor prose escapes without changing the rendered Markdown. */
-export function unescapeProsePunctuation(markdown: string): string {
+export function unescapeProsePunctuation(markdown: string, sourceEscapes?: ReadonlySet<string>): string {
   if (markdown.search(ESCAPED_PUNCTUATION_RE) === -1) return markdown;
 
   const candidate = rewriteMarkdownProse(markdown, (prose) =>
     prose.replace(ESCAPED_PUNCTUATION_RE, (match: string, offset: number) =>
-      // Keep any escaped backslashes; only remove the escape on the punctuation.
-      isEscaped(prose, offset) ? match : match[1]!));
+      // The exporter no longer knows which occurrences were authored. Keep
+      // every occurrence of a witnessed spelling, as well as escaped backslashes.
+      sourceEscapes?.has(match) || isEscaped(prose, offset) ? match : match[1]!));
   if (candidate === markdown) return markdown;
 
   // Check the whole document: escapes can interact across a paragraph or with

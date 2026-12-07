@@ -145,8 +145,9 @@ function SortableQueuedMessage({
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
-  const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
-  const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
+  const preview = stripStandaloneImageEmbeds(body);
+  const labelText = preview.replace(/\s+/g, " ").trim();
+  const label = labelText.length > 100 ? `${labelText.slice(0, 100)}…` : labelText;
   const sortable = useSortable({
     id: entry.comment.id,
     disabled: queueMutationDisabled || immutableResponse,
@@ -192,11 +193,11 @@ function SortableQueuedMessage({
         aria-hidden
       />
       <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
-        {label ? <MarkdownBody
+        {preview ? <MarkdownBody
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
           mediaMode="omit"
-        >{label}</MarkdownBody> : null}
+        >{preview}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
           {images.slice(0, 3).map(image => <img
             key={image.url} src={image.url} alt={image.name} loading="lazy"
