@@ -8,7 +8,6 @@ import { formatAssigneeUserLabel } from "../lib/assignees";
 import { describeInteractionAudience, type InteractionAudienceDescription } from "../lib/interaction-audience";
 import { interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
 import { buildDocumentAnnotationHash } from "../lib/document-annotation-hash";
-import { decisionReceiptHref } from "@/lib/decision-receipt-navigation";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import {
   isInteractionPreparingApproval,
@@ -58,6 +57,7 @@ import { AutomationProposalCard } from "@/components/responsibilities/Automation
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
 import { QuestionForm } from "./task-chat/QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { useAttachmentReceiptHref } from "@/hooks/useAttachmentReceiptHref";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
 import { DecisionCardFooter } from "./DecisionCardFooter";
@@ -1746,7 +1746,7 @@ function requestConfirmationTargetHref({
     return `/issues/${target.issueId ?? interaction.issueId}${buildDocumentAnnotationHash({ documentKey: target.key, revisionId: target.revisionId, interactionId: interaction.id, threadId: null, commentId: null })}`;
   }
   if (target.type === "issue_attachment") {
-    return decisionReceiptHref({ issueHref: `/issues/${target.issueId ?? interaction.issueId}`, interactionId: interaction.id, target });
+    return `/api/attachments/${encodeURIComponent(target.attachmentId)}/content`;
   }
   if (target.href) return target.href;
   if (target.type === "issue_document") {
@@ -1761,13 +1761,14 @@ function RequestConfirmationTargetChip({
   target,
   tone = "default",
 }: {
-  interaction: Pick<IssueThreadInteraction, "issueId" | "id">;
+  interaction: Pick<IssueThreadInteraction, "issueId" | "id" | "kind">;
   target: RequestConfirmationTarget | null | undefined;
   tone?: "default" | "subtle";
 }) {
+  const previewHref = useAttachmentReceiptHref(interaction, target);
   if (!isDisplayableRequestConfirmationTarget(target)) return null;
 
-  const href = requestConfirmationTargetHref({ interaction, target });
+  const href = previewHref ?? requestConfirmationTargetHref({ interaction, target });
   const className = cn(
     "inline-flex max-w-full items-center gap-1.5 rounded-sm border px-2 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-(--tracking-eyebrow)",
     tone === "default"
@@ -1783,7 +1784,7 @@ function RequestConfirmationTargetChip({
   );
 
   if (!href) return <span className={className}>{content}</span>;
-  if (/^https?:\/\//i.test(href)) {
+  if ((target.type === "issue_attachment" && !previewHref) || /^https?:\/\//i.test(href)) {
     return (
       <a href={href} target="_blank" rel="noreferrer" className={className}>
         {content}
@@ -3177,7 +3178,8 @@ function RequestConfirmationCard({
       ? { approveLabel: interaction.payload.acceptLabel ?? CONFIRMATION_APPROVE_LABEL, rejectLabel: interaction.payload.rejectLabel ?? CONFIRMATION_REJECT_LABEL, reviseLabel: "Request changes", allowRevise, showReject: !allowRevise, sendLabel: "Request changes" }
       : { approveLabel: interaction.payload.acceptLabel ?? "Confirm", rejectLabel: interaction.payload.rejectLabel ?? "Decline", reviseLabel: `${interaction.payload.rejectLabel ?? "Decline"}…`, allowRevise: rejectRequiresReason, showReject: true, sendLabel: interaction.payload.rejectLabel ?? "Decline" };
   const compactAsk = interaction.title?.trim() || interaction.payload.prompt;
-  const targetHref = target && isDisplayableRequestConfirmationTarget(target) ? requestConfirmationTargetHref({ interaction, target }) : null;
+  const previewHref = useAttachmentReceiptHref(interaction, compact && !artifactRow && interaction.status === "pending" ? target : null);
+  const targetHref = target && isDisplayableRequestConfirmationTarget(target) ? previewHref ?? requestConfirmationTargetHref({ interaction, target }) : null;
   const targetMeta = target?.type === "issue_attachment" ? "Attachment"
     : target?.type === "issue_document" ? [isPlan ? "Plan" : "Document", target.revisionNumber ? `v${target.revisionNumber}` : null].filter(Boolean).join(" · ")
     : null;

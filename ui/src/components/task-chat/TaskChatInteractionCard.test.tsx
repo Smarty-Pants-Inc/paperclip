@@ -12,6 +12,7 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
+import { TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 import type { IssueDocument } from "@paperclipai/shared";
 import type {
   IssueThreadInteraction,
@@ -1317,12 +1318,21 @@ describe("TaskChatInteractionCard", () => {
     expect(container.querySelector('a[href="/api/attachments/immutable-file/content"]')?.getAttribute("target")).toBe("_blank");
   });
 
-  it.each([undefined, "/stale-display-link"])("opens a compact confirmation's bound attachment when href is %s", href => {
+  it.each([
+    { workspace: false, mime: "text/html", bytes: 20, href: undefined, preview: false },
+    { workspace: true, mime: "application/pdf", bytes: 20, href: "/stale-display-link", preview: false },
+    { workspace: true, mime: "text/html", bytes: TEXT_PREVIEW_MAX_BYTES + 1, href: undefined, preview: false },
+    { workspace: true, mime: "text/html", bytes: 20, href: "/stale-display-link", preview: true },
+  ])("opens the bound compact attachment (Coordinator: $workspace, type: $mime, bytes: $bytes)", ({ workspace, mime, bytes, href, preview }) => {
+    coordinator.enabled = workspace;
     const interaction = createRequestConfirmation({ payload: { version: 1, prompt: "Review the attached copy", target: {
       type: "issue_attachment", attachmentId: "immutable-file", assetId: "asset", sha256: "hash", href,
     } } });
-    flushSync(() => root.render(<TooltipProvider><ThemeProvider><TaskChatInteractionCard item={interactionItem(interaction)} presentation="takeover" onAcceptInteraction={() => undefined} /></ThemeProvider></TooltipProvider>));
-    expect(container.querySelector(`a[href="/issues/${interaction.issueId}#interaction-${interaction.id}&attachment=immutable-file"]`)?.getAttribute("target")).toBeNull();
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    client.setQueryData(queryKeys.issues.attachments(interaction.issueId), [{ id: "immutable-file", contentType: mime, originalFilename: `report.${mime.split("/")[1]}`, byteSize: bytes }]);
+    flushSync(() => root.render(<QueryClientProvider client={client}><TooltipProvider><ThemeProvider><TaskChatInteractionCard item={interactionItem(interaction)} presentation="takeover" onAcceptInteraction={() => undefined} /></ThemeProvider></TooltipProvider></QueryClientProvider>));
+    const expected = preview ? `/issues/${interaction.issueId}#interaction-${interaction.id}&attachment=immutable-file` : "/api/attachments/immutable-file/content";
+    expect(container.querySelector(`a[href="${expected}"]`)?.getAttribute("target")).toBe(preview ? null : "_blank");
   });
 
   it("opens the bound output revision from a compact review item", () => {
