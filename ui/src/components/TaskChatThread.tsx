@@ -1614,6 +1614,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     errorsByRun: logErrorsByRun,
     retry: retryLogs,
   } = useLiveRunTranscripts({ runs: logRuns, companyId, settledNativeRunIds, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
+  const nativeHydrated = (id: string) => hydratedNativeRunIds ? hydratedNativeRunIds.has(id) : !nativeEventsAreInitiallyHydrating;
+  const logHydrated = (id: string) => hydratedLogRunIds ? hydratedLogRunIds.has(id) : !logsAreInitiallyHydrating;
   const historyKey = conversationMode && draftKey ? draftKey : issueId;
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
@@ -1649,7 +1651,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // A bounded log can serialize the same tool result differently. At
           // the same content watermark, complete native history keeps its
           // chronology instead of replacing it with an already-covered tail.
-          (truncatedRunIds.has(run.id) && hydratedNativeRunIds.has(run.id) &&
+          (truncatedRunIds.has(run.id) && nativeHydrated(run.id) &&
             // A held run can be fully paged without being terminal.
             (!isTerminalRunStatus(run.status) || terminalHydratedRunIds.has(run.id)) &&
             !nativeTranscriptErrorsByRun.has(run.id) && containsPickerContent(nativeTranscript, logTranscript))) &&
@@ -1704,8 +1706,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const selected = next.get(run.id) ?? [];
       const nativeSelected = selected === nativeTranscriptByRun.get(run.id);
       const loaded = nativeSelected
-        ? hydratedNativeRunIds.has(run.id) && !nativeTranscriptErrorsByRun.has(run.id)
-        : hydratedLogRunIds.has(run.id) && !logErrorsByRun.has(run.id);
+        ? nativeHydrated(run.id) && !nativeTranscriptErrorsByRun.has(run.id)
+        : logHydrated(run.id) && !logErrorsByRun?.has(run.id);
       // Only bridge a loading/failed-read gap. The freshness-selected source
       // owns content and placement; never union it with old paint.
       const retained = !loaded && drawnByRunRef.current.has(run.id);
@@ -4014,7 +4016,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A receipt beats the startup grace, but never a terminal state or a named hold.
   const tailProgressLabel = liveRun?.id === tailRunId && !tailEnded && !isTerminalRunStatus(liveRun?.status ?? "") &&
     (!liveExecution || (["working", "reconnecting", "queued"].includes(liveExecution.phase) && !liveExecution.cause))
-    ? (selectedNativeRunIds.has(tailRunId ?? "") && !nativeTranscriptErrorsByRun.has(tailRunId ?? "") ? nativeActivityLabelByRun.get(tailRunId ?? "") : undefined) ?? (tailBeforeTurn ? liveRun?.status === "queued" ? "Queued" : "Preparing run…" : undefined)
+    ? (selectedNativeRunIds.has(tailRunId ?? "") && !nativeTranscriptErrorsByRun.has(tailRunId ?? "") ? nativeActivityLabelByRun?.get(tailRunId ?? "") : undefined) ?? (tailBeforeTurn ? liveRun?.status === "queued" ? "Queued" : "Preparing run…" : undefined)
     : undefined;
   const tailExecution = tailResuming && !tailBeforeTurn && liveExecution?.phase === "reconnecting"
     ? null : liveExecution;
@@ -4326,7 +4328,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       execution: liveExecution,
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? nativeActivityLabelByRun.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
+        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
@@ -5116,7 +5118,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const pendingTranscriptRuns = initialRuns.filter((run) => {
     // A successful read can still trail the live stream's sequence watermark.
     // It is loading, even after initial hydration, unless the repair read failed.
-    if (logCatchingUpRunIds?.has(run.id) && !logErrorsByRun.has(run.id) && !selectedNativeRunIds.has(run.id)) return true;
+    if (logCatchingUpRunIds?.has(run.id) && !logErrorsByRun?.has(run.id) && !selectedNativeRunIds.has(run.id)) return true;
     if (nativeCatchingUpRunIds?.has(run.id) && !nativeTranscriptErrorsByRun.has(run.id) && selectedNativeRunIds.has(run.id)) return true;
     if (unavailableRunIds.has(run.id)) return false;
     if (historyWaitExpired && isTerminalRunStatus(run.status) && rawTranscriptByRun.get(run.id)?.length &&
