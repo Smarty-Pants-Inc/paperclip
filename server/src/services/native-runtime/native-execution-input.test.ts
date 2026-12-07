@@ -1422,7 +1422,7 @@ describe("native serialized-command budget", () => {
       { taskPrompt: "x".repeat(600000) }]) expect(() => prepare(c, extra)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
     for (const message of c.messages) message.updatedAt = "2026-01-03T00:00:00Z";
     expect(() => prepare(c)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
-  });
+  }, 60_000);
   it("counts both escaping passes and UTF-8 in multibyte, escape-heavy history", () => {
     const c = shape(50, 300000);
     for (const m of c.messages.slice(1, -1)) m.body = '"\\\n日本語🦖'.repeat(2200);

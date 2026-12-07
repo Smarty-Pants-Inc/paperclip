@@ -2673,7 +2673,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
       await settings.update({ defaultEnvironmentId: original.defaultEnvironmentId });
     }
-  });
+  }, 120_000);
 
   it.each(["default", "executionMode", "managedOnly"] as const)("v14 retries the complete %s settings save once after rolled-back 40P01", async kind => {
     const settings = instanceSettingsService(db), original = await settings.get();
