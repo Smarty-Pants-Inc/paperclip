@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { continuationResultIdentityKeys } from "../execution-continuation-identity.js";
@@ -30,7 +31,7 @@ export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "description-once-1";
+export const NATIVE_TURN_BUILD_REVISION = "measure-composed-command-1";
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -248,8 +249,11 @@ export function boundNativeExecutionContinuation(
   isReadOperation: (operationId: string) => boolean = () => false,
   refusalCause?: NativePromptRefusalCause | (() => NativePromptRefusalCause),
   isWriteOperation: (operationId: string) => boolean = () => false,
+  limitBytes = NATIVE_TURN_KNOWN_MAX_BYTES,
+  completionCommentIds: readonly string[] = [],
 ): ExecutionContinuationEnvelope {
-  if (measure(original) <= NATIVE_TURN_KNOWN_MAX_BYTES) return original;
+  if (measure(original) <= limitBytes) return original;
+  const exactCommand = limitBytes === NATIVE_TURN_COMMAND_MAX_BYTES;
   const continuation = { ...original, messages: [...original.messages], completedActions: [...(original.completedActions ?? [])],
     coverage: { ...original.coverage, omitted: [...((original.coverage as NativeContinuationCoverage).omitted ?? [])] } };
   const coverage = continuation.coverage as typeof continuation.coverage & {
@@ -280,38 +284,51 @@ export function boundNativeExecutionContinuation(
     if (write ? isReadOperation(receipt.operationId) || !isWriteOperation(receipt.operationId) : !isReadOperation(receipt.operationId)) continue;
     const result = record(receipt.result);
     if (result.resultOmittedForSize === true) continue;
-    // Failed/unknown writes are evidence, not successful save receipts. Keep
-    // their errors, outcome and retry guidance whole, even under size pressure.
-    if (write && (result.ok !== true || result.status !== undefined
+    // The composed command only drops bodies of successful, recoverable results.
+    const keepIdentity = write || exactCommand;
+    if (keepIdentity && (result.ok !== true || result.status !== undefined
       && !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
       || result.outcome === "unknown" || result.error)) continue;
-    if (write && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
-    const topIdentity = write ? identity(result) : {};
-    const dataIdentity = write ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
+    if (exactCommand && (typeof result.status !== "number" ||
+      (result.outcome !== undefined && result.outcome !== "succeeded" && result.outcome !== "completed") ||
+      (result.operationId !== undefined && result.operationId !== receipt.operationId))) continue;
+    if (keepIdentity && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
+    const topIdentity = keepIdentity ? identity(result) : {};
+    const dataIdentity = keepIdentity ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
     const hasResourceIdentity = (value: Record<string, unknown>) => findable(value) || Object.values(value).some(child => findable(record(child)));
     // Every bulk target must remain findable. In particular, never hide the
     // targets after the 20-element cap behind a misleading re-read note.
-    if (write && Array.isArray(dataIdentity) && !dataIdentity.every(hasResourceIdentity)) continue;
+    if (keepIdentity && Array.isArray(dataIdentity) && !dataIdentity.every(hasResourceIdentity)) continue;
     const artifact = record(result.artifact);
-    if (write && !findable(topIdentity) && !(Array.isArray(dataIdentity)
+    if (keepIdentity && !findable(topIdentity) && !(Array.isArray(dataIdentity)
       ? dataIdentity.length > 0 : hasResourceIdentity(dataIdentity))
       && !locator(artifact.artifactId) && !locator(artifact.url)) continue;
-    const shortened = { ...pick(result, ["operationId", "ok", "status", "kind", "target"]), ...topIdentity,
+    const shortened = { ...pick(result, ["operationId", "ok", "status", "kind", "target"]),
+      ...(exactCommand ? pick(result, ["outcome", "guidance"]) : {}), ...topIdentity,
       ...(Object.keys(dataIdentity).length ? { data: dataIdentity } : {}),
-      ...(write && result.artifact !== undefined ? { artifact: result.artifact } : {}),
+      ...(keepIdentity && result.artifact !== undefined ? { artifact: result.artifact } : {}),
       resultOmittedForSize: true, note: write
         ? "Result omitted for size; the write succeeded. Re-read the target by its id if needed."
         : "Result omitted for size; re-read if needed.",
       resultSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
+    if (exactCommand && receipt.operationId === "POST /api/issues/{id}/comments") {
+      const data = record(dataIdentity), comment = record(data.comment ?? data);
+      if (!locator(comment.id) || !locator(comment.issueId)) continue;
+      shortened.note = "Result omitted for size; the comment was saved. Re-read it with GET /api/issues/{id}/comments/{commentId} using the saved issueId and comment id.";
+    } else if (exactCommand && receipt.operationId === "PUT /api/issues/{id}/documents/{key}") {
+      const data = record(dataIdentity), document = record(data.document ?? data);
+      if (!locator(document.issueId) || !locator(document.key)) continue;
+      shortened.note = "Result omitted for size; the document was saved. Re-read it with GET /api/issues/{id}/documents/{key} using the saved issueId and key.";
+    }
     if (commandTextBytes(JSON.stringify(shortened)) >= bytes) continue;
     continuation.completedActions[index] = { ...receipt, result: shortened };
     mark(); coverage.shortenedCompletedActions! += 1;
-    if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
+    if (measure(continuation) <= limitBytes) return continuation;
   }
   const read = new Set(readState?.readCommentIds ?? []);
   const lastRunAt = Date.parse(readState?.lastRunAt ?? "");
   const latestPerson = original.messages.findLast(message => message.authorType === "user" && !message.createdByRunId && !message.deleted);
-  const protectedIds = new Set([...original.originCommentIds, original.objectiveSource?.id, latestPerson?.id]);
+  const protectedIds = new Set([...original.originCommentIds, ...completionCommentIds, original.objectiveSource?.id, latestPerson?.id]);
   for (const message of original.messages) {
     const createdAt = Date.parse(message.createdAt), updatedAt = Date.parse(message.updatedAt);
     if (protectedIds.has(message.id) || !read.has(message.id) || !Number.isFinite(lastRunAt)
@@ -319,7 +336,7 @@ export function boundNativeExecutionContinuation(
     continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
     continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
     mark(); coverage.omittedMessages! += 1;
-    if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
+    if (measure(continuation) <= limitBytes) return continuation;
   }
   throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
 }
@@ -408,12 +425,17 @@ export function nativeFreshFallbackPayload(runId: string, payload: Record<string
   task.prompt = task.prompt.replace(fallback.original, () => fallback.bounded);
   return { ...payload, text: prefix + JSON.stringify(envelope) };
 }
+function nativeTurnCommandBytes(type: string, payload: Record<string, unknown>, commandId?: string): number {
+  return Buffer.byteLength(JSON.stringify({ schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
+    controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null }), "utf8");
+}
 export function assertNativeTurnCommandBound(type: string, payload: Record<string, unknown>, commandId?: string, cause?: NativePromptRefusalCause): void {
-  const command = { schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
-    controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null };
-  const bytes = Buffer.byteLength(JSON.stringify(command), "utf8");
-  if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES)
-    throw new NativeTurnPromptExceedsCommandBoundError(cause ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+  const bytes = nativeTurnCommandBytes(type, payload, commandId);
+  if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES) {
+    const error = new NativeTurnPromptExceedsCommandBoundError(cause ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+    error.promptMeasure ??= { totalBytes: bytes, limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, parts: [] };
+    throw error;
+  }
 }
 // Stock nativeTaskConstraints: six entries, encoded bytes 55/63/609/405/629/275
 // plus array/property punctuation = 2,084 journal bytes; ceil(2,084 * 1.10).
@@ -533,6 +555,31 @@ export function assertNativeQueuedTurnBound(runId: string, envelope: object, que
       : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });
   }
 }
+/** Shorten only saved finals with an exact read-back locator. Other handoff rows stay whole. */
+export function shortenNativeHandoffFinals(handoff: string, issueId: string, room: number): string {
+  const split = handoff.lastIndexOf("\n");
+  let packet: Record<string, unknown>;
+  try { packet = record(JSON.parse(handoff.slice(split + 1))); } catch { return handoff; }
+  if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(packet.entries)) return handoff;
+  const entries = packet.entries.slice();
+  const note = "Earlier agent finals marked as omitted can be retrieved with call_api, operationId=\"GET /api/heartbeat-runs/{runId}/events\", using the saved runId and query (view=conversation, afterSeq=sequence-1, limit=1).";
+  let shortened = handoff;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = record(entries[i]);
+    if (entry.kind !== "agent_reply" || typeof entry.runId !== "string" || !Number.isSafeInteger(entry.sequence) ||
+      typeof entry.body !== "string" || commandTextBytes(entry.body) <= 256) continue;
+    entries[i] = { ...entry, body: "[Saved agent final omitted for size]", truncated: true };
+    shortened = `${handoff.slice(0, split)}\n${note}\n${JSON.stringify({ ...packet, truncated: true, entries })}`;
+    if (commandTextBytes(shortened) <= room) break;
+  }
+  return commandTextBytes(shortened) < commandTextBytes(handoff) ? shortened : handoff;
+}
+
+type FitComposedTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number) => Record<string, unknown> | undefined;
+const composedTurn = new AsyncLocalStorage<{ runId: string; ready: () => boolean; fit?: FitComposedTurn }>();
+export function withComposedNativeTurnBudget<T>(runId: string, ready: () => boolean, fit: FitComposedTurn, run: () => T): T {
+  return composedTurn.run({ runId, ready, fit }, run);
+}
 const guarded = new WeakSet<DurablePrpControlPlane>();
 /** Existing server authority-registration seam; no new Runner protocol/hook.
  * Measure the FINAL payload, including skill prefixes/descriptors and every late
@@ -542,7 +589,18 @@ export function guardNativeTurnCommands(authority: DurablePrpControlPlane): void
   if (guarded.has(authority) || typeof authority.queueCommand !== "function") return;
   const queue = authority.queueCommand.bind(authority);
   authority.queueCommand = (type, payload = {}, commandId, deliverImmediately) => {
-    if (type === "turn.start") payload = nativeFreshFallbackPayload(authority.store.state.identity.runId, payload);
+    if (type === "turn.start") {
+      const runId = authority.store.state.identity.runId;
+      const budget = composedTurn.getStore();
+      if (budget?.runId === runId && budget.ready() && budget.fit) {
+        const fit = budget.fit;
+        budget.fit = undefined; // This scope owns only its first composed business turn.
+        const measure = (candidate: Record<string, unknown>) => nativeTurnCommandBytes(type, candidate, commandId);
+        if (measure(payload) > NATIVE_TURN_COMMAND_MAX_BYTES) payload = fit(payload, measure) ?? payload;
+      } else if (!budget) {
+        payload = nativeFreshFallbackPayload(runId, payload);
+      }
+    }
     // Every PRP command can carry text or nested instructions/tool payloads.
     // Guard the complete serialized shell, not a hand-maintained command list.
     assertNativeTurnCommandBound(type, payload, commandId);

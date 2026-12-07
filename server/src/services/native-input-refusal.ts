@@ -8,7 +8,7 @@ const object = (value: unknown): Record<string, unknown> => value !== null && ty
 export function isNativeInputSizeRefusal(code: string | null | undefined): boolean {
   return code === "native_turn_prompt_exceeds_command_bound" || code === "command_payload_too_large";
 }
-async function currentInputRevision(db: Db, scope: Scope) {
+export async function currentInputRevision(db: Db, scope: Scope) {
   const [issue] = await db.select({ title: issues.title, description: issues.description }).from(issues)
     .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
   if (!issue) return null;

@@ -1,6 +1,7 @@
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
+import type { CaseExecutionContext } from "../case-context.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
 import { readNativePostResultFailureDiagnostic } from "../native-runtime/native-post-result-failure.js";
 import { acceptedNativeAdapterResult } from "../native-runtime/native-accepted-result-settlement.js";
@@ -696,6 +697,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               execution: nativeExecution,
               observability,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
+              turnHistory: { wake: context.paperclipWake, readState: context.nativeContinuationReadState,
+                caseContext: context.paperclipCase as CaseExecutionContext | undefined },
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               conversationMode: isConversation(issueContext),
