@@ -338,6 +338,15 @@ handler. The worker receives sanitized headers, route params, query, parsed JSON
 body, actor context, and company id. Do not use plugin routes to claim core
 paths; they always remain under `/api/plugins/:pluginId/api/*`.
 
+One `routeKey` is reserved. A board `GET` route declared as
+`agent-chat.composer-availability`, with `companyResolution: { from: "agent",
+param: "entityId" }` and `:entityId` in its path, is asked each time someone
+opens a conversation with that agent. Answer `{ "available": true }`, or
+`{ "available": false, "reason": "..." }` to show your reason where the composer
+would be. It is a page default, not authorization: the API still accepts what
+the person's role allows. With no enabled plugin declaring it, Agent Chat is
+unchanged; while a declaring plugin cannot be asked, the composer stays hidden.
+
 ## Managed Paperclip resources
 
 Plugins that provide durable Paperclip business objects should declare them in
