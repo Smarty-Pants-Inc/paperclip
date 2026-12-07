@@ -17563,6 +17563,15 @@ export function createRemoteRunnerProcessLauncher(input: {
     // Every later launch replaces a runner that was lost, possibly to a full disk.
     const relaunch = launches++ > 0;
     let exitConfirmed = false;
+    let verificationRequested = false;
+    // The Runner committed its exit result: verify until the process is gone.
+    let exitCommitted = false;
+    let wakeVerification: (() => void) | null = null;
+    const requestExitVerification = (committed?: boolean) => {
+      verificationRequested = true;
+      if (committed === true) exitCommitted = true;
+      wakeVerification?.();
+    };
     // Set immediately before the launch RPC. Until then no sandbox command
     // could have started runnerd, so a staging failure proves no process.
     let launchDispatched = false;
@@ -17619,7 +17628,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             "stderr",
             "Remote runner signal failed; process termination is not confirmed.\n",
           );
-        }).catch(() => undefined);
+        }).then(() => requestExitVerification(), () => requestExitVerification());
         return true;
       },
     };
@@ -17782,8 +17791,10 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (!relaunch) reserve?.hold();
 
       let supervisionUnknownSince: number | null = null;
+      // A socket close alone is never permission to replace a possibly live PID.
       while (true) {
         let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
+        verificationRequested = false;
         try {
           observed = await readRemoteRunnerRecoveryProbe({
             runner,
@@ -17818,9 +17829,22 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
         supervisionUnknownSince = null;
         if (observed.exitCode === 0 && !observed.timedOut) {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
-          );
+          // A connected Runner reports its own end, so it is not probed again
+          // until its last connection closes, its exit result is committed or
+          // it is signalled. While it cannot report, each interval ends in the
+          // bounded fallback probe.
+          while (!verificationRequested) {
+            await new Promise<void>((resolve) => {
+              const wake = () => {
+                clearTimeout(timer);
+                wakeVerification = null;
+                resolve();
+              };
+              const timer = setTimeout(wake, REMOTE_RUNNER_PROCESS_POLL_MS);
+              wakeVerification = wake;
+            });
+            if (spec.isRunnerConnected?.() !== true || exitCommitted || pendingSignal !== null) break;
+          }
           continue;
         }
         if (observed.exitCode !== 45) {
@@ -17890,6 +17914,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       completion,
       get startedAt() { return launchedIdentity?.startedAt; },
       isExitConfirmed: () => exitConfirmed,
+      requestExitVerification,
     };
   };
 }
