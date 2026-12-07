@@ -199,6 +199,8 @@ export interface ComposerSendRequest {
   attachmentIds?: string[];
   /** Composer run settings, passed back unchanged. */
   runSettings?: Record<string, unknown>;
+  /** A structured native command ("swarm"), resent unchanged so a retry stays a swarm request. */
+  nativeCommand?: "swarm";
 }
 
 export interface ComposerDraftSubmission {
@@ -233,8 +235,9 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand"].includes(key))) return false;
   if (typeof row.body !== "string") return false;
+  if (row.nativeCommand !== undefined && row.nativeCommand !== "swarm") return false;
   if (row.reopen !== undefined && typeof row.reopen !== "boolean") return false;
   if (row.reassignment !== undefined) {
     const reassignment = row.reassignment as Record<string, unknown> | null;
@@ -259,6 +262,7 @@ export function isComposerSendRequest(value: unknown): value is ComposerSendRequ
  * server receipt is observed; use the same ID for submission and reconciliation. */
 export function loadDraftSubmission(
   draftKey: string,
+  keepEmptyStopped = false,
 ): ComposerDraftSubmission | null {
   try {
     const raw = draftStorage(draftKey).getItem(`${draftKey}:submission:v1`);
@@ -278,7 +282,7 @@ export function loadDraftSubmission(
       ? { attemptId: record.attemptId, reviewed: record.reviewed,
           ...(record.nextDraftOffset !== undefined ? { nextDraftOffset: record.nextDraftOffset } : {}),
           ...(record.submittedAttachmentIds !== undefined ? { submittedAttachmentIds: record.submittedAttachmentIds } : {}),
-          ...(record.stoppedCommentIds !== undefined ? { stoppedCommentIds: record.stoppedCommentIds } : {}),
+          ...(record.stoppedCommentIds !== undefined && (keepEmptyStopped || record.stoppedCommentIds.length) ? { stoppedCommentIds: record.stoppedCommentIds } : {}),
           ...(record.request !== undefined ? { request: record.request } : {}),
           ...(record.requestOwner !== undefined ? { requestOwner: record.requestOwner } : {}),
         }
@@ -299,7 +303,7 @@ export function saveDraftSubmission(
     draftStorage(draftKey).setItem(
       `${draftKey}:submission:v1`,
       JSON.stringify({ version: 1, draftKey, ...submission,
-        stoppedCommentIds: submission.stoppedCommentIds ?? loadDraftSubmission(draftKey)?.stoppedCommentIds ?? includedComments.get(draftKey) ?? [],
+        stoppedCommentIds: submission.stoppedCommentIds ?? loadDraftSubmission(draftKey, true)?.stoppedCommentIds ?? includedComments.get(draftKey) ?? [],
       }),
     );
     syncDraftRecoveryMarker(draftKey);

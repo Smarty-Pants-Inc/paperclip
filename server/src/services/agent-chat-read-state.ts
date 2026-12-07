@@ -37,7 +37,7 @@ export async function withConversationReadState<T extends { id: string }>(db: Db
       // username mask; flatten the complete text before cutting (a cut can split a secret).
       const settings = await general;
       if (!settings) return [row.issueId, null] as const;
-      const redacted = await redactions.redactForIssueNotification(companyId, row.issueId, row.latestMessageBody ?? "");
+      const redacted = await redactions.redactForChatPreview(companyId, row.issueId, row.latestMessageBody ?? "");
       const masked = redactCurrentUserText(redacted, { enabled: settings.censorUsernameInLogs });
       const plain = markdownToPlainText(masked).replace(/\s+/g, " ").trim();
       return [row.issueId, [...plain].slice(0, 240).join("")] as const;

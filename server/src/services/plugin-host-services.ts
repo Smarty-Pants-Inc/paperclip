@@ -36,7 +36,8 @@ import type {
   PluginExecutionWorkspaceMetadata,
 } from "@paperclipai/plugin-sdk";
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RunStartupStage } from "@paperclipai/shared";
+import { reportPluginStartupStage } from "./run-startup-stage.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
@@ -1816,6 +1817,17 @@ export function buildHostServices(
       },
     },
 
+    environmentTasks: {
+      async reportStartupStage(params) {
+        // Display only: the tracker accepts it during this plugin's own task operation.
+        const stage = (params as { stage?: unknown } | undefined)?.stage;
+        const taskId = (params as { taskId?: unknown } | undefined)?.taskId;
+        if (typeof taskId !== "string" || !taskId || typeof stage !== "string"
+          || !(RUN_STARTUP_STAGES as readonly string[]).includes(stage)) return;
+        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage);
+      },
+    },
+
     activity: {
       async log(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2130,13 +2142,14 @@ export function buildHostServices(
         // Push the non-member visibility predicate into the list query so private
         // issues are filtered at the SQL layer before they can reach a plugin.
         const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
-        // The list applies limit and offset in SQL; windowing its page again
-        // applied the offset twice, so every page after the first came back empty.
-        const limit = parseWindowValue(params.limit), offset = parseWindowValue(params.offset);
-        if (limit === 0) return [];
-        return (await issues.list(companyId, {
-          ...(params as any), limit: limit ?? undefined, offset: offset ?? undefined, readCondition,
+        const limit = parseWindowValue(params.limit);
+        const queried = (await issues.list(companyId, {
+          ...(params as any),
+          readCondition,
+          limit: limit === 0 ? 1 : limit ?? undefined,
+          offset: parseWindowValue(params.offset) ?? 0,
         })) as Issue[];
+        return limit === 0 ? [] : queried;
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);

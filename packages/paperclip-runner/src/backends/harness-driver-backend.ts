@@ -126,6 +126,9 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       ...(snapshot.workingDirectory === undefined
         ? {}
         : { workingDirectory: snapshot.workingDirectory }),
+      ...(snapshot.harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: snapshot.harnessStateDirectory }),
       ...(snapshot.codexUsageBaseline === undefined
         ? {}
         : { codexUsageBaseline: structuredClone(snapshot.codexUsageBaseline) }),
@@ -902,6 +905,9 @@ class HarnessNativeSession implements NativeSession {
       ...(snapshot.workingDirectory === undefined
         ? {}
         : { workingDirectory: snapshot.workingDirectory }),
+      ...(snapshot.harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: snapshot.harnessStateDirectory }),
       ...(snapshot.codexUsageBaseline === undefined
         ? {}
         : { codexUsageBaseline: structuredClone(snapshot.codexUsageBaseline) }),

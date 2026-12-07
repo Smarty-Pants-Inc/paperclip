@@ -1,5 +1,5 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index b925688a82..498e9251b1 100644
+index 5386086603..5c7820eb68 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -39,6 +39,9 @@ patchedDependencies:
@@ -12,7 +12,7 @@ index b925688a82..498e9251b1 100644
    acpx@0.22.0:
      hash: 7cirnxnu5r6knlf33oxlyqv52u
      path: patches/acpx@0.22.0.patch
-@@ -1239,7 +1242,7 @@ importers:
+@@ -1242,7 +1245,7 @@ importers:
          version: 1.2.3
        '@mdxeditor/editor':
          specifier: ^4.2.3
@@ -21,7 +21,7 @@ index b925688a82..498e9251b1 100644
        '@paperclipai/adapter-claude-local':
          specifier: workspace:*
          version: link:../packages/adapters/claude-local
-@@ -11782,7 +11785,7 @@ snapshots:
+@@ -11785,7 +11788,7 @@ snapshots:
        '@types/react': 19.2.18
        react: 19.2.8
  
