@@ -26,6 +26,7 @@ patchedDependencies:
   "@chat-adapter/telegram@4.39.0": patches/@chat-adapter__telegram@4.39.0.patch
   "@chat-adapter/teams@4.39.0": patches/@chat-adapter__teams@4.39.0.patch
   "@chat-adapter/github@4.39.0": patches/@chat-adapter__github@4.39.0.patch
+  "@mdxeditor/editor@4.2.3": patches/@mdxeditor__editor@4.2.3.patch
   "@discordjs/ws@1.2.3": patches/@discordjs__ws@1.2.3.patch
 
 # Agent CLIs share the current runtime used by the native provider pack.
