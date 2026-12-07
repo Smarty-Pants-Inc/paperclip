@@ -25,8 +25,7 @@ const recoveryStepText: Record<NonNullable<TaskInterruptionPresentation["recover
 export function isPersonStoppedRun(run: { errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined) {
   const cancellation = run?.resultJson?.cancellation as { source?: string; initiator?: { type?: string } } | undefined;
   return Boolean(run?.resultJson?.personStop ||
-    (cancellation?.source === "operator" && cancellation.initiator?.type === "user") ||
-    (run?.errorCode === "cancelled" && run.resultJson?.executionCancellation));
+    (cancellation?.source === "operator" && cancellation.initiator?.type === "user"));
 }
 
 /** Only the persisted no-result receipt can own this failure's explanation. */
