@@ -125,7 +125,7 @@ export type NativeProviderConfig =
   | { kind: "cursor_cloud"; model: string; cursorCloud: NativeCursorCloudConfig }
   | { kind: "codex"; model: string | null; approvalPolicy?: NativeCodexApprovalPolicy }
   | { kind: "opencode"; model: string; permissionMode?: NativeOpenCodePermissionMode }
-  | { kind: "pi_rpc"; model: string; conversationMode?: true; sessionContinuity?: "paperclip"; piRpcThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" }
+  | { kind: "pi_rpc"; model: string; conversationMode?: true; sessionContinuity?: "continuous" | "paperclip"; piRpcThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" }
   | {
       kind: "claude_managed";
       model: string;
