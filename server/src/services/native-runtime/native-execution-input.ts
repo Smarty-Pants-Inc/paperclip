@@ -580,21 +580,15 @@ function orderIndependentWakeMatch(text: string): string {
   }).join("\n");
 }
 
-/** Existing continuity-break hook calls this only after exact resume failed,
- * before Runner composes the fresh envelope. No unused bootstrap can refuse a delta.
- */
-export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakePayload: unknown, readState?: NativeContinuationReadState, caseContext?: CaseExecutionContext): ExecutionContinuationEnvelope | null {
-  // execution.session still names the failed resume here. The replacement has
-  // retained none of its reads, even if the normalized ID will be reused.
-  readState = nativeContinuationReadState(readState, null);
+function readNativeFreshFallbackContinuation(wakePayload: unknown): ExecutionContinuationEnvelope | undefined {
   const wake = wakePayload && typeof wakePayload === "object" ? wakePayload as Record<string, unknown> : {};
   const continuation = wake.executionContinuation as ExecutionContinuationEnvelope | undefined;
-  if (continuation?.version !== 1) {
-    if (commandEnvelopeBytes(buildNativeModelEnvelope(execution)) > NATIVE_TURN_KNOWN_MAX_BYTES) throw new NativeTurnPromptExceedsCommandBoundError(
-      protectedNativePromptCause(execution.task.description ?? "", execution.task.prompt, undefined, readState, execution.interactionResponses,
-        commandEnvelopeBytes(buildNativeModelEnvelope(execution)), JSON.stringify(buildNativeModelEnvelope(execution))));
-    return null;
-  }
+  return continuation?.version === 1 ? continuation : undefined;
+}
+
+export function assertNativeFreshFallbackCoverage(execution: NativeExecutionInput, wakePayload: unknown): void {
+  const continuation = readNativeFreshFallbackContinuation(wakePayload);
+  if (!continuation) return;
   // A previously budgeted snapshot may already lack old-session-only input.
   // Without its bodies we cannot restore it; refuse instead of forwarding a
   // superficially small bootstrap whose omission receipts belong elsewhere.
@@ -603,6 +597,21 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
     throw new NativeTurnPromptExceedsCommandBoundError({ kind: "protected_inputs", bytes: commandEnvelopeBytes(buildNativeModelEnvelope(execution)),
       measure: "envelope_with_reserve", remedies: nativePromptRefusalRemedies("protected_inputs") });
   }
+}
+
+/** Used by budget regression tests; live replacement only checks for missing coverage. */
+export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakePayload: unknown, readState?: NativeContinuationReadState, caseContext?: CaseExecutionContext): ExecutionContinuationEnvelope | null {
+  // execution.session still names the failed resume here. The replacement has
+  // retained none of its reads, even if the normalized ID will be reused.
+  readState = nativeContinuationReadState(readState, null);
+  const continuation = readNativeFreshFallbackContinuation(wakePayload);
+  if (!continuation) {
+    if (commandEnvelopeBytes(buildNativeModelEnvelope(execution)) > NATIVE_TURN_KNOWN_MAX_BYTES) throw new NativeTurnPromptExceedsCommandBoundError(
+      protectedNativePromptCause(execution.task.description ?? "", execution.task.prompt, undefined, readState, execution.interactionResponses,
+        commandEnvelopeBytes(buildNativeModelEnvelope(execution)), JSON.stringify(buildNativeModelEnvelope(execution))));
+    return null;
+  }
+  assertNativeFreshFallbackCoverage(execution, wakePayload);
   const payload = caseWakeWithInstructionReference(wakePayload, caseContext);
   const originalPrompt = execution.task.prompt;
   // The bootstrap leaves a description objective to its assignment section when

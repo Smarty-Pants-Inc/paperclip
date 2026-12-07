@@ -1,5 +1,4 @@
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
-import { nativeSessionHandoffMaxBytes } from "./native-session-handoff.js";
 import { CONTINUOUS_PI_MODEL_KEYS, resolveSessionContinuity } from "./continued-session.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
@@ -311,9 +310,8 @@ import {
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
-import type { CaseExecutionContext } from "../case-context.js";
-import { budgetNativeFreshFallback } from "./native-execution-input.js";
-import { assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, clearNativeFreshFallback, registerNativeFreshFallback, guardNativeTurnCommands, nativeContinuationReadState, NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, observeNativeTurnBudgetSession, type NativeQueuedTurnAdditions } from "./native-turn-budget.js";
+import { assertNativeFreshFallbackCoverage } from "./native-execution-input.js";
+import { assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, guardNativeTurnCommands, NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, observeNativeTurnBudgetSession, type NativeQueuedTurnAdditions } from "./native-turn-budget.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
@@ -13664,17 +13662,17 @@ async function executePaperclipNativeSessionAttempt(
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
-        let turnBudgetBackend: NativeSessionBackend | undefined;
-        let turnAttachmentPrompt = "", turnHandoff = "";
-        const runExecution = async () =>
-          executeNativeSession({
+        const runExecution = async () => {
+          let turnBudgetBackend: NativeSessionBackend | undefined;
+          let turnAttachmentPrompt = "", turnHandoff = "";
+          let freshReplacement = false;
+          return executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
-            // Runtime requests history before attachments and the queued-input delivery commit.
-            // Count the entire known envelope (including planning context); reserve the later additions.
+            // Keep the loader's handoff for the queued-input pre-seal measurement.
             getFreshSessionHandoff: input.getFreshSessionHandoff ? async () => {
-              turnHandoff = await input.getFreshSessionHandoff!(nativeSessionHandoffMaxBytes(buildNativeModelEnvelope(runnerExecution))) ?? "";
+              turnHandoff = await input.getFreshSessionHandoff!() ?? "";
               return turnHandoff;
             } : undefined,
             // A failed seal commits nothing: the messages stay queued for the
@@ -13721,12 +13719,12 @@ async function executePaperclipNativeSessionAttempt(
               return claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
                 if (queuedInput === null) return;
                 const freshEnvelope = buildNativeModelEnvelope(runnerExecution);
-                const selectedEnvelope = persistedWarmSession
+                const selectedEnvelope = persistedWarmSession && !freshReplacement
                   ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : freshEnvelope;
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
                 return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
                   ...stockAdditions,
-                  freshEnvelope, attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
+                  attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
                   constraints: turnBudgetBackend?.preparedTaskConstraints,
                   skillInvocation: runnerExecution.provider.kind === "codex",
                   workingDirectory: stockAdditions?.workingDirectory ?? persistedWarmSession?.workingDirectory ?? runnerExecution.workspace.cwd,
@@ -13925,20 +13923,11 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onContinuityBreak: async (continuity) => {
-              // Exact resume has failed; Runner will now render the full input.
-              // Re-budget that actual fresh fallback before it composes/dispatches it.
+              // Runner opened a replacement after exact resume failed and will render the full input.
               const [savedRun] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
                 eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
-              const context = record(savedRun?.context);
-              const originalPrompt = runnerExecution.task.prompt;
-              const staleEnvelope = buildNativeModelEnvelope(runnerExecution);
-              const bounded = budgetNativeFreshFallback(runnerExecution, context.paperclipWake,
-                nativeContinuationReadState(context.nativeContinuationReadState), context.paperclipCase as CaseExecutionContext | undefined);
-              registerNativeFreshFallback(input.execution.binding.runId, originalPrompt, runnerExecution.task.prompt,
-                staleEnvelope, buildNativeModelEnvelope(runnerExecution));
-              if (bounded) await input.db.update(heartbeatRuns).set({
-                contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: bounded })}::jsonb`,
-              }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
+              assertNativeFreshFallbackCoverage(runnerExecution, record(savedRun?.context).paperclipWake);
+              freshReplacement = true;
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
@@ -14280,6 +14269,7 @@ async function executePaperclipNativeSessionAttempt(
               }
             },
           });
+        };
         let result: Awaited<ReturnType<typeof runExecution>>;
         try {
           result = await trace.run(runnerSessionStartupScope, runExecution);
@@ -15203,7 +15193,6 @@ async function executePaperclipNativeSessionAttempt(
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {
-    clearNativeFreshFallback(input.execution.binding.runId);
     releaseHeldConfigurationObserver?.();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
