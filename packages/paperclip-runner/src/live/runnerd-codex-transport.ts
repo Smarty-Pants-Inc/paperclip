@@ -1355,11 +1355,11 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
 }
 
 function runnerCloseGraceMs(options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs">): number {
-  // Pi retirement (ACPX and native RPC) allows thirty seconds for snapshot cleanup and five
+  // Native Pi retirement allows thirty seconds for snapshot cleanup and five
   // for its lifetime fence. Keep a drain round trip and suspension reserve too.
   // Explicit caller deadlines remain authoritative; all settlement proofs stay
   // mandatory even when the provider already completed its task.
-  return options.closeGraceMs ?? (options.provider === "pi_rpc" || (options.provider === "acpx" && options.acpxAgent === "pi") ? 45_000 : 10_000);
+  return options.closeGraceMs ?? (options.provider === "acpx" && options.acpxAgent === "pi" ? 45_000 : 10_000);
 }
 
 const RUNNER_SUSPENSION_PROOF_READ_MS = 30_000;
