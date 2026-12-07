@@ -13669,11 +13669,10 @@ async function executePaperclipNativeSessionAttempt(
           let turnBudgetBackend: NativeSessionBackend | undefined;
           let turnAttachmentPrompt = "", turnHandoff = "";
           let turnQueuedInput: string | null | undefined;
-          let turnWakePayload = input.wakePayload;
           let freshReplacement = false;
           return withNativeTurnOverflow(input.execution.binding.runId, () => turnQueuedInput !== undefined,
             (payload, fits, overflowBytes) => fitNativeTurnHistory(payload, fits, {
-              execution: runnerExecution, wakePayload: turnWakePayload, handoff: turnHandoff, overflowBytes,
+              execution: runnerExecution, wakePayload: input.wakePayload, handoff: turnHandoff, overflowBytes,
               attachmentPrompt: turnAttachmentPrompt, queuedInput: turnQueuedInput ?? null,
               resumedSession: Boolean(persistedWarmSession && !freshReplacement),
             }), () => executeNativeSession({
@@ -13726,8 +13725,10 @@ async function executePaperclipNativeSessionAttempt(
                 return reserved;
               });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
+              // On a guarded backend, measure the composed turn after the whole queued text joins it.
+              const finalGuardInstalled = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true;
               return turnQueuedInput = await claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
-                if (queuedInput === null) return;
+                if (queuedInput === null || finalGuardInstalled) return;
                 const selectedEnvelope = persistedWarmSession && !freshReplacement
                   ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : buildNativeModelEnvelope(runnerExecution);
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
@@ -13741,10 +13742,10 @@ async function executePaperclipNativeSessionAttempt(
                     ? { effort: runnerExecution.provider.reasoningEffort } : {}),
                   // Other providers/legacy task-wrapping sessions have no
                   // measured composition contract here. Whole queued claims
-                  // require the separate positive final-guard signal below.
+                  // without an estimate require the positive final-guard signal above.
                   unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(runnerExecution.provider.kind, runnerExecution.schema, stockAdditions),
                 });
-              }, { finalGuardInstalled: (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true }).catch((error) => {
+              }, { finalGuardInstalled }).catch((error) => {
                 if (error instanceof NativeTurnPromptExceedsCommandBoundError) throw error;
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
                 return null;
@@ -13936,7 +13937,6 @@ async function executePaperclipNativeSessionAttempt(
               const [savedRun] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
                 eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId)));
               assertNativeFreshFallbackCoverage(runnerExecution, record(savedRun?.context).paperclipWake);
-              turnWakePayload = record(savedRun?.context).paperclipWake ?? turnWakePayload;
               freshReplacement = true;
               const atMs = Date.now();
               await trace.record({

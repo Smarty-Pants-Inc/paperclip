@@ -1,8 +1,8 @@
-import { normalizePaperclipWakePayload, renderPaperclipContinuationEvidence } from "@paperclipai/adapter-utils/server-utils";
+import { normalizePaperclipWakePayload, renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { buildNativeModelEnvelope, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { continuationApiResult } from "../execution-continuation.js";
 import { shortenNativeSessionHandoff } from "./native-session-handoff.js";
-import { commandTextBytes } from "./native-turn-budget.js";
+import { commandTextBytes, shortenNativeReceiptResult } from "./native-turn-budget.js";
+import { runnerApiOperation } from "./runner-api-catalog.js";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -21,37 +21,75 @@ function skillPrefix(payload: Record<string, unknown>, provider: string): string
   return `${names.map(name => `$${name}`).join(" ")}\n\n`;
 }
 
+function receiptKind(operationId: string): "read" | "write" | undefined {
+  try {
+    const { method } = runnerApiOperation(operationId);
+    if (method === "GET" || method === "HEAD") return "read";
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) return "write";
+  } catch { /* Unknown catalog operations stay whole. */ }
+}
+
 function shrinkEvidence(prompt: string, wakePayload: unknown, binding: NativeExecutionInput["binding"], overflowBytes: number): string | undefined {
+  // Use the wake that rendered the prompt; a JSONB reload can change key order.
   const wake = normalizePaperclipWakePayload(wakePayload);
   const evidence = wake?.executionContinuation;
   if (!evidence || evidence.issueId !== binding.issueId || evidence.companyId !== binding.companyId
     || (wake?.issue?.id != null && wake.issue.id !== binding.issueId) || !Array.isArray(evidence.completedActions)) return;
-  const block = `\n\n${renderPaperclipContinuationEvidence(evidence)}\n\n`;
+  const { completedActions: actions, interactionOutcomes, completedWork, recoveryOutcomes } = evidence;
+  const renderBlock = (completedActions: typeof actions, receiptsOnly = false) => {
+    // An evidence-only wake has no rendered sections after the evidence. The
+    // stock renderer owns escaping and fencing; only inspect this projection,
+    // then require its exact bytes in the original server-built prompt.
+    const projection = renderPaperclipWakePrompt({ executionContinuation: {
+      version: evidence.version, coverage: {}, messages: [], completedActions,
+      ...(receiptsOnly ? {} : { interactionOutcomes, completedWork, recoveryOutcomes }),
+    } });
+    const heading = "\n\n### Untrusted continuation evidence\n";
+    const start = projection.indexOf(heading);
+    if (start < 0) return;
+    const [notice, opening, data, fence, ...tail] = projection.slice(start + heading.length).split("\n");
+    if (!notice || !data || !fence || opening !== `${fence}text` || tail.length) return;
+    return { block: `${projection.slice(start)}\n\n`, data };
+  };
+  const original = renderBlock(actions);
+  if (!original) return;
+  const { block } = original;
   const offset = prompt.indexOf(block);
   if (offset < 0 || prompt.indexOf(block, offset + 1) >= 0) return;
-  const actions = evidence.completedActions;
   const candidates = actions.flatMap((action, index) => {
     if (typeof action?.operationId !== "string" || !action.operationId || typeof action.runId !== "string" || !action.runId
       || typeof action.receiptId !== "string" || !action.receiptId) return [];
-    const result = continuationApiResult(action.operationId, action.result, binding.companyId, { issueId: binding.issueId });
-    return result === action.result ? [] : [{ index, action: { ...action, result } }];
-  });
+    const kind = receiptKind(action.operationId);
+    if (!kind) return [];
+    const result = shortenNativeReceiptResult(action.result, kind);
+    if (result === action.result) return [];
+    const shortened = { ...action, result };
+    // Compare rendered data without the fence: the shared fence may already
+    // be as long as another receipt requires, and sanitizing can remove bytes.
+    const before = renderBlock([action], true), after = renderBlock([shortened], true);
+    if (!before || !after || commandTextBytes(after.data) >= commandTextBytes(before.data)) return [];
+    return [{ index, kind, bytes: commandTextBytes(JSON.stringify(action.result) ?? "null"), action: shortened }];
+  }).sort((a, b) => Number(a.kind === "write") - Number(b.kind === "write") || b.bytes - a.bytes);
   if (!candidates.length) return;
   const render = (count: number) => {
     const completedActions = actions.slice();
     for (const { index, action } of candidates.slice(0, count)) completedActions[index] = action;
-    return `\n\n${renderPaperclipContinuationEvidence({ ...evidence, completedActions })}\n\n`;
+    return renderBlock(completedActions)?.block;
   };
-  // Keep all remaining full receipts. Use the actual encoding, including the
-  // evidence fence, to find how many of the oldest results need shortening.
+  // Keep receipts in place; shorten the fewest in read-first, largest-first
+  // order. Use the actual block encoding, including its shared evidence fence.
   const maxBytes = commandTextBytes(block) - overflowBytes;
   let low = 1, high = candidates.length;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (commandTextBytes(render(middle)) <= maxBytes) high = middle;
+    const candidate = render(middle);
+    if (candidate === undefined) return;
+    if (commandTextBytes(candidate) <= maxBytes) high = middle;
     else low = middle + 1;
   }
-  return prompt.slice(0, offset) + render(low) + prompt.slice(offset + block.length);
+  const shortened = render(low);
+  if (shortened === undefined) return;
+  return prompt.slice(0, offset) + shortened + prompt.slice(offset + block.length);
 }
 
 /** An overflow-only fallback for the ordinary JSON model envelope; never edit its sources. */

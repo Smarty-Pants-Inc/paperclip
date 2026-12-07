@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import type { DurablePrpControlPlane, NativeSession } from "../../vendor/paperclip-runner/index.js";
+import { continuationResultIdentityKeys } from "../execution-continuation-identity.js";
 
 // Runner journal limit: floor((1 MiB - 4096) / 2), in encoded UTF-8 bytes.
 export const NATIVE_HANDOFF_COMMAND_MAX_BYTES = 522_240;
@@ -20,7 +21,7 @@ export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "final-command-overflow-1";
+export const NATIVE_TURN_BUILD_REVISION = "final-command-overflow-2";
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -174,6 +175,55 @@ export type NativeContinuationCoverage = ExecutionContinuationEnvelope["coverage
   providerSessionId?: string;
 };
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+const pickReceiptFields = (value: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> =>
+  Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+const receiptIdentity = (value: Record<string, unknown>) => pickReceiptFields(value, continuationResultIdentityKeys);
+const isReceiptLocator = (value: unknown) => typeof value === "string" && value.trim().length > 0
+  || typeof value === "number" && Number.isSafeInteger(value);
+const hasReceiptLocator = (value: Record<string, unknown>) => [value.id, value.key, value.identifier, value.number].some(isReceiptLocator);
+const hasResourceIdentity = (value: Record<string, unknown>) => hasReceiptLocator(value)
+  || Object.values(value).some(child => hasReceiptLocator(record(child)));
+function receiptResourceIdentity(value: unknown) {
+  const resource = record(value);
+  return { ...receiptIdentity(resource), ...Object.fromEntries(Object.entries(resource)
+    .filter(([, child]) => hasReceiptLocator(record(child))).map(([key, child]) => [key, receiptIdentity(record(child))])) };
+}
+
+/** Project only the result of a catalog operation classified by the caller. */
+export function shortenNativeReceiptResult(value: unknown, kind: "read" | "write"): unknown {
+  const result = record(value);
+  if (result.resultOmittedForSize === true) return value;
+  const wrapper = pickReceiptFields(result, ["operationId", "ok", "status", "kind", "target"]);
+  if (kind === "write") {
+    const { status, data, artifact } = result;
+    // Keep failed or uncertain writes and their guidance intact.
+    if (result.ok !== true || (status !== undefined && !(typeof status === "number" && status >= 200 && status < 300))
+      || result.outcome === "unknown" || result.error) return value;
+    // Never hide missing bulk targets behind a successful-write note.
+    if (Array.isArray(data) && (data.length === 0 || data.length > 20)) return value;
+    const identity = receiptIdentity(result);
+    const targets = Array.isArray(data) ? data.map(receiptResourceIdentity) : receiptResourceIdentity(data);
+    if (Array.isArray(targets) && !targets.every(hasResourceIdentity)) return value;
+    const ref = record(artifact);
+    if (!hasReceiptLocator(identity) && !(Array.isArray(targets) || hasResourceIdentity(targets))
+      && !isReceiptLocator(ref.artifactId) && !isReceiptLocator(ref.url)) return value;
+    Object.assign(wrapper, identity);
+    if (Object.keys(targets).length) wrapper.data = targets;
+    if (artifact !== undefined) wrapper.artifact = artifact;
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) return value;
+    const shortened = { ...wrapper, resultOmittedForSize: true, note: kind === "write"
+      ? "Result omitted for size; the write succeeded. Re-read the target by its id if needed."
+      : "Result omitted for size; re-read if needed.",
+      resultSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
+    return commandTextBytes(JSON.stringify(shortened)) < commandTextBytes(serialized) ? shortened : value;
+  } catch {
+    return value;
+  }
+}
+
 function nativeTurnCommandBytes(type: string, payload: Record<string, unknown>, commandId?: string): number {
   const command = { schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
     controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null };
