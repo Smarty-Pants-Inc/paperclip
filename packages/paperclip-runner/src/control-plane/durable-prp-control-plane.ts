@@ -63,6 +63,11 @@ const externalCoreStateSchema = "paperclip.runner.external-control-plane-state.v
 const transitionCoreStateSchema =
   "paperclip.runner.durable.control-plane-state.warm-transition.v1";
 const maxFrameBytes = 1024 * 1024;
+// A half-open Runner-dialed connection never emits `close`. Ping it and close
+// after this much total silence, as the Paperclip-opened route already does;
+// runnerd answers every ping with a pong, however long its provider is quiet.
+const inboundLivenessIntervalMs = 20_000;
+const inboundLivenessTimeoutMs = 90_000;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const maxCommands = 500;
@@ -2219,6 +2224,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   #closed = false;
   #onJson: (value: unknown) => void = () => undefined;
   #onClose: (reason: TransportCloseReason) => void = () => undefined;
+  #lastInboundAt = Date.now();
 
   constructor(socket: Duplex) {
     this.socket = socket;
@@ -2226,7 +2232,19 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     // An upgraded HTTP socket is half-open by default. A peer may exit during
     // handoff without a WebSocket close frame; retain no writable half-owner.
     socket.on("end", () => this.close());
+    let lastTickAt = Date.now();
+    const liveness = setInterval(() => {
+      const now = Date.now();
+      // A blocked event loop delays this timer and the queued pongs alike.
+      // That silence is not runner evidence; restart the window.
+      if (now - lastTickAt > inboundLivenessIntervalMs * 2) this.#lastInboundAt = now;
+      lastTickAt = now;
+      if (now - this.#lastInboundAt >= inboundLivenessTimeoutMs) this.close();
+      else this.#sendControl(0x9, Buffer.alloc(0));
+    }, inboundLivenessIntervalMs);
+    liveness.unref?.();
     socket.on("close", () => {
+      clearInterval(liveness);
       if (!this.#closed) {
         this.#closed = true;
         this.#onClose({ message: "socket_closed" });
@@ -2285,6 +2303,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   }
 
   #consume(chunk: Buffer): void {
+    this.#lastInboundAt = Date.now();
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     while (this.#buffer.length >= 2) {
       const first = this.#buffer[0]!;
