@@ -19,9 +19,12 @@ import * as nativeResponseNotifications from "../native-response-presentation-no
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
 import { publishContinuousNativeReply } from "./native-continuous-reply.js";
-import { answeredContinuousHeldRun, readContinuousSessionInput } from "./continuous-session-input.js";
 import { requeueContinuousUnanswered } from "./native-continuous-unanswered.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { questionResponseDeliveryService, type QuestionResponseDeliveryServiceOptions } from "../question-response-delivery.js";
 import { deliverConversationComments } from "../agent-conversations.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
@@ -742,14 +745,487 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     }
   });
 
+    expect(run.resultJson?.continuousUnansweredWakeId).toBeUndefined();
+    expect(wakes[0].idempotencyKey).toBe(`continuous-unanswered:${f.runId}`);
+  it("coalesces identical held-turn finals only without new attribution, replays idempotently, and reuses the last at finalization", async () => {
+    const f = await fixture(true, { beforeFinalize: async scope => {
       const [personRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const outbox = await completion(scope);
       await db.update(heartbeatRuns).set({ contextSnapshot: personRun.contextSnapshot }).where(eq(heartbeatRuns.id, scope.runId));
-          sourceEventId: `held-final-${index}`, itemId: `hire-turn:m${index}:b0`, payload: { kind: "agentMessage", channel: "final", text: index < 3 ? "Same answer." : "Last answer.", ...(index === 1 ? {} : { answers: index === 3 ? [outbox.deliveryId] : [] }) } };
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const execution = { binding: scope, provider: { kind: "pi_rpc" as const, model: null } };
+      const [followup] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: personRun.responsibleUserId, body: "Ask again: give me the same answer." }).returning();
+      for (let index = 0; index < 4; index++) {
+        const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          turnId: "hire-turn", sourceEventId: `held-final-${index}`, itemId: `hire-turn:m${index + 1}:b${index === 0 ? 1 : 0}`,
+          payload: { kind: "agentMessage", channel: "final", text: index === 1 ? " \nSame  \tanswer. \n" : index < 3 ? "Same answer." : "Last answer.",
+            ...(index === 1 ? {} : { answers: index === 3 ? [outbox.deliveryId] : index === 2 ? [followup.id] : [] }) } };
+        const cursor = 171 + index;
+        await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId, seq: cursor, eventType: event.eventType, payload: { prpEvent: event } });
+        await Promise.all([publishContinuousNativeReply({ db, execution, event, cursor }), publishContinuousNativeReply({ db, execution, event, cursor })]);
         console.info("completion-attribution-row", { itemId: event.itemId, answers: event.payload.answers ?? "missing", delivery: await outbox.delivery() });
-        if (index < 3) expect(await outbox.delivery(), "a person's unrelated answer must not consume the completion report").toMatchObject({ status: "queued", responseCommentId: null });
+        if (index < 3) {
+          expect(await comments(scope.runId)).toHaveLength(index === 2 ? 2 : 1);
+          expect(await outbox.delivery(), "a person's unrelated answer must not consume the completion report").toMatchObject({ status: "queued", responseCommentId: null });
+        }
+      }
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[]; commentId: string; publishedByReference?: boolean }>;
+      expect(Object.keys(replies)).toHaveLength(4);
+      expect(replies["hire-turn:m2:b0"]).toMatchObject({ questionCommentIds: [],
+        commentId: replies["hire-turn:m1:b1"].commentId, publishedByReference: true });
+      expect(replies["hire-turn:m3:b0"].questionCommentIds).toEqual([followup.id]);
+      expect(replies["hire-turn:m3:b0"].commentId).not.toBe(replies["hire-turn:m1:b1"].commentId);
+      expect((await comments(scope.runId)).map(c => c.body).sort()).toEqual(["Last answer.", "Same answer.", "Same answer."]);
+      console.info("DBLFINAL_PROOF", JSON.stringify({ runId: scope.runId, replies,
+        comments: (await comments(scope.runId)).map(({ id, body }) => ({ id, body })) }));
       expect(await outbox.delivery()).toMatchObject({ status: "delivered", targetRunId: scope.runId, attempts: 0,
         responseCommentId: (await comments(scope.runId)).find(c => c.body === "Last answer.")!.id });
+    }, reply: "Last answer." });
+    await recoverCommittedNativeChatResponse(db, f.input);
+    await recoverCommittedNativeChatResponse(db, f.input);
+    expect(await comments(f.runId)).toHaveLength(3);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].nativeSessionId).toBe(f.prpEvent.normalizedSessionId);
+  });
+
+  it("acknowledges a queued completion at the first held final without swallowing the second final", async () => {
+    await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const taskId = randomUUID(), deliveryId = randomUUID();
+      await db.insert(issues).values({ id: taskId, companyId: scope.companyId, title: "Completed delegated work", status: "done", statusVersion: 2 });
+      await db.insert(chatTaskHandoffs).values({ companyId: scope.companyId, taskId, conversationId: scope.issueId, agentId: scope.agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id: deliveryId, companyId: scope.companyId, taskId, statusVersion: 2,
+        status: "queued", targetRunId: scope.runId, error: "Completion turn ended without a reply" });
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...run.contextSnapshot,
+        chatCompletionDeliveryIds: [deliveryId], chatCompletionUpdates: [{ taskId }] } }).where(eq(heartbeatRuns.id, scope.runId));
+      const execution = { binding: scope, provider: { kind: "pi_rpc" as const } };
+      const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+        sourceEventId: "completion-first", itemId: "completion:m1:b0", payload: { kind: "agentMessage", channel: "final", text: "Delegated work is done." } };
+      await publishContinuousNativeReply({ db, execution, event, cursor: 171 });
+      const [first] = await comments(scope.runId);
+      expect(first.body).toBe("Delegated work is done.");
+      const [delivered] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId));
+      expect(delivered).toMatchObject({ status: "delivered", responseCommentId: first.id, targetRunId: scope.runId, error: null });
+      await publishContinuousNativeReply({ db, execution, cursor: 172, event: { ...event,
+        sourceEventId: "completion-second", itemId: "completion:m2:b0", payload: { ...event.payload, text: "A separate later answer." } } });
+      const replies = await comments(scope.runId);
+      expect(replies).toHaveLength(2);
+      expect(replies.map(reply => reply.body).sort()).toEqual(["A separate later answer.", "Delegated work is done."]);
+      expect(replies.find(reply => reply.body === "A separate later answer.")!.id).not.toBe(first.id);
+      expect((await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))[0]).toEqual(delivered);
+    } });
+  });
+
+  it.each(["paperclip", "continuous", undefined])("gates held-turn publication on pi_rpc + resolved continuity (%s)", async sessionContinuity => {
+    await fixture(false, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+        sourceEventId: "gated-final", itemId: "hire-turn:m1:b0", payload: { kind: "agentMessage", channel: "final", text: "Reply before terminal." } };
+      const execution = { binding: scope, provider: { kind: "pi_rpc" as const, model: null } };
+      await publishContinuousNativeReply({ db, execution: { ...execution, provider: { kind: "codex" } }, event, cursor: 171 });
+      await publishContinuousNativeReply({ db, execution, event: { ...event, payload: { ...event.payload, channel: "commentary" } }, cursor: 171 });
+      expect(await comments(scope.runId)).toEqual([]);
+      await publishContinuousNativeReply({ db, execution, event, cursor: 171 });
+      expect(await comments(scope.runId)).toHaveLength(sessionContinuity === "paperclip" ? 0 : 1);
+      await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId, seq: 172, eventType: "lifecycle", payload: { retryReasonCode: "semantic_result_missing" } });
+      await publishContinuousNativeReply({ db, execution, event: { ...event, itemId: "recovery-final" }, cursor: 173 });
+      expect(await comments(scope.runId)).toHaveLength(sessionContinuity === "paperclip" ? 0 : 1);
+    } });
+  });
+
+  it("replays persisted finals if ingestion committed but live publication crashed", async () => {
+    const f = await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      for (let index = 0; index < 3; index++) await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId,
+        runId: scope.runId, agentId: scope.agentId, seq: 171 + index, eventType: "item.completed", payload: { prpEvent: {
+          runId: scope.runId, normalizedSessionId: run.nativeSessionId, sourceEventId: `crash-${index}`, itemId: `crash:m${index}:b0`,
+          payload: { kind: "agentMessage", channel: "final", text: "Persisted answer." } } } });
+      expect(await comments(scope.runId)).toHaveLength(0);
+    }, reply: "Persisted answer." });
+    await recoverCommittedNativeChatResponse(db, f.input);
+    await recoverCommittedNativeChatResponse(db, f.input);
+    expect(await comments(f.runId)).toHaveLength(3);
+  });
+
+  it("answers opening and its sealed companions without taking a later same-turn steered ACK", async () => {
+    heldSteering.available = false;
+    await fixture(true, { beforeFinalize: async scope => {
+      const s = await seamInputs(scope);
+      const named = await s.queueComment("Explicitly answered steer");
+      const unnamed = await s.queueComment("Same-turn steer left pending");
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      await db.update(heartbeatRuns).set({ resultJson: { ...current.resultJson, queuedSteeringAcknowledgements: {
+        [named.comment.id]: { status: "acknowledged", turnId: "exclusive-turn", afterEventSeq: 170,
+          acknowledgedAt: new Date().toISOString() },
+        [unnamed.comment.id]: { status: "acknowledged", turnId: "exclusive-turn", afterEventSeq: 170,
+          acknowledgedAt: new Date().toISOString() },
+      } } }).where(eq(heartbeatRuns.id, scope.runId));
+      const publish = async (itemId: string, answers: string[], cursor: number) => publishContinuousNativeReply({ db, cursor,
+        execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: s.run.nativeSessionId!,
+          turnId: "exclusive-turn", sourceEventId: itemId, itemId,
+          payload: { kind: "agentMessage", channel: "final", text: "Exact reply", answers } } });
+      await publish("exclusive-steer", [named.comment.id], 171);
+      await publish("exclusive-opening", [s.opening.id], 172);
+      const replies = (await s.readRun()).resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(replies["exclusive-steer"].questionCommentIds).toEqual([named.comment.id]);
+      expect(replies["exclusive-opening"].questionCommentIds).toEqual([s.opening.id, s.c.comment.id, s.card.id]);
+      expect(Object.values(replies).flatMap(reply => reply.questionCommentIds)).not.toContain(unnamed.comment.id);
+      await publish("exclusive-sealed", [s.c.comment.id, s.card.id], 173);
+      expect((await s.readRun()).resultJson?.continuousReplies).toMatchObject({
+        "exclusive-sealed": { questionCommentIds: [] },
+      });
+      expect((await s.wakes()).filter(w => [s.c.wake.id, s.cardWake.id].includes(w.id)).every(w =>
+        w.status === "cancelled")).toBe(true);
+    } });
+  });
+
+  it.each(["explicit", "empty", "absent", "late-ack"])("owns each ACK by its exact final or the first following cursor (%s)", async scenario => {
+    await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const openingId = run.contextSnapshot!.wakeCommentId as string;
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, openingId));
+      const [steered] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: opening.authorUserId, body: "G-2: ask a question after counting" }).returning();
+      const firstAnswerIds = [openingId];
+      const firstSteerId = randomUUID();
+      if (scenario === "explicit") {
+        await db.insert(issueComments).values({ id: firstSteerId, companyId: scope.companyId, issueId: scope.issueId,
+          authorUserId: opening.authorUserId, body: "An earlier steer answered only by the first final" });
+        firstAnswerIds.push(firstSteerId);
+      }
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+        ...(scenario === "explicit" ? { [firstSteerId]: { status: "acknowledged", turnId: "count-turn",
+          acknowledgedAt: new Date().toISOString(), afterEventSeq: 169 } } : {}),
+        [steered.id]: { status: "acknowledged", turnId: "count-turn", acknowledgedAt: new Date().toISOString(),
+          afterEventSeq: scenario === "late-ack" ? 172 : 170 },
+      } } }).where(eq(heartbeatRuns.id, scope.runId));
+      for (let index = 0; index < 2; index++) await publishContinuousNativeReply({ db, cursor: 171 + index * 2,
+        execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          turnId: "count-turn", sourceEventId: `ownership-${index}`, itemId: `ownership-${index}`,
+          payload: { kind: "agentMessage", channel: "final", text: index === 0 ? "1, 2, 3" : "Which color?",
+            ...(scenario === "explicit" ? { answers: index === 0 ? firstAnswerIds : [steered.id] }
+              : scenario === "absent" ? {} : { answers: [] }) } } });
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      // Explicit answers (empty included) own only the ACKs they name; only absent answers pair by ACK cursor.
+      expect(replies["ownership-0"].questionCommentIds).toEqual(scenario === "explicit" ? firstAnswerIds
+        : scenario === "absent" ? [openingId, steered.id] : [openingId]);
+      expect(replies["ownership-1"].questionCommentIds).toEqual(scenario === "explicit" ? [steered.id] : []);
+    } });
+  });
+
+  it.each(["before-count", "after-count", "plain"])("persists the native card's causal input through its answer reply (%s)", async scenario => {
+    let askingId!: string, interactionId!: string;
+    const f = await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const openingId = run.contextSnapshot!.wakeCommentId as string;
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, openingId));
+      await db.insert(companyMemberships).values({ companyId: scope.companyId, principalId: opening.authorUserId!,
+        principalType: "user", status: "active", membershipRole: "member" });
+      askingId = openingId;
+      if (scenario !== "plain") {
+        const [asking] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
+          authorUserId: opening.authorUserId, body: "G-2: when done, ask me a question with your card tool" }).returning();
+        askingId = asking.id;
+        await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+          [askingId]: { status: "acknowledged", turnId: "count-turn", acknowledgedAt: new Date().toISOString(),
+            afterEventSeq: scenario === "before-count" ? 170 : 172 },
+        } } }).where(eq(heartbeatRuns.id, scope.runId));
+      }
+      await publishContinuousNativeReply({ db, cursor: 171, execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          turnId: "count-turn", sourceEventId: "count-final", itemId: "count-final",
+          payload: { kind: "agentMessage", channel: "final", text: "1, 2, 3, 4, 5", answers: [] } } });
+      // Tool authority uses the asking turn's committed cursor, not wall time or
+      // the answer-delivery run's original wake comment.
+      await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId,
+        seq: 173, eventType: "turn.started", payload: { prpEvent: { turnId: "count-turn" } } });
+      await db.update(heartbeatRuns).set({ nextEventSeq: 174 }).where(eq(heartbeatRuns.id, scope.runId));
+      const authority = new PaperclipRunnerToolAuthority(db, scope);
+      try {
+        const result = await authority.execute({ tool: "request_human_input", callId: randomUUID(), arguments: {
+          interactionKind: "questions", idempotencyKey: "color-card", title: "Choose a color", prompt: "Which color?",
+          continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "color", prompt: "Which color?",
+            selectionMode: "single", required: true, options: [{ id: "blue", label: "Blue" }] }] },
+        } }) as { interaction: { id: string; sourceCommentId: string } };
+        interactionId = result.interaction.id;
+        expect(result.interaction.sourceCommentId).toBe(askingId);
+      } finally { authority.close(); }
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      expect((saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>)["count-final"].questionCommentIds)
+        .toEqual([openingId]); // explicit answers: [] own no ACK, before or after the count
+    } });
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId: f.companyId, status: "in_progress" },
+      interactionId, { answers: [{ questionId: "color", optionIds: ["blue"] }] }, { userId: f.userId });
+    const wakeup = vi.fn<QuestionResponseDeliveryServiceOptions["heartbeat"]["wakeup"]>(async (_agentId, options) => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+        nativeIssueId: f.issueId, nativeSessionId: randomUUID(), runtimeMode: "native", status: "running",
+        contextSnapshot: { ...options!.contextSnapshot, conversationSessionGeneration: 0 } }).returning();
+      await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issueId));
+      return run;
+    });
+    const delivered = await questionResponseDeliveryService(db, { heartbeat: { wakeup } as never }).deliver(interactionId);
+    expect(delivered).toMatchObject({ status: "fallback_queued" });
+    const [answerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivered!.targetRunId!));
+    await publishContinuousNativeReply({ db, cursor: 1, execution: { binding: { ...f, runId: answerRun.id }, provider: { kind: "pi_rpc" } },
+      event: { eventType: "item.completed", runId: answerRun.id, normalizedSessionId: answerRun.nativeSessionId!,
+        turnId: "answer-turn", sourceEventId: "blue-final", itemId: "blue-final",
+        payload: { kind: "agentMessage", channel: "final", text: "Blue it is.", answers: [] } } });
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, answerRun.id));
+    const blue = (saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[]; commentId: string }>)["blue-final"];
+    expect(blue.questionCommentIds).toEqual([askingId]);
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, blue.commentId));
+    expect(comment.body).toBe("Blue it is.");
+    console.log(JSON.stringify({ proof: "replymap2-card-answer", scenario, runId: f.runId, answerRunId: answerRun.id,
+      g1: f.wakeId, askingId, interactionId, answerQuestionCommentIds: blue.questionCommentIds }));
+  });
+
+  it.each([true, false])("maps held finals by explicit answers, or legacy FIFO when absent (answers=%s)", async explicit => {
+    const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const f = await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+      await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: opening.authorUserId, body: index < 3 ? `Steer ${index + 1}` : index === 3 ? "After" : "Still unanswered" })));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(ids.map((id, index) =>
+        [id, { status: "acknowledged", acknowledgedAt: `2020-01-01T00:00:0${index}Z` }])) } }).where(eq(heartbeatRuns.id, scope.runId));
+      const execution = { binding: scope, provider: { kind: "pi_rpc" as const } };
+      for (let index = 0; index < 4; index++) {
+        const event = { eventType: "item.completed" as const, runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          sourceEventId: `answers-${index}`, itemId: `answers:m${index}:b0`, payload: { kind: "agentMessage", channel: "final", text: `Reply ${index}`,
+            ...(explicit ? { answers: index === 0 ? [opening.id, ids[0], ids[0]] : [ids[index], ids[0]] } : {}) } };
+        await Promise.all([publishContinuousNativeReply({ db, execution, event, cursor: 171 + index }),
+          publishContinuousNativeReply({ db, execution, event, cursor: 171 + index })]);
+        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[]; commentId: string }>;
+        expect(replies[event.itemId].questionCommentIds).toEqual(index === 0 ? [opening.id, ids[0]] : [ids[index]]);
+        const [reply] = await db.select().from(issueComments).where(eq(issueComments.id, replies[event.itemId].commentId));
+        expect(reply.body).toBe(`Reply ${index}`);
+      }
+      // Explicit empty answers is authoritative, not permission to take the FIFO head.
+      // A repeated answer id is likewise not permission to consume another question.
+      if (explicit) for (const [index, answers] of [[], [opening.id, ids[0]]].entries()) {
+        await publishContinuousNativeReply({ db, execution, cursor: 175 + index,
+          event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+            sourceEventId: `extra-${index}`, itemId: `extra-${index}`, payload: { kind: "agentMessage", channel: "final", text: "Extra", answers } } });
+        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+        expect((saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>)[`extra-${index}`].questionCommentIds).toEqual([]);
+      }
+    } });
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId));
+    await requeueContinuousUnanswered(db, { id: f.runId, companyId: f.companyId });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${f.runId}`));
+    expect(wake.payload).toMatchObject({ _paperclipWakeContext: { wakeCommentIds: [ids[4]] } });
+  });
+
+  it.each(["steered-explicit", "steered-legacy", "plain"])("keeps the count, native question card and answer attached to their person input (%s)", async scenario => {
+    const steered = scenario !== "plain";
+    let askingCommentId!: string;
+    let interactionId!: string;
+    let countCommentIds!: string[];
+    const f = await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+      await db.insert(companyMemberships).values({ companyId: scope.companyId, principalId: opening.authorUserId!,
+        principalType: "user", status: "active", membershipRole: "member" });
+      await db.update(issueComments).set({ body: "Count to 50 slowly" }).where(eq(issueComments.id, opening.id));
+      askingCommentId = opening.id;
+      if (steered) {
+        const [followup] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
+          authorUserId: opening.authorUserId, body: "When you finish, ask me ONE question with your question-card tool" }).returning();
+        askingCommentId = followup.id;
+        await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+          [followup.id]: { status: "acknowledged", turnId: "count-turn", acknowledgedAt: new Date().toISOString(), afterEventSeq: 170 },
+        } } }).where(eq(heartbeatRuns.id, scope.runId));
+      }
+      await publishContinuousNativeReply({ db, cursor: 171, execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          turnId: "count-turn", sourceEventId: "count-final", itemId: "count-final", payload: {
+            kind: "agentMessage", channel: "final", text: Array.from({ length: 50 }, (_, i) => i + 1).join(", "),
+            ...(scenario === "steered-legacy" ? {} : { answers: [] }),
+          } } });
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      countCommentIds = (saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>)["count-final"].questionCommentIds;
+      expect(countCommentIds).toEqual(scenario === "steered-legacy" ? [opening.id, askingCommentId] : [opening.id]);
+      await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId,
+        seq: 173, eventType: "turn.started", payload: { prpEvent: { turnId: "count-turn" } } });
+      await db.update(heartbeatRuns).set({ nextEventSeq: 174 }).where(eq(heartbeatRuns.id, scope.runId));
+      const authority = new PaperclipRunnerToolAuthority(db, scope);
+      try {
+        const card = await authority.execute({ tool: "request_human_input", callId: randomUUID(), arguments: {
+          interactionKind: "questions", idempotencyKey: "count-color-card", title: "Choose a color", prompt: "Which color?",
+          continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "color", prompt: "Which color?",
+            selectionMode: "single", required: true, options: [{ id: "blue", label: "Blue" }] }] },
+        } }) as { interaction: { id: string; sourceCommentId: string } };
+        interactionId = card.interaction.id;
+        expect(card.interaction.sourceCommentId).toBe(askingCommentId);
+      } finally { authority.close(); }
+    } });
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId: f.companyId, status: "in_progress" },
+      interactionId, { answers: [{ questionId: "color", optionIds: ["blue"] }] }, { userId: f.userId });
+    const wakeup = vi.fn<QuestionResponseDeliveryServiceOptions["heartbeat"]["wakeup"]>(async (_agentId, options) => {
+      if (!options) throw new Error("Expected card-answer continuation options");
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+        nativeIssueId: f.issueId, nativeSessionId: randomUUID(), runtimeMode: "native", status: "running",
+        contextSnapshot: { ...options.contextSnapshot, conversationSessionGeneration: 0 } }).returning();
+      await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issueId));
+      return run;
+    });
+    const delivery = await questionResponseDeliveryService(db, { heartbeat: { wakeup } as never }).deliver(interactionId);
+    expect(delivery).toMatchObject({ status: "fallback_queued" });
+    const [answerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivery!.targetRunId!));
+    await publishContinuousNativeReply({ db, cursor: 1,
+      execution: { binding: { ...f, runId: answerRun.id }, provider: { kind: "pi_rpc" } },
+      event: { eventType: "item.completed", runId: answerRun.id, normalizedSessionId: answerRun.nativeSessionId!,
+        turnId: "answer-turn", sourceEventId: "blue-final", itemId: "blue-final",
+        payload: { kind: "agentMessage", channel: "final", text: "Blue it is.", answers: [] } } });
+    const [savedAnswer] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, answerRun.id));
+    const blue = (savedAnswer.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[]; commentId: string }>)["blue-final"];
+    expect(countCommentIds).toEqual(scenario === "steered-legacy" ? [f.wakeId, askingCommentId] : [f.wakeId]);
+    expect(blue.questionCommentIds).toEqual([askingCommentId]);
+    const [savedBlue] = await db.select().from(issueComments).where(eq(issueComments.id, blue.commentId));
+    expect(savedBlue.body).toBe("Blue it is.");
+    console.log(JSON.stringify({ proof: "steer-card-reply-map", scenario, firstRunId: f.runId, answerRunId: answerRun.id,
+      g1: f.wakeId, askingCommentId, interactionId, countQuestionCommentIds: countCommentIds,
+      answerQuestionCommentIds: blue.questionCommentIds, answer: savedBlue.body }));
+  });
+
+  it.each([true, false])("maps all same-turn ACKs but excludes other turns, late ACKs and unaccepted steers (explicit=%s)", async explicit => {
+    const ids = Array.from({ length: 6 }, () => randomUUID());
+    await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const openingId = run.contextSnapshot!.wakeCommentId as string;
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, openingId));
+      await db.insert(issueComments).values(ids.map(id => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: opening.authorUserId, body: "Another person input" })));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(ids.map((id, index) =>
+        [id, { status: index === 4 ? "pending" : "acknowledged", turnId: index === 2 ? "other-turn" : index === 5 ? "later-turn" : "count-turn",
+          acknowledgedAt: new Date(1000 + index).toISOString(), afterEventSeq: index === 3 ? 171 : 170 }])) } }).where(eq(heartbeatRuns.id, scope.runId));
+      for (const [index, turnId] of ["count-turn", "other-turn", "unrelated-turn"].entries()) await publishContinuousNativeReply({ db, cursor: 171,
+        execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!, turnId,
+          sourceEventId: `turn-final-${index}`, itemId: `turn-final-${index}`,
+          payload: { kind: "agentMessage", channel: "final", text: "Answer for this turn", ...(explicit ? { answers: [] } : {}) } } });
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      // Explicit answers: [] own no ACK; the union applies only when answers are absent.
+      expect(replies["turn-final-0"].questionCommentIds).toEqual(explicit ? [openingId] : [openingId, ids[0], ids[1]]);
+      expect(replies["turn-final-1"].questionCommentIds).toEqual(explicit ? [] : [ids[2]]);
+      expect(replies["turn-final-2"].questionCommentIds).toEqual([]);
+    } });
+  });
+
+  it("maps every coalesced and sealed first-turn input even when answers is empty", async () => {
+    const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await fixture(false, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+      await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: opening.authorUserId, body: `Input ${index}`, createdAt: new Date(1000 + index) })));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...run.contextSnapshot, wakeCommentIds: [opening.id, ids[0]], wakeCommentId: ids[0] } })
+        .where(eq(heartbeatRuns.id, scope.runId));
+      await db.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: scope.agentId,
+        source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+        requestedByActorId: opening.authorUserId, payload: { issueId: scope.issueId,
+          _paperclipWakeContext: { wakeReason: "issue_commented", wakeCommentIds: ids.slice(1, 3) } } });
+      const queuedInput = await claimFirstTurnQueuedInput(db, scope);
+      expect(queuedInput).toContain(ids[1]);
+      expect(queuedInput).toContain(ids[2]);
+      const execution = { binding: scope, provider: { kind: "pi_rpc" as const } };
+      for (const [index, answers] of [[], [ids[3]]].entries()) {
+        await publishContinuousNativeReply({ db, execution, cursor: 171 + index,
+          event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+            sourceEventId: `sealed-${index}`, itemId: `sealed-${index}`, payload: { kind: "agentMessage", channel: "final", text: "Answer", answers } } });
+      }
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(replies["sealed-0"].questionCommentIds).toEqual([opening.id, ...ids.slice(0, 3)]);
+      expect(replies["sealed-1"].questionCommentIds).toEqual([ids[3]]);
+    } });
+  });
+
+  it("uses explicit answers even when receipt order and publication cursor disagree", async () => {
+    const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const openingId = run.contextSnapshot!.wakeCommentId as string;
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, openingId));
+      await db.insert(issueComments).values(ids.map(id => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: opening.authorUserId, body: "Question awaiting an exact reply" })));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(ids.map((id, index) =>
+        [id, { status: "acknowledged", acknowledgedAt: `2020-01-01T00:00:0${index}Z`, afterEventSeq: 180 }])) } }).where(eq(heartbeatRuns.id, scope.runId));
+      const execution = { binding: scope, provider: { kind: "pi_rpc" as const } };
+      for (const [index, answers] of [[ids[1]], [], [ids[0], ids[1]], [ids[3], ids[2]]].entries()) {
+        await publishContinuousNativeReply({ db, execution, cursor: 171 + index,
+          event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+            sourceEventId: `exact-${index}`, itemId: `exact-${index}`, payload: { kind: "agentMessage", channel: "final", text: "Exact answer", answers } } });
+      }
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(replies["exact-0"].questionCommentIds).toEqual([openingId, ids[1]]);
+      expect(replies["exact-1"].questionCommentIds).toEqual([]);
+      expect(replies["exact-2"].questionCommentIds).toEqual([ids[0]]);
+      expect(replies["exact-3"].questionCommentIds).toEqual([ids[3], ids[2]]);
+      expect(Object.values(replies).flatMap(reply => reply.questionCommentIds)).not.toContain(ids[4]);
+    } });
+  });
+
+  it.each(["succeeded", "failed", "cancelled", "timed_out", "interrupted"])("maps delivery FIFO and requeues only unanswered receipts at %s, once", async status => {
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const f = await fixture(true, { beforeFinalize: async scope => {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
+      await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
+        authorUserId: opening.authorUserId, body: `Question ${index}` })));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(ids.map((id, index) =>
+        [id, { status: "acknowledged", acknowledgedAt: `2020-01-01T00:00:0${index}Z` }])) } }).where(eq(heartbeatRuns.id, scope.runId));
+      for (let index = 0; index < 2; index++) await publishContinuousNativeReply({ db, cursor: 171 + index,
+        execution: { binding: scope, provider: { kind: "pi_rpc" } },
+        event: { eventType: "item.completed", runId: scope.runId, normalizedSessionId: run.nativeSessionId!,
+          sourceEventId: `fifo-${index}`, itemId: `fifo:m${index}:b0`, payload: { kind: "agentMessage", channel: "final", text: "OK" } } });
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
+      const replies = saved.resultJson!.continuousReplies as Record<string, { questionCommentIds: string[] }>;
+      expect(replies["fifo:m0:b0"].questionCommentIds).toEqual([opening.id, ids[0]]);
+      expect(replies["fifo:m1:b0"].questionCommentIds).toEqual([ids[1]]);
+      expect((await comments(scope.runId)).every(comment => comment.clientRequestId?.includes("fifo:m"))).toBe(true);
+    } });
+    await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, f.runId));
+    await Promise.all([requeueContinuousUnanswered(db, { id: f.runId, companyId: f.companyId }), requeueContinuousUnanswered(db, { id: f.runId, companyId: f.companyId })]);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${f.runId}`));
+    // A run that ended normally answered what Pi took; only a run that died hands an unanswered comment on.
+    expect(wakes).toHaveLength(status === "succeeded" ? 0 : 1);
+    if (status === "succeeded") return;
+    expect(wakes[0]).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { issueId: f.issueId, _paperclipWakeContext: { wakeCommentIds: [ids[2]], forceFreshSession: false } } });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].nativeSessionId).toBe(f.prpEvent.normalizedSessionId);
+  });
+
+  it.each(["continuous", "paperclip"])("restores an ACK with no answer at all only in %s mode", async sessionContinuity => {
+    const f = await fixture(false);
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity } }).where(eq(agents.id, f.agentId));
+    await db.update(heartbeatRuns).set({ status: "failed", resultJson: {
+      queuedSteeringAcknowledgements: { [f.wakeId]: { status: "acknowledged", acknowledgedAt: new Date().toISOString() } },
+    } }).where(eq(heartbeatRuns.id, f.runId));
+    await requeueContinuousUnanswered(db, { id: f.runId, companyId: f.companyId });
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${f.runId}`));
+    expect(wakes).toHaveLength(sessionContinuity === "continuous" ? 1 : 0);
+  });
+
   const comments = (runId: string) => db.select().from(issueComments).where(eq(issueComments.createdByRunId, runId));
   const issue = async (issueId: string) => (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
 

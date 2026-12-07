@@ -228,6 +228,7 @@ export function activityService(db: Db) {
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'
           then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,
+        'continuousReplies', ${heartbeatRuns.resultJson} -> 'continuousReplies',
         'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
         'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
         'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',

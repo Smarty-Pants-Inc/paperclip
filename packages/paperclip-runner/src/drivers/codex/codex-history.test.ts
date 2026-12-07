@@ -9,6 +9,35 @@ import {
 const unsupported = (method: string) => new CodexRpcError(`${method} is not supported`, CODEX_METHOD_NOT_FOUND);
 
 describe("Codex paginated history", () => {
+  it.each([
+    ["messages", readCodexUserMessages, ["retained Pi input"]],
+    ["inputIds", readCodexUserInputIds, ["pi-input-id"]],
+  ] as const)("uses proxy %s without requesting Codex history", async (_field, read, expected) => {
+    const request = vi.fn().mockResolvedValue({ messages: ["retained Pi input"], inputIds: ["pi-input-id"] });
+    expect(await read({ request }, "thread")).toEqual(expected);
+    expect(request).toHaveBeenCalledExactlyOnceWith("paperclip/userInputs/read", { threadId: "thread" });
+  });
+  it.each([readCodexUserMessages, readCodexUserInputIds])("preserves unknown proxy input evidence as null", async read => {
+    const request = vi.fn().mockResolvedValue({ messages: null, inputIds: null });
+    expect(await read({ request }, "thread")).toBeNull();
+    expect(request).toHaveBeenCalledExactlyOnceWith("paperclip/userInputs/read", { threadId: "thread" });
+  });
+  it.each([readCodexUserMessages, readCodexUserInputIds])("does not fall back when the proxy read fails for an open-thread error", async read => {
+    const request = vi.fn().mockRejectedValue(new CodexRpcError("Pi thread is not open", -32000));
+    await expect(read({ request }, "thread")).rejects.toThrow("Pi thread is not open");
+    expect(request).toHaveBeenCalledExactlyOnceWith("paperclip/userInputs/read", { threadId: "thread" });
+  });
+  it("falls back on method-not-found to retained user history, including failed-turn steering, not assistant echoes", async () => {
+    const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
+    expect(request.mock.calls.map(call => call[0])).toEqual([
+      "paperclip/userInputs/read", "thread/turns/list", "thread/items/list",
+    ]);
+    const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
+    const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
+    expect(request.mock.calls.map(call => call[0])).toEqual([
+      "paperclip/userInputs/read", "thread/turns/list", "thread/items/list",
+    ]);
+    const request = vi.fn().mockRejectedValueOnce(unsupported("paperclip/userInputs/read")).mockResolvedValueOnce({ data: [{ id: "one", status: "failed" }] })
   it("reads state without hydrating history", async () => {
     const request = vi.fn().mockResolvedValue({ thread: { id: "thread" } });
     await readCodexThreadState({ request }, "thread");

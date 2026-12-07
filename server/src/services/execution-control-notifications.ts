@@ -31,6 +31,7 @@ export async function notifyExecutionRunWork(transaction: object, scope?: Execut
   }
 }
 
+  if (!held.length || scope.wake && !isPersonOwnWake(scope.wake)) return;
 export function writeExecutionControl<T>(
   db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
   queue: DeliveryQueue | readonly DeliveryQueue[],

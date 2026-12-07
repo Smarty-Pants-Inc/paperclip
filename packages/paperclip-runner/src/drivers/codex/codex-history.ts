@@ -4,6 +4,29 @@ import { record, text } from "./codex-driver-values.js";
 
 type Requester = Pick<CodexAppServerTransport, "request">;
 
+/** Pi exposes retained input evidence directly; native Codex uses history. */
+async function readProxyUserInputs(
+  transport: Requester,
+  threadId: string,
+  field: "messages" | "inputIds",
+): Promise<string[] | null | undefined> {
+  let response: Record<string, unknown>;
+  try {
+    response = await transport.request("paperclip/userInputs/read", { threadId });
+  } catch (error) {
+    if (isCodexMethodUnavailable(error)) return undefined;
+    throw new HarnessReconciliationError(
+      `codex_history_read_failed: paperclip/userInputs/read read failed; ${String(error)}`,
+    );
+  }
+  const values = response[field];
+  return Array.isArray(values) && values.every(value => typeof value === "string") ? values : null;
+}
+
+  const proxyMessages = await readProxyUserInputs(transport, threadId, "messages");
+  if (proxyMessages !== undefined) return proxyMessages;
+  const proxyIds = await readProxyUserInputs(transport, threadId, "inputIds");
+  if (proxyIds !== undefined) return proxyIds;
 const TURN_STATUSES = ["inProgress", "completed", "failed", "interrupted", "cancelled"];
 
 class CodexPaginatedHistoryUnsupported extends HarnessReconciliationError {}

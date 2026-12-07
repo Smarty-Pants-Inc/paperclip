@@ -22,6 +22,8 @@ import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts
 import { readTaskRetryIntent } from "./task-retry.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
+import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
+export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
@@ -42,8 +44,7 @@ function continuationApiResult(operationId: string, result: unknown, companyId: 
   const serialized = JSON.stringify(data);
   if (Buffer.byteLength(serialized) <= 4 * 1024) return result;
   const reference: Record<string, unknown> = {};
-  for (const key of ["id", "companyId", "issueId", "key", "latestRevisionId", "latestRevisionNumber",
-    "identifier", "status", "statusVersion", "createdAt", "updatedAt"]) {
+  for (const key of continuationResultIdentityKeys) {
     const value = data[key];
     if (value === null || typeof value === "string" && value.length <= 256
       || typeof value === "number" && Number.isSafeInteger(value)) reference[key] = value;
@@ -382,7 +383,6 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId })
           .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
           .from(heartbeatRuns)
           .where(
@@ -399,24 +399,62 @@ export async function buildExecutionContinuation(input: {
   const deliveredMessages = Array.isArray(priorEnvelope.messages)
     ? priorEnvelope.messages.map(object)
     : null;
-  const [accepted] = input.previousContextRunId ? await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+  const [accepted] = input.previousContextRunId ? await db.select({ id: heartbeatRunEvents.id, seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
-    inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.started"]))).limit(1) : [];
+    inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.started"]))).orderBy(asc(heartbeatRunEvents.seq)).limit(1) : [];
+  const [previousGeneration] = input.previousContextRunId && input.nativeProviderSessionId
+    ? await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
+      inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled"]),
+      accepted ? sql`${heartbeatRunEvents.seq} <= ${accepted.seq}` : undefined,
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1) : [];
   const priorCoverage = object(priorEnvelope.coverage);
-  const omitted = accepted && input.nativeSessionId && input.nativeSessionId === previousRun?.nativeSessionId
+  const savedReadState = object(previousRun?.context?.nativeContinuationReadState);
+  const checkpoint = object(object(previousRun?.profile).sessionCheckpoint);
+  const savingSessionId = previousRun?.nativeSessionId ?? string(checkpoint.sessionId);
+  // Pre-upgrade read states had no generation fields. Infer their authority
+  // only from the saving run loaded above, never from caller context or the
+  // requested session alone. Explicit null/partial generation is not legacy.
+  // A normalized session can survive provider replacement: absence of all
+  // provider evidence must never manufacture omission authority.
+  const savingEventProviderId = string(object(object(object(previousGeneration?.payload).prpEvent).payload).providerSessionId);
+  const savingProviderId = string(checkpoint.providerSessionId) ?? savingEventProviderId;
+  const legacySameSession = !!savingProviderId && savingProviderId === input.nativeProviderSessionId
+    && !!input.nativeSessionId && !!input.nativeProviderSessionId
+    && savingSessionId === input.nativeSessionId
+    && (!string(checkpoint.sessionId) || checkpoint.sessionId === input.nativeSessionId)
+    && (!string(checkpoint.providerSessionId) || checkpoint.providerSessionId === input.nativeProviderSessionId)
+    && (!savingEventProviderId || savingEventProviderId === input.nativeProviderSessionId)
+    && !Object.hasOwn(savedReadState, "nativeSessionId") && !Object.hasOwn(savedReadState, "providerSessionId");
+  const legacyReadIds = new Set<string>(legacySameSession && Array.isArray(savedReadState.readCommentIds)
+    ? (savedReadState.readCommentIds as unknown[]).filter((id): id is string => typeof id === "string") : []);
+  const legacyReadAt = Date.parse(typeof savedReadState.lastRunAt === "string" ? savedReadState.lastRunAt : "");
+  const legacyReadRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => legacyReadIds.has(message.id)
+    && Number.isFinite(legacyReadAt) && Date.parse(message.createdAt) < legacyReadAt && Date.parse(message.updatedAt) < legacyReadAt;
+  const sameGeneration = legacySameSession || (!!input.nativeSessionId && input.nativeSessionId === previousRun?.nativeSessionId
+    && !!input.nativeProviderSessionId
+    && (savingEventProviderId ?? string(priorCoverage.providerSessionId)) === input.nativeProviderSessionId);
+  const omitted = accepted && input.nativeSessionId && savingSessionId === input.nativeSessionId
     && priorCoverage.nativeSessionId === input.nativeSessionId
-    && input.nativeProviderSessionId && priorCoverage.providerSessionId === input.nativeProviderSessionId
+    && input.nativeProviderSessionId && (priorCoverage.providerSessionId === input.nativeProviderSessionId
+      || (!Object.hasOwn(priorCoverage, "providerSessionId") && legacySameSession))
     && Array.isArray(priorCoverage.omitted)
     ? priorCoverage.omitted.map(object) : [];
   const omittedRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => omitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt);
   // Both the native delta and the read set need the same delivery witness,
   // even when the caller does not request read-state budget metadata.
   let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
-  if (!accepted && previousRun && input.nativeSessionId && input.nativeProviderSessionId && savingSessionId === input.nativeSessionId) {
-    // A refused preparation neither delivers its snapshot nor erases earlier
-    // delivery. Recover the last accepted snapshot even if saved reads have
-    // already collapsed. Bind the provider at that run's FIRST acceptance,
-    // not at a later replacement, and never look beyond the predecessor.
+  if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
+    && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
+    // A predecessor that proves no delivery neither delivers its snapshot nor
+    // erases earlier delivery: a refused preparation, a failure before the run
+    // got a session, or an accepted turn with no provider witness. Only a
+    // predecessor that names a DIFFERENT session stops the walk back. Recover
+    // the last accepted snapshot even if saved reads have already collapsed.
+    // Each candidate must itself prove this generation with the witnesses of
+    // the direct path: the provider at that run's FIRST acceptance, not at a
+    // later replacement, else the provider sealed into its cut coverage.
+    // Never look beyond the predecessor.
     const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
       .from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
@@ -424,7 +462,10 @@ export async function buildExecutionContinuation(input: {
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         lte(heartbeatRuns.createdAt, previousRun.createdAt),
         input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
-        sql`(select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
+        sql`exists (select 1 from ${heartbeatRunEvents} any_accepted
+          where any_accepted.company_id = ${companyId} and any_accepted.run_id = "heartbeat_runs"."id"
+            and any_accepted.event_type in ('turn.accepted', 'turn.started'))`,
+        sql`coalesce((select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
           from ${heartbeatRunEvents} generation
           where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
             and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
@@ -432,7 +473,8 @@ export async function buildExecutionContinuation(input: {
               where first_accepted.company_id = ${companyId} and first_accepted.run_id = "heartbeat_runs"."id"
                 and first_accepted.event_type in ('turn.accepted', 'turn.started')
               order by first_accepted.seq limit 1)
-          order by generation.seq desc limit 1) = ${input.nativeProviderSessionId}`,
+          order by generation.seq desc limit 1),
+          ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId') = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
   }
@@ -457,7 +499,8 @@ export async function buildExecutionContinuation(input: {
           messages: messages.filter(
             (message) =>
               originCommentIds.includes(message.id) ||
-              !(omittedRevision(message) || deliveredMessages.some(
+              // A saved snapshot without provider evidence is not authority
+              // to hide a body from a selected native generation, either.
               !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
                 (prior) =>
                   prior.id === message.id &&
@@ -468,7 +511,7 @@ export async function buildExecutionContinuation(input: {
                   (prior.createdByRunId ?? null) === message.createdByRunId &&
                   JSON.stringify(prior.sourceTrust) ===
                     JSON.stringify(message.sourceTrust),
-              )),
+              ))),
           ),
         }
       : undefined;
@@ -496,11 +539,13 @@ export async function buildExecutionContinuation(input: {
     )
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
   if (input.onNativeReadState) {
-      commentIds: messages.map(message => message.id), currentRunId: input.runId });
+    const generation = { nativeSessionId: input.nativeSessionId ?? null, providerSessionId: input.nativeProviderSessionId ?? null };
     const read = new Set<string>();
+    // Carry old saved reads forward only while the same native session is
+    // retained. The budgeter's explicit fresh target still drops all reads.
+    for (const message of messages) if (legacyReadRevision(message)) read.add(message.id);
     // A stored snapshot alone is not delivery proof: size refusal can precede
     // acceptance. Only a prior accepted turn can make its exact revisions read.
-    if (accepted && deliveredMessages) for (const message of messages) {
     for (const message of messages) if (acceptedSnapshotRevision(message)) read.add(message.id);
     // Earlier-turn reads only need to resolve revisions not already proven read.
     const unmarkedIds = messages.filter(message => !read.has(message.id)).map(message => message.id);
@@ -510,7 +555,7 @@ export async function buildExecutionContinuation(input: {
       for (const id of earlierReads) read.add(id);
     }
     const lastRun = priorRuns.findLast(run => run.id !== input.runId);
-    input.onNativeReadState({ lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
+    input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
   }
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(

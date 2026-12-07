@@ -43,7 +43,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -476,6 +476,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       };
     },
 
+    async hasConsumedInteractionResponse(input) {
+      return hasConsumedInteractionResponse(tx, input);
+    },
+
     async owedInteractionAnswer({ companyId, issueId, payload }) {
       const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, issueId, payload);
       if (!response || response.toolActionOutcome || !response.comment.authorUserId) return null;
@@ -587,6 +591,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async isCompletedOnboardingHandoffWake(input) {
       return isCompletedOnboardingHandoffWake(tx, input);
+    },
+
+    async resumeConsumedInteractionIssue({ companyId, issueId, agentId }) {
+      const [issue] = await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+      if (!issue) return null;
+      // Match answer-continuation admission without reclaiming a terminal run.
+      const updated = await issuesSvc.checkout(issueId, agentId, ["in_review"], null);
+      return toIssueSnapshot(updated as unknown as IssueRow);
     },
 
     async reopenIssue({ companyId, issueId, status = "todo" }) {

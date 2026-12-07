@@ -36,6 +36,7 @@ import type {
 } from "../../vendor/paperclip-runner/index.js";
 import {
   parseNativeExecutionInput, buildNativeModelEnvelope,
+  canonicalNativeRuntimeContextDigest, PAPERCLIP_EXECUTION_FINISH_INSTRUCTION, PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION,
   resolveQualifiedAcpxProfile,
 } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -60,6 +61,7 @@ export interface BuildNativeExecutionInput {
     title: string;
     description: string | null;
     workMode: string;
+    conversationAgentId?: string | null;
   };
   taskPrompt: string;
   initialCommunicationGuidance?: string | null;
@@ -298,9 +300,16 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       ? readCaseProjectionMarker(previousExecution) : null;
   const workflowCase = input.caseContext && previousCaseProjection
     ? projectCaseContinuation(input.caseContext, previousCaseProjection) : null;
+  const piConversation = input.provider === "pi_rpc" && input.conversationMode === true && input.issue.conversationAgentId === input.agentId;
   const continuationDecision = decideNativeContinuation({ ...input, hasSession: input.resumedSession === true && !!input.previousTurn,
     taskChanged: !!input.previousTurn && (input.issue.title !== input.previousTurn.task.title || input.issue.description !== input.previousTurn.task.description),
     wakeReset: input.conversationMode === true, previousRunId: input.previousTurn?.runId });
+  const runtimeContext = piConversation ? structuredClone(input.runtimeContext) : input.runtimeContext;
+  if (piConversation) {
+    runtimeContext.prompt.text = runtimeContext.prompt.text.replace(PAPERCLIP_EXECUTION_FINISH_INSTRUCTION, PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION);
+    runtimeContext.prompt.digest = createHash("sha256").update(runtimeContext.prompt.text).digest("hex");
+    runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+  }
   const composeContinuationPrompt = (wakePayload: unknown) => continuationDecision.continue && input.previousTurn ? buildNativeContinuationPrompt({
     wakePayload, promptOnly: continuationDecision.promptOnly, previousRunId: input.previousTurn.runId,
     previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
@@ -402,7 +411,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
           },
         }
       : input.provider === "pi_rpc"
-        ? { kind: "pi_rpc", model: input.model,
+        ? { kind: "pi_rpc", model: input.model, ...(piConversation ? { conversationMode: true } : {}),
             ...(input.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: input.piRpcThinkingLevel }) }
       : input.provider === "opencode"
         ? {
@@ -430,7 +439,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     } } : {}),
     interactionResponses: input.interactionResponses ?? [],
     credentialBindings: [],
-    runtimeContext: input.runtimeContext,
+    runtimeContext,
   };
   const execution = parseNativeExecutionInput(input.provider === "muse" ? { ...prepared,
     schema: "paperclip.native-execution-input.v8", provider: { kind: "muse", model: null, binding: input.museBinding, bridgeRevision: "muse-v1" },

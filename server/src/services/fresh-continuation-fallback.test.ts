@@ -313,7 +313,15 @@ suite("fresh-continuation fallback", () => {
   const evidenceOf = async (actionId: string) =>
     (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)))[0]!;
 
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
+          `continuous-unanswered:${f.runId}`));
     const [producedBy] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, later.id));
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
+      `continuous-unanswered:${later.id}`));
+      const ownTs = isPersonOwnWake(f.wake);
+      expect(isPersonOwnWake(personWake)).toBe(true);
+        idempotencyKey: index === 1 ? `continuous-unanswered:${f.runId}` : index === 4 ? `interaction-retained:${f.runId}:${id}` : index === 5 ? `person-stop-postpress:${f.runId}:${id}` : null,
+        const expected = row.wake.id === ids[0], ownTs = isPersonOwnWake(row.wake);
   it("continues only recent interruptions from the held backlog, newest first, and leaves the rest untouched (staging herd)", async () => {
     // paperclip.staging, 22:53Z: the first release with the fallback continued 176 held tasks in 30 minutes;
     // 74 had a source run that ended more than 7 days ago, many with configuration or provider failures.

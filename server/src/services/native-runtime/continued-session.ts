@@ -1,5 +1,16 @@
 import { normalizePaperclipWakePayload } from "@paperclipai/adapter-utils/server-utils";
 
+export function resolveSessionContinuity(provider: unknown, setting: unknown) {
+  return setting === "continuous" || setting === "paperclip" ? setting : provider === "pi_rpc" ? "continuous" : "paperclip";
+}
+
+/** Keep continuous Pi turns open unless the task configuration explicitly overrides the hold. */
+export function withPiOpenTurnDefault(provider: unknown, setting: unknown, environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (provider !== "pi_rpc" || resolveSessionContinuity(provider, setting) !== "continuous" ||
+      environment.PAPERCLIP_PI_OPEN_TURN_MS !== undefined) return environment;
+  return { ...environment, PAPERCLIP_PI_OPEN_TURN_MS: "600000" };
+}
+
 /** The page-only marker a fresh native session writes (paperclip-control-plane-port.ts). */
 export const NATIVE_FRESH_SESSION_MARKER = "New session · Earlier messages and files are still available.";
 
@@ -25,8 +36,7 @@ export function decideNativeContinuation(input: {
   provider?: unknown; sessionContinuity?: unknown; hasSession: boolean;
   resetRequired?: boolean; wakeReset?: boolean; wakePayload?: unknown; taskChanged?: boolean; previousRunId?: string; agentId?: string;
 }): { continue: boolean; promptOnly: boolean } {
-  const mode = input.sessionContinuity === "continuous" || input.sessionContinuity === "paperclip"
-    ? input.sessionContinuity : input.provider === "pi_rpc" ? "continuous" : "paperclip";
+  const mode = resolveSessionContinuity(input.provider, input.sessionContinuity);
   const retained = input.hasSession && !input.resetRequired && (mode === "continuous" || !input.wakeReset);
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   const raw = input.wakePayload && typeof input.wakePayload === "object" ? input.wakePayload as Record<string, unknown> : {};

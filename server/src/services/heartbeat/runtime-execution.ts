@@ -766,7 +766,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               runnerEnvironment: {
-                ...configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys ?? []),
+                ...configuredEnvironmentProjection(
+                  withPiOpenTurnDefault(nativeExecution.provider.kind, resolvedConfig.sessionContinuity, configuredTaskEnvironment),
+                  secretKeys ?? [],
+                ),
                 ...buildNativeProviderEnvironment(
                   adapterEnv,
                   process.env,

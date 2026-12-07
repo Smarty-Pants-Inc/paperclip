@@ -43,6 +43,7 @@ import { prepareRuntimeContextSource, rehydratePinnedInstructionAsset } from "./
 import { createNativeUsageDelivery } from "./native-usage-delivery.js";
 import { createNativeRecoveryUsageDelivery } from "./native-recovery-usage-delivery.js";
 import { nativeProviderStartedTurns, nativeProviderTurnWaitOptions } from "./native-provider-turn-wait.js";
+import { publishContinuousNativeReply } from "./native-continuous-reply.js";
 import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage, usesNativeUsageDelivery, isNativeUsageAccountingEvent, isNativeUsageDeliveryEvent } from "./native-usage-accounting.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
@@ -417,6 +418,7 @@ type ActiveNativeSession = {
   holdActivityVersion?: number;
   holdPendingItems?: Set<string>;
   holdCloseRequested?: boolean;
+  taskClaimed?: boolean;
   /** Once dispatched, an interrupt's uncertain outcome must never cause a resend. */
   holdInterruptSent?: boolean;
   holdIdlePublicationVersion?: number;
@@ -10176,7 +10178,7 @@ export async function getNativeSessionSteeringState(
   if (!active)
     return { disposition: "temporarily_unavailable", activeTurnId: null };
   await active.refreshHeldTurnWork?.();
-  if (active.holdEndPending || active.holdCloseRequested) {
+  if (active.holdEndPending || active.holdCloseRequested || active.taskClaimed) {
     reconcileHeldTurn(runId, active);
     return { disposition: "temporarily_unavailable", activeTurnId: null };
   }
@@ -10186,7 +10188,7 @@ export async function getNativeSessionSteeringState(
   }
   const snapshot = await active.session.snapshot();
   return {
-    disposition: snapshot.activeTurnId
+    disposition: snapshot.activeTurnId && !active.taskClaimed
       ? "available"
       : "temporarily_unavailable",
     activeTurnId: snapshot.activeTurnId ?? null,
@@ -10260,9 +10262,10 @@ export async function steerNativeSession(input: {
       "The active native session is not attached.",
     );
   }
-  if (active.holdEndPending || active.holdCloseRequested) {
-    throw new NativeSessionSteeringError("steering_stale_turn", "This held turn is closing. Your message stays queued for the next run.");
-  }
+  const closingTurn = () => new NativeSessionSteeringError("steering_stale_turn", active.taskClaimed
+    ? "This task run has finished its work; your message will start the next run."
+    : "This held turn is closing. Your message stays queued for the next run.");
+  if (active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
   // Reserve work before any asynchronous capability/snapshot reads. An old
   // published final must not make a newly delivered follow-up look idle.
   const idleBeforeReservation = active.heldIdle || (active.holdIdlePublicationVersion !== undefined &&
@@ -10276,11 +10279,10 @@ export async function steerNativeSession(input: {
   const reservation = reservations.get(input.correlationId) ?? { preparing: 0, dispatched: false };
   reservation.preparing++;
   reservations.set(input.correlationId, reservation);
-  const closingTurn = () => new NativeSessionSteeringError("steering_stale_turn", "This held turn is closing. Your message stays queued for the next run.");
   let delivery: Promise<{ turnId: string }>;
   try {
     await active.refreshHeldTurnWork?.();
-    if (active.holdEndPending || active.holdCloseRequested) throw closingTurn();
+    if (active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
     const capabilities = await active.session.capabilities();
     if (!capabilities.steering || !active.session.steer) {
       throw new NativeSessionSteeringError("steering_unsupported", "This provider does not support same-turn steering.");
@@ -10290,7 +10292,7 @@ export async function steerNativeSession(input: {
     if (!turnId) throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
     // A close can commit while either provider read is awaiting; never dispatch past it.
     await active.refreshHeldTurnWork?.();
-    if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested) throw closingTurn();
+    if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
     const deliveryKey = `${input.runId}:${input.correlationId}`;
     const cached = steeringDeliveries.get(deliveryKey);
     if (cached) delivery = cached;
@@ -12455,6 +12457,13 @@ async function executePaperclipNativeSessionAttempt(
         }
       },
       onCommittedEvent: async (event, cursor) => {
+        // Proposed is the task claim boundary; accepted arrives at finalization.
+        if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
+            input.execution.provider.conversationMode !== true &&
+            (event.eventType === "run.result.proposed" || event.eventType === "run.result.rejected")) {
+          const claiming = activeNativeSessions.get(input.execution.binding.runId);
+          if (claiming) claiming.taskClaimed = event.eventType === "run.result.proposed";
+        }
         const active = input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true
           ? activeNativeSessions.get(input.execution.binding.runId) : undefined;
         if (active && (event.eventType === "turn.started" || event.eventType === "item.started" || event.eventType === "item.delta")) {
@@ -13726,6 +13735,16 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController() };
+                if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
+                    input.execution.provider.conversationMode !== true) {
+                  // Reattachment restores only the latest unrejected claim before publication.
+                  const [claim] = await input.db.select({ eventType: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
+                    eq(heartbeatRunEvents.companyId, input.execution.binding.companyId),
+                    eq(heartbeatRunEvents.runId, input.execution.binding.runId),
+                    inArray(heartbeatRunEvents.eventType, ["run.result.proposed", "run.result.rejected"]),
+                  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+                  active.taskClaimed = claim?.eventType === "run.result.proposed";
+                }
                 activeNativeSessions.set(input.execution.binding.runId, active);
                 if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true) {
                   active.offerHeldCompletion = async () => {
