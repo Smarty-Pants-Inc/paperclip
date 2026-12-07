@@ -113,6 +113,7 @@ import {
   approvals,
   assets,
   companies,
+  reserveIssueNumbers,
   companyMemberships,
   documentRevisions,
   documents,
@@ -10727,7 +10728,9 @@ export function issueService(db: Db) {
         throw unprocessable("in_progress issues require an assignee");
       }
       const persist = async (tx: DbTransaction) => {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        // SHARE, like run admission: it still waits for company writers and holds the prefix, without queueing starts.
+        const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).for("share");
+        if (!company) throw notFound("Company not found");
         if (generateConversationTitle) {
           if (!issueData.conversationAgentId || !issueData.conversationUserId) throw unprocessable("Generated chat titles require a conversation");
           const [conversationAgent] = await tx.select({ name: agents.name }).from(agents).where(and(
@@ -11118,28 +11121,9 @@ export function issueService(db: Db) {
         let issueNumber: number | null = null;
         let identifier: string | null = null;
         if (!issueData.conversationAgentId) {
-          // Self-correcting counter: use MAX(issue_number) + 1 if the counter
-          // has drifted below the actual max, preventing identifier collisions.
-          const [maxRow] = await tx
-            .select({
-              maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
-            })
-            .from(issues)
-            .where(eq(issues.companyId, companyId));
-          const currentMax = maxRow?.maxNum ?? 0;
-
-          const [company] = await tx
-            .update(companies)
-            .set({
-              issueCounter: sql`greatest(${companies.issueCounter}, ${currentMax}) + 1`,
-            })
-            .where(eq(companies.id, companyId))
-            .returning({
-              issueCounter: companies.issueCounter,
-              issuePrefix: companies.issuePrefix,
-            });
-
-          issueNumber = company.issueCounter;
+          // Self-correcting, on the company's own counter row: a number never
+          // falls below MAX(issue_number), preventing identifier collisions.
+          issueNumber = await reserveIssueNumbers(tx, companyId);
           identifier = `${company.issuePrefix}-${issueNumber}`;
         }
         const responsibleUserId = await resolveResponsibleUserIdForIssueCreate(
@@ -11404,36 +11388,18 @@ export function issueService(db: Db) {
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).for("share");
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
           parentIssueId: row.parentId && !newIssueIds.has(row.parentId) ? row.parentId : undefined,
           texts: [row.title, row.description ?? "", row.monitorNotes ?? ""], lock: true,
         });
-        // Self-correcting counter: seed from max(issue_number) so a drifted
-        // company counter cannot mint colliding identifiers, then reserve the
-        // whole range in one bump instead of one-per-issue.
-        const [maxRow] = await tx
-          .select({
-            maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
-          })
-          .from(issues)
-          .where(eq(issues.companyId, companyId));
-        const currentMax = maxRow?.maxNum ?? 0;
-        const [company] = await tx
-          .select({
-            issueCounter: companies.issueCounter,
-            issuePrefix: companies.issuePrefix,
-          })
-          .from(companies)
-          .where(eq(companies.id, companyId));
+        // Self-correcting counter: floored at max(issue_number) so a drifted
+        // counter cannot mint colliding identifiers; the whole range is
+        // reserved in one bump instead of one-per-issue.
         if (!company) throw notFound("Target company not found");
-        const base = Math.max(company.issueCounter ?? 0, currentMax);
-        await tx
-          .update(companies)
-          .set({ issueCounter: base + rows.length })
-          .where(eq(companies.id, companyId));
+        const base = (await reserveIssueNumbers(tx, companyId, rows.length))! - rows.length;
 
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, companyId);
         const defaultGoalId = defaultCompanyGoal?.id ?? null;

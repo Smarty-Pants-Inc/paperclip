@@ -3290,7 +3290,7 @@ export class PaperclipRunnerToolAuthority {
     };
     return this.db.transaction(async tx => {
       if (operationId === "create_task") {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("no key update");
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("share");
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${this.binding.companyId}`}, 0))`);
       }
       return mutate(tx);

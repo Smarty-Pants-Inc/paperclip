@@ -38,6 +38,8 @@ import {
   authUsers,
   assets,
   companies,
+  currentIssueCounter,
+  reserveIssueNumbers,
   companyMemberships,
   createDb,
   documentRevisions,
@@ -3321,7 +3323,7 @@ async function collectMergePlan(input: {
   ] = await Promise.all([
     input.targetDb
       .select({
-        issueCounter: companies.issueCounter,
+        issueCounter: currentIssueCounter,
       })
       .from(companies)
       .where(eq(companies.id, companyId))
@@ -3828,12 +3830,7 @@ async function applyMergePlan(input: {
 
     let nextIssueNumber = 0;
     if (issueInserts.length > 0) {
-      const [companyRow] = await tx
-        .update(companies)
-        .set({ issueCounter: sql`${companies.issueCounter} + ${issueInserts.length}` })
-        .where(eq(companies.id, companyId))
-        .returning({ issueCounter: companies.issueCounter });
-      nextIssueNumber = companyRow.issueCounter - issueInserts.length + 1;
+      nextIssueNumber = (await reserveIssueNumbers(tx, companyId, issueInserts.length))! - issueInserts.length + 1;
     }
 
     const insertedIssueIdentifiers = new Map<string, string>();
