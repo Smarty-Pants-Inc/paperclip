@@ -10730,7 +10730,16 @@ export async function cancelNativeSession(
   const pending = performNativeCancellation(runId, reason, options);
   nativeCancellationsInFlight.set(runId, pending);
   try { return await pending; }
+  catch (error) {
+    if (!options?.waitForStartupStop || !(error instanceof NativeCancellationPendingRecoveryError)) throw error;
+  }
   finally { nativeCancellationsInFlight.delete(runId); }
+  // Only task cancellation outlasts the Stop bound, and only after leaving the
+  // operation other Stops join. The fresh startup owner settles; re-read once.
+  const startup = nativeSessionStartups.get(runId);
+  if (!startup || startup.providerWorkMayPrecede) throw new NativeCancellationPendingRecoveryError();
+  await startup.settled;
+  return cancelNativeSession(runId, reason, { ...options, waitForStartupStop: false });
 }
 
 async function performNativeCancellation(
@@ -11067,11 +11076,8 @@ async function performNativeCancellation(
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
   try {
-    const active = activeNativeSessions.get(runId) ?? (startup
-      ? await (options?.waitForStartupStop && beforeProviderTurn
-          ? startup.promise
-          : waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()))
-      : null);
+    const active = activeNativeSessions.get(runId) ??
+      (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
     let dispatched = false;
     if (active) {
       dispatched = true;
