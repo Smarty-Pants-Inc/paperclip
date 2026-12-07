@@ -484,6 +484,7 @@ describeEmbeddedPostgres("activity service", () => {
           proof: "private-stop-proof", secret: "private-stop-proof" },
         nativeCancellation: native, unrelated: "private-stop-proof",
       };
+      if (proof === "requested") result.cancellation = { source: "operator", initiator: { type: "user", id: "private-stop-proof" }, reason: "private-stop-proof" };
       if (proof === "missing_native") delete result.nativeCancellation;
       if (proof === "wrong_run") native.runId = randomUUID();
       if (proof === "wrong_company") native.companyId = randomUUID();
@@ -500,6 +501,7 @@ describeEmbeddedPostgres("activity service", () => {
       expect(rows[0]!.resultJson).toEqual({
         executionCancellation: { state: proof === "requested" ? "requested"
           : proof === "malformed_execution" || proof === "null_execution" ? "unknown" : "acknowledged" },
+        ...(proof === "requested" ? { cancellation: { source: "operator", initiator: { type: "user" } } } : {}),
         ...(["missing_native", "wrong_run", "wrong_company", "malformed_native"].includes(proof) ? {} : {
           nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId,
             dispatchState: proof === "pending_native" ? "pending" : "acknowledged" },
