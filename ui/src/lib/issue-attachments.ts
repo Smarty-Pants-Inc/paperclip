@@ -3,6 +3,7 @@ import { isMarkdownAttachmentContent } from "@paperclipai/shared";
 import { isImageLikeOutput, isVideoLikeOutput } from "./issue-output";
 import { isPatchFile } from "./patch";
 import { isHtmlPreview } from "./html-preview";
+import { TEXT_PREVIEW_MAX_BYTES } from "./text-preview";
 
 type AttachmentPathLike = {
   contentPath: string;
@@ -41,6 +42,10 @@ export function isMarkdownAttachment(
   attachment: Pick<IssueAttachment, "contentType" | "originalFilename">,
 ) {
   return isMarkdownAttachmentContent(attachment);
+}
+
+export function canPreviewTextAttachment(attachment: Pick<IssueAttachment, "contentType" | "originalFilename" | "byteSize">) {
+  return isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
 }
 
 export function isTextAttachment(attachment: {
