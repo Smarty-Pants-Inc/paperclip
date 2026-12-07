@@ -114,7 +114,7 @@ async function renderStrip(streamlined: boolean) {
   });
   await vi.waitFor(() => {
     // The initial sign is also non-red; wait for the summary's specific label.
-    expect(container.innerHTML).toContain('aria-label="Blocked · waiting on dependencies"');
+    expect(container.innerHTML).toContain('aria-label="Waiting on dependencies"');
   });
   return container.innerHTML;
 }

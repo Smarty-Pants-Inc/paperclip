@@ -29,24 +29,24 @@ export function taskStatusLabel(status: string): string {
 function waitingLabel(attention: IssueBlockerAttention | null | undefined): string {
   if (attention?.reason === "active_child") {
     if (attention.coveredBlockerCount === 1 && attention.sampleBlockerIdentifier) {
-      return `Blocked · waiting on sub-task ${attention.sampleBlockerIdentifier}`;
+      return `Waiting on sub-task ${attention.sampleBlockerIdentifier}`;
     }
-    return "Blocked · waiting on sub-tasks";
+    return "Waiting on sub-tasks";
   }
   if (attention?.reason === "active_dependency") {
     return attention.sampleBlockerIdentifier
-      ? `Blocked · waiting on dependency ${attention.sampleBlockerIdentifier}`
-      : "Blocked · waiting on dependencies";
+      ? `Waiting on dependency ${attention.sampleBlockerIdentifier}`
+      : "Waiting on dependencies";
   }
-  if (attention?.reason === "stalled_review") return "Blocked · waiting on review";
+  if (attention?.reason === "stalled_review") return "Waiting on review";
   // Compact responses can name a blocking task, but not who must act on it.
   const blocker = attention?.terminalBlocker?.identifier
     ?? attention?.sampleBlockerIdentifier ?? attention?.sampleStalledBlockerIdentifier;
-  if (blocker) return `Blocked · waiting on ${blocker}`;
+  if (blocker) return `Waiting on ${blocker}`;
   if (attention && attention.unresolvedBlockerCount > 0) {
-    return `Blocked · waiting on ${attention.unresolvedBlockerCount} ${attention.unresolvedBlockerCount === 1 ? "task" : "tasks"}`;
+    return `Waiting on ${attention.unresolvedBlockerCount} ${attention.unresolvedBlockerCount === 1 ? "task" : "tasks"}`;
   }
-  return "Blocked · waiting";
+  return "Waiting";
 }
 
 function personAction(input: TaskStatusPresentationInput): string | null {
