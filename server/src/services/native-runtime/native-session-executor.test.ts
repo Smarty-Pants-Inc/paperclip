@@ -24483,7 +24483,9 @@ describe("runnerd provider runtime wiring", () => {
   });
 
   it.each(["continuous", "model-level-change", "paperclip", "unverified", "missing", "unreadable"] as const)("workspace root rename admits only its recorded Pi source: %s", async mode => {
-    const prior = { ...scopedNativeExecution(`workspace-${mode}`), provider: { kind: "pi_rpc" as const, model: "provider/model" } };
+    // A model or level change stays on the session only for a task that says "continuous"; Pi no longer defaults to it.
+    const prior = { ...scopedNativeExecution(`workspace-${mode}`), provider: { kind: "pi_rpc" as const, model: "provider/model",
+      ...(mode === "model-level-change" ? { sessionContinuity: "continuous" as const } : {}) } };
     prior.session = { ...prior.session, driverKind: "pi_rpc" };
     const current: NativeExecutionInput = { ...prior, binding: { ...prior.binding, runId: "run-workspace-next", executionWorkspaceId: "workspace-Y" }, workspace: { ...prior.workspace, cwd: "/workspace-Y" } };
     const root = await initializeScopedRunnerRoot(prior, "workspace-runner");
@@ -24494,7 +24496,7 @@ describe("runnerd provider runtime wiring", () => {
     await writeFile(join(root, "retained-transcript"), "prior answer\n");
     if (mode === "missing") await rm(root, { recursive: true });
     if (mode === "unreadable") await Promise.all(["control-plane/control-plane-state.json", "runner/runner-state.json"].map(file => writeFile(join(root, file), "invalid")));
-    if (mode === "model-level-change") current.provider = { kind: "pi_rpc", model: "provider/new-model", piRpcThinkingLevel: "high" };
+    if (mode === "model-level-change") current.provider = { ...prior.provider, model: "provider/new-model", piRpcThinkingLevel: "high" };
     const input = { db: priorNativeRunDb(mode === "unverified" ? { ...prior, workspace: { ...prior.workspace, cwd: "/not-admitted" } } : prior), execution: current,
       runnerInstanceId: "next-runner", sessionContinuity: mode === "paperclip" ? "paperclip" as const : "continuous" as const, workspaceContinuationSource: prior };
     state.createTransport.mockClear();
