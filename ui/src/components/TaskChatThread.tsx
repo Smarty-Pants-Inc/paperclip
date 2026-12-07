@@ -1557,9 +1557,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     const visibleAgentCommentIdsByRun = indexVisibleAgentCommentIdsByRun(projectedComments);
     for (const run of runs) {
-      // Native compact history now retains visible tools; a saved body alone
-      // cannot stand in for the turn's activity after reload.
-      if (run.runtimeMode === "native" || run.id === newestSucceededRunId) continue;
       if (requestedTranscripts.current.ids.has(run.id) || run.status !== "succeeded" ||
         !run.createdAt || toMs(run.createdAt) > openedAt) continue;
       const meta = linkedRunMetaById.get(run.id);
