@@ -19,11 +19,12 @@ export function useAgentChatComposerAvailability(agentId: string | null | undefi
   const answers = useQuery({
     queryKey: ["agent-chat-composer-availability", userId, agentId, paths],
     queryFn: ({ signal }) => Promise.all(paths.map(path => api.get<{ available?: unknown; reason?: unknown }>(path, { signal, cache: "no-store" }))),
-    enabled: paths.length > 0,
+    enabled: !!agentId && paths.length > 0,
     staleTime: 0,
   });
+  if (agentId && (plugins.isError || answers.isError || plugins.failureCount || answers.failureCount)) return { available: false, reason: UNCHECKED };
   if (!agentId || (plugins.data && paths.length === 0)) return OFFERED;
-  if (!answers.data) return { available: false, reason: plugins.isError || answers.isError ? UNCHECKED : null };
+  if (!answers.data) return { available: false, reason: null };
   const refusal = answers.data.find(answer => answer.available !== true);
   return refusal ? { available: false, reason: typeof refusal.reason === "string" && refusal.reason ? refusal.reason : UNCHECKED } : OFFERED;
 }
