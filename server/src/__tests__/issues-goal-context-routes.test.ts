@@ -236,7 +236,8 @@ describe("issue goal context routes", () => {
     emptyQuery.leftJoin = vi.fn(() => emptyQuery);
     emptyQuery.where = vi.fn(() => emptyQuery);
     emptyQuery.orderBy = vi.fn(() => emptyQuery);
-    emptyQuery.limit = vi.fn(async () => []);
+    emptyQuery.limit = vi.fn(() => emptyQuery);
+    emptyQuery.prepare = vi.fn(() => ({ execute: async () => [] }));
     emptyQuery.then = (resolve: (rows: unknown[]) => unknown, reject?: (error: unknown) => unknown) =>
       Promise.resolve([]).then(resolve, reject);
     mockDb.select.mockReturnValue(emptyQuery);
