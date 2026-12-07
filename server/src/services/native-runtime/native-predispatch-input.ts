@@ -9,6 +9,45 @@ import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 
+/** Coalesce opening input during verified successor admission, under the caller's issue lock. */
+export async function coalesceNativePreDispatchInput(tx: Db, scope: {
+  companyId: string;
+  issueId: string;
+  agentId: string;
+  sourceRunId: string;
+  successorRunId: string;
+  openingCommentIds: readonly string[];
+  conversationGeneration: number | null;
+}): Promise<void> {
+  if (!scope.openingCommentIds.length) return;
+  const [wake] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
+      eq(agentWakeupRequests.agentId, scope.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.sourceRunId}`),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+      sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
+      sql`${agentWakeupRequests.payload}->>'preDispatchSourceRunId' = ${scope.sourceRunId}`,
+      scope.conversationGeneration === null ? undefined :
+        sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->'conversationSessionGeneration' = ${JSON.stringify(scope.conversationGeneration)}::jsonb`,
+    )).limit(1).for("update");
+  if (!wake) return;
+
+  const opening = new Set(scope.openingCommentIds);
+  const queued = queuedCommentIdsFromWakePayload(wake.payload);
+  const remaining = queued.filter(id => !opening.has(id));
+  if (remaining.length === queued.length) return;
+
+  const now = new Date();
+  await tx.update(agentWakeupRequests).set({
+    ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
+      : { status: "coalesced", runId: scope.successorRunId, finishedAt: now }),
+    updatedAt: now,
+  }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, scope.companyId)));
+}
+
 /** Hand back unconsumed Pi input after a proven pre-dispatch failure. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
   const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
