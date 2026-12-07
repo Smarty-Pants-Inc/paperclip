@@ -15,16 +15,11 @@ export function sessionCannotContinue(run: { error?: string | null; errorCode?: 
     || hasRetainedSandboxBindingRefusal(run);
 }
 
-export function resolveSessionContinuity(_provider: unknown, setting: unknown): "paperclip" {
-  return setting === "paperclip" ? setting : "paperclip";
-}
-
 /** The page-only marker a fresh native session writes (paperclip-control-plane-port.ts). */
 export const NATIVE_FRESH_SESSION_MARKER = "New session · Earlier messages and files are still available.";
 
 export function decideNativeContinuation(input: {
   hasSession: boolean; resetRequired?: boolean; wakeReset?: boolean;
-}): { continue: boolean; promptOnly: boolean } {
-  const retained = input.hasSession && !input.resetRequired && !input.wakeReset;
-  return { continue: retained, promptOnly: false };
+}): { continue: boolean } {
+  return { continue: input.hasSession && !input.resetRequired && !input.wakeReset };
 }

@@ -5,7 +5,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
-import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
+import { decideNativeContinuation } from "./continued-session.js";
 import {
   caseExecutionMarkdown,
   caseProjectionBootstrapPrefix,
@@ -88,7 +88,6 @@ export interface BuildNativeExecutionInput {
   /** Skill keys selected from the admitted, manager-authored GitHub configuration. */
   githubInstructionSkillKeys?: readonly string[];
   resumedSession?: boolean;
-  sessionContinuity?: unknown;
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
@@ -401,7 +400,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       : input.provider === "pi_rpc"
         ? { kind: "pi_rpc", model: input.model, ...(piConversation ? { conversationMode: true } : {}),
-            sessionContinuity: resolveSessionContinuity(input.provider, input.sessionContinuity),
+            sessionContinuity: "paperclip",
             ...(input.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: input.piRpcThinkingLevel }) }
       : input.provider === "opencode"
         ? {

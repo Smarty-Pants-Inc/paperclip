@@ -72,7 +72,11 @@ import {
   supportsPaperclipRunnerPreconfiguredHome,
 } from "../native-runtime/provider-profile.js";
 import { readRemoteCodexModelCliVersion } from "../native-runtime/codex-model-fallback.js";
-import { describeRunnerdNativeSessionBackend, parseNativeExecutionInput, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import {
+  describeRunnerdNativeSessionBackend,
+  parseNativeExecutionInput,
+  type NativeExecutionInput,
+} from "../../vendor/paperclip-runner/index.js";
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -940,7 +944,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : null,
               ...nativeProvider,
               lifecyclePolicy: effectiveLifecyclePolicy,
-              sessionContinuity: parseObject(agent.adapterConfig).sessionContinuity,
               interactionResponses,
               completionContract: {
                 id: completionContract.row.id,
