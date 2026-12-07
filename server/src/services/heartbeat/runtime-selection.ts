@@ -840,6 +840,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? await readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }) : null;
+      const previewReadState = parseObject(context.nativeContinuationReadState);
+      const checkpointProviderSessionId = readNonEmptyString(parseObject(parseObject(previousNativeRun?.runnerProfileJson).sessionCheckpoint).providerSessionId);
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               agentKeyId: agentIdentity?.keyId,
@@ -861,6 +863,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
               wakePayload: context.paperclipWake,
+              // The resume builder still has to accept this checkpoint. A read
+              // receipt from a different provider generation cannot suppress input.
+              retainedPreviewReadIds: resumedSession && checkpointProviderSessionId &&
+                previousNativeRun?.nativeSessionId === normalizedSessionId &&
+                previewReadState.nativeSessionId === normalizedSessionId &&
+                previewReadState.providerSessionId === checkpointProviderSessionId && Array.isArray(previewReadState.readCommentIds)
+                ? previewReadState.readCommentIds.filter((id): id is string => typeof id === "string") : undefined,
               caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,

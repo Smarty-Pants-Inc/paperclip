@@ -2257,6 +2257,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
       deletedByRunId: issueComments.deletedByRunId,
       sourceTrust: issueComments.sourceTrust,
       createdAt: issueComments.createdAt,
+      updatedAt: issueComments.updatedAt,
     })
     .from(issueComments)
     .where(
@@ -2274,7 +2275,10 @@ export async function buildPaperclipWakePayload(input: {
   agentId?: string | null;
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
-  wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
+  // A supplied row without revision metadata can still render a legacy wake.
+  wakeCommentRows?: Array<
+    Omit<Awaited<ReturnType<typeof readHeartbeatWakeComments>>[number], "updatedAt"> & { updatedAt?: Date }
+  >;
   retainFullCommentBodies?: boolean;
   continuationSummary?: {
     key: string;
@@ -2367,11 +2371,13 @@ export async function buildPaperclipWakePayload(input: {
   const comments: Array<Record<string, unknown>> = [];
   let remainingBodyChars = maxTotalCommentChars;
   let truncated = false;
+  let commentPreviewsTruncated = false;
   let missingCommentCount = 0;
   const safeContinuationSummary =
     continuationSummary && !input.exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
+  const continuationSummaryTruncated = (safeContinuationSummary?.body.length ?? 0) > 4_000;
 
   for (const commentId of commentIds) {
     const row = commentsById.get(commentId);
@@ -2405,7 +2411,7 @@ export async function buildPaperclipWakePayload(input: {
         ? fullBody.slice(0, allowedBodyChars)
         : fullBody;
     const bodyTruncated = body.length < fullBody.length;
-    if (bodyTruncated) truncated = true;
+    commentPreviewsTruncated ||= bodyTruncated;
     remainingBodyChars -= body.length;
 
     comments.push({
@@ -2612,11 +2618,12 @@ export async function buildPaperclipWakePayload(input: {
         includeForAnnotationDelta: annotationDeltas.length > 0,
       })
     : null;
-  const payloadTruncated =
+  const nonPreviewTruncated =
     truncated ||
     issueDescriptionTruncated ||
     planReviewContext?.truncated === true ||
     documentReviewContext?.truncated === true;
+  const payloadTruncated = nonPreviewTruncated || commentPreviewsTruncated;
   const recoveryActionId = readNonEmptyString(
     input.contextSnapshot.recoveryActionId,
   );
@@ -2692,8 +2699,31 @@ export async function buildPaperclipWakePayload(input: {
       eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
       inArray(issueAttachments.issueCommentId, retryPersonIds),
     )).limit(1) : [];
+  const reason = readNonEmptyString(input.contextSnapshot.wakeReason);
+  const rawAttachmentOmissions = input.contextSnapshot[EXTERNAL_ATTACHMENT_OMISSIONS_KEY];
+  // This describes the producer's preview limit, not permission to use a
+  // continuation delta. The native renderer must validate current input itself.
+  const previewOnly = reason === "issue_commented" &&
+    issueId !== null && issueSummary?.id === issueId && !conversationMode &&
+    issueSummary.originKind !== "chat_channel" && !externalChatProvider &&
+    !interactionContinuationSource?.startsWith("chat:") && !externalInteractionContinuation &&
+    input.contextSnapshot[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] !== true &&
+    !input.contextSnapshot.chatConversationId &&
+    commentPreviewsTruncated && !nonPreviewTruncated &&
+    missingCommentCount === 0 && comments.length === commentIds.length && commentRows.length === commentIds.length &&
+    input.contextSnapshot.childIssueSummaryTruncated !== true && !continuationSummaryTruncated &&
+    (!annotationCommentId || annotationDeltas.length > 0) && !annotationDeltas.some((delta) => delta.bodyTruncated) &&
+    (rawAttachmentOmissions == null || (Array.isArray(rawAttachmentOmissions) && rawAttachmentOmissions.length === 0));
+  const previewSources = previewOnly
+    ? commentIds.flatMap((id) => {
+        const row = commentsById.get(id);
+        return row && !row.deletedAt && !isLowTrustQuarantined(row.sourceTrust) && row.updatedAt
+          ? [{ id, updatedAt: row.updatedAt.toISOString(), body: row.body }]
+          : [];
+      })
+    : [];
   const payload = {
-    reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    reason,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     executionContinuation: input.contextSnapshot.executionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
@@ -2848,11 +2878,10 @@ export async function buildPaperclipWakePayload(input: {
       ? {
           key: safeContinuationSummary.key,
           title: safeContinuationSummary.title,
-          body:
-            safeContinuationSummary.body.length > 4_000
-              ? safeContinuationSummary.body.slice(0, 4_000)
-              : safeContinuationSummary.body,
-          bodyTruncated: safeContinuationSummary.body.length > 4_000,
+          body: continuationSummaryTruncated
+            ? safeContinuationSummary.body.slice(0, 4_000)
+            : safeContinuationSummary.body,
+          bodyTruncated: continuationSummaryTruncated,
           sourceTrust: safeContinuationSummary.sourceTrust ?? null,
           updatedAt: safeContinuationSummary.updatedAt.toISOString(),
         }
@@ -2871,13 +2900,14 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  return issueId
-    ? createRunSecretRedactionRegistry(input.db).redactForIssue(
-        input.companyId,
-        issueId,
-        payload,
-      )
-    : payload;
+  if (!issueId) return payload;
+  const { payload: redacted, previewSources: sources } = await createRunSecretRedactionRegistry(input.db)
+    .redactForIssue(input.companyId, issueId, { payload, previewSources });
+  if (sources.length === 0 || sources.length !== commentIds.length || sources.some((source, index) =>
+    source.id !== previewSources[index]?.id || source.updatedAt !== previewSources[index]?.updatedAt)) return redacted;
+  // Persist proof of the full authorized body, never another copy of it.
+  return { ...redacted, commentPreviewRevisions: sources.map(({ id, updatedAt, body }) =>
+    ({ id, updatedAt, bodySha256: createHash("sha256").update(body).digest("hex") })) };
 }
 
 function readNonEmptyString(value: unknown): string | null {

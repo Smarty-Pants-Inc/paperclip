@@ -73,6 +73,8 @@ export interface BuildNativeExecutionInput {
    * that legacy adapters place in their provider prompt.
    */
   wakePayload?: unknown;
+  /** IDs already read in the exact checkpoint generation, for clipped previews only. */
+  retainedPreviewReadIds?: readonly string[];
   /** Additive source ownership emitted by the server task/wake builders. */
   turnContext?: unknown;
   /** Skill keys selected from the admitted, manager-authored GitHub configuration. */
@@ -288,6 +290,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       continuationPrompt: buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, promptOnly: continuationDecision.promptOnly, previousRunId: input.previousTurn.runId,
         previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        retainedPreviewReadIds: input.retainedPreviewReadIds,
         allowExternalChat: true, issue: input.issue, caseContext: input.caseContext, workflowCase,
       }),
     } : {}),
