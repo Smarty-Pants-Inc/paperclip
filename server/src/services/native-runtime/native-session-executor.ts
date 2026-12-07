@@ -13419,7 +13419,7 @@ async function executePaperclipNativeSessionAttempt(
     };
     const overlapGitHubPreparation = needsCoreGitHubAccess(input) && input.useRunnerd && input.backend === undefined
       && input.runnerExecutionTarget?.kind === "remote"
-      && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "opencode")
+      && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "opencode" || input.execution.provider.kind === "pi_rpc")
       && input.execution.schema !== "paperclip.native-execution-input.v6"
       && input.execution.schema !== "paperclip.native-execution-input.v8";
     if (!overlapGitHubPreparation) {
@@ -18031,6 +18031,12 @@ export async function createRunnerdBackend(input: {
     throw new Error("native_session_supervisor_busy");
   }
   initializingSessionToolAuthorities.add(sessionScopeId);
+  let runnerEnvironmentPreparation: Promise<NodeJS.ProcessEnv | undefined> | undefined;
+  const prepareRunnerEnvironment = input.prepareRunnerEnvironment;
+  if (prepareRunnerEnvironment) {
+    input = { ...input, prepareRunnerEnvironment: () =>
+      runnerEnvironmentPreparation ??= Promise.resolve().then(prepareRunnerEnvironment) };
+  }
   try {
     input.executionContext?.signal.throwIfAborted();
     let retainedTransition: VerifiedWarmTransitionBinding | undefined;
@@ -18074,6 +18080,9 @@ export async function createRunnerdBackend(input: {
     }
     throw error;
   } finally {
+    // Artifact/pack setup can fail while GitHub preparation is still in flight.
+    // Drain it before releasing ownership or letting the controller stop its bridge.
+    await runnerEnvironmentPreparation?.catch(() => undefined);
     initializingSessionToolAuthorities.delete(sessionScopeId);
     releaseRetainedNativeSessionCleanup(input.db, {
       companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
@@ -18296,8 +18305,27 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
     : undefined;
-  const [preparedEnvironment, preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
+  // Observe rejection immediately, but let independent artifact/pack preparation
+  // proceed before the launch environment takes its first GitHub-dependent copy.
+  const environmentPreparation = Promise.allSettled([
     Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
+  ]);
+  const continuousPi = input.execution.provider.kind === "pi_rpc" &&
+    resolveSessionContinuity(input.execution.provider.kind, input.execution.provider.sessionContinuity) === "continuous";
+  const resolvePreparedRunnerEnvironment = async () => {
+    const [prepared] = await environmentPreparation;
+    if (prepared.status === "rejected") throw prepared.reason;
+    const environment = { ...prepared.value };
+    // Server-owned launch flag, never an agent's environment-binding override.
+    delete environment.PAPERCLIP_PI_CONTINUOUS;
+    if (continuousPi) environment.PAPERCLIP_PI_CONTINUOUS = "1";
+    return environment;
+  };
+  const deferRunnerEnvironment = input.prepareRunnerEnvironment !== undefined && remoteTarget !== null && !pluginTask
+    && input.execution.schema !== "paperclip.native-execution-input.v6"
+    && input.execution.schema !== "paperclip.native-execution-input.v8"
+    && ["codex", "opencode", "pi_rpc"].includes(input.execution.provider.kind);
+  const [preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => createAssignedMcpTools({
         gateway: getAssignedMcpGateway(input.db),
@@ -18311,15 +18339,11 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined),
     earlyPluginTaskOwner,
   ]);
-  if (preparedEnvironment.status === "rejected") throw preparedEnvironment.reason;
+  // Preserve draining and error precedence when either sibling setup fails.
+  let runnerEnvironment = !deferRunnerEnvironment || preparedAssignedMcp.status === "rejected" || preparedPluginTaskOwner.status === "rejected"
+    ? await resolvePreparedRunnerEnvironment() : { ...input.runnerEnvironment };
   if (preparedAssignedMcp.status === "rejected") throw preparedAssignedMcp.reason;
   if (preparedPluginTaskOwner.status === "rejected") throw preparedPluginTaskOwner.reason;
-  const runnerEnvironment = { ...preparedEnvironment.value };
-  // Server-owned launch flag, never an agent's environment-binding override.
-  delete runnerEnvironment.PAPERCLIP_PI_CONTINUOUS;
-  const continuousPi = input.execution.provider.kind === "pi_rpc" &&
-    resolveSessionContinuity(input.execution.provider.kind, input.execution.provider.sessionContinuity) === "continuous";
-  if (continuousPi) runnerEnvironment.PAPERCLIP_PI_CONTINUOUS = "1";
   const assignedMcpTools = preparedAssignedMcp.value;
   const dotAttachmentActor = input.execution.schema === "paperclip.native-execution-input.v6"
     ? await input.db.select({ config: agents.adapterConfig }).from(agents).where(and(
@@ -20385,69 +20409,7 @@ async function createRunnerdBackendWithinSessionClaim(
         };
     return { effectiveRunnerEnvironment, grokCredential, antigravityCredential, cursorCloudRuntime };
   };
-  const grokCredential = isGrok ? await prepareGrokRunnerCredentials({
-    companyId: input.execution.binding.companyId, environment: effectiveRunnerEnvironmentBase, remote: Boolean(remoteTarget),
-    managedHome: input.managedAiCredentialHome,
-  }) : null;
-  if (grokCredential) effectiveRunnerEnvironmentBase = grokCredential.environment;
-  const antigravityCredential = isAntigravity ? await prepareAntigravityRunnerCredentials({
-    environment: effectiveRunnerEnvironmentBase, remote: Boolean(remoteTarget), managedHome: input.managedAiCredentialHome,
-    lifecycleMode: input.execution.session.lifecyclePolicy.mode,
-  }) : null;
-  if (antigravityCredential) effectiveRunnerEnvironmentBase = antigravityCredential.environment;
-  // The server-held tool authority owns this credential. Do not deliver a
-  // duplicate HTTP MCP server or its bearer token to the provider.
-  delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_NAME;
-  delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_URL;
-  delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_TOKEN;
-  // This authority bit is derived only from the selected execution target.
-  // Never let an agent, environment binding, or host variable disable the
-  // Codex sandbox for a local runner by supplying the same key.
-  delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_EXTERNAL_SANDBOX;
-  delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_HOME_MODE;
-  delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME;
-  if (preconfiguredHome) {
-    if (remoteCommandRunner) {
-      const home = await readRemoteUserHome(remoteCommandRunner);
-      // Paths from the controller's account cannot select a remote account's config.
-      const hostPathKeys = new Set(["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]);
-      const configured = configuredEnvironment(effectiveRunnerEnvironmentBase);
-      for (const key of hostPathKeys) delete effectiveRunnerEnvironmentBase[key];
-      if (configured.PAPERCLIP_CONFIGURED_ENV_KEYS !== undefined) {
-        effectiveRunnerEnvironmentBase.PAPERCLIP_CONFIGURED_ENV_KEYS = JSON.stringify(
-          Object.keys(configured).filter(key => key !== "PAPERCLIP_CONFIGURED_ENV_KEYS" && key !== "PAPERCLIP_SECRET_ENV_KEYS" && !hostPathKeys.has(key)),
-        );
-      }
-      effectiveRunnerEnvironmentBase.HOME = home;
-    } else {
-      effectiveRunnerEnvironmentBase.HOME ??= userInfo().homedir;
-    }
-  }
-  if (preconfiguredHome) effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_HOME_MODE = "preconfigured";
-  const cursorCloudRuntime = input.execution.provider.kind === "cursor_cloud"
-    ? prepareCursorCloudRuntime({ db: input.db, execution: input.execution, root, environment: effectiveRunnerEnvironmentBase,
-        authorityCurrent: () => sessionToolAuthorityEpochs.get(sessionScopeId) === authorityEpoch }) : null;
-  if (cursorCloudRuntime) effectiveRunnerEnvironmentBase = cursorCloudRuntime.environment;
-  const effectiveRunnerEnvironment: NodeJS.ProcessEnv = remoteRuntimeRoot
-    ? {
-        ...effectiveRunnerEnvironmentBase,
-        // The provider home is runner-owned state, not the execution workspace.
-        // Codex's permission profile explicitly denies HOME and CODEX_HOME. If
-        // either points at remoteCwd, that deny rule shadows the workspace write
-        // grant and the provider cannot initialize its shell sandbox or edit.
-        ...(preconfiguredHome ? {} : {
-          HOME: posix.join(remoteRunnerFilesystemRoot!, "codex-home"),
-          CODEX_HOME: posix.join(remoteRunnerFilesystemRoot!, "codex-home"),
-        }),
-        PAPERCLIP_WORKSPACE_CWD: remoteTarget!.remoteCwd,
-        ...(remoteTarget!.transport === "sandbox"
-          ? { PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1" }
-          : {}),
-      }
-    : {
-        ...effectiveRunnerEnvironmentBase,
-        PAPERCLIP_WORKSPACE_CWD: input.execution.workspace.cwd,
-      };
+  const preparedLaunchEnvironment = deferRunnerEnvironment ? undefined : await prepareLaunchEnvironment();
   const archiveContinuityState = async (previous?: PersistedNativeSession) => {
     if (hasRetainedWarmTransitionEvidence(root)) {
       throw new Error("native_runner_warm_transition_recovery_unproven");
