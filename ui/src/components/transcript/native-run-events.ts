@@ -1139,7 +1139,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     // a steer without pulling its earlier words down (or later words up).
     // Completion supplies canonical text but must not erase those boundaries.
     if ((event.eventType === "item.delta" || event.eventType === "item.completed" ||
-      (event.eventType === "item.started" && (itemKind === "reasoning" || normalizedItemText(payload)))) &&
+      (event.eventType === "item.started" && normalizedItemText(payload))) &&
       (isAssistantItemKind(itemKind) || itemKind === "reasoning")) {
       if (event.eventType === "item.delta" && !itemId) continue;
       // Hidden structured-final deltas never establish a visible position.
@@ -1165,7 +1165,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       const summary = isAssistantItemKind(itemKind) && contentIdentity.assistantChannel === "final" ? structuredResultSummary(raw) : null;
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : summary ?? raw;
-      if (!value && (itemKind !== "reasoning" || event.eventType !== "item.started")) continue;
+      if (!value) continue;
       if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
       const delta = inline || (!completion && event.eventType === "item.delta");
       append(itemKind === "reasoning" ? {
