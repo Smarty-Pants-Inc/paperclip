@@ -2,7 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
+import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, shortenNativeHandoffFinals, commandTextBytes, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_COMMAND_MAX_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
@@ -42,6 +42,7 @@ import {
 import {
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
+  normalizePaperclipWakePayload,
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 
@@ -593,26 +594,21 @@ function orderIndependentWakeMatch(text: string): string {
 /** Existing continuity-break hook calls this only after exact resume failed,
  * before Runner composes the fresh envelope. No unused bootstrap can refuse a delta.
  */
-export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakePayload: unknown, readState?: NativeContinuationReadState, caseContext?: CaseExecutionContext): ExecutionContinuationEnvelope | null {
-  // execution.session still names the failed resume here. The replacement has
-  // retained none of its reads, even if the normalized ID will be reused.
-  readState = nativeContinuationReadState(readState, null);
+export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakePayload: unknown, readState?: NativeContinuationReadState, caseContext?: CaseExecutionContext,
+  composed?: { measure: (prompt: string) => number; retained: boolean }): ExecutionContinuationEnvelope | null {
+  // A replacement has retained none of the previous generation's reads.
+  if (!composed?.retained) readState = nativeContinuationReadState(readState, null);
+  const limit = composed ? NATIVE_TURN_COMMAND_MAX_BYTES : NATIVE_TURN_KNOWN_MAX_BYTES;
+  const measure = () => composed ? composed.measure(execution.task.prompt) : commandEnvelopeBytes(buildNativeModelEnvelope(execution));
   const wake = wakePayload && typeof wakePayload === "object" ? wakePayload as Record<string, unknown> : {};
   const continuation = wake.executionContinuation as ExecutionContinuationEnvelope | undefined;
   if (continuation?.version !== 1) {
-    if (commandEnvelopeBytes(buildNativeModelEnvelope(execution)) > NATIVE_TURN_KNOWN_MAX_BYTES) throw new NativeTurnPromptExceedsCommandBoundError(
+    if (measure() > limit) throw new NativeTurnPromptExceedsCommandBoundError(
       protectedNativePromptCause(execution.task.description ?? "", execution.task.prompt, undefined, readState, execution.interactionResponses,
-        commandEnvelopeBytes(buildNativeModelEnvelope(execution)), JSON.stringify(buildNativeModelEnvelope(execution))));
+        measure(), JSON.stringify(buildNativeModelEnvelope(execution))));
     return null;
   }
-  // A previously budgeted snapshot may already lack old-session-only input.
-  // Without its bodies we cannot restore it; refuse instead of forwarding a
-  // superficially small bootstrap whose omission receipts belong elsewhere.
-  const omitted = (continuation.coverage as NativeContinuationCoverage).omitted ?? [];
-  if (omitted.some(message => !continuation.messages.some(candidate => candidate.id === message.id && candidate.updatedAt === message.updatedAt))) {
-    throw new NativeTurnPromptExceedsCommandBoundError({ kind: "protected_inputs", bytes: commandEnvelopeBytes(buildNativeModelEnvelope(execution)),
-      measure: "envelope_with_reserve", remedies: nativePromptRefusalRemedies("protected_inputs") });
-  }
+  assertNativeFreshFallbackCoverage(execution, continuation);
   const payload = caseWakeWithInstructionReference(wakePayload, caseContext);
   const originalPrompt = execution.task.prompt;
   // The bootstrap leaves a description objective to its assignment section when
@@ -626,25 +622,86 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   }, { resumedSession: false, includeCommunicationGuidance: false, nativeWakeReaderAvailable: true, assignmentMarkdown }).wakePrompt;
   const locate = () => {
     const wake = render(continuation);
-    if (!wake || originalPrompt.includes(wake)) return wake;
-    const index = orderIndependentWakeMatch(originalPrompt).indexOf(orderIndependentWakeMatch(wake));
-    return index < 0 ? "" : originalPrompt.slice(index, index + wake.length);
+    if (!wake) return wake;
+    const exact = originalPrompt.indexOf(wake);
+    if (!composed && exact >= 0) return wake;
+    // A persisted wake can have JSONB key ordering while its admitted prompt
+    // still has the original order. Use the same full-block witness as fallback.
+    const orderedPrompt = orderIndependentWakeMatch(originalPrompt), orderedWake = orderIndependentWakeMatch(wake);
+    const index = orderedPrompt.indexOf(orderedWake);
+    return index < 0 || (composed && orderedPrompt.indexOf(orderedWake, index + 1) >= 0)
+      ? "" : originalPrompt.slice(index, index + wake.length);
   };
   let originalWake = locate();
   if (!originalWake) { assignmentMarkdown = ""; originalWake = locate(); }
   // An opaque/older bootstrap is still a fresh turn: budget it WHOLE rather
   // than treating a failed substring match as a terminal, causeless refusal.
   const cause = () => protectedNativePromptCause(execution.task.description ?? "", originalWake ? originalPrompt.replace(originalWake, "") : originalPrompt,
-    continuation, readState, execution.interactionResponses, commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES,
+    continuation, readState, execution.interactionResponses, measure() + (composed ? 0 : NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES),
     JSON.stringify(buildNativeModelEnvelope(execution)));
   const bounded = boundNativeExecutionContinuation(continuation, value => {
     if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
     execution.task.prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
-    return commandEnvelopeBytes(buildNativeModelEnvelope(execution)) + NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES;
-  }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, cause, isNativeWriteOperation);
+    return measure() + (composed ? 0 : NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES);
+  }, readState, operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } }, composed ? undefined : cause,
+  composed ? operationId => ["PATCH /api/issues/{id}", "POST /api/issues/{id}/comments", "PUT /api/issues/{id}/documents/{key}"].includes(operationId)
+    && isNativeWriteOperation(operationId) : isNativeWriteOperation, limit,
+  composed && "completionSources" in execution ? execution.completionSources?.criteria
+    .flatMap(({ source }) => source.kind === "comment" ? [source.id] : []) : undefined);
   if ("completionSources" in execution) delete execution.completionSources;
   if ("continuationPrompt" in execution) execution.continuationPrompt = null;
   return bounded;
+}
+
+/** Do not forward a fresh bootstrap whose old generation's omissions have no saved bodies. */
+export function assertNativeFreshFallbackCoverage(execution: NativeExecutionInput, continuation?: ExecutionContinuationEnvelope | null): void {
+  if (continuation?.version !== 1) return;
+  const omitted = (continuation.coverage as NativeContinuationCoverage).omitted ?? [];
+  if (omitted.some(message => !continuation.messages.some(candidate => candidate.id === message.id && candidate.updatedAt === message.updatedAt))) {
+    throw new NativeTurnPromptExceedsCommandBoundError({ kind: "protected_inputs", bytes: commandEnvelopeBytes(buildNativeModelEnvelope(execution)),
+      measure: "envelope_with_reserve", remedies: nativePromptRefusalRemedies("protected_inputs") });
+  }
+}
+
+/** Run the existing budgeter on the owned full-history part of an oversized command. */
+export function fitComposedNativeTurn(payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, input: {
+  execution: NativeExecutionInput; wakePayload: unknown; readState?: NativeContinuationReadState;
+  caseContext?: CaseExecutionContext; handoff: string; attachmentPrompt: string; queuedInput: string | null; resumed: boolean;
+}): Record<string, unknown> | undefined {
+  const { execution, handoff, resumed } = input;
+  if (typeof payload.text !== "string") return;
+  const base = resumed ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution);
+  if (!("task" in base) || !base.task.prompt.endsWith(execution.task.prompt)) return;
+  const prefix = execution.provider.kind === "codex" ? payload.text.match(/^\$[a-zA-Z0-9_-]+(?: \$[a-zA-Z0-9_-]+)*\n\n/)?.[0] ?? "" : "";
+  let envelope: typeof base;
+  const raw = payload.text.slice(prefix.length);
+  try { envelope = JSON.parse(raw); } catch { return; }
+  const addition = [input.attachmentPrompt, input.queuedInput].filter(Boolean).join("\n\n");
+  const guidance = base.task.prompt.slice(0, base.task.prompt.length - execution.task.prompt.length);
+  const compose = (history: string, prompt: string) => `${history ? `${history}\n\n` : ""}${guidance}${prompt}${addition ? `\n\n${addition}` : ""}`;
+  if (envelope?.schema !== base.schema || envelope.task?.identifier !== base.task.identifier || envelope.task?.title !== base.task.title ||
+    envelope.task?.prompt !== compose(handoff, execution.task.prompt) || JSON.stringify(envelope) !== raw) return;
+  const candidate = (history: string, prompt: string) => ({ ...payload,
+    text: prefix + JSON.stringify({ ...envelope, task: { ...envelope.task, prompt: compose(history, prompt) } }) });
+  const max = NATIVE_TURN_COMMAND_MAX_BYTES;
+  const reducedHandoff = handoff && shortenNativeHandoffFinals(handoff, execution.binding.issueId,
+    commandTextBytes(handoff) - (measure(payload) - max));
+  if (reducedHandoff !== handoff) {
+    const reduced = candidate(reducedHandoff, execution.task.prompt);
+    if (measure(reduced) <= max) return reduced;
+  }
+  const wake = normalizePaperclipWakePayload(input.wakePayload);
+  if (wake?.executionContinuation?.issueId !== execution.binding.issueId || wake.executionContinuation.companyId !== execution.binding.companyId) return;
+  const copy = { ...execution, task: { ...execution.task } };
+  try {
+    budgetNativeFreshFallback(copy, input.wakePayload, input.readState, input.caseContext, {
+      measure: prompt => measure(candidate(reducedHandoff, prompt)), retained: resumed,
+    });
+  } catch (error) {
+    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return; // The unchanged guard saves measured whole-command refusal.
+    throw error;
+  }
+  return candidate(reducedHandoff, copy.task.prompt);
 }
 
 /** Verify source identities and revisions, never guess provenance from requirement text. */
