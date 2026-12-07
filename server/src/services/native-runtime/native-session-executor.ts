@@ -16365,16 +16365,16 @@ export async function stageRemoteRuntimeBundles(input: {
     return;
   }
   if (input.assets.length === 0) return;
-  const root = mkdtempSync(join(tmpdir(), "paperclip-runtime-bundles-"));
-  const archivePath = join(root, "bundles.tar.gz");
+  const bundleDir = mkdtempSync(join(tmpdir(), "paperclip-runtime-bundles-"));
+  const archivePath = join(bundleDir, "bundles.tar.gz");
   try {
     // Only these controller-owned index names enter tar's member namespace.
     // Bundle sources have already been checked for non-file/directory entries.
-    for (const [index, asset] of input.assets.entries()) await symlink(resolve(asset.sourcePath), join(root, String(index)));
+    for (const [index, asset] of input.assets.entries()) await symlink(resolve(asset.sourcePath), join(bundleDir, String(index)));
     const archive = async (start: number, end: number) => {
       // Shared source inodes must not become hard links across index roots:
       // every bundle is extracted independently into its own sibling directory.
-      await execFileBuffered("tar", ["-h", "--hard-dereference", "--no-xattrs", "-czf", archivePath, "-C", root,
+      await execFileBuffered("tar", ["-h", "--hard-dereference", "--no-xattrs", "-czf", archivePath, "-C", bundleDir,
         ...input.assets.slice(start, end).map((_, index) => String(start + index))], {
         maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" },
       });
@@ -16430,7 +16430,7 @@ export async function stageRemoteRuntimeBundles(input: {
       start = end;
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(bundleDir, { recursive: true, force: true });
   }
 }
 
