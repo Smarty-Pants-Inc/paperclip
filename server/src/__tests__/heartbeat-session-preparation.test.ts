@@ -313,7 +313,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   it.each([
     { failure: "native_controller_recovery_missing_evidence:retained_sandbox_binding", fresh: true, org: "example-org", chat: false },
     { failure: "ordinary provider failure", fresh: false, org: "second-org", chat: false },
-    { failure: "native_controller_recovery_missing_evidence:retained_sandbox_binding", fresh: false, org: "second-org", chat: true },
+    { failure: "native_controller_recovery_missing_evidence:retained_sandbox_binding", fresh: true, org: "second-org", chat: true },
   ])("a person's validated continuous-Pi Retry: $org, chat=$chat, fresh=$fresh", async ({ failure, fresh, org, chat }) => {
     const f = await seed(), sessionId = randomUUID();
     await db.update(companies).set({ name: org }).where(eq(companies.id, f.companyId));
