@@ -687,6 +687,15 @@ suite("fresh-continuation fallback", () => {
         personAskedOldHold: await personAskedFor(f.issueId, f.runId), listedRunIds: listed.map(row => row.runId), passes,
         blocker: await getExecutionBlocker(db, companyId, f.issueId), oldHold: await evidenceOf(f.actionId!),
         latestHold: await evidenceOf(f.laterHoldId!), successors: next.length })}\n`);
+      // PROBE (do not merge): every run and wake of the task, found by the task id in their own data, not by the run's task column.
+      if (next.length !== 1) console.log("PROBE own-continues-once " + JSON.stringify({
+        runsByContext: (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`)))
+          .map(run => ({ id: run.id, status: run.status, issueIdColumn: run.issueId, nativeIssueId: run.nativeIssueId, retryOfRunId: run.retryOfRunId,
+            wakeupRequestId: run.wakeupRequestId, errorCode: run.errorCode, wakeCommentIds: run.contextSnapshot?.wakeCommentIds ?? null })),
+        wakes: (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
+          .map(wake => ({ id: wake.id, status: wake.status, reason: wake.reason, runId: wake.runId, error: wake.error, idempotencyKey: wake.idempotencyKey })) }));
       expect(next).toHaveLength(1);
       expect(next[0].contextSnapshot?.wakeCommentIds).toContain(comment.id);
       expect(next[0].contextSnapshot?.wakeCommentIds).toContain(f.commentId);

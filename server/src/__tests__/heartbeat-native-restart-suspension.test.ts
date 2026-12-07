@@ -2044,6 +2044,19 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
     const successors = () => f.db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.agentId, prepared.agentId), eq(heartbeatRuns.retryOfRunId, f.runId)));
     const [queued] = await successors();
+    // PROBE (do not merge): the continuation that should still wait, its source, the task's sandbox leases, and provider calls.
+    console.log("PROBE restart-suspension " + JSON.stringify({ settledBy,
+      successors: (await successors()).map(run => ({ id: run.id, status: run.status, startedAt: run.startedAt, finishedAt: run.finishedAt,
+        errorCode: run.errorCode, error: run.error?.slice(0, 300) ?? null, runtimeMode: run.runtimeMode,
+        wakeReason: run.contextSnapshot?.wakeReason ?? null, wakeupRequestId: run.wakeupRequestId })),
+      source: (await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))
+        .map(run => ({ status: run.status, errorCode: run.errorCode, finishedAt: run.finishedAt })),
+      leases: (await f.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, f.issueId)))
+        .map(lease => ({ id: lease.id, status: lease.status, heartbeatRunId: lease.heartbeatRunId, leasePolicy: lease.leasePolicy,
+          cleanupStatus: lease.cleanupStatus, releasedAt: lease.releasedAt, metadataKeys: Object.keys(lease.metadata ?? {}) })),
+      coordinator: (await f.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId)))
+        .map(row => ({ phase: row.phase, leaseOwner: row.leaseOwner ? "set" : null, failureCode: row.failureCode, resultId: row.resultId ? "set" : null })),
+      providerDispatchCalls: providerDispatch.mock.calls.length }));
     expect(queued).toMatchObject({ status: "queued", startedAt: null });
     expect((await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]?.status).toBe("succeeded");
 

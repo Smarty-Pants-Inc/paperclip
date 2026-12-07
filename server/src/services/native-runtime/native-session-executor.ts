@@ -13876,7 +13876,18 @@ async function executePaperclipNativeSessionAttempt(
       pluginTaskDescription = description;
       await finishStartupContextForFallback();
       persistedWarmSession = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, target.kind);
-      if (!persistedWarmSession) throw new Error("native_runner_checkpoint_missing_after_unavailable_reuse");
+      if (!persistedWarmSession) {
+        // PROBE (do not merge): is there a saved session file, and which settings digest does it carry against the one wanted now.
+        const probeFile = [nativeSessionCheckpointPath(input.execution), legacyCompanyNativeSessionCheckpointPath(input.execution),
+          legacyNativeSessionCheckpointPath(input.execution)].find(candidate => existsSync(candidate));
+        let probeSaved: unknown = null;
+        try { probeSaved = probeFile ? JSON.parse(readFileSync(probeFile, "utf8")).configDigest ?? "no configDigest" : null; } catch (reason) { probeSaved = String(reason); }
+        console.log("PROBE executor-unavailable-reuse " + JSON.stringify({ runId: input.execution.binding.runId, savedSessionFile: probeFile ? "present" : "absent",
+          savedConfigDigest: probeSaved, wantedConfigDigest: warmConfigDigest, targetKind: target.kind,
+          toolFingerprintNow: nativeToolContractFingerprintForTarget(target.kind, input.execution.provider.kind),
+          describedTask: description.taskId, retainedTaskId: retainedTaskId ?? null }));
+        throw new Error("native_runner_checkpoint_missing_after_unavailable_reuse");
+      }
       runnerdBackend = await createExecutionBackend();
       remoteCleanupLease = await readRemoteCleanupLease();
       return true;

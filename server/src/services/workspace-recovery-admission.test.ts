@@ -1516,6 +1516,22 @@ describe("automatic retained workspace recovery", () => {
       expect(last.createdAt.getTime()).toBeGreaterThan((await run(f.runId)).finishedAt!.getTime());
       ids.push(last.id); admitted = await enqueue(last);
     }
+    // PROBE (do not merge): what the person's new comment became when it was not admitted as a queued run.
+    if (admitted?.status !== "queued") console.log("PROBE queued-wake-after-stop " + JSON.stringify({ kind, admitted: admitted ?? null,
+      wakes: (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, original.agentId))))
+        .map(wake => ({ id: wake.id, status: wake.status, reason: wake.reason, runId: wake.runId, error: wake.error,
+          requestedBy: [wake.requestedByActorType, wake.requestedByActorId], payloadKeys: Object.keys(wake.payload ?? {}),
+          wakeCommentIds: (wake.payload?._paperclipWakeContext as { wakeCommentIds?: unknown } | undefined)?.wakeCommentIds ?? null,
+          commentId: wake.payload?.commentId ?? null })),
+      commentIdsInOrder: ids,
+      stoppedRun: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))
+        .map(row => ({ status: row.status, errorCode: row.errorCode, finishedAt: row.finishedAt, resultKeys: Object.keys(row.resultJson ?? {}),
+          personStop: row.resultJson?.personStop ?? null })),
+      otherRuns: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).filter(row => row.id !== f.runId)
+        .map(row => ({ id: row.id, status: row.status, wakeupRequestId: row.wakeupRequestId, wakeCommentIds: row.contextSnapshot?.wakeCommentIds ?? null })),
+      task: (await db.select({ status: issues.status, executionRunId: issues.executionRunId, conversationState: issues.conversationState })
+        .from(issues).where(eq(issues.id, f.issueId)))[0] ?? null,
+      blocker: await getExecutionBlocker(db, f.companyId, f.issueId).catch(reason => String(reason)) }));
     expect(admitted?.status).toBe("queued");
     const current = await run(admitted!.id);
     const [claimedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, current.wakeupRequestId!));

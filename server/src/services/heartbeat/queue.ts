@@ -1036,6 +1036,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     slots?: { full: boolean },
   ) {
     if (run.status !== "queued") return run;
+    // PROBE (do not merge): who asks to start a continuation of an earlier run.
+    if (run.retryOfRunId) console.log("PROBE claim-entry " + JSON.stringify({ runId: run.id, retryOfRunId: run.retryOfRunId, startedAt: run.startedAt,
+      wakeReason: parseObject(run.contextSnapshot).wakeReason ?? null,
+      callers: String(new Error().stack).split("\n").slice(2, 12).map(line => line.trim().replace(/^at /, "").replace(/\(?file:\/\/\S*\/server\/src\//, "(")) }));
     // Every start path ends here (dispatch passes, executeRun of a queued run,
     // a delivered continuation). A server whose run admission is closed (it
     // received SIGTERM and is draining) or that yields new starts to a
@@ -1285,8 +1289,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
     }
+    // PROBE (do not merge): the clean-up gate a continuation waits at: its terms, then its answer. No extra read is made.
+    if (run.retryOfRunId) console.log("PROBE claim-cleanup-gate " + JSON.stringify({ runId: run.id, issueId: issueId ?? null, startedAt: run.startedAt,
+      adapterType: agent.adapterType, activeRunExecutions: activeRunExecutions.size,
+      gateApplies: Boolean(issueId && !run.startedAt && agent.adapterType === "paperclip_runner") }));
     if (issueId && !run.startedAt && agent.adapterType === "paperclip_runner") {
       const cleanupBlock = await nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId });
+      if (run.retryOfRunId) console.log("PROBE claim-cleanup-answer " + JSON.stringify({ runId: run.id, cleanupBlock: cleanupBlock ?? null }));
       if (cleanupBlock) {
         logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
           reason: "native_session_cleanup_settling", cleanupBlock },

@@ -45,7 +45,7 @@ import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuati
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { eq, type SQL } from "drizzle-orm";
@@ -605,6 +605,21 @@ import {
   providerSessionReplaceableAfterStateLoss,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
+
+// PROBE (do not merge): the whole failure of every red case of this file, uncut; for a missing file, what is beside it.
+afterEach(context => {
+  for (const error of context.task.result?.errors ?? []) {
+    const chain: string[] = [];
+    for (let cause: unknown = error; cause && chain.length < 5; cause = (cause as { cause?: unknown }).cause) {
+      chain.push(String((cause as { message?: unknown }).message ?? cause));
+    }
+    const missing = /ENOENT[^']*'([^']+)'/.exec(chain.join("\n"))?.[1];
+    const beside = (path: string) => { try { return readdirSync(path).slice(0, 40); } catch (reason) { return String((reason as Error).message); } };
+    console.log("PROBE executor-red " + JSON.stringify({ test: context.task.name, chain,
+      stack: String(error.stack ?? "").split("\n").filter(line => line.includes("/src/")).slice(0, 10),
+      ...(missing ? { missing, parent: beside(dirname(missing)), grandparent: beside(dirname(dirname(missing))) } : {}) }));
+  }
+});
 
 beforeEach(() => {
   state.localRuntimeApiUrl.mockReset().mockReturnValue("http://127.0.0.1:43219");

@@ -2445,6 +2445,15 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await comments(f.runId)).toHaveLength(1);
 
     await advance("blocked", "waiting");
+    // PROBE (do not merge): what is on record when the blocked task should be offered for reassessment again.
+    console.log("PROBE answered-turns " + JSON.stringify({ historical, offered: (await work.load(scope)).map(row => row.id),
+      decisions: (await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId)).orderBy(statusDecisions.decisionVersion))
+        .map(row => ({ id: row.id, reason: row.reasonCode, version: row.decisionVersion })),
+      task: (await db.select({ status: issues.status, statusVersion: issues.statusVersion, conversationState: issues.conversationState,
+        lastStatusDecisionId: issues.lastStatusDecisionId }).from(issues).where(eq(issues.id, f.issueId)))[0] ?? null,
+      run: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))
+        .map(row => ({ status: row.status, presentationDecision: row.resultJson?.presentationDecision ?? null, resultKeys: Object.keys(row.resultJson ?? {}) })),
+      replies: (await comments(f.runId)).map(row => ({ id: row.id, deletedAt: row.deletedAt })) }));
     expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
     await advance("in_progress", "active");
     await db.insert(issueWorkProducts).values({ ...scope, type: "pull_request", provider: "git",

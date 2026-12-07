@@ -197,6 +197,13 @@ describe("native trace correlation retry lifetime", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(traceStats() - before).toBeLessThanOrEqual(4);
       await vi.advanceTimersByTimeAsync(29_000);
+      // PROBE (do not merge): which timer is left 30 s after the items were queued, and when does it fire?
+      if (vi.getTimerCount() !== 0) {
+        const at = Date.now(), statsAt30s = traceStats() - before;
+        await vi.advanceTimersToNextTimerAsync();
+        console.log("PROBE pump-30s " + JSON.stringify({ timersAt30s: 1, statsAt30s, nextTimerAfterMs: Date.now() - at,
+          timersAfterIt: vi.getTimerCount(), statsAfterIt: traceStats() - before }));
+      }
       expect(vi.getTimerCount()).toBe(0);
       const retired = traceStats();
       await vi.advanceTimersByTimeAsync(1_000);
