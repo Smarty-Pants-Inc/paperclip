@@ -1476,7 +1476,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     }
   });
 
-  it.each(["environment", "environmentEnv", "projectEnv"])("continues actual %s changes only for continuous Pi", async key => {
+  it.each(["environment", "environmentEnv", "projectEnv"])("applies session freshness after an actual %s change", async key => {
     for (const sessionContinuity of ["continuous", "paperclip"]) {
       const f = await seed(), cwd = await mkdtemp(join(tmpdir(), "pi-environment-freshness-"));
       const mode = vi.spyOn(nativeRuntimeMode, "resolveHeartbeatNativeRuntimeMode").mockReturnValue({
@@ -1494,7 +1494,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
         if (key === "projectEnv") await db.update(projects).set({ env: { PROJECT_NOTE: "new" } }).where(eq(projects.id, project.id));
         else await db.update(environments).set(key === "environment" ? { config: { image: "new" } } : { envVars: { CONTEXT_NOTE: "new" } })
           .where(eq(environments.id, environment.id));
-        const next = await execute(f), retain = sessionContinuity === "continuous";
+        const next = await execute(f), retain = sessionContinuity === "continuous" && key !== "environment";
         expect(next.input.runtime.sessionId).toBe(retain ? "saved-session" : null);
         expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: {
           reset: !retain, taskSessionAvailable: true, taskSessionReused: retain,
@@ -3721,7 +3721,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
   it.each([
     { category: "instructions", retain: true },
     { category: "adapterConfig", retain: false },
-    { category: "environment", retain: true },
+    { category: "environment", retain: false },
     { category: "envBindings", retain: true },
     { category: "runtimeSkills", retain: true },
     { category: "agentRuntimeConfig", retain: false },
@@ -3732,7 +3732,7 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     { category: "instructions,runtimeSkills", retain: true },
     { category: "adapterConfig,runtimeSkills", retain: false },
     { category: "instructions", retain: true, workspaceChanged: true },
-    { category: "environment", retain: true, workspaceChanged: true },
+    { category: "environment", retain: false, workspaceChanged: true },
     { category: "runtimeSkills", retain: true, workspaceChanged: true },
     { category: "missing", retain: false },
     { category: "version", retain: false },
