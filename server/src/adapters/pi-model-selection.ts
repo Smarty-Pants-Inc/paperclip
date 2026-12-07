@@ -8,18 +8,18 @@ import { PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRun
 
 export const PI_MODEL_PROVIDER_REQUIRED = "pi_model_provider_required";
 
-/** Validate the same effective reasoning selection that the Pi runtime consumes. */
+/** Validate, and return, the same effective reasoning selection that the Pi runtime consumes. */
 export function validatePiReasoningSelection(
   agent: { adapterType: string; adapterConfig: unknown },
   overrides?: unknown,
-): void {
+): ReturnType<typeof piRpcThinking> | undefined {
   const saved = parseObject(agent.adapterConfig);
   if (agent.adapterType !== "paperclip_runner" || saved.provider !== "pi_rpc") return;
   try {
     const config = overrides === undefined ? saved : projectPaperclipRunnerTaskConfig(
       "pi_rpc", saved, parseObject(parseObject(overrides).adapterConfig),
     );
-    piRpcThinking(config);
+    return piRpcThinking(config);
   } catch (error) {
     if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message);
     throw error;
