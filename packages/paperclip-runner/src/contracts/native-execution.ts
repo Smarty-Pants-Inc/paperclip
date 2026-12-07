@@ -301,7 +301,7 @@ export interface NativeExecutionInputV8 extends Omit<NativeExecutionInputV6, "sc
 export type NativeExecutionInput = NativeExecutionInputV1 | NativeExecutionInputV2 | NativeExecutionInputV3 | NativeExecutionInputV4 | NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
 
 export function isNativePiConversation(input: Pick<NativeExecutionInput, "provider">): boolean {
-  return input.provider.kind === "pi_rpc" && input.provider.conversationMode === true;
+  return input.provider?.kind === "pi_rpc" && input.provider.conversationMode === true;
 }
 
 /** The only task data that may enter provider-visible model input. */
