@@ -337,6 +337,14 @@ export interface AdapterExecutionTargetShellOptions {
 export interface AdapterExecutionTargetPaperclipBridgeHandle {
   env: Record<string, string>;
   /**
+   * File bridge only. The caller is about to run something in the sandbox that
+   * sends a request over this bridge (a start-up check). Until the returned
+   * function is called, or for 3 s at most, the host polls the queue promptly
+   * instead of at the configured poll interval or idle backoff. The HTTP/2 path
+   * has no poll, so the method is absent there.
+   */
+  expectRequest?(): () => void;
+  /**
    * Present when the sandbox target opted into run-log streaming
    * (`streamRunLogs`). Create one handle per CLI attempt and pass it to
    * `runAdapterExecutionTargetProcess` via `options.runLogTail`.
@@ -5062,6 +5070,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       PAPERCLIP_BRIDGE_QUEUE_DIR: queueDir,
     },
     runLogTail,
+    expectRequest: () => worker?.expectRequest?.() ?? (() => undefined),
     stop: async () => {
       await Promise.allSettled([
         server?.stop(),

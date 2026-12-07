@@ -136,6 +136,9 @@ export async function createNativeGitHubAccess(input: {
       // Probe from the execution target before publishing its endpoint. No run
       // is active yet, so this checks transport/authentication without acquiring
       // a GitHub credential or performing any provider operation.
+      // The file bridge answers from a queue the host polls: say that a request
+      // is coming, so this check does not wait out the poll interval.
+      const probeAnswered = bridge.expectRequest?.();
       const probe = await runAdapterExecutionTargetProcess(location.runId, input.target, "node", ["-e", `
         (async () => {
           const response = await fetch(process.env.PAPERCLIP_API_URL + '/runtime-tools/github/credentials', {
@@ -146,7 +149,8 @@ export async function createNativeGitHubAccess(input: {
           const body = await response.json();
           if (response.status !== 403 || body.error !== 'No active GitHub run') process.exitCode = 1;
         })().catch(() => { process.exitCode = 1; });
-      `], { cwd: input.cwd, env: bridge.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} });
+      `], { cwd: input.cwd, env: bridge.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} })
+        .finally(() => probeAnswered?.());
       if (probe.exitCode !== 0 || probe.timedOut || bridge.readRunDisposition?.().failed) {
         throw new Error("GitHub session transport verification failed");
       }

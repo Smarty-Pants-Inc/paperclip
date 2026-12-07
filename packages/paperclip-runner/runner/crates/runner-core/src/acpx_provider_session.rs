@@ -622,6 +622,11 @@ impl AcpxProviderSession {
         self.transport.request(command, payload)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn event_source(&self) -> crate::process_supervisor::ProviderEventSource<'_> {
+        self.transport.event_source()
+    }
+
     pub(crate) fn buffered_event_count(&self) -> usize {
         self.transport.buffered_events().len()
     }

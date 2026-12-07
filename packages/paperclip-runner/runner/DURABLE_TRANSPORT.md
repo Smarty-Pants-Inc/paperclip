@@ -49,6 +49,25 @@ Recovery uses the same entry point. The Runner rejects `--source-reconcile`.
   use a private temporary file, file sync, atomic rename, and directory sync.
   Credentials and lease tokens are never written to this state.
 
+## Connected event scheduling
+
+On Unix, live local Codex and ACPX providers expose their existing output
+reader's readiness alongside the controller socket. The connected loop wakes
+on either source. It checks buffered and newly arrived control frames before
+each provider poll, including after a provider wake. A command arriving during
+a poll runs before the next poll; a poll already in progress is not interrupted.
+No extra reader or polling thread is started.
+
+Ready events in a poll remain one durable batch. Live ingress can start another
+batch while fewer than 128 source events await a controller ACK, instead of
+waiting for an ACK round trip after each event. A batch may cross that threshold;
+then ordinary ingress stops until cumulative ACKs free the window. Outbox limits,
+per-event commits, and the terminal ACK fence still apply. Replayed output keeps
+the ACK-and-quiet-read fence before live ingress resumes. Executors without a
+readiness source, restoration, and non-Unix builds retain control-first polling.
+An empty connected wait retains the 250 ms maintenance interval rather than
+busy-polling either input.
+
 ## Recovery contract
 
 OpenCode's cooperative session abort has a five-second HTTP deadline. The

@@ -2904,6 +2904,13 @@ impl CodexProvider {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn event_source(&self) -> crate::process_supervisor::ProviderEventSource<'_> {
+        self.process
+            .event_source()
+            .with_buffered(!self.pending_messages.is_empty())
+    }
+
     pub fn poll(&mut self) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
         self.poll_with_control(true)
     }

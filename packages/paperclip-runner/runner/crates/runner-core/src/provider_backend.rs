@@ -6233,6 +6233,20 @@ impl CommandExecutor for CodexCommandExecutor {
         Ok(drained.next_drain_deadline)
     }
 
+    #[cfg(unix)]
+    fn provider_event_source(&self) -> Option<crate::process_supervisor::ProviderEventSource<'_>> {
+        if !self.provider_poll_is_live() {
+            return None;
+        }
+        self.provider.as_ref().map(|provider| {
+            provider.event_source().with_buffered(
+                self.state
+                    .as_ref()
+                    .is_some_and(|state| !state.pending_events.is_empty()),
+            )
+        })
+    }
+
     fn provider_poll_is_live(&self) -> bool {
         self.provider.is_some()
             && self.state.as_ref().is_some_and(|state| {
