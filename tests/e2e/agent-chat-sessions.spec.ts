@@ -229,6 +229,7 @@ test("Stop then queued /new resets unpause the conversation without losing histo
     ).toBeVisible();
     await page.reload();
     await expect(page.getByText("New session", { exact: true })).toHaveCount(2);
+    await expect(page.getByText("/new", { exact: true })).toHaveCount(0);
     await expect(
       page.getByRole("separator", { name: "Run completed", exact: true }),
     ).toHaveCount(0);

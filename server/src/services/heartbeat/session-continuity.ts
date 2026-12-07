@@ -103,12 +103,14 @@ export async function describeFreshSessionSelection(db: Db, input: {
         and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
         and nullif(e.payload#>>'{prpEvent,payload,providerSessionId}', '') is not null
       order by e.seq desc limit 1) end`;
+  const generation = parseObject(run.contextSnapshot).conversationSessionGeneration;
   const priorRows = await db.execute(sql`with recursive candidates as materialized (${candidates}),
     ordered as materialized (
       select c.*, row_number() over (order by created_at desc, id desc) as position
       from candidates c where coalesce(nullif(c.context_snapshot->>'taskKey', ''),
         nullif(c.context_snapshot->>'taskId', ''), nullif(c.context_snapshot->>'issueId', ''),
-        c.issue_id::text, c.native_issue_id::text) = ${input.taskKey}),
+        c.issue_id::text, c.native_issue_id::text) = ${input.taskKey}
+      ${typeof generation === "number" ? sql`and c.context_snapshot->>'conversationSessionGeneration' = ${String(generation)}` : sql``}),
     walk as (
       select c.*, ${rowWitness} as row_witness, ${witnessedProvider} as provider_id
       from ordered c where position = 1
