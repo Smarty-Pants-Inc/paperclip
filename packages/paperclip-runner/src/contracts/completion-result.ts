@@ -459,6 +459,11 @@ export const PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA = {
     reportedWorkDisposition: { type: "string", const: "blocked" },
     verification: providerVerificationCompatibilitySchema,
     attentionRequests: providerAttentionCompatibilitySchema,
+    artifacts: {
+      ...artifactsSchema,
+      description:
+        "If blocked waiting for a question-card answer, include exactly one artifact with kind `issue_thread_interaction` and ref `interaction:<card UUID>`, using the card ID returned by `request_human_input`. The free-text `blocker.unblockAction` is for display only and does not identify the card.",
+    },
     blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
   },
 } as const;

@@ -32,7 +32,7 @@ import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../ve
 import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
+import { questionsAwaitedByAgentBlock, readBlockingQuestionDesignation, type BlockingQuestionDesignation } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
@@ -2315,51 +2315,50 @@ export async function commitNativeStatusDecision(input: {
         })
         .where(eq(nativeRunFinalizations.runId, input.runId));
     };
-    let answeredQuestionProof: { acceptedAt: string; interactionId: string; firstTurnInteractionIds: string[] } | undefined;
-    const unblockAction = input.decision.unblockDescriptor?.action;
+    let questionDesignation: BlockingQuestionDesignation | null | undefined;
     if ((reasonCode === "task_wide_blocker_bound" || reasonCode === "current_track_blocker_waiting") &&
-      unblockAction && coordinator.resultId && originRun?.nativeSessionId && originRun.runnerInstanceId &&
-      issue.executionRunId === input.runId && issue.assigneeAgentId === originRun.agentId) {
-      // Only an explicit, unambiguous card citation can bind an already answered question.
-      const citedIds = new Set(Array.from(unblockAction.matchAll(/\bcard\s+([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![\w-])/gi),
-        (match) => match[1]!.toLowerCase()));
-      const [interactionId] = citedIds;
-      if (interactionId && citedIds.size === 1) {
-        // The result can arrive after the answer; use its turn's acceptance, or its start if only that was recorded.
-        const [turn] = await tx.select({ acceptedAt: sql<string>`${heartbeatRunEvents.createdAt}::text` })
-          .from(nativeRunResults)
-          .innerJoin(heartbeatRunEvents, and(
-            eq(heartbeatRunEvents.companyId, nativeRunResults.companyId),
-            eq(heartbeatRunEvents.runId, nativeRunResults.runId),
-            eq(heartbeatRunEvents.agentId, originRun.agentId),
-            eq(heartbeatRunEvents.sourceInstanceId, originRun.runnerInstanceId),
-            inArray(heartbeatRunEvents.eventType, ["turn.started", "turn.accepted"]),
-            sql`${heartbeatRunEvents.sourceEventId} is not null`,
-            sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${input.runId}`,
-            sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${originRun.nativeSessionId}`,
-            sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
-            sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${nativeRunResults.turnId}`,
-            sql`${heartbeatRunEvents.createdAt} <= ${nativeRunResults.createdAt}`,
-          )).where(and(
-            eq(nativeRunResults.id, coordinator.resultId), eq(nativeRunResults.companyId, input.companyId),
-            eq(nativeRunResults.issueId, input.issueId), eq(nativeRunResults.runId, input.runId),
-            eq(nativeRunResults.schemaStatus, "accepted"),
-            sql`${nativeRunResults.resultJson} #>> '{result,reportedWorkDisposition}' = 'blocked'`,
-            sql`${nativeRunResults.resultJson} #>> '{result,blocker,unblockAction}' = ${unblockAction}`,
-          )).orderBy(sql`(${heartbeatRunEvents.eventType} = 'turn.accepted') desc`, asc(heartbeatRunEvents.createdAt)).limit(1);
-        if (turn) answeredQuestionProof = {
-          acceptedAt: turn.acceptedAt, interactionId,
-          firstTurnInteractionIds: readFirstTurnQueuedInputReceipt({
-            id: originRun.id,
-            contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: originRun.firstTurnQueuedInput },
-          })?.interactionIds ?? [],
-        };
-      }
+      input.decision.toStatus === "blocked" && coordinator.resultId && originRun) {
+      const unblockAction = input.decision.unblockDescriptor?.action;
+      // A missing turn must not let an explicit card fall back to all pending cards.
+      // The result can arrive after the answer: prefer turn acceptance over its start.
+      const exactTurn = unblockAction && originRun.nativeSessionId && originRun.runnerInstanceId &&
+        issue.executionRunId === input.runId && issue.assigneeAgentId === originRun.agentId
+        ? and(
+          eq(heartbeatRunEvents.companyId, nativeRunResults.companyId),
+          eq(heartbeatRunEvents.runId, nativeRunResults.runId),
+          eq(heartbeatRunEvents.agentId, originRun.agentId),
+          eq(heartbeatRunEvents.sourceInstanceId, originRun.runnerInstanceId),
+          inArray(heartbeatRunEvents.eventType, ["turn.started", "turn.accepted"]),
+          sql`${heartbeatRunEvents.sourceEventId} is not null`,
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${input.runId}`,
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${originRun.nativeSessionId}`,
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${nativeRunResults.turnId}`,
+          sql`${heartbeatRunEvents.createdAt} <= ${nativeRunResults.createdAt}`,
+          sql`${nativeRunResults.resultJson} #>> '{result,blocker,unblockAction}' = ${unblockAction}`,
+        )! : sql`false`;
+      const [result] = await tx.select({
+        artifacts: sql<unknown>`${nativeRunResults.resultJson} #> '{result,artifacts}'`,
+        acceptedAt: sql<string | null>`${heartbeatRunEvents.createdAt}::text`,
+      }).from(nativeRunResults).leftJoin(heartbeatRunEvents, exactTurn).where(and(
+        eq(nativeRunResults.id, coordinator.resultId), eq(nativeRunResults.companyId, input.companyId),
+        eq(nativeRunResults.issueId, input.issueId), eq(nativeRunResults.runId, input.runId),
+        eq(nativeRunResults.schemaStatus, "accepted"),
+        sql`${nativeRunResults.resultJson} #>> '{result,reportedWorkDisposition}' = 'blocked'`,
+      )).orderBy(sql`(${heartbeatRunEvents.eventType} = 'turn.accepted') desc`, asc(heartbeatRunEvents.createdAt)).limit(1);
+      questionDesignation = readBlockingQuestionDesignation(result?.artifacts);
+      if (questionDesignation && result?.acceptedAt) questionDesignation.answeredProof = {
+        acceptedAt: result.acceptedAt,
+        firstTurnInteractionIds: readFirstTurnQueuedInputReceipt({
+          id: originRun.id,
+          contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: originRun.firstTurnQueuedInput },
+        })?.interactionIds ?? [],
+      };
     }
     const awaitingInteractionIds = await questionsAwaitedByAgentBlock(tx as unknown as Db, {
       companyId: input.companyId, issueId: input.issueId, agentId: originRun?.agentId, reasonCode,
       toStatus: input.decision.toStatus, unblockOwner: input.decision.unblockDescriptor?.owner,
-      blockerOwnerKind: input.decision.blockerOwnerKind, answeredQuestionProof,
+      blockerOwnerKind: input.decision.blockerOwnerKind, questionDesignation,
     });
     const decisionJson = {
       statusAction: input.decision.statusAction,

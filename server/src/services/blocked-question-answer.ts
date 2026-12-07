@@ -11,17 +11,37 @@ const PERSON_RESOLVED_BLOCKER_OWNER_KINDS = ["user", "board", "external", "unspe
 
 export type AgentBlockingQuestionState = { lastStatusDecisionId: string; statusVersion: number };
 
+export type BlockingQuestionDesignation = {
+  interactionId: string;
+  answeredProof?: { acceptedAt: string; firstTurnInteractionIds: string[] };
+};
+
+export function readBlockingQuestionDesignation(artifacts: unknown): BlockingQuestionDesignation | null | undefined {
+  if (artifacts == null) return undefined;
+  if (!Array.isArray(artifacts)) return null;
+  const cards = artifacts.filter(artifact => artifact?.kind === "issue_thread_interaction");
+  if (!cards.length) return undefined;
+  if (cards.length !== 1) return null;
+  const ref = cards[0].ref;
+  const interactionId = typeof ref === "string"
+    ? /^interaction:([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$/.exec(ref)?.[1]
+    : undefined;
+  return interactionId ? { interactionId: interactionId.toLowerCase() } : null;
+}
+
 export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string | null | undefined; reasonCode: string | null;
   toStatus: string; unblockOwner: unknown; blockerOwnerKind?: string;
-  answeredQuestionProof?: { acceptedAt: string; interactionId: string; firstTurnInteractionIds: string[] };
+  /** Absent keeps legacy pending behavior; null rejects an invalid designation. */
+  questionDesignation?: BlockingQuestionDesignation | null;
 }): Promise<string[]> {
   const personResolves = input.blockerOwnerKind === undefined || BOARD_BOUND_BLOCKER_REASON_CODES.includes(input.reasonCode ?? "")
     ? input.unblockOwner === "board"
     : PERSON_RESOLVED_BLOCKER_OWNER_KINDS.includes(input.blockerOwnerKind);
-  if (!input.agentId || input.toStatus !== "blocked" || !personResolves
+  const designation = input.questionDesignation;
+  if (!input.agentId || input.toStatus !== "blocked" || !personResolves || designation === null
     || !AGENT_REPORTED_BLOCKER_REASON_CODES.includes(input.reasonCode ?? "")) return [];
-  const proof = input.answeredQuestionProof;
+  const proof = designation?.answeredProof;
   const responseKey = sql`'question-response:' || ${issueThreadInteractions.id}::text`;
   const rows = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId),
@@ -29,11 +49,11 @@ export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input
     eq(issueThreadInteractions.createdByAgentId, input.agentId),
     isNull(issueThreadInteractions.dismissedAt),
     ordinaryQuestionCondition(),
+    designation ? eq(issueThreadInteractions.id, designation.interactionId) : undefined,
     or(
       eq(issueThreadInteractions.status, "pending"),
       proof ? and(
         eq(issueThreadInteractions.status, "answered"),
-        eq(issueThreadInteractions.id, proof.interactionId),
         gte(issueThreadInteractions.resolvedAt, sql`${proof.acceptedAt}::timestamptz`),
         // A user's answer can carry run attribution without being agent-authored.
         isNotNull(issueThreadInteractions.resolvedByUserId),
