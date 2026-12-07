@@ -1411,20 +1411,16 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     });
 
     it("is not rolled back by a task numbered between its snapshot and its admission lock", async () => {
-      const { companyId, agentId } = await seedCompanyAndAgent();
-      const issueId = randomUUID();
+      const { companyId, agentId } = await seedCompanyAndAgent(), issueId = randomUUID(), numbered: unknown[] = [];
       await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "todo" });
       const runId = await seedRun({ companyId, agentId, contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: randomUUID() } });
       const transaction = db.transaction.bind(db);
-      const numbered: Array<number | null> = [];
-      const race = vi.spyOn(db, "transaction").mockImplementation(async (callback, config) => {
-        if (config?.isolationLevel !== "repeatable read") return transaction(callback, config);
-        return transaction(async tx => {
+      const race = vi.spyOn(db, "transaction").mockImplementation(async (callback, config) =>
+        config?.isolationLevel !== "repeatable read" ? transaction(callback, config) : transaction(async tx => {
           await tx.execute(sql`select 1`); // the gate's snapshot
           numbered.push((await issueService(db).create(companyId, { title: "Numbered during the gate", status: "todo" })).issueNumber);
           return callback(tx);
-        }, config);
-      });
+        }, config));
       try {
         expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
           .toMatchObject({ outcome: "not_stale" });

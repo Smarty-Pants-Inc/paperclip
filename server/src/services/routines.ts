@@ -25,7 +25,6 @@ import {
   goals,
   heartbeatRuns,
   issues,
-  keepIssueNumberOf,
   pluginManagedResources,
   plugins,
   projects,
@@ -76,7 +75,7 @@ import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
-import { issueService } from "./issues.js";
+import { issueService, keepIssueNumberOf } from "./issues.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";

@@ -113,9 +113,6 @@ import {
   approvals,
   assets,
   companies,
-  keepIssueNumberOf,
-  lockIssueNumbers,
-  reserveIssueNumbers,
   companyMemberships,
   documentRevisions,
   documents,
@@ -307,14 +304,16 @@ export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE = 5;
 const ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE = 500;
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
 
-/** A create that opens its own transaction waits its turn here, before it takes
- * the company row. One create at a time then holds that row FOR SHARE, so a
- * company writer (a pause, an accounting write) gets it between creates. `owner`
- * is what the transaction was opened on: inside another transaction this does
- * nothing, because a caller that already holds locks must not queue behind one. */
+/** A create that opens its own transaction (`owner` is not itself a transaction) waits its turn here before
+ * it shares the company row, so a company writer such as a pause gets that row between creates. */
 export async function awaitIssueCreateTurn(owner: object, tx: Pick<Db, "execute">, companyId: string): Promise<void> {
-  if ("nestedIndex" in owner) return;
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-create:${companyId}`}, 0))`);
+  if (!("nestedIndex" in owner)) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-create:${companyId}`}, 0))`);
+}
+
+/** A create no longer writes companies.issue_counter. Before a task is deleted, raise that floor to its number, so the number is not reused. */
+export async function keepIssueNumberOf(db: Pick<Db, "execute">, issueId: string): Promise<void> {
+  await db.execute(sql`update ${companies} set issue_counter = ${issues.issueNumber} from ${issues}
+    where ${issues.id} = ${issueId} and ${companies.id} = ${issues.companyId} and ${companies.issueCounter} < ${issues.issueNumber}`);
 }
 const MAX_CHILD_COMPLETION_SUMMARIES = 20;
 const CHILD_COMPLETION_SUMMARY_BODY_MAX_CHARS = 500;
@@ -10740,9 +10739,7 @@ export function issueService(db: Db) {
         throw unprocessable("in_progress issues require an assignee");
       }
       const persist = async (tx: DbTransaction) => {
-        // SHARE, like run admission: it still waits for company writers and holds the prefix, without queueing starts.
-        const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).for("share");
-        if (!company) throw notFound("Company not found");
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("share");
         if (generateConversationTitle) {
           if (!issueData.conversationAgentId || !issueData.conversationUserId) throw unprocessable("Generated chat titles require a conversation");
           const [conversationAgent] = await tx.select({ name: agents.name }).from(agents).where(and(
@@ -11133,9 +11130,26 @@ export function issueService(db: Db) {
         let issueNumber: number | null = null;
         let identifier: string | null = null;
         if (!issueData.conversationAgentId) {
-          // The next number after the highest in use or the company's floor, read
-          // under the privacy lock above. Not written to the company row.
-          issueNumber = await reserveIssueNumbers(tx, companyId);
+          // Self-correcting counter: use MAX(issue_number) + 1 if the counter
+          // has drifted below the actual max, preventing identifier collisions.
+          const [maxRow] = await tx
+            .select({
+              maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
+            })
+            .from(issues)
+            .where(eq(issues.companyId, companyId));
+          const currentMax = maxRow?.maxNum ?? 0;
+
+          // Read under the privacy lock, not written: run admission locks and reads this company row.
+          const [company] = await tx
+            .select({
+              issueCounter: sql<number>`greatest(${companies.issueCounter}, ${currentMax}) + 1`,
+              issuePrefix: companies.issuePrefix,
+            })
+            .from(companies)
+            .where(eq(companies.id, companyId));
+
+          issueNumber = company.issueCounter;
           identifier = `${company.issuePrefix}-${issueNumber}`;
         }
         const responsibleUserId = await resolveResponsibleUserIdForIssueCreate(
@@ -11400,18 +11414,36 @@ export function issueService(db: Db) {
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
-        const [company] = await tx.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).for("share");
-        await lockIssueNumbers(tx, companyId);
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
           parentIssueId: row.parentId && !newIssueIds.has(row.parentId) ? row.parentId : undefined,
           texts: [row.title, row.description ?? "", row.monitorNotes ?? ""], lock: true,
         });
-        // The whole range follows the highest number in use or the company's
-        // floor, in one read instead of one-per-issue.
+        // Self-correcting counter: seed from max(issue_number) so a drifted
+        // company counter cannot mint colliding identifiers, then reserve the
+        // whole range in one bump instead of one-per-issue.
+        const [maxRow] = await tx
+          .select({
+            maxNum: sql<number>`coalesce(max(${issues.issueNumber}), 0)`,
+          })
+          .from(issues)
+          .where(eq(issues.companyId, companyId));
+        const currentMax = maxRow?.maxNum ?? 0;
+        const [company] = await tx
+          .select({
+            issueCounter: companies.issueCounter,
+            issuePrefix: companies.issuePrefix,
+          })
+          .from(companies)
+          .where(eq(companies.id, companyId));
         if (!company) throw notFound("Target company not found");
-        const base = (await reserveIssueNumbers(tx, companyId, rows.length))! - rows.length;
+        const base = Math.max(company.issueCounter ?? 0, currentMax);
+        await tx
+          .update(companies)
+          .set({ issueCounter: base + rows.length })
+          .where(eq(companies.id, companyId));
 
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, companyId);
         const defaultGoalId = defaultCompanyGoal?.id ?? null;
@@ -12784,10 +12816,8 @@ export function issueService(db: Db) {
       return cleared;
     },
 
-    remove: async (id: string, actorAgentId?: string | null) => {
-      // On its own, before any lock of the delete: a number is not given out again.
-      await keepIssueNumberOf(db, id);
-      return db.transaction(async (tx) => {
+    remove: (id: string, actorAgentId?: string | null) =>
+      keepIssueNumberOf(db, id).then(() => db.transaction(async (tx) => {
         const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId,
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
@@ -12871,8 +12901,7 @@ export function issueService(db: Db) {
         if (!removedIssue) return null;
         const [enriched] = await withIssueLabels(tx, [removedIssue]);
         return enriched;
-      });
-    },
+      })),
 
     checkout: async (
       id: string,
