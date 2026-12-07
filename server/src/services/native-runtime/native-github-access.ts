@@ -58,6 +58,9 @@ export async function createNativeGitHubAccess(input: {
   let verification: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
+  // An HTTP/2 bridge whose channel was lost during a run. The file bridge serves
+  // the rest of that run; the session still retires at its next admission.
+  let lostBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
     await bridge?.stop();
@@ -129,6 +132,7 @@ export async function createNativeGitHubAccess(input: {
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
     const results = await Promise.allSettled([
       stopBridge(),
+      lostBridge?.stop(),
       new Promise<void>(resolve => server.close(() => resolve())),
       ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
       ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
@@ -186,6 +190,7 @@ export async function createNativeGitHubAccess(input: {
       if (probe.exitCode !== 0 || probe.timedOut || started.readRunDisposition?.().failed) {
         throw new Error("GitHub session transport verification failed");
       }
+      started.onLoss?.(recoverLostChannel);
     };
     const startVerifiedBridge = async (enableSandboxDuplexBridge: boolean) => {
       const started = await startTransport(enableSandboxDuplexBridge);
@@ -215,6 +220,30 @@ export async function createNativeGitHubAccess(input: {
         await new Promise<void>(resolve => server.close(() => resolve()));
         await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
       }
+    };
+    // A checked channel lost during a run ends as a failed startup check does:
+    // the file bridge replaces it and the broker is published again, where a
+    // waiting launcher's next retry reads it. No agent command is replayed:
+    // each launcher sends its own request again. An idle session only retires.
+    const recoverLostChannel = () => {
+      if (stopped || !active) return;
+      verification = Promise.resolve(verification).then(async () => {
+        if (stopped) return;
+        // Closing the lost bridge's server while its channel is still shutting
+        // down is not safe, so it is kept and stopped with the session.
+        lostBridge = bridge;
+        bridge = null;
+        // The replacement's check must see the answer of a session with no active run.
+        verified = false;
+        await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 channel lost; continuing with the file bridge.\n").catch(() => undefined);
+        await settleTransport(() => startVerifiedBridge(false));
+        if (stopped) return;
+        if (launcherOwners.get(launcherDirectory) === launcherOwner) await stageLaunchers(currentBroker());
+        if (ready && !stopped) verified = true;
+      }).catch(async () => {
+        ready = false;
+        await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
+      });
     };
     const deferred: { check?: () => Promise<void> } = {};
     await settleTransport(async () => {
@@ -262,7 +291,7 @@ export async function createNativeGitHubAccess(input: {
     const env = await staging;
     return {
       env,
-      get ready() { return ready && !stopped && bridge?.readRunDisposition?.().failed !== true; },
+      get ready() { return ready && !lostBridge && !stopped && bridge?.readRunDisposition?.().failed !== true; },
       duplexRequested,
       activate(binding: Binding) {
         if (stopped || active) throw new Error("GitHub session is closed or busy");

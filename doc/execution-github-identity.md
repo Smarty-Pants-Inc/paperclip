@@ -63,9 +63,11 @@ The native GitHub callback bridge uses HTTP/2 only when the server-selected
 permit it. Missing settings, unsupported providers and failed channel startup
 keep the authenticated file bridge. Changing the server flag retires a retained
 warm bridge at the next normal run boundary, before a retained instruction copy
-is claimed. A lost HTTP/2 channel also makes the broker unavailable and retires
-that warm session at its next admission. An unchanged flag and a healthy broker
-permit reuse. Normal session cleanup closes the channel as an orderly completion.
+is claimed. A lost HTTP/2 channel also retires that warm session at its next
+admission. When the channel is lost during a run, the authenticated file bridge
+replaces it for the rest of that run, and a launcher that is waiting for the
+broker uses the replacement once it is published. An unchanged flag and a
+healthy broker permit reuse. Normal session cleanup closes the channel as an orderly completion.
 This selection changes transport only; operation-time credential checks remain
 the same. Local and SSH execution retain their existing transport.
 
