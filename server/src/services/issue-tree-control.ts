@@ -1234,16 +1234,6 @@ export function issueTreeControlService(db: Db) {
 
     const [updated] = await db.transaction(async tx => {
       await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
-      if (existing.mode === "pause") {
-        // A check this pause refused is backing off. Resume makes it due now, not at its next retry.
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await tx.update(issues)
-          .set({ executionState: sql`${issues.executionState} #- '{monitorDeferral,retryAt}'` })
-          .where(and(eq(issues.companyId, companyId),
-            sql`${issues.executionState}->'monitorDeferral'->>'retryAt' is not null`,
-            inArray(issues.id, tx.select({ id: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers)
-              .where(eq(issueTreeHoldMembers.holdId, holdId)))));
-      }
       return tx
       .update(issueTreeHolds)
       .set({
