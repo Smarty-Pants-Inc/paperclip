@@ -19,3 +19,15 @@ queue_rules:
       - check-success = review
 merge_protections_settings:
   auto_merge_conditions: true
+# Our write Apps queue and dequeue by command; their bots have no collaborator permission.
+commands_restrictions:
+  queue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
+  dequeue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
