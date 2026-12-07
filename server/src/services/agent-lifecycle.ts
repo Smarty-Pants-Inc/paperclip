@@ -11,9 +11,10 @@ import { isAgentStatusInvokable } from "@paperclipai/shared";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { logger } from "../middleware/logger.js";
-import { agents, companies, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { persistActivity, type ActivityPublication } from "./activity-log.js";
+import { publishLiveEvent } from "./live-events.js";
 import * as lifecycle from "../modules/agent-lifecycle/index.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
@@ -64,6 +65,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     async beforeStatusChange(tx, companyId, agentId, before, after) {
       await notifyAttentionRetentionWork(tx, { companyId });
       if (before !== after) {
+        afterTransactionCommit(() => publishLiveEvent({ companyId, type: "agent.status", payload: { agentId, status: after } }));
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
         await notifyAgentStatusDispatch(tx, { companyId, agentId });
         await notifyDeferredExecutionEligibility(tx, { companyId });
