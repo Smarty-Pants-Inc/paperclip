@@ -93,6 +93,23 @@ export function renderNativeSessionHandoff(input: {
   return render();
 }
 
+/** Render less of the packet already supplied by our loader, without rereading history. */
+export function shortenNativeSessionHandoff(handoff: string, maxBytes: number): string | undefined {
+  try {
+    const packet = JSON.parse(handoff.slice(handoff.lastIndexOf("\n") + 1));
+    if (packet?.schema !== "paperclip.native-session-handoff.v1" || !Array.isArray(packet.entries)) return undefined;
+    return renderNativeSessionHandoff({
+      issueId: packet.issueId, generation: packet.generation, entries: packet.entries, maxBytes,
+      mode: packet.omittedMessages === undefined ? "bounded" : "whole",
+      omittedMessages: packet.omittedMessages,
+      omittedEntriesAtLeast: packet.omittedSupportingEntriesAtLeast ?? packet.omittedEntriesAtLeast,
+    });
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof NativeTurnPromptExceedsCommandBoundError) return undefined;
+    throw error;
+  }
+}
+
 /** All reads are company/task scoped; whole mode retains complete recent messages. */
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;

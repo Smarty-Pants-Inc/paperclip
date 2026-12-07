@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import type { DurablePrpControlPlane, NativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -19,7 +20,7 @@ export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "fresh-input-without-preflight-1";
+export const NATIVE_TURN_BUILD_REVISION = "final-command-overflow-1";
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -173,12 +174,18 @@ export type NativeContinuationCoverage = ExecutionContinuationEnvelope["coverage
   providerSessionId?: string;
 };
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
-export function assertNativeTurnCommandBound(type: string, payload: Record<string, unknown>, commandId?: string, cause?: NativePromptRefusalCause): void {
+function nativeTurnCommandBytes(type: string, payload: Record<string, unknown>, commandId?: string): number {
   const command = { schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
     controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null };
-  const bytes = Buffer.byteLength(JSON.stringify(command), "utf8");
-  if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES)
-    throw new NativeTurnPromptExceedsCommandBoundError(cause ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+  return Buffer.byteLength(JSON.stringify(command), "utf8");
+}
+function nativeTurnCommandRefusal(bytes: number, cause?: NativePromptRefusalCause): NativeTurnPromptExceedsCommandBoundError | undefined {
+  if (bytes <= NATIVE_TURN_COMMAND_MAX_BYTES) return undefined;
+  return new NativeTurnPromptExceedsCommandBoundError(cause ?? { kind: "command", bytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+}
+export function assertNativeTurnCommandBound(type: string, payload: Record<string, unknown>, commandId?: string, cause?: NativePromptRefusalCause): void {
+  const refusal = nativeTurnCommandRefusal(nativeTurnCommandBytes(type, payload, commandId), cause);
+  if (refusal) throw refusal;
 }
 // Stock nativeTaskConstraints: six entries, encoded bytes 55/63/609/405/629/275
 // plus array/property punctuation = 2,084 journal bytes; ceil(2,084 * 1.10).
@@ -291,6 +298,18 @@ export function assertNativeQueuedTurnBound(envelope: object, queuedInput: strin
       : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });
   }
 }
+type NativeTurnOverflowReducer = (
+  payload: Record<string, unknown>,
+  fits: (candidate: Record<string, unknown>) => boolean,
+  overflowBytes: number,
+) => Record<string, unknown> | undefined;
+const nativeTurnOverflow = new AsyncLocalStorage<{ runId: string; ready: () => boolean; reduce?: NativeTurnOverflowReducer }>();
+
+/** Allow one optional reduction after the ordinary turn's input has been assembled. */
+export function withNativeTurnOverflow<T>(runId: string, ready: () => boolean, reduce: NativeTurnOverflowReducer, run: () => T): T {
+  return nativeTurnOverflow.run({ runId, ready, reduce }, run);
+}
+
 const guarded = new WeakSet<DurablePrpControlPlane>();
 /** Existing server authority-registration seam; no new Runner protocol/hook.
  * Measure the FINAL payload, including skill prefixes/descriptors and every late
@@ -302,7 +321,23 @@ export function guardNativeTurnCommands(authority: DurablePrpControlPlane): void
   authority.queueCommand = (type, payload = {}, commandId, deliverImmediately) => {
     // Every PRP command can carry text or nested instructions/tool payloads.
     // Guard the complete serialized shell, not a hand-maintained command list.
-    assertNativeTurnCommandBound(type, payload, commandId);
+    const bytes = nativeTurnCommandBytes(type, payload, commandId);
+    const scope = type === "turn.start" ? nativeTurnOverflow.getStore() : undefined;
+    let reduce: NativeTurnOverflowReducer | undefined;
+    // Match the current published authority, not the staged attachment target.
+    // A startup or recovery command cannot consume the ordinary turn's scope.
+    if (scope?.reduce && authority.store?.state?.identity?.runId === scope.runId && scope.ready()) {
+      reduce = scope.reduce;
+      scope.reduce = undefined;
+    }
+    const refusal = nativeTurnCommandRefusal(bytes);
+    if (refusal) {
+      if (!reduce) throw refusal;
+      const fits = (candidate: Record<string, unknown>) => nativeTurnCommandBytes(type, candidate, commandId) <= NATIVE_TURN_COMMAND_MAX_BYTES;
+      const candidate = reduce(payload, fits, bytes - NATIVE_TURN_COMMAND_MAX_BYTES);
+      if (!candidate || !fits(candidate)) throw refusal;
+      payload = candidate;
+    }
     return queue(type, payload, commandId, deliverImmediately);
   };
   guarded.add(authority);

@@ -11,7 +11,7 @@ import {
   issues,
   type Db,
 } from "@paperclipai/db";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { issueDocumentKeySchema, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
@@ -22,6 +22,7 @@ import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts
 import { readTaskRetryIntent } from "./task-retry.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
+import { runnerApiOperation } from "./native-runtime/runner-api-catalog.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
@@ -34,23 +35,57 @@ const savedRecordOperations = new Set([
   "PATCH /api/issues/{id}",
 ]);
 
+const receiptUuid = z.string().uuid();
+
 /** Project duplicate saved content, never the original execution receipt or user input. */
-function continuationApiResult(operationId: string, result: unknown, companyId: string): unknown {
+export function continuationApiResult(operationId: string, result: unknown, companyId: string, overflow?: { issueId: string }): unknown {
   const response = object(result);
   const data = object(response.data);
   if (!savedRecordOperations.has(operationId) || response.operationId !== operationId
     || response.ok !== true || typeof response.status !== "number" || response.status < 200 || response.status >= 300
-    || data.companyId !== companyId || !z.string().uuid().safeParse(data.id).success) return result;
+    || data.companyId !== companyId || !receiptUuid.safeParse(data.id).success) return result;
   const serialized = JSON.stringify(data);
-  if (Buffer.byteLength(serialized) <= 4 * 1024) return result;
-  const reference: Record<string, unknown> = {};
-  for (const key of continuationResultIdentityKeys) {
-    const value = data[key];
-    if (value === null || typeof value === "string" && value.length <= 256
-      || typeof value === "number" && Number.isSafeInteger(value)) reference[key] = value;
+  let reference: Record<string, unknown> = {};
+  if (overflow) {
+    // At the final command boundary, shorten only a known independently
+    // readable field. Keep nested receipts (including PATCH comments) intact.
+    if (["error", "outcome", "responseCaptureError", "artifact", "responseText", "preview", "empty"].some(key => Object.hasOwn(response, key))
+      || (response.truncated !== undefined && response.truncated !== false)
+      || typeof response.contentType !== "string" || !/^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(response.contentType)
+      || ["error", "errors", "outcome", "results", "contentOmitted", "contentSha256"].some(key => Object.hasOwn(data, key))) return result;
+    let field: string, readback: string;
+    if (operationId === "PATCH /api/issues/{id}" && response.status === 200
+      && data.id === overflow.issueId && (data.issueId === undefined || data.issueId === data.id)) {
+      field = "description";
+      readback = "GET /api/issues/{id}";
+    } else if (operationId === "PUT /api/issues/{id}/documents/{key}" && [200, 201].includes(response.status)
+      && data.issueId === overflow.issueId && receiptUuid.safeParse(data.issueId).success
+      && receiptUuid.safeParse(data.latestRevisionId).success
+      && typeof data.key === "string" && data.key === data.key.trim() && issueDocumentKeySchema.safeParse(data.key).success) {
+      field = "body";
+      readback = "GET /api/issues/{id}/documents/{key}/revisions/{revisionId}";
+    } else return result; // Unknown, bulk/array, and comment bodies are not projected here.
+    if (typeof data[field] !== "string" || continuationResultIdentityKeys.some(key => {
+      const value = data[key];
+      return value != null && typeof value !== "string" && !Number.isSafeInteger(value);
+    })) return result;
+    try {
+      if (runnerApiOperation(operationId).transport !== "rest" || runnerApiOperation(readback).transport !== "rest") return result;
+    } catch { return result; }
+    reference = { ...data };
+    delete reference[field];
+  } else {
+    if (Buffer.byteLength(serialized) <= 4 * 1024) return result;
+    for (const key of continuationResultIdentityKeys) {
+      const value = data[key];
+      if (value === null || typeof value === "string" && value.length <= 256
+        || typeof value === "number" && Number.isSafeInteger(value)) reference[key] = value;
+    }
   }
-  return { ...response, data: { ...reference, contentOmitted: true,
-    contentSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` } };
+  const projected = { ...reference, contentOmitted: true,
+    contentSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
+  if (overflow && Buffer.byteLength(JSON.stringify(projected)) >= Buffer.byteLength(serialized)) return result;
+  return { ...response, data: projected };
 }
 
 export class StaleExecutionContinuationError extends Error {

@@ -669,6 +669,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               sessionContinuity: resolveSessionContinuity(nativeExecution.provider.kind, resolvedConfig.sessionContinuity),
               observability,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
+              wakePayload: context.paperclipWake,
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               conversationMode: isConversation(issueContext),
