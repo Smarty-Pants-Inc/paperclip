@@ -1870,7 +1870,6 @@ export function paperclipRunnerFinalResponse(
     // It streamed into view while the turn was live; dropping it on settle
     // makes the conversation flash and lose that reply. Wait stubs are
     // skipped, not terminal: a provider may echo one after its reply.
-      ...yieldedResults.map((result) => result.summary),
     // A yielded summary may copy the reply; only actual request prompts identify card echoes.
     const waitSummaries = parsed.flatMap((item) =>
       item.kind === "protocol" && item.surface === "runtime_request" ? [item.prompt] : [],

@@ -162,6 +162,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
+import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
@@ -189,6 +190,7 @@ import { issuesApi } from "@/api/issues";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
@@ -723,6 +725,9 @@ const HELD_BY_RECOVERY_REASONS = new Set([
   "cleanup_pending", "local_cleanup", "remote_cleanup", "finalizing_saved_result", "execution_owner_active",
 ]);
 
+// The projection rebuilds plain presentation data when any transcript changes.
+// Keep an unchanged run's element tree (and its local expansion state) intact;
+// placement subscribers still update at that run's own ACK/answer boundaries.
 function sameProjection(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
@@ -736,18 +741,29 @@ function sameProjection(a: unknown, b: unknown): boolean {
 }
 
 const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, footerNotice, footerRetry, onRuntimeRequestDecision }: {
+  presentation: Omit<ComponentProps<typeof TaskChatRunnerTurn>, "header" | "onRuntimeRequestDecision">;
+  agentName: ComponentProps<typeof TaskChatRunnerTurn>["agentName"];
+  agentIcon: ComponentProps<typeof TaskChatRunnerTurn>["agentIcon"];
+  agent: ComponentProps<typeof TaskChatRunnerTurn>["agent"];
+  personStopped: boolean;
   footerNotice?: ComponentProps<typeof TaskChatRunnerTurn>["footerNotice"];
   footerRetry?: ReactNode;
+  onRuntimeRequestDecision: ComponentProps<typeof TaskChatRunnerTurn>["onRuntimeRequestDecision"];
+}) {
   const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim());
   return <TaskChatShimmerScope runId={presentation.runId} items={presentation.items}>
+    {presentation.items.length > 0 || !presentation.preparationLabel
+      ? <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={agentName} agentIcon={agentIcon} agent={agent}
           header={<TaskChatRunnerHeader hasContent={hasContent} {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
           personStopped={personStopped} footerNotice={footerNotice} footerRetry={footerRetry}
+          onRuntimeRequestDecision={onRuntimeRequestDecision} />
       : <TaskChatRunnerHeader hasContent={hasContent} {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
   </TaskChatShimmerScope>;
 }, (previous, next) => previous.agentName === next.agentName && previous.agentIcon === next.agentIcon &&
   previous.personStopped === next.personStopped && previous.footerNotice === next.footerNotice && previous.footerRetry === next.footerRetry &&
   previous.onRuntimeRequestDecision === next.onRuntimeRequestDecision &&
   sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
+
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -776,6 +792,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     stopScope,
     issueWorkMode = "standard",
     onWorkModeChange,
+    composerRef,
     composerAccessory,
     footer,
     showComposer = true,
@@ -1009,7 +1026,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
 
   const attemptedAutoSteer = useRef(new Set<string>());
-    queuedCommentQueue && queuedCommentQueue.entries.length > 0
   // Polls of comments, wakes and receipts are independent. Once painted, a
   // person's message cannot go back to either queue without a Stop return.
   const drawnComments = useRef({ issueId, ids: new Set<string>() });
@@ -1037,6 +1053,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     } : null;
     return { drawnCommentIds, returnedCommentIds, queuedMessageQueue };
   }, [issueId, comments, linkedRuns, queuedCommentQueue]);
+  const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, queuedMessageQueue);
   const emptyQueuedCommentQueue = useMemo<IssueQueuedCommentQueue>(
     () => ({
       issueId: issueId ?? "",
@@ -1053,7 +1070,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const queuedCommentIds = useMemo(
     () =>
       new Set(
-        queuedMessageQueue?.entries.map((entry) => entry.comment.id) ?? [],
+        [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]
+          .map((entry) => entry.comment.id),
       ),
     [queuedMessageQueue],
   );
@@ -1846,16 +1864,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const knownIds = new Set([...commentsById.keys(), ...[...requestCommentByRun.values()].filter((id): id is string => Boolean(id))]);
     const result = new Map<string, { runId: string; itemId: string; questionIds: string[] }>();
     for (const comment of comments) {
-      const runId = comment.steeredIntoRunId;
-      if (comment.deletedAt || !runId || !comment.conversationAnchorAt)
-        continue;
-      const anchorMs = toMs(comment.conversationAnchorAt);
       // A queued input is not in the conversation yet. Its durable delivery
       // receipt fixes ONE boundary; later provider consumption never re-splits.
       const key = nativeReplyKey(comment, knownIds);
       if (key) result.set(comment.id, key);
     }
-  }, [comments]);
     return result;
   }, [comments, commentsById, requestCommentByRun]);
 
@@ -2047,17 +2060,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const queuedTargets = new Map([
       ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
     ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
+    const runsById = new Map(runs.map(run => [run.id, run]));
     const pinned = new Set<string>();
-    for (const comment of comments) {
+    let olderUnheard = false;
+    for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       if (runId && finishedUnknownRunIds.has(runId)) continue;
-      if (!runId || openingInputsByRun.get(runId)?.questionIds.has(comment.id)) continue;
-      const run = runs.find(run => run.id === runId);
-      if (!run || toMs(comment.createdAt) <= toMs(run.createdAt)) continue;
-      pinned.add(comment.id);
+      const openingRunId = comment.consumedByRunId;
+      const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
+        openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
+      if (heardOpening) continue;
+      const run = runId ? runsById.get(runId) : undefined;
+      const midRun = run && !openingInputsByRun.get(run.id)?.questionIds.has(comment.id) &&
+        toMs(comment.createdAt) > toMs(run.createdAt);
+      // An admission (or a newer send with no run yet) is not its own receipt.
+      // Until heard, later inputs join the same send-ordered pending tail.
+      if (midRun || olderUnheard) {
+        pinned.add(comment.id);
+        olderUnheard = true;
+      }
     }
     return pinned;
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
@@ -2381,7 +2405,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     visibleComments.forEach((comment, index) => {
-      if (queuedCommentIds.has(comment.id)) return;
       // Run membership does not mean a turn draws this reply: a resumed run's
       // transcript may contain only its newest turn. Dedupe after assembling
       // the turns, by the saved replies actually selected as their finals.
@@ -2418,6 +2441,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
           : 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
             replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+        id: comment.clientId ?? item.id,
         item,
       });
       // /new remains the person's message. Its receipt adds a divider below;
@@ -3886,8 +3910,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (entry.kind === "system" && entry.text === "Turn started"));
   const tailResuming = Boolean(liveExecution?.predecessorRunId ||
     tailEntries.some(entry => entry.kind === "system" && entry.text.startsWith("Paperclip session resumed")));
+  const tailResumeWaiting = useWaitingToStart(tailBeforeTurn && tailResuming, liveRun ? ((liveRun.startedAt ? toMs(liveRun.startedAt) : null) ?? toMs(liveRun.createdAt)) : null);
   const tailPreparationLabel = tailBeforeTurn
-    ? tailResuming ? "Resuming your conversation…" : "Starting…" : undefined;
     ? tailResumeWaiting ? tailEntries.some(entry => entry.kind === "system" && entry.text.startsWith("Paperclip session resumed")) ? "Resuming your conversation…" : "Preparing your reply…" : "Starting…" : undefined;
   // A receipt beats the startup grace, but never a terminal state or a named hold.
   const tailProgressLabel = liveRun?.id === tailRunId && !tailEnded && !isTerminalRunStatus(liveRun?.status ?? "") &&
@@ -4302,15 +4326,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       onClick={() => { void Promise.resolve().then(retryFooterNotice).catch(() => undefined); }}>
       {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
-      <TaskChatShimmerScope items={presentation.items}>
-      {presentation.items.length > 0 || !presentation.preparationLabel ?
-        <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          header={<TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-            personStopped={item.summary.personStopped === true} />}
-          onRuntimeRequestDecision={handleRuntimeRequestDecision} /> :
-        <TaskChatRunnerHeader {...presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-          personStopped={item.summary.personStopped === true} />}
-      </TaskChatShimmerScope>
+      <TaskChatRunnerSegment presentation={presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
         personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry}
         onRuntimeRequestDecision={handleRuntimeRequestDecision} />
     </div>;
@@ -4559,12 +4575,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestAgent = requestAgentId ? agentMap?.get(requestAgentId) : undefined;
   const requestStartedAtMs = retryStartup ? retryStartRef.current?.atMs ?? null
     : submissionStartedAtMs ?? (latestUserComment ? toMs(latestUserComment.createdAt) : null);
-  // A deferred send keeps its line across the predecessor's terminal gap.
-  // An explicit server hold owns the wait instead; do not promise delivery
-  // over a paused/blocked notice or after a reply that names this question.
-  const deferredStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
-    queuedMessageQueue?.state === "deferred" && !queuedMessageQueue.executionWait &&
-    queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment.id) &&
+  // Another device has no local submission. Only the server's admission for
+  // this person's exact saved message can own the runless line. A comment by
+  // itself is not a promise to start, and a named hold owns its notice instead.
+  const admittedStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
+    currentUserId != null && latestUserComment.authorUserId === currentUserId &&
+    hasAgentAssignee && !startupBlocked && !requestAnswered &&
+    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
+    queuedMessageQueue != null && ["queued", "deferred", "first_turn_pending"].includes(queuedMessageQueue.state ?? "") &&
+    !queuedMessageQueue.executionWait &&
+    (queuedMessageQueue.entries.some(entry => entry.comment.id === latestUserComment.id) ||
+      queuedMessageQueue.firstTurnCommentIds?.includes(latestUserComment.id)) &&
     !composerPause && issueStatus !== "blocked" && !isTerminalIssueStatus(issueStatus) &&
     !comments.some(comment => !comment.deletedAt &&
       nativeReplyKeysByCommentId.get(comment.id)?.questionIds.includes(latestUserComment.id));
@@ -4613,7 +4634,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusInput.agentId ?? "") ?? { id: statusInput.agentId! }}
     state={{ label: "Message on its way", working: true }}
   /> : null;
-  const statusLine = visibleRunStatusLine ?? (deferredStatusPending ? <TaskChatStatusLine
   // An answered input can close its own run's strip, or a successor already
   // present at its answer while the next input catches up. A later automatic
   // run has no new person input, but must still show its working status.
@@ -4628,7 +4648,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={toMs(latestUserComment!.createdAt)}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    state={{ label: "Message on its way", working: true }}
+    state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
   /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${requestStartedAtMs}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={requestStartedAtMs}
@@ -4713,9 +4733,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const renderQueuedAction = useCallback(
     (item: TaskChatMessageItem) => {
       const runId = item.queueTargetRunId;
-      if (composerPause || item.optimistic !== "queued" || !runId || !onInterruptQueued)
       if (steeringAnchorByCommentId.has(item.id) || stopPending || stoppingReply || composerPause || item.optimistic !== "queued" || !runId || !onInterruptQueued)
         return null;
+      // Agent Chat: Interrupt while the agent starts cancels the start; the tray says it sends when the agent starts.
+      if (conversationMode && queuedMessageQueue?.steeringDisposition === "temporarily_unavailable") return null;
 
       const isInterrupting = interruptingQueuedRunId === runId;
       return (
@@ -4730,7 +4751,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         </Button>
       );
     },
-    [composerPause, interruptingQueuedRunId, onInterruptQueued],
     [steeringAnchorByCommentId, stopPending, stoppingReply, composerPause, interruptingQueuedRunId, onInterruptQueued, conversationMode, queuedMessageQueue?.steeringDisposition],
   );
 
@@ -5281,7 +5301,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           tailSuggestionItems.length > 0 || bottomBlockerLinks ? (
                             <>
                               {!tailSegmentSettled && !recoveryOwnsStatus && tailRunId ? (
-                                <div key={tailRunId ? requestCommentByRun.get(tailRunId) ?? tailRunId : latestUserComment?.id} data-testid="task-chat-live-transcript">
+                                <div data-testid="task-chat-live-transcript">
                                   {tailRunId && tailEntries.length > 0 && cutLogRunIds.has(tailRunId) && !cutLogNoteRunIds.has(tailRunId)
                                     ? <TaskChatMarker item={cutLogNote(tailRunId)} /> : null}
                                   <TaskChatShimmerScope items={tailItems}>
@@ -5361,7 +5381,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {requestPending && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div key={latestUserComment?.id} data-testid="task-chat-live-transcript">
+                              {requestPending && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
                               {requestRun && requestPending && !heldRequestVisible && !optimisticRunnerStartup && !recoveryOwnsStatus && !requestHasTurnSlot ? <div data-testid="task-chat-live-transcript">
                                 <TaskChatShimmerScope items={[]}><TaskChatRunnerHeader status="queued" startedAtMs={null}
                                   agentName={tailAgent?.name} agent={tailAgent} working={requestWorking} preparationLabel={requestLabel} /></TaskChatShimmerScope>
@@ -5420,6 +5440,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     >
                       {!composerPause ? (
                         <TaskChatQueuedMessages
+                          agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
+                          stopPending={stopPending || stoppingReply}
+                          conversationMode={conversationMode}
                           executionRecoveryPending={Boolean(
                             (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
                             [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
@@ -5429,8 +5452,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           queue={visibleQueuedMessageQueue}
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
-                          autoSteerDelayMs={stopPending ? null : queuedMessageAutoSteerDelayMs}
+                          autoSteerDelayMs={stopPending || stoppingReply ? null : queuedMessageAutoSteerDelayMs}
                           attemptedAutoSteerKeys={attemptedAutoSteer.current}
+                          autoSteerCommentIds={locallySubmittedCommentIds}
                           onReorder={async (orderedCommentIds, revision) => {
                             if (!onReorderQueuedComments)
                               throw new Error("Queue reordering is unavailable.");
@@ -5471,6 +5495,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <div className="relative z-10">
                         {statusLine}
                         <TaskChatComposer
+                          composerRef={composerRef}
                           onAdd={handleThreadAdd}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&

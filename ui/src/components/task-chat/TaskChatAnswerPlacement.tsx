@@ -1,4 +1,4 @@
-import { createContext, Fragment, useCallback, useContext, useId, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, Fragment, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { TaskChatItem } from "./task-chat-model";
 import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
@@ -21,8 +21,20 @@ export interface SavedAnswerPlacement {
 type RunPlacementBoundary = Pick<RunHeardPoint, "runId" | "questionId" | "atMs" | "afterEventSeq">;
 type Position = { node: HTMLDivElement; questionId: string; atMs: number; owner?: string };
 type Source = { answerId: string; atMs: number };
-type PlacementContext = {
+type PlacementIndex = {
+  authoredByAnswer: ReadonlyMap<string, number>;
+  positionByAnswer: ReadonlyMap<string, string>;
+  answersByPosition: ReadonlyMap<string, readonly SavedAnswerPlacement[]>;
+  firstIdentityIds: ReadonlySet<string>;
+  boundariesByRun: ReadonlyMap<string, readonly RunPlacementBoundary[]>;
+  answersByRun: ReadonlyMap<string, readonly SavedAnswerPlacement[]>;
+  endByQuestion: ReadonlyMap<string, HTMLDivElement>;
+  runKeys: ReadonlyMap<string, readonly unknown[]>;
   logicalRunKeys: ReadonlyMap<string, readonly unknown[]>;
+};
+type PlacementContext = PlacementIndex & {
+  lookupKey: object;
+  ready: boolean;
   byId: ReadonlyMap<string, SavedAnswerPlacement>;
   byTranscriptPrefix: ReadonlyMap<string, SavedAnswerPlacement>;
   byQuestion: ReadonlyMap<string, readonly SavedAnswerPlacement[]>;
@@ -37,7 +49,12 @@ type PlacementContext = {
   register: (id: string, position: Position | null) => void;
   registerSource: (id: string, source: Source | null) => void;
 };
-const Context = createContext<PlacementContext | null>(null);
+type PlacementStore = { value: PlacementContext; subscribe: (listener: () => void) => () => void; publish: (value: PlacementContext) => void };
+const Context = createContext<PlacementStore | null>(null);
+const noSubscription = () => () => {};
+
+// Subscribe to the facts this row uses, not every other question's ref. A
+// layout publication is synchronous: destinations settle before browser paint.
 function usePlacementContext(keys: (context: PlacementContext) => readonly unknown[], enabled = true) {
   const sharedStore = useContext(Context);
   const store = enabled ? sharedStore : null;
@@ -47,6 +64,9 @@ function usePlacementContext(keys: (context: PlacementContext) => readonly unkno
     keys: readonly unknown[];
     value: PlacementContext;
   } | undefined>(undefined);
+  const snapshot = () => {
+    if (!store) return null;
+    const previous = cache.current;
     // React may check a snapshot repeatedly without a publication. Select once
     // for that store value, but reselect when this row's input/selector changes.
     if (previous?.source === store.value && previous.select === keys) return previous.value;
@@ -55,6 +75,9 @@ function usePlacementContext(keys: (context: PlacementContext) => readonly unkno
       ? previous.value : store.value;
     cache.current = { source: store.value, select: keys, keys: next, value };
     return value;
+  };
+  return useSyncExternalStore(store?.subscribe ?? noSubscription, snapshot, snapshot);
+}
 const Question = createContext<string | undefined>(undefined);
 const QuestionOrder = createContext<ReadonlyMap<string, number> | null>(null);
 
@@ -74,16 +97,32 @@ const EMPTY_BOUNDARIES: readonly RunPlacementBoundary[] = [];
 const EMPTY_ITEM_RUNS: ReadonlyMap<string, string> = new Map();
 const EMPTY_IDENTITIES: ReadonlyMap<string, ReactNode> = new Map();
 
+// Ref callbacks and layout effects register in one commit. Batch their writes
+// and take one immutable snapshot per render, instead of copying the entire
+// history's registry once for every mounted row.
+function usePlacementRegistry<T>(equal: (a: T | undefined, b: T | undefined) => boolean) {
+  const current = useRef(new Map<string, T>());
+  const [revision, setRevision] = useState(0);
   const pendingRevision = useRef(false);
+  const register = useCallback((id: string, value: T | null) => {
+    if (equal(current.current.get(id), value ?? undefined)) return;
+    if (value === null) current.current.delete(id); else current.current.set(id, value);
     if (!pendingRevision.current) {
       pendingRevision.current = true;
       setRevision(revision => revision + 1);
     }
+  }, [equal]);
   const snapshot = useMemo(() => {
     pendingRevision.current = false;
     return new Map(current.current);
   }, [revision]);
+  return [snapshot, register] as const;
+}
+const samePosition = (a?: Position, b?: Position) => a?.node === b?.node && a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.owner === b?.owner;
+const sameSource = (a?: Source, b?: Source) => a?.answerId === b?.answerId && a?.atMs === b?.atMs;
+const sameTarget = (a?: HTMLDivElement, b?: HTMLDivElement) => a === b;
 const sameRunItem = (a?: SavedAnswerPlacement, b?: SavedAnswerPlacement) => a?.questionId === b?.questionId && a?.atMs === b?.atMs && a?.runId === b?.runId && a?.identity === b?.identity;
+
 /** Render ownership only. Never feeds the run/segment/status projection. */
 export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BOUNDARIES, itemRuns = EMPTY_ITEM_RUNS, runIdentities = EMPTY_IDENTITIES, children }: {
   answers: readonly SavedAnswerPlacement[];
@@ -92,45 +131,12 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
   runIdentities?: ReadonlyMap<string, ReactNode>;
   children: ReactNode;
 }) {
-  const [positions, setPositions] = useState<ReadonlyMap<string, Position>>(() => new Map());
-  const [sources, setSources] = useState<ReadonlyMap<string, Source>>(() => new Map());
-  const [targets, setTargets] = useState<ReadonlyMap<string, HTMLDivElement>>(() => new Map());
-  const [runItems, setRunItems] = useState<ReadonlyMap<string, SavedAnswerPlacement>>(() => new Map());
-  const registerRunItem = useCallback((id: string, placement: SavedAnswerPlacement | null) => {
-    setRunItems(previous => {
-      const old = previous.get(id);
-      if (old?.questionId === placement?.questionId && old?.atMs === placement?.atMs) return previous;
-      const next = new Map(previous);
-      if (placement) next.set(id, placement); else next.delete(id);
-      return next;
-    });
-  }, []);
-  const registerTarget = useCallback((id: string, node: HTMLDivElement | null) => {
-    setTargets(previous => {
-      if (previous.get(id) === (node ?? undefined)) return previous;
-      const next = new Map(previous);
-      if (node) next.set(id, node); else next.delete(id);
-      return next;
-    });
-  }, []);
-  const register = useCallback((id: string, position: Position | null) => {
-    setPositions(previous => {
-      const old = previous.get(id);
-      if (old?.node === position?.node && old?.questionId === position?.questionId && old?.atMs === position?.atMs && old?.owner === position?.owner) return previous;
-      const next = new Map(previous);
-      if (position) next.set(id, position); else next.delete(id);
-      return next;
-    });
-  }, []);
-  const registerSource = useCallback((id: string, source: Source | null) => {
-    setSources(previous => {
-      const old = previous.get(id);
-      if (old?.answerId === source?.answerId && old?.atMs === source?.atMs) return previous;
-      const next = new Map(previous);
-      if (source) next.set(id, source); else next.delete(id);
-      return next;
-    });
-  }, []);
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => { setReady(true); }, []);
+  const [positions, register] = usePlacementRegistry(samePosition);
+  const [sources, registerSource] = usePlacementRegistry(sameSource);
+  const [targets, registerTarget] = usePlacementRegistry(sameTarget);
+  const [runItems, registerRunItem] = usePlacementRegistry(sameRunItem);
   const owners = useMemo(() => {
     const byId = new Map<string, SavedAnswerPlacement>();
     const byTranscriptPrefix = new Map<string, SavedAnswerPlacement>();
@@ -149,19 +155,89 @@ export function TaskChatAnswerPlacementProvider({ answers, boundaries = EMPTY_BO
     }
     return { byId, byTranscriptPrefix, byQuestion };
   }, [answers, runItems]);
-  const value = useMemo(() => ({ ...owners, positions, sources, targets, boundaries, itemRuns, runIdentities, register, registerSource, registerTarget, registerRunItem }), [owners, positions, sources, targets, boundaries, itemRuns, runIdentities, register, registerSource, registerTarget, registerRunItem]);
-  return <Context.Provider value={value}>{children}</Context.Provider>;
+  // Resolve each destination once per registry change, not once per slot or
+  // transcript row. In particular, a long history must not scan every other
+  // question's DOM positions for each saved answer.
+  const index = useMemo<PlacementIndex>(() => {
+    const sourceTimes = new Map<string, number>();
+    for (const source of sources.values()) if (!sourceTimes.has(source.answerId)) sourceTimes.set(source.answerId, source.atMs);
+    const authoredByAnswer = new Map<string, number>();
+    const positionsByQuestion = new Map<string, [string, Position][]>();
+    const endByQuestion = new Map<string, HTMLDivElement>();
+    for (const [id, position] of positions) {
+      if (position.owner) continue;
+      const group = positionsByQuestion.get(position.questionId) ?? [];
+      group.push([id, position]);
+      positionsByQuestion.set(position.questionId, group);
+      if (position.atMs === Infinity && !endByQuestion.has(position.questionId)) endByQuestion.set(position.questionId, position.node);
+    }
+    for (const group of positionsByQuestion.values()) group.sort(([, a], [, b]) => {
+      if (a.atMs === Infinity || b.atMs === Infinity) return a.atMs === b.atMs ? 0 : a.atMs === Infinity ? 1 : -1;
+      return a.node === b.node ? 0 : a.node.compareDocumentPosition(b.node) & 4 ? -1 : 1;
+    });
+    const positionByAnswer = new Map<string, string>();
+    const answersByPosition = new Map<string, SavedAnswerPlacement[]>();
+    const firstIdentityIds = new Set<string>();
+    const answersByRun = new Map<string, SavedAnswerPlacement[]>();
+    const compare = (a: SavedAnswerPlacement, b: SavedAnswerPlacement) =>
+      authoredByAnswer.get(a.answerId)! - authoredByAnswer.get(b.answerId)! || a.answerId.localeCompare(b.answerId);
+    for (const [questionId, answers] of owners.byQuestion) {
+      for (const answer of answers) authoredByAnswer.set(answer.answerId, answer.authoredAtMs ?? sourceTimes.get(answer.answerId) ?? answer.atMs ?? -Infinity);
+      const seenRuns = new Set<string>();
+      for (const answer of [...answers].sort(compare)) {
         if (answer.identity !== false) {
           if (!answer.runId || !seenRuns.has(answer.runId)) firstIdentityIds.add(answer.answerId);
           if (answer.runId) seenRuns.add(answer.runId);
         }
+        const position = positionsByQuestion.get(questionId)?.find(([, position]) => position.atMs > authoredByAnswer.get(answer.answerId)!);
+        if (position) {
+          positionByAnswer.set(answer.answerId, position[0]);
+          const group = answersByPosition.get(position[0]) ?? [];
+          group.push(answer);
+          answersByPosition.set(position[0], group);
+        }
+      }
+    }
+    for (const answer of owners.byId.values()) if (answer.runId) {
+      const group = answersByRun.get(answer.runId) ?? [];
+      group.push(answer);
+      answersByRun.set(answer.runId, group);
+    }
+    for (const group of answersByRun.values()) group.sort(compare);
+    const boundariesByRun = new Map<string, RunPlacementBoundary[]>();
+    for (const boundary of boundaries) {
+      const group = boundariesByRun.get(boundary.runId) ?? [];
+      group.push(boundary);
+      boundariesByRun.set(boundary.runId, group);
+    }
+    const runKeys = new Map<string, unknown[]>();
     const logicalRunKeys = new Map<string, unknown[]>();
+    for (const runId of new Set([...boundariesByRun.keys(), ...answersByRun.keys()])) {
+      const keys: unknown[] = [];
       for (const boundary of boundariesByRun.get(runId) ?? []) keys.push(boundary.questionId, boundary.atMs, boundary.afterEventSeq, endByQuestion.get(boundary.questionId));
+      for (const answer of answersByRun.get(runId) ?? []) keys.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId), endByQuestion.get(answer.questionId));
+      runKeys.set(runId, keys);
       const logical: unknown[] = [];
       for (const boundary of boundariesByRun.get(runId) ?? []) logical.push(boundary.questionId, boundary.atMs, boundary.afterEventSeq);
       for (const answer of answersByRun.get(runId) ?? []) logical.push(answer.answerId, answer.questionId, authoredByAnswer.get(answer.answerId), answer.chronological);
       logicalRunKeys.set(runId, logical);
+    }
     return { authoredByAnswer, positionByAnswer, answersByPosition, firstIdentityIds, boundariesByRun, answersByRun, endByQuestion, runKeys, logicalRunKeys };
+  }, [owners, positions, sources, boundaries]);
+  const lookupSignature = useMemo(() => JSON.stringify(answers), [answers]);
+  const lookupKey = useMemo(() => ({}), [lookupSignature]);
+  const value = useMemo(() => ({ ...owners, ...index, lookupKey, ready, positions, sources, targets, boundaries, itemRuns, runIdentities, register, registerSource, registerTarget, registerRunItem }), [owners, index, lookupKey, ready, positions, sources, targets, boundaries, itemRuns, runIdentities, register, registerSource, registerTarget, registerRunItem]);
+  const [store] = useState<PlacementStore>(() => {
+    const listeners = new Set<() => void>();
+    const store: PlacementStore = { value, subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; }, publish(next) {
+      if (store.value === next) return;
+      store.value = next;
+      for (const listener of listeners) listener();
+    } };
+    return store;
+  });
+  useLayoutEffect(() => { store.publish(value); }, [store, value]);
+  return <Context.Provider value={store}>{children}</Context.Provider>;
 }
 
 export function TaskChatQuestionGroup({ questionId, children }: { questionId?: string; children: ReactNode }) {
@@ -169,7 +245,7 @@ export function TaskChatQuestionGroup({ questionId, children }: { questionId?: s
 }
 
 export function useTaskChatAnswerQuestions() {
-  return useContext(Context)?.byQuestion;
+  return usePlacementContext(context => [...context.byQuestion.keys()].sort())?.byQuestion;
 }
 
 function answerFor(context: PlacementContext | null, itemId: string) {
@@ -179,28 +255,14 @@ function answerFor(context: PlacementContext | null, itemId: string) {
 }
 
 function authoredAt(context: PlacementContext, answer: SavedAnswerPlacement) {
-  return answer.authoredAtMs ?? [...context.sources.values()].find(source => source.answerId === answer.answerId)?.atMs ?? answer.atMs ?? -Infinity;
+  return context.authoredByAnswer.get(answer.answerId) ?? answer.authoredAtMs ?? answer.atMs ?? -Infinity;
 }
 function firstIdentity(context: PlacementContext | null, answer: SavedAnswerPlacement | undefined) {
   if (!context || !answer?.runId) return true;
-  const first = context.byQuestion.get(answer.questionId)?.filter(candidate => candidate.runId === answer.runId)
-    .sort((a, b) => authoredAt(context, a) - authoredAt(context, b) || a.answerId.localeCompare(b.answerId))[0];
-  return !first || first.answerId === answer.answerId;
+  return context.firstIdentityIds.has(answer.answerId) || !context.byQuestion.has(answer.questionId);
 }
 function positionFor(context: PlacementContext, answer: SavedAnswerPlacement) {
-  const authored = authoredAt(context, answer);
-  const positions = [...context.positions.entries()].filter(([, position]) => position.questionId === answer.questionId && position.atMs > authored &&
-    !position.owner);
-  // Placed activity is already cut at saved-answer times. Its internal slots
-  // are not new destinations: keep sibling parts (and their names) separate.
-  // DOM order is base order. The first later authored item wins, including a
-  // later item INSIDE a turn. The group's end is only the final fallback.
-  return positions.sort(([, a], [, b]) => {
-    // A group's end can contain placed work. It is still the last fallback,
-    // not a boundary before every later-authored child inside that work.
-    if (a.atMs === Infinity || b.atMs === Infinity) return a.atMs === b.atMs ? 0 : a.atMs === Infinity ? 1 : -1;
-    return a.node === b.node ? 0 : a.node.compareDocumentPosition(b.node) & 4 ? -1 : 1;
-  })[0]?.[0];
+  return context.positionByAnswer.get(answer.answerId);
 }
 
 function needsAnswerPlacement(context: PlacementContext, answer: SavedAnswerPlacement, questionId?: string) {
@@ -212,7 +274,6 @@ function needsAnswerPlacement(context: PlacementContext, answer: SavedAnswerPlac
 
 /** A boundary before retained content, or (without atMs) the end of a question. */
 export function TaskChatAnswerSlot({ questionId: explicitQuestion, atMs = Infinity }: { questionId?: string; atMs?: number }) {
-  const context = useContext(Context);
   const inheritedQuestion = useContext(Question);
   const questionId = explicitQuestion ?? inheritedQuestion;
   const owner = useContext(PlacementOwner);
@@ -232,25 +293,24 @@ export function TaskChatAnswerSlot({ questionId: explicitQuestion, atMs = Infini
     context?.register(id, node && questionId ? { node, questionId, atMs, owner } : null);
   }, [context?.register, id, questionId, atMs, owner]);
   if (!context || !questionId || (!context.byQuestion.size && !context.boundaries.length)) return null;
-  return <div ref={ref} className="empty:hidden">{context && questionId ? context.byQuestion.get(questionId)?.filter(answer => positionFor(context, answer) === id).sort((a, b) => authoredAt(context, a) - authoredAt(context, b) || a.answerId.localeCompare(b.answerId)).map(answer =>
-  const context = useContext(Context)!;
+  return <div ref={ref} className="empty:hidden">{context && questionId ? context.answersByPosition.get(id)?.map(answer =>
     <div key={answer.answerId} ref={targetRef(answer.answerId)} data-saved-answer-slot={answer.answerId} className="empty:hidden" />) : null}</div>;
 }
 
 export function useTaskChatAnswerLookup() {
-  const context = useContext(Context);
-  return (itemId: string) => answerFor(context, itemId);
+  const context = usePlacementContext(context => [context.lookupKey]);
+  return useCallback((itemId: string) => answerFor(context, itemId), [context]);
 }
 
-  const context = useContext(Context);
 export function useTaskChatAnswerIdentity(itemId: string, enabled = true) {
   const context = usePlacementContext(context => [firstIdentity(context, answerFor(context, itemId))], enabled);
   return firstIdentity(context, answerFor(context, itemId));
 }
 
 export function useTaskChatAnswerTarget(itemId: string, enabled = true) {
-  const context = useContext(Context);
   const questionId = useContext(Question);
+  const context = usePlacementContext(context => {
+    const answer = answerFor(context, itemId);
     return [questionId, answer?.questionId, answer ? needsAnswerPlacement(context, answer, questionId) : false,
       answer ? context.targets.get(answer.answerId) : undefined];
   }, enabled);
@@ -277,9 +337,12 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
   parts: readonly AnswerGroupPart[];
   renderParts?: (parts: readonly AnswerGroupPart[]) => ReactNode;
 }) {
-  const context = useContext(Context);
   const questionId = useContext(Question);
+  const context = usePlacementContext(context => [context.ready, ...parts.flatMap(part => {
+    const answer = part.answerId ? answerFor(context, part.answerId) : undefined;
     return [answer?.questionId, answer ? needsAnswerPlacement(context, answer, questionId) : false, answer ? context.positionByAnswer.get(answer.answerId) : undefined,
+      ...(part.placement ? (context.byQuestion.get(part.placement.questionId) ?? []).filter(answer => answer.transcriptPrefix).flatMap(answer => [answer.answerId, authoredAt(context, answer)]) : [])];
+  })]);
   const [retainedContent, setRetainedContent] = useState<ReadonlySet<string>>(() => new Set());
   const retain = useCallback((id: string, present: boolean) => setRetainedContent(previous => {
     if (previous.has(id) === present) return previous;
@@ -307,7 +370,6 @@ export function TaskChatPlacedGroup({ header, identity, parts, renderParts = par
     else blocks.push([part]);
   }
   return <RetainedContent.Provider value={retain}><Identity.Provider value={identity}>{empty ? null : header}{blocks.map(block => block[0]!.placement
-  return <RetainedContent.Provider value={retain}><Identity.Provider value={identity}>{empty ? null : header}{blocks.map(block => block[0]!.placement
     ? <TaskChatPlacedRunItem key={block[0]!.key} itemId={block[0]!.key} placement={block[0]!.placement!} ownsIdentity={block[0]!.identity !== false}>{renderParts(block)}</TaskChatPlacedRunItem>
     : context && !context.ready ? null : <Fragment key={block[0]!.key}>{renderParts(block)}</Fragment>)}</Identity.Provider></RetainedContent.Provider>;
 }
@@ -333,7 +395,6 @@ export function useTaskChatAnswerBoundary(runId?: string | null) {
 
 /** The shared heard point can move later-authored work forward, never backward. */
 export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinishedAnswers = false) {
-  const context = useContext(Context);
   const questionId = useContext(Question);
   const questionOrder = useContext(QuestionOrder);
   const context = usePlacementContext(context => questionOrder
@@ -341,15 +402,12 @@ export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinis
     : [questionId ? context.endByQuestion.get(questionId) : undefined, ...(runId ? context.runKeys.get(runId) ?? [] : [])]);
   return (atMs: number | undefined, eventSeq?: number) => {
     if (!context || !runId || atMs === undefined || !Number.isFinite(atMs)) return undefined;
-    const boundary = context.boundaries.filter(boundary => boundary.runId === runId && boundary.atMs < atMs).at(-1);
     const boundary = context.boundariesByRun.get(runId)?.findLast(point => !authoredBeforeHeard(atMs, eventSeq, point));
     // A finished saved answer is a chronological floor, not an inferred ACK.
-    const previousAnswer = boundary || !preserveFinishedAnswers ? undefined : [...context.byId.values()]
-      .filter(answer => answer.runId === runId && authoredAt(context, answer) < atMs)
-      .sort((a, b) => authoredAt(context, b) - authoredAt(context, a))[0];
     // An older receipt must not pull subsequent work above that answer's
     // known question while a newer receipt is still missing.
     const previousAnswer = !preserveFinishedAnswers ? undefined : context.answersByRun.get(runId)
+      ?.findLast(answer => authoredAt(context, answer) < atMs);
     const end = (id: string) => context.endByQuestion.get(id);
     const answerFollowsBoundary = previousAnswer && boundary && (questionOrder
       ? (questionOrder.get(previousAnswer.questionId) ?? -Infinity) > (questionOrder.get(boundary.questionId) ?? -Infinity)
@@ -363,7 +421,6 @@ export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinis
       return to !== undefined && (from === undefined || from < to)
         ? { questionId: destination.questionId, atMs, runId } : undefined;
     }
-    const end = (id: string) => [...context.positions.values()].find(position => position.questionId === id && position.atMs === Infinity && !position.owner)?.node;
     const from = questionId ? end(questionId) : undefined;
     const to = end(destination.questionId);
     // A deferred/unloaded question is not a drawing destination. Until its
@@ -374,7 +431,6 @@ export function useTaskChatRunItemPlacement(runId?: string | null, preserveFinis
 }
 
 function TaskChatPlacedRunItem({ itemId, placement, ownsIdentity = true, children }: { itemId: string; placement: { questionId: string; atMs: number; runId?: string }; ownsIdentity?: boolean; children: ReactNode }) {
-  const context = useContext(Context);
   const identity = useContext(Identity);
   const id = useId();
   const key = `run-item:${itemId}:${id}`;
@@ -386,7 +442,6 @@ function TaskChatPlacedRunItem({ itemId, placement, ownsIdentity = true, childre
     return () => context?.registerRunItem(key, null);
   }, [context?.registerRunItem, key, placement.questionId, placement.atMs, placement.runId, ownsIdentity]);
   const target = context?.targets.get(key);
-  return target ? createPortal(<RetainedContent.Provider value={null}><PlacementOwner.Provider value={key}><TaskChatQuestionGroup questionId={placement.questionId}>{firstIdentity(context, { answerId: key, transcriptPrefix: "", ...placement }) ? identity : null}{children}</TaskChatQuestionGroup></PlacementOwner.Provider></RetainedContent.Provider>, target, key) : children;
   return target ? createPortal(<RetainedContent.Provider value={null}><PlacementOwner.Provider value={key}><TaskChatQuestionGroup questionId={placement.questionId}>{firstIdentity(context, { answerId: key, transcriptPrefix: "", ...placement }) ? identity : null}{children}</TaskChatQuestionGroup></PlacementOwner.Provider></RetainedContent.Provider>, target, key) : context?.ready && context.byQuestion.get(placement.questionId)?.some(answer => answer.answerId === key) &&
     !context.positionByAnswer.has(key) ? children : null;
 }
@@ -401,7 +456,10 @@ export function TaskChatChronologicalItem({ item, children }: { item: TaskChatIt
 }
 
 function TaskChatProvenancedItem({ item, children }: { item: TaskChatItem; children: ReactNode }) {
-  const context = useContext(Context);
+  const context = usePlacementContext(context => {
+    const runId = item.kind === "marker" ? item.runId : context.itemRuns.get(item.id);
+    return [runId, runId ? context.runIdentities.get(runId) : undefined];
+  });
   const runId = item.kind === "marker" ? item.runId : context?.itemRuns.get(item.id);
   const placeAt = useTaskChatRunItemPlacement(runId);
   const placement = placeAt(taskChatAuthoredAt(item));
@@ -437,10 +495,13 @@ export function TaskChatPlacedAnswer(props: PlacedAnswerProps) {
 }
 
 function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: PlacedAnswerProps) {
-  const context = useContext(Context);
   const inheritedIdentity = useContext(Identity);
+  const questionId = useContext(Question);
+  const context = usePlacementContext(context => {
+    const answer = answerFor(context, itemId);
     return [context.registerSource, answer?.answerId, answer ? needsAnswerPlacement(context, answer, questionId) : false,
       context.ready, answer ? context.positionByAnswer.get(answer.answerId) : undefined, firstIdentity(context, answer)];
+  });
   const answer = answerFor(context, itemId);
   const id = useId();
   useLayoutEffect(() => {
@@ -449,6 +510,9 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
     return () => context?.registerSource(id, null);
   }, [context?.registerSource, id, answer?.answerId, atMs]);
   const target = useTaskChatAnswerTarget(itemId);
+  // Discover the destination in layout before parsing/drawing the same saved
+  // prose twice. Missing/unmounted questions still keep their source fallback.
   if (!target && context && answer && needsAnswerPlacement(context, answer, questionId) &&
+      (!context.ready || context.positionByAnswer.has(answer.answerId))) return null;
   return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}<div className="flex w-full flex-col gap-1">{children}</div></>, target, itemId) : children;
 }

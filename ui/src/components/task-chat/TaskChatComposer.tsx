@@ -2,14 +2,17 @@ import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
 import { AgentAvatar } from "../AgentAvatar";
+import type { IssueChatComposerHandle } from "@/components/IssueChatThread";
 import {
   useEffect,
   useId,
+  useImperativeHandle,
   useRef,
   useState,
   type ChangeEvent,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
+  type Ref,
 } from "react";
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
@@ -117,6 +120,7 @@ export interface TaskChatComposerTakeover {
 }
 
 interface TaskChatComposerProps {
+  composerRef?: Ref<IssueChatComposerHandle>;
   onAdd?: (
     body: string,
     reopen?: boolean,
@@ -342,6 +346,7 @@ function escapeMarkdownLabel(name: string): string {
 }
 
 export function TaskChatComposer({
+  composerRef,
   onAdd,
   creation,
   confirmedSubmissionIds,
@@ -493,6 +498,8 @@ export function TaskChatComposer({
       requestOwner: pending.requestOwner,
     });
   }
+  useImperativeHandle(composerRef, () => ({
+    focus: () => editorRef.current?.focus(),
     restoreStoppedMessages: (comments) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
@@ -501,11 +508,16 @@ export function TaskChatComposer({
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
     },
+    restoreDraft: (submittedBody: string) => {
+      if (!submittedBody) return;
       const next = bodyRef.current.includes(submittedBody) ? bodyRef.current : bodyRef.current ? `${bodyRef.current}\n\n${submittedBody}` : submittedBody;
       changeBody(next);
       // Written at once (not after the debounce), and kept past the tab, before the caller deletes the message.
       if (draftKey) { saveDraft(draftKey, next); saveRestoredDraft(draftKey, next); }
+      requestAnimationFrame(() => editorRef.current?.focus());
       return !draftKey || loadDraft(draftKey).includes(submittedBody);
+    },
+  }));
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
@@ -1038,7 +1050,7 @@ export function TaskChatComposer({
       (!trimmed && attachedRefs.length === 0) ||
       uploadPending ||
       uploadFailed ||
-      submitting ||
+      submittingRef.current ||
       uncertainSubmission ||
       disabled
     )
@@ -1080,6 +1092,7 @@ export function TaskChatComposer({
     }
     setBody("");
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
+    submittingRef.current = true;
     setSubmitting(true);
     // A new send replaces the previous refusal.
     setActionError(null);
@@ -1214,6 +1227,7 @@ export function TaskChatComposer({
     } finally {
       if (pendingDraftRef.current?.attemptId === attemptId) pendingDraftRef.current = null;
       setSendingAttachmentIds(null);
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

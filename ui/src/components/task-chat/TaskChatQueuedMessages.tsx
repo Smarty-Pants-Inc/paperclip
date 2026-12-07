@@ -38,7 +38,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -86,9 +86,11 @@ function queueActionErrorCode(error: unknown): string | null {
 }
 
 export interface TaskChatQueuedMessagesProps {
+  agentStarting?: boolean; stopPending?: boolean;
+  conversationMode?: boolean;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
-  queue: IssueQueuedCommentQueue;
+  queue: DisplayIssueQueuedCommentQueue;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
   onSteer: (commentId: string, revision: string) => Promise<void>;
@@ -99,10 +101,13 @@ export interface TaskChatQueuedMessagesProps {
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
   attemptedAutoSteerKeys?: Set<string>;
+  /** The thread's browser-local send receipts; never restricts manual controls. */
+  autoSteerCommentIds?: ReadonlySet<string>;
 }
 
 function SortableQueuedMessage({
   agentStarting, stopPending, waitingForRun,
+  conversationMode,
   entry,
   queue,
   busy,
@@ -116,6 +121,7 @@ function SortableQueuedMessage({
   onCancelAutoSteer,
 }: {
   agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean;
+  conversationMode?: boolean;
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
   busy: boolean;
@@ -133,7 +139,8 @@ function SortableQueuedMessage({
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
-  const label = stripStandaloneImageEmbeds(body);
+  const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
+  const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
   const sortable = useSortable({
     id: entry.comment.id,
     disabled: queueMutationDisabled || immutableResponse,
@@ -193,8 +200,9 @@ function SortableQueuedMessage({
         </div> : null}
       </div>
 
-      {autoSteerSecondsLeft !== null ? (
       {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
+        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
             Sending in {autoSteerSecondsLeft}s
@@ -295,7 +303,22 @@ function SortableQueuedMessage({
 }
 
 /** Compact production queue shown immediately above the default task composer. */
-export function TaskChatQueuedMessages({
+export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
+  return <>
+    <TaskChatQueuedMessageQueue {...props} />
+    {props.queue.pendingQueue?.entries.length ? <TaskChatQueuedMessageQueue
+      {...props}
+      key="pending"
+      queue={props.queue.pendingQueue}
+      onInterrupt={undefined}
+      autoSteerDelayMs={null}
+    /> : null}
+  </>;
+}
+
+function TaskChatQueuedMessageQueue({
+  agentStarting, stopPending,
+  conversationMode,
   executionRecoveryPending = true,
   queue,
   onEdit,
@@ -306,6 +329,7 @@ export function TaskChatQueuedMessages({
   editingCommentId = null,
   autoSteerDelayMs = null,
   attemptedAutoSteerKeys,
+  autoSteerCommentIds,
 }: TaskChatQueuedMessagesProps) {
   const [entries, setEntries] = useState(queue.entries);
   // Keep the server wait for admission/actions; only its presentation changes.
@@ -331,6 +355,8 @@ export function TaskChatQueuedMessages({
   const [reordering, setReordering] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [visibleError, setVisibleError] = useState<string | null>(null);
+  // "Message is still queued" stops being true once the queue is empty: drop the stale error.
+  useEffect(() => { if (visibleError && entries.length === 0) setVisibleError(null); }, [visibleError, entries.length]);
   const [deferredStatus, setDeferredStatus] = useState<{ queueId: string | null; message: string } | null>(null);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -370,17 +396,18 @@ export function TaskChatQueuedMessages({
   );
   const autoSteerDeadlines = useMemo(() => {
     const deadlines = new Map<string, number>();
-    if (autoSteerDelayMs === null) return deadlines;
+    if (autoSteerDelayMs === null || queue.executionWait) return deadlines;
     for (const entry of autoSteerEntries) {
-      if (queuedMessageAutoSteerEligible({ queue, entry, cancelledIds: cancelledAutoSteer,
-        attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
+      if (queuedMessageAutoSteerEligible({ queue, entry,
+        holdsSend: autoSteerCommentIds?.has(entry.comment.id) ?? false,
+        cancelledIds: cancelledAutoSteer, attemptedKeys: attemptedAutoSteer.current, editingCommentId })) {
         const key = queuedMessageAutoSteerKey(entry);
         if (!firstEligibleAt.current.has(key)) firstEligibleAt.current.set(key, Date.now());
         deadlines.set(entry.comment.id, queuedMessageAutoSteerDeadline(entry, firstEligibleAt.current.get(key)!, autoSteerDelayMs));
       }
     }
     return deadlines;
-  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts]);
+  }, [autoSteerEntries, queue, cancelledAutoSteer, editingCommentId, autoSteerDelayMs, autoSteerAttempts, autoSteerCommentIds]);
 
   // Announce a new countdown once; the ticking text itself is not a live region.
   const announcedCountdowns = useRef(new Set<string>());
@@ -405,6 +432,7 @@ export function TaskChatQueuedMessages({
       const deadline = autoSteerDeadlines.get(entry.comment.id);
       // The deadlines memo does not see these refs change; check them here.
       return deadline !== undefined && (autoSteerDelayMs === 0 || deadline <= now)
+        && (autoSteerCommentIds?.has(entry.comment.id) ?? false)
         && !attemptedAutoSteer.current.has(queuedMessageAutoSteerKey(entry))
         && !optimisticDeliveryIds.current.has(entry.comment.id);
     });
@@ -463,13 +491,14 @@ export function TaskChatQueuedMessages({
     if (
       pending ||
       reordering ||
+      (latestQueue.current.executionWait && action !== "discard") ||
       (!queue.queueId && action !== "interrupt" && action !== "discard")
     ) {
       return;
     }
     const deliveredIds = action === "interrupt"
       ? entries.map((entry) => entry.comment.id)
-      : action === "steer" ? [commentId] : [];
+      : [];
     for (const id of deliveredIds) optimisticDeliveryIds.current.add(id);
     if (deliveredIds.length) {
       setEntries((current) => current.filter(
@@ -539,12 +568,7 @@ export function TaskChatQueuedMessages({
     }
   }
 
-  // A chat message held in the outbox (for example by the agent's daily
-  // limit) has no receipt or run whose task status could explain the wait,
-  // so the queue says why it waits. Receipt-backed waits keep the task status.
-  const statusMessage = deferredStatus?.message
-    ?? (queue.state === "deferred" && !queue.queueId && !queue.targetRunId && entries.length > 0
-      ? queue.executionWait?.message ?? null : null);
+  // Explain a server hold once for the whole strip, including receipt-backed waits.
   const statusMessage = entries.length && !waitingForRun
     ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
 
@@ -576,6 +600,7 @@ export function TaskChatQueuedMessages({
             return (
               <SortableQueuedMessage
                 agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun}
+                conversationMode={conversationMode}
                 key={entry.comment.id}
                 entry={entry}
                 queue={queue}

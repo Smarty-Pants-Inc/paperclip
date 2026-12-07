@@ -5,6 +5,7 @@ import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCompany } from "@/context/CompanyContext";
+import { useDialogActions } from "@/context/DialogContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";

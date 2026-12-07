@@ -1729,18 +1729,7 @@ function hasLocallySubmittedComment(
   const details = readRecord(payload.details);
   const commentId = readString(details?.commentId)
     ?? readString(readRecord(payload.notificationDetails)?.commentId);
-  if (!commentId) return false;
-  const acknowledged = queryClient.getQueryData<IssueComment[]>(queryKeys.issues.acknowledgedComments(issueId)) ?? [];
-  return (queryClient.getMutationCache?.().getAll() ?? []).some(({ state }) => {
-    if (state.status !== "pending" && state.status !== "success") return false;
-    const variables = readRecord(state.variables);
-    const input = readRecord(variables?.input) ?? variables;
-    const requestId = readString(input?.clientRequestId);
-    if (!requestId) return false;
-    const comment = readRecord(state.data) ?? acknowledged.find(row => row.clientRequestId === requestId);
-    return comment?.companyId === companyId && comment?.issueId === issueId
-      && comment?.id === commentId && comment?.clientRequestId === requestId;
-  });
+  return Boolean(commentId && hasLocalCommentSend(queryClient, companyId, issueId, commentId));
 }
 
 function invalidateActivityQueries(
@@ -2033,6 +2022,10 @@ function invalidateActivityQueries(
         // Hidden tabs have no foreground poll to hand the live answer over.
         if (action === "issue.comment_added" && actorType === "agent") {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
+        }
+        // A server hold on a message (or its release) reaches the open page now, not on a reload.
+        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {
           // These cards are durable API objects, not streamed text. Refresh the

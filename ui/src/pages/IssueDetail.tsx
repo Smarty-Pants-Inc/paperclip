@@ -1649,8 +1649,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         issueId,
       ),
     enabled: queuedCommentQueueEnabled,
-    refetchInterval: (query) => queuedCommentQueueEnabled &&
-      (liveRuntimeRun || query.state.data?.entries.length) ? 1000 : false,
+    refetchInterval: (query) => queuedCommentQueueEnabled && query.state.data?.entries.length
+      ? 1000
+      : queuedCommentQueueEnabled && liveRuntimeRun
+        ? (hasLiveConnection ? 30000 : 1000)
+        : false,
   });
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
@@ -2289,7 +2292,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               ) &&
               deliveredCommentRunIds.get(entry.comment.id) !==
                 authoritativeQueuedCommentQueue.targetRunId,
-          ),
+          ).sort((a, b) => a.position - b.position ||
+            new Date(a.comment.createdAt).getTime() - new Date(b.comment.createdAt).getTime()),
         }
       : null;
     const pendingComments = commentsWithRunMeta.flatMap((comment) => {
@@ -2314,7 +2318,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       // later message. A request still in flight keeps its original target.
       if (targetRunId && !liveRunIds.has(targetRunId) && !comment.id.startsWith("optimistic-")) return [];
       return targetRunId ? [{ comment, targetRunId }] : [];
-    });
+    }).sort((a, b) => new Date(a.comment.createdAt).getTime() - new Date(b.comment.createdAt).getTime());
     const fallbackProtocol =
       liveRuntimeRun?.adapterType === "paperclip_runner" ||
       (!liveRuntimeRun && assigneeUsesPaperclipRunner)
@@ -2344,13 +2348,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const pendingComments = [...localSteeringPlacements].flatMap(([id, placement]) =>
       placement.comment && !commentsWithRunMeta.some(comment => comment.id === id && comment.steeredIntoRunId)
         ? [{ comment: placement.comment, targetRunId: placement.targetRunId }] : []);
-    const queue = mergePendingIssueQueuedComments({ issueId, authoritativeQueue: effectiveQueuedCommentQueue,
-      pendingComments, fallbackProtocol: "paperclip_runner_v1" });
+    const queue = pendingComments.length ? mergePendingIssueQueuedComments({ issueId, authoritativeQueue: effectiveQueuedCommentQueue,
+      pendingComments, fallbackProtocol: "paperclip_runner_v1" }) : effectiveQueuedCommentQueue;
     if (!queue) return null;
     const pendingIds = new Set(pendingComments.map(({ comment }) => comment.id));
     const entries = queue.entries.filter(entry => !startingCommentIds.has(entry.comment.id))
       .map((entry, position) => ({ ...entry, position, canDiscard: entry.canDiscard && !pendingIds.has(entry.comment.id) }));
-    return entries.length ? { ...queue, entries } : null;
+    return entries.length || queue.pendingQueue?.entries.length ? { ...queue, entries } : null;
   }, [effectiveQueuedCommentQueue, startingCommentIds, localSteeringPlacements, commentsWithRunMeta, issueId]);
   const commentsForThread = useMemo(
     () =>
@@ -2488,12 +2492,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         );
       const queuedComment = effectiveQueuedCommentQueue.entries.find(entry => entry.comment.id === commentId)?.comment;
       if (!queuedComment) throw new Error("The queued message is no longer available.");
-      setLocalSteeringPlacements((current) => {
+      const acknowledgeSteeringPlacement = () => setLocalSteeringPlacements((current) => {
         const next = new Map(current);
         next.set(commentId, { targetRunId, comment: queuedComment });
         return next;
       });
-      setConsumedQueuedCommentIds((current) => new Set(current).add(commentId));
       try {
         const nextQueue = await issuesApi.steerQueuedComment(
           issueId,
@@ -2506,6 +2509,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         );
         // Retain the submitted input while the durable receipt refreshes. Only
         // that receipt, never the POST callback's clock, places it in the thread.
+        acknowledgeSteeringPlacement();
+        setConsumedQueuedCommentIds((current) => new Set(current).add(commentId));
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
           queryClient.invalidateQueries({
@@ -2598,7 +2603,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
 
   const discardQueuedComment = useCallback(
     async (commentId: string, revision: string) => {
-      const queueId = effectiveQueuedCommentQueue?.queueId;
+      const queueId = effectiveQueuedCommentQueue?.entries.some(entry => entry.comment.id === commentId)
+        ? effectiveQueuedCommentQueue.queueId : null;
       try {
         if (queueId) {
           storeQueuedCommentQueue(
@@ -2656,7 +2662,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     },
     [
-      effectiveQueuedCommentQueue?.queueId,
+      effectiveQueuedCommentQueue,
       issueId,
       onRemoveCommentFromCache,
       pushToast,
@@ -3434,6 +3440,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const commentComposerRef = useRef<IssueChatComposerHandle | null>(null);
   const cancelledQueuedOptimisticCommentIdsRef = useRef(new Set<string>());
   const commentRenderKeys = useRef(new Map<string, string>());
+  const commentSubmissionTimes = useRef(new Map<string, Date>());
   const resolvedIssueDetailState = useMemo(
     () =>
       readIssueDetailLocationState(issueId, location.state, location.search),
@@ -4433,7 +4440,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         if ("clientId" in comment && comment.clientId)
           commentRenderKeys.current.set(comment.id, comment.clientId);
         const clientId = commentRenderKeys.current.get(comment.id);
-        return clientId ? { ...comment, clientId } : comment;
         return clientId ? { ...comment, clientId,
           serverCreatedAt: comment.serverCreatedAt ?? (!comment.id.startsWith("optimistic-") ? comment.createdAt : undefined),
           createdAt: commentSubmissionTimes.current.get(clientId) ?? comment.createdAt,
@@ -5260,6 +5266,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         : null;
 
       if (optimisticComment) {
+        commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
         setOptimisticComments((current) => [...current, optimisticComment]);
       }
       if (previousIssue) {
@@ -5719,6 +5726,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         : null;
 
       if (optimisticComment) {
+        commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
         setOptimisticComments((current) => [...current, optimisticComment]);
       }
       if (previousIssue) {
@@ -5878,14 +5886,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return next;
       });
       await removeCommentFromCache(comment.id);
+      // Never lose the person's words: with no box to take them, show them.
+      const restored = Boolean(commentComposerRef.current);
       restoreQueuedCommentDraft(comment.body);
       invalidateIssueDetail();
       invalidateIssueThreadLazily();
       invalidateIssueCollections();
       pushToast({
         title: "Queued comment canceled",
-        body: "The queued message was restored to the composer.",
-        tone: "success",
+        body: restored ? "The queued message was restored to the composer." : `Your message (copy it): ${comment.body}`,
+        tone: restored ? "success" : "error",
       });
     },
     onError: (err) => {
@@ -5945,6 +5955,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const handleCancelQueuedComment = useCallback(
     (commentId: string) => {
+      // The text goes back into the input box; with no box to take it, keep it queued.
+      if (!commentComposerRef.current) {
+        pushToast({ title: "Message kept", body: "Open the message box to take it back; it is still queued.", tone: "error" });
+        return;
+      }
       if (commentId.startsWith("optimistic-")) {
         cancelledQueuedOptimisticCommentIdsRef.current.add(commentId);
         let cancelledCommentBody: string | null = null;
@@ -8466,6 +8481,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : undefined;
 
   return (
+    <TaskChatStatusProvider taskId={issue.id} draftTaskId={draftIssue?.id} canRetry={issue.interruption?.canRetry === true || issue.executionBlocker?.canRetry === true}>
     <FileViewerProvider issueId={conversation && !conversation.issue ? "" : issue.id} enabled={fileViewerEnabled}>
       <AgentChatReadProvider issueId={issue.conversationAgentId && issue.conversationUserId === (currentUserId ?? "local-board") && (!conversation || conversation.issue) ? issue.id : undefined} companyId={issue.companyId} userId={currentUserId}>
       <TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>
