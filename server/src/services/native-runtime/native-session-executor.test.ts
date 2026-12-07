@@ -395,13 +395,15 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
     bundledRemoteRunnerBinary: () => state.bundledRunnerBinary ?? original.bundledRemoteRunnerBinary(),
     createNativeSessionBackend: (...args: Parameters<typeof original.createNativeSessionBackend>) => {
       const backend = state.createBackend(args[0] as NativeExecutionInputV1, args[1] as BackendFactoryOptions) as unknown as ReturnType<typeof original.createNativeSessionBackend>;
+      // Read open and recover from the double when they are called: several
+      // tests add them to it after the backend is made.
       return { ...backend,
-        ...(backend.openSession ? { openSession: async (...openArgs: Parameters<typeof backend.openSession>) =>
-          withSnapshot(await backend.openSession(...openArgs), args[0]) } : {}),
-        ...(backend.recoverSession ? { recoverSession: async (...recoverArgs: Parameters<NonNullable<typeof backend.recoverSession>>) => {
+        get openSession() { return backend.openSession && (async (...openArgs: Parameters<typeof backend.openSession>) =>
+          withSnapshot(await backend.openSession(...openArgs), args[0])); },
+        get recoverSession() { return backend.recoverSession && (async (...recoverArgs: Parameters<NonNullable<typeof backend.recoverSession>>) => {
           const recovered = await backend.recoverSession!(...recoverArgs);
           return { ...recovered, session: withSnapshot(recovered.session, args[0]) };
-        } } : {}),
+        }); },
       };
     },
     createRunnerdCodexTransport: state.createTransport,
