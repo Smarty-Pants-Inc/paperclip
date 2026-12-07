@@ -2108,7 +2108,7 @@ describe("one dock status through the current-run lifecycle", () => {
     { phase: "thinking", entries: [reason], label: "Thinking", header: true },
     { phase: "tool", entries: [tool], label: "Running a command", header: true },
     { phase: "writing", entries: [answer], label: "Writing the answer", header: true },
-  ])("uses one status line and a content-gated header during $phase", async ({ entries, label, header }) => {
+  ])("uses one status line and a content-gated header during $phase", async ({ phase, entries, label, header }) => {
     vi.spyOn(Date, "now").mockReturnValue(sentAt + 9_000);
     nativeTranscriptState.transcriptByRun.set(run.id, entries);
     nativeTranscriptState.hydratedRunIds = new Set([run.id]);
@@ -2122,6 +2122,18 @@ describe("one dock status through the current-run lifecycle", () => {
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     expect(Boolean(container.querySelector('[data-testid="task-chat-runner-identity-row"]'))).toBe(header);
     expect(container.querySelectorAll('.task-chat-status-shimmer')).toHaveLength(1);
+
+    if (phase === "preparing") {
+      const followup = { ...send, clientId: "optimistic-followup", body: "Also check the changelog.",
+        createdAt: new Date(sentAt + 5_000), updatedAt: new Date(sentAt + 5_000) };
+      render(<TaskChatThread {...props} comments={[send, { ...followup, id: followup.clientId,
+        consumedByRunId: null, clientStatus: "queued", queueState: "queued", queueTargetRunId: run.id }]} />);
+      await settleThreadLayout();
+      expect(line?.querySelector('[role="status"]')?.textContent).toBe("Message on its way");
+      render(<TaskChatThread {...props} comments={[send, { ...followup, id: "saved-followup" }]} />);
+      await settleThreadLayout();
+      expect(line?.querySelector('[role="status"]')?.textContent).toBe("Starting");
+    }
   });
 
   it("keeps the send clock and dock node across steps and an accepted steer, then removes it on finish", async () => {

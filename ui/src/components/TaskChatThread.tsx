@@ -1891,8 +1891,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       .filter(([, id]) => runs.some(run => run.id === id)));
     for (const comment of comments) {
       if (comment.authorType !== "user") continue;
-      const owner = owners.get(comment.id) ?? owners.get(comment.clientId ?? "") ??
-        (comment.clientStatus || comment.id.startsWith("optimistic-") ? activeRun?.id : undefined);
+      const owner = owners.get(comment.id) ?? owners.get(comment.clientId ?? "");
       if (owner) { owners.set(comment.id, owner); if (comment.clientId) owners.set(comment.clientId, owner); }
     }
     for (const run of runs) {
