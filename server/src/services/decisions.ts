@@ -434,6 +434,11 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         let execution = await tx.select().from(decisionEffectExecutions).where(and(eq(decisionEffectExecutions.decisionId, decision.id), eq(decisionEffectExecutions.effectIndex, effectIndex)))
           .then((rows) => rows[0] ?? null);
         if (execution && execution.status !== "claimed") return execution;
+        if (effect.type === "create_issue") {
+          // Match issueService.create's company-row then privacy-tree lock order before the claim's target foreign key takes a key-share lock.
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, decision.companyId)).for("no key update");
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${decision.companyId}`}, 0))`);
+        }
         if (!execution) {
           [execution] = await tx.insert(decisionEffectExecutions).values({ decisionId: decision.id, effectIndex, effectType: effect.type, targetIssueId: effect.targetIssueId }).onConflictDoNothing().returning();
           if (!execution) execution = await tx.select().from(decisionEffectExecutions).where(and(eq(decisionEffectExecutions.decisionId, decision.id), eq(decisionEffectExecutions.effectIndex, effectIndex))).then((rows) => rows[0] ?? null);
@@ -476,11 +481,6 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         const deniedOrigin = originAccess.find((access) => !access.allowed);
         if (!userAccess.allowed || deniedOrigin) return finish("failed", "deny_decision_intersection",
           { reason: "deny_decision_intersection", userReason: userAccess.reason, originReason: deniedOrigin?.reason ?? null });
-        if (effect.type === "create_issue") {
-          // Match issueService.create's company-row then privacy-tree lock order before interaction policy locks.
-          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, decision.companyId)).for("no key update");
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${decision.companyId}`}, 0))`);
-        }
         const assignment = effect.type === "assign_issue" ? effect : effect.type === "create_issue" ? effect.draft : null;
         await assertAgentInteraction(tx, {
           companyId: decision.companyId, actorAgentId: decision.originAgentId,
