@@ -423,7 +423,7 @@ async function promoteDeferredWake(
   if (
     !workingCandidate.authorizedFailedChatRetry &&
     freshDeferredCommentIds.length > 0 &&
-    (currentIssue.status === "done" || currentIssue.status === "cancelled")
+    currentIssue.status === "done"
   ) {
     const selfAuthorship = await ports.transaction.getCommentSelfAuthorship({
       companyId: run.companyId,
