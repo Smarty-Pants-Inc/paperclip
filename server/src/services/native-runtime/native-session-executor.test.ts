@@ -27231,10 +27231,13 @@ describe("runnerd provider runtime wiring", () => {
     }
     const syncIn = vi.fn(async (_operations: Array<{ files: Array<{ sourcePath: string }> }>) => undefined);
     const syncOut = vi.fn(async (operations: Array<{ files: Array<{ targetPath: string }> }>) => {
-      if (!scenario.startsWith("interrupted_bootstrap_unopened")) throw new Error("fixture_provider_state_missing");
+      const ambiguousStart = scenario === "suspended_ambiguous_turn_start";
+      if (!scenario.startsWith("interrupted_bootstrap_unopened") && !ambiguousStart) throw new Error("fixture_provider_state_missing");
+      // The ambiguous-start row gets the provider state the command stand-in below gives it, through the copy our reader uses.
       for (const operation of operations) for (const file of operation.files) await writeFile(file.targetPath, JSON.stringify({
-        schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared", threadId: null, providerSessionId: null,
-        activeProviderTurnId: scenario.endsWith("_active_turn") ? "turn-in-progress" : null, ambiguousTurnStartPending: false,
+        schema: "paperclip.runner.codex-provider-state.v1", lifecycle: ambiguousStart ? "session_open" : "prepared",
+        threadId: ambiguousStart ? "retained-provider-thread" : null, providerSessionId: null,
+        activeProviderTurnId: scenario.endsWith("_active_turn") ? "turn-in-progress" : null, ambiguousTurnStartPending: ambiguousStart,
         config: { provider: "codex", driver: "codex_app_server" } }));
     });
     const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
