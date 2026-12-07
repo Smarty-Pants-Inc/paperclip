@@ -96,7 +96,7 @@ describe("receipt-limit note persistence through the real control-plane port", (
       schema: "paperclip.prp.event.v1", schemaVersion: 1,
       sourceKind: "runner", sourceInstanceId, sourceEventId: `${sourceInstanceId}:1`, sourceSeq: 1,
       runId, normalizedSessionId: sessionId, turnId: "turn-receipt-limit", itemId: "item-receipt-limit",
-      eventType: "harness.diagnostic", priority: 0, generation: 1,
+      eventType: "harness.diagnostic", priority: 0,
       emittedAt: "2026-12-02T07:14:57.422Z", payload: { ...stopPayload },
     };
     const rows = () => database.select().from(heartbeatRunEvents).where(and(
