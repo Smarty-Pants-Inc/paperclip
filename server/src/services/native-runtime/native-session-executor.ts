@@ -18368,7 +18368,10 @@ export async function createRunnerdBackend(input: {
       authority.revoke();
       sessionToolAuthorityEpochs.delete(sessionScopeId);
     }
-    throw error;
+    // Without the overlap a GitHub set-up failure is reported before any artifact or pack set-up starts. Keep that
+    // order when both fail; an aborted run keeps its own error.
+    throw input.executionContext?.signal.aborted ? error
+      : (await runnerEnvironmentPreparation?.then(() => undefined, (reason: unknown) => reason)) ?? error;
   } finally {
     // Artifact/pack setup can fail while GitHub preparation is still in flight.
     // Drain it before releasing ownership or letting the controller stop its bridge.
