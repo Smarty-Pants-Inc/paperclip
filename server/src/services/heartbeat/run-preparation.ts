@@ -129,6 +129,8 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
 
+import { readLimitFromEnv } from "../env-limits.js";
+
 export const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 
 const PAPERCLIP_AGENT_MESSAGE_KEY = "paperclipAgentMessage";
@@ -138,19 +140,7 @@ export const PAPERCLIP_HARNESS_CHECKOUT_KEY = "paperclipHarnessCheckedOut";
 export const PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY =
   "paperclipExternalChatExecutionBound";
 
-const MAX_INLINE_WAKE_COMMENTS = 8;
-
-const MAX_INLINE_WAKE_ATTACHMENTS = 20;
-
 const MAX_WAKE_CUT_COMMENT_IDS = 20;
-
-const MAX_INLINE_WAKE_COMMENT_BODY_CHARS = 4_000;
-
-const MAX_INLINE_WAKE_COMMENT_BODY_TOTAL_CHARS = 12_000;
-
-const MAX_INLINE_WAKE_ISSUE_DESCRIPTION_CHARS = 12_000;
-
-const MAX_AGENT_SESSION_MESSAGE_CHARS = 12_000;
 
 export const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
 
@@ -860,7 +850,7 @@ function sanitizeAgentSessionMessageText(value: unknown): string | null {
   if (!text) return null;
   const redacted = redactSensitiveText(text).slice(
     0,
-    MAX_AGENT_SESSION_MESSAGE_CHARS,
+    readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_SESSION_MESSAGE_CHARS", 12_000),
   );
   return redacted.trim().length > 0 ? redacted : null;
 }
@@ -2409,6 +2399,11 @@ export async function buildPaperclipWakePayload(input: {
   // Simplified Technical English (rendered as a prompt directive downstream).
   simplifiedEnglishInteractions?: boolean;
 }) {
+  const maxComments = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_COMMENTS", 8);
+  const maxAttachments = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_ATTACHMENTS", 20);
+  const maxCommentChars = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_COMMENT_CHARS", 4_000);
+  const maxTotalCommentChars = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_TOTAL_COMMENT_CHARS", 12_000);
+  const maxDescriptionChars = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_DESCRIPTION_CHARS", 12_000);
   const executionStage = parseObject(input.contextSnapshot.executionStage);
   const commentIds = extractWakeCommentIds(input.contextSnapshot);
   const annotationCommentId = readNonEmptyString(
@@ -2473,12 +2468,12 @@ export async function buildPaperclipWakePayload(input: {
   const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
   const issueDescriptionTruncated =
     issueDescription !== null &&
-    issueDescription.length > MAX_INLINE_WAKE_ISSUE_DESCRIPTION_CHARS;
+    issueDescription.length > maxDescriptionChars;
   const inlineIssueDescription = issueDescriptionTruncated
-    ? issueDescription.slice(0, MAX_INLINE_WAKE_ISSUE_DESCRIPTION_CHARS)
+    ? issueDescription.slice(0, maxDescriptionChars)
     : issueDescription;
   const selectedComments: Array<Record<string, unknown>> = [];
-  let remainingBodyChars = MAX_INLINE_WAKE_COMMENT_BODY_TOTAL_CHARS;
+  let remainingBodyChars = maxTotalCommentChars;
   let truncated = false;
   let missingCommentCount = 0;
   const cutExistingIds: string[] = [];
@@ -2497,11 +2492,11 @@ export async function buildPaperclipWakePayload(input: {
       continue;
     }
     const allowedBodyChars = Math.min(
-      MAX_INLINE_WAKE_COMMENT_BODY_CHARS,
+      maxCommentChars,
       remainingBodyChars,
     );
     if (
-      selectedComments.length >= MAX_INLINE_WAKE_COMMENTS ||
+      selectedComments.length >= maxComments ||
       allowedBodyChars <= 0
     ) {
       truncated = true;
@@ -2590,9 +2585,9 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
-          .limit(MAX_INLINE_WAKE_ATTACHMENTS + 1);
+          .limit(maxAttachments + 1);
   let cutAttachmentCount = 0;
-  if (issueId && attachmentRowsDesc.length > MAX_INLINE_WAKE_ATTACHMENTS) {
+  if (issueId && attachmentRowsDesc.length > maxAttachments) {
     truncated = true;
     const counted = await input.db
       .select({ count: sql<number>`count(*)::int` })
@@ -2612,10 +2607,10 @@ export async function buildPaperclipWakePayload(input: {
         ),
       );
     const attachmentTotal = Number(counted[0]?.count ?? attachmentRowsDesc.length);
-    cutAttachmentCount = Math.max(0, attachmentTotal - MAX_INLINE_WAKE_ATTACHMENTS);
+    cutAttachmentCount = Math.max(0, attachmentTotal - maxAttachments);
   }
   const attachmentRows = attachmentRowsDesc
-    .slice(0, MAX_INLINE_WAKE_ATTACHMENTS)
+    .slice(0, maxAttachments)
     .reverse();
   const attachmentsByCommentId = new Map<
     string,
@@ -2699,11 +2694,11 @@ export async function buildPaperclipWakePayload(input: {
               anchorState: row.anchorState,
               anchorConfidence: row.anchorConfidence,
               body:
-                row.body.length > MAX_INLINE_WAKE_COMMENT_BODY_CHARS
-                  ? row.body.slice(0, MAX_INLINE_WAKE_COMMENT_BODY_CHARS)
+                row.body.length > maxCommentChars
+                  ? row.body.slice(0, maxCommentChars)
                   : row.body,
               bodyTruncated:
-                row.body.length > MAX_INLINE_WAKE_COMMENT_BODY_CHARS,
+                row.body.length > maxCommentChars,
               createdAt: row.createdAt.toISOString(),
               author: row.authorAgentId
                 ? { type: "agent", id: row.authorAgentId }
