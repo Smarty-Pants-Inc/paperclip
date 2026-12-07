@@ -3523,7 +3523,7 @@ export function heartbeatService(
 
       const runOutput = createHeartbeatRunOutput(db, {
         run, runId, issueId, runLogStore, identityRedactor, secretKeys,
-        appendRunEvent, getCurrentUserRedactionOptions,
+        appendRunEvent, appendRunEventBatch: runLifecycle.appendRunEventBatch, getCurrentUserRedactionOptions,
         assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
         runtimeLogSecretValues: observabilitySecretValues(observability),
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
@@ -3613,7 +3613,7 @@ export function heartbeatService(
           message: "run started",
         }));
 
-        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent } =
+        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onDeferredSpanEvents } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
@@ -3863,6 +3863,7 @@ export function heartbeatService(
             onLog,
             onPersistedNativeLog,
             onAdapterEvent,
+            onDeferredSpanEvents,
             onAdapterMeta,
           },
           services: {
