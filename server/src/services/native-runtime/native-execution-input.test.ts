@@ -652,7 +652,7 @@ describe("native serialized-command budget", () => {
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const wake = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
+    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, sessionContinuity: "continuous", previousTurn: { runId: "previous", task: args.issue } });
     expect(input.continuationPrompt).toBe(c.messages.at(-1)!.body);
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
     const parsedCopy = parseNativeExecutionInput(input), originalPrompt = input.task.prompt;
@@ -1595,7 +1595,7 @@ describe("Pi thinking native execution projection", () => {
     expect(result.executionMode).toBe("default");
     expect(result.task.workMode).toBe("standard");
   });
-  it.each([undefined, "continuous", "paperclip"] as const)("stores only non-default Pi RPC continuity %s independently of Agent Chat", sessionContinuity => {
+  it.each([undefined, "continuous", "paperclip"] as const)("stores the resolved Pi RPC continuity for %s independently of Agent Chat", sessionContinuity => {
     for (const conversationMode of [false, true]) {
       const f = fixture();
       const result = buildNativeExecutionInput({ ...f, provider: "pi_rpc", acpxAgent: undefined,
@@ -1604,8 +1604,7 @@ describe("Pi thinking native execution projection", () => {
       const parsed = parseNativeExecutionInput(result);
       expect(parsed.provider).toMatchObject({ kind: "pi_rpc", piRpcThinkingLevel: "low" });
       for (const provider of [result.provider, parsed.provider]) {
-        if (sessionContinuity === "paperclip") expect(provider).toHaveProperty("sessionContinuity", "paperclip");
-        else expect(provider).not.toHaveProperty("sessionContinuity");
+        expect(provider).toHaveProperty("sessionContinuity", sessionContinuity ?? "paperclip");
       }
       if (conversationMode) expect(result.provider).toHaveProperty("conversationMode", true);
       else expect(result.provider).not.toHaveProperty("conversationMode");

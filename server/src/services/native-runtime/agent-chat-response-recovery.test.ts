@@ -1286,7 +1286,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       const [personRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const outbox = await completion(scope);
       await db.update(heartbeatRuns).set({ contextSnapshot: personRun.contextSnapshot }).where(eq(heartbeatRuns.id, scope.runId));
-      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const execution = { binding: scope, provider: { kind: "pi_rpc" as const, model: null } };
       const [followup] = await db.insert(issueComments).values({ companyId: scope.companyId, issueId: scope.issueId,
@@ -1364,16 +1364,16 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       await publishContinuousNativeReply({ db, execution, event: { ...event, payload: { ...event.payload, channel: "commentary" } }, cursor: 171 });
       expect(await comments(scope.runId)).toEqual([]);
       await publishContinuousNativeReply({ db, execution, event, cursor: 171 });
-      expect(await comments(scope.runId)).toHaveLength(sessionContinuity === "paperclip" ? 0 : 1);
+      expect(await comments(scope.runId)).toHaveLength(sessionContinuity === "continuous" ? 1 : 0);
       await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId, runId: scope.runId, agentId: scope.agentId, seq: 172, eventType: "lifecycle", payload: { retryReasonCode: "semantic_result_missing" } });
       await publishContinuousNativeReply({ db, execution, event: { ...event, itemId: "recovery-final" }, cursor: 173 });
-      expect(await comments(scope.runId)).toHaveLength(sessionContinuity === "paperclip" ? 0 : 1);
+      expect(await comments(scope.runId)).toHaveLength(sessionContinuity === "continuous" ? 1 : 0);
     } });
   });
 
   it("replays persisted finals if ingestion committed but live publication crashed", async () => {
     const f = await fixture(true, { beforeFinalize: async scope => {
-      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       for (let index = 0; index < 3; index++) await db.insert(heartbeatRunEvents).values({ companyId: scope.companyId,
         runId: scope.runId, agentId: scope.agentId, seq: 171 + index, eventType: "item.completed", payload: { prpEvent: {
@@ -1526,7 +1526,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it.each([true, false])("maps held finals by explicit answers, or only opening input when absent (answers=%s)", async explicit => {
     const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     const f = await fixture(true, { beforeFinalize: async scope => {
-      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
       await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
@@ -1666,7 +1666,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it("does not add coalesced or sealed first-turn inputs to explicit empty answers without turn identity", async () => {
     const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     await fixture(false, { beforeFinalize: async scope => {
-      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
       await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
@@ -1696,7 +1696,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it("uses explicit answers even when receipt order and publication cursor disagree", async () => {
     const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     await fixture(true, { beforeFinalize: async scope => {
-      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const openingId = run.contextSnapshot!.wakeCommentId as string;
       const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, openingId));
@@ -1723,7 +1723,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it.each(["succeeded", "failed", "cancelled", "timed_out", "interrupted"])("maps explicit delivery answers and requeues only unanswered receipts at %s, once", async status => {
     const ids = [randomUUID(), randomUUID(), randomUUID()];
     const f = await fixture(true, { beforeFinalize: async scope => {
-      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, scope.agentId));
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, scope.agentId));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scope.runId));
       const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, run.contextSnapshot!.wakeCommentId as string));
       await db.insert(issueComments).values(ids.map((id, index) => ({ id, companyId: scope.companyId, issueId: scope.issueId,
@@ -1765,7 +1765,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
 
   it.each(["native", "legacy"] as const)("hands three %s pre-dispatch chat openings to the next first turn, attributed once without resetting automatic retries", async runtimeMode => {
     const f = await fixture(true);
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } }).where(eq(agents.id, f.agentId));
     // Each new run fails at ingress before a session opens, with no steering
     // ACKs or first-turn claim. The fixture's earlier answered turn stays intact.
     const ids: string[] = [];

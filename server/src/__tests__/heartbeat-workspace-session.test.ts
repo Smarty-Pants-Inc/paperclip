@@ -2415,7 +2415,7 @@ describe("effective run session config freshness", () => {
     const modelKeys = ["model", "piRpcThinkingLevel", "piThinkingLevel", "thinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "variant"];
     for (const mode of [
       { adapterType: "paperclip_runner", provider: "pi_rpc", continuity: "continuous", retain: true },
-      { adapterType: "paperclip_runner", provider: "pi_rpc", retain: true },
+      { adapterType: "paperclip_runner", provider: "pi_rpc", retain: false },
       { adapterType: "paperclip_runner", provider: "pi_rpc", continuity: "paperclip", retain: false },
       { adapterType: "paperclip_runner", provider: "codex", continuity: "continuous", retain: false },
       { adapterType: "pi_local", provider: "pi_rpc", continuity: "continuous", retain: false },
