@@ -114,6 +114,7 @@ import {
 } from "@paperclipai/db";
 import {
   addIssueCommentSchema,
+  type AddIssueComment,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
   attachmentArtifactWorkProductMetadataSchema,
@@ -19528,6 +19529,7 @@ export function issueRoutes(
         if (req.body.body.trim() !== "/new" && !(await assertBoardCommentNotPaused(req, res, issue))) return;
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
+        const delivery: AddIssueComment["chatDelivery"] = req.body.chatDelivery;
         const publications: ActivityPublication[] = [];
         const comment = await db.transaction(async (tx) => {
           await tx.select({ id: issueRows.id }).from(issueRows).where(and(
@@ -19539,7 +19541,11 @@ export function issueRoutes(
           ));
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(delivery ? { metadata: { version: 1, chatDelivery: delivery, sections: [{ rows: [{ type: "text",
+              text: delivery.mode === "queue" ? "Queued after the current reply" : "Interrupt and send" }] }] } } : {}),
           }, tx);
+          if (saved.metadata?.chatDelivery?.mode !== delivery?.mode || saved.metadata?.chatDelivery?.targetRunId !== delivery?.targetRunId)
+            throw conflict("Message request ID was already used with different send options");
           if (!existing) await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,

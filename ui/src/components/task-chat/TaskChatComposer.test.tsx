@@ -3805,12 +3805,15 @@ describe("composer Stop", () => {
   it("switches Stop to Send with text, whitespace back to Stop, without interrupting on keyboard submit", async () => {
     const onStop = vi.fn(async () => {});
     const onAdd = vi.fn(async () => {});
-    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" />);
+    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" deliveryRunId="active-run" conversationMode />);
     expect(stopButton()?.title).toBe("Stop response");
     pressKey("Enter", { metaKey: true });
     expect(onStop).not.toHaveBeenCalled();
     expect(onAdd).not.toHaveBeenCalled();
     typeText("Check mobile too.");
+    const modes = container.querySelector<HTMLSelectElement>('select[aria-label="Send options"]')!;
+    expect(Array.from(modes.options, option => option.text)).toEqual(["Send", "Queue", "Interrupt"]);
+    expect(modes.value).toBe("send");
     expect(stopButton()?.disabled).toBe(false);
     expect(sendButton().disabled).toBe(false);
     flushSync(() => stopButton()!.click());

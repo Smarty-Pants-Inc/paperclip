@@ -645,6 +645,7 @@ interface IssueChatThreadProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    chatDelivery?: ComposerSendRequest["chatDelivery"],
   ) => Promise<void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
@@ -4991,7 +4992,8 @@ const IssueChatComposer = forwardRef<
       submission.attemptId,
     ] as const;
     try {
-      if (request.runSettings) await onSend(...args, request.runSettings as unknown as ComposerRunSettings);
+      if (request.chatDelivery) await onSend(...args, undefined, request.chatDelivery);
+      else if (request.runSettings) await onSend(...args, request.runSettings as unknown as ComposerRunSettings);
       else await onSend(...args);
     } catch (error) {
       if (!isCurrentAccount()) return "pending";

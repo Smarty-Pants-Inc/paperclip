@@ -12,7 +12,7 @@ import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { IssueCommentMetadata, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
@@ -1362,6 +1362,7 @@ type IssueDetailChatTabProps = {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    chatDelivery?: IssueCommentMetadata["chatDelivery"],
   ) => Promise<void>;
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
@@ -5286,8 +5287,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings }: {
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, chatDelivery }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings;
+      chatDelivery?: IssueCommentMetadata["chatDelivery"];
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
@@ -5311,7 +5313,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid());
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), chatDelivery);
     },
     onMutate: async ({ body, reopen, interrupt, clientRequestId }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -7227,6 +7229,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds?: string[],
       clientRequestId?: string,
       runSettings?: ComposerRunSettings,
+      chatDelivery?: IssueCommentMetadata["chatDelivery"],
     ) => {
       if (!body.trim() && !attachmentIds?.length)
         throw new Error("Write a message or attach a file before sending.");
@@ -7241,9 +7244,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         });
         return;
       }
-      await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings });
+      await addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings, chatDelivery });
+      // The message is saved. A refused interrupt leaves it waiting; it is not a failed send.
+      if (chatDelivery?.mode === "interrupt") await interruptQueuedComment.mutateAsync(chatDelivery.targetRunId)
+        .catch(() => pushToast({ title: "Couldn’t interrupt. Your message is saved.", tone: "error" }));
     },
-    [addComment, addCommentAndReassign, issue?.conversationAgentId],
+    [addComment, addCommentAndReassign, interruptQueuedComment, issue?.conversationAgentId, pushToast],
   );
   const handleCommentImageUpload = useCallback(
     async (file: File) => {

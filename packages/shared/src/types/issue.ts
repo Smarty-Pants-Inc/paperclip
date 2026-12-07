@@ -1272,6 +1272,7 @@ export interface IssueCommentMetadataSection {
 
 export interface IssueCommentMetadata {
   version: 1;
+  chatDelivery?: { mode: "queue" | "interrupt"; targetRunId: string };
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
