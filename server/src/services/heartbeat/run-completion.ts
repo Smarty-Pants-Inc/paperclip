@@ -1,3 +1,5 @@
+import { isNativeInputSizeRefusal, nativeInputRefusalEvidence } from "../native-input-refusal.js";
+import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
@@ -1397,6 +1399,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
     const failureErrorCode =
+      (err instanceof NativeTurnPromptExceedsCommandBoundError ? err.code : null) ??
       workspaceValidationFailure?.code ??
       configurationIncompleteFailure?.code ??
       nonRetryablePreflightFailureCode(err) ??
@@ -1453,6 +1456,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
+    const promptRefusalEvidence = await nativeInputRefusalEvidence(db, run, err, failureErrorCode);
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
@@ -1589,7 +1593,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // exhaustion. Once its durable coordinator has classified a
         // terminal failure, generic issue recovery must not create a
         // replacement retryOfRunId chain for the same provider work.
-        suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
+        suppressImmediateRecovery: isNativeInputSizeRefusal(livenessRun.errorCode) || nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
           || storageWait?.outcome === "retry_exhausted" || nativePreDispatchRetry?.outcome === "scheduled",
       });
       await handleIssueReviewPathDisposition(livenessRun);
@@ -1843,6 +1847,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const connectionFailure = readGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
+      ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
+      ...await nativeInputRefusalEvidence(db, run, outerErr, setupFailureErrorCode),
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
       ...(failureCause ? { failureCause } : {}),
@@ -2016,7 +2022,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: isNativeInputSizeRefusal(livenessRun.errorCode) || storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||

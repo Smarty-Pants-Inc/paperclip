@@ -891,7 +891,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
               wakePayload: context.paperclipWake,
+              boundCommandBytes: agent.adapterType === "paperclip_runner",
+              inputRevision: context.nativeInputRevision as NativeInputRevision | undefined,
+              continuationReadState: nativeContinuationReadState(context.nativeContinuationReadState),
               continuationProviderSessionId: nativeContinuationProviderSessionId(previousNativeRun, normalizedSessionId, previousProviderSessionId),
+              onContinuationBudgeted: bounded => {
+                // Called only for a full-render cut. Delta turns retain the
+                // unbounded snapshot so later deltas never resurrect old IDs.
+                // The lazy handoff loader retains this object; update in place.
+                Object.assign(parseObject(context.executionContinuation), bounded);
+                parseObject(context.paperclipWake).executionContinuation = bounded;
+              },
               caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
@@ -1094,6 +1104,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         .update(heartbeatRuns)
         .set({
           runtimeMode: "native",
+          // Full renders save their bounded projection; delta renders keep
+          // the full baseline of messages already held by the same session.
+          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
           legacyProcessSettlement: null,
           controllerBootId: null,
           controllerLeaseExpiresAt: null,

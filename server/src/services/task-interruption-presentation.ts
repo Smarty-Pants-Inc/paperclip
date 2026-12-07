@@ -261,6 +261,13 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   if (!presentation?.canRetry || input.run?.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED || !input.cleanupSettling)
     return presentation;
   return { ...presentation, canRetry: false };
+  // An unchanged retry cannot make the same known input smaller. Carry a
+  // classified, safe reason even though ordinary failures attach it only when
+  // retryable; never let the owed-input fallback re-offer Retry for this code.
+  if (presentation?.state === "failed" && input.run?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND)
+    return { ...presentation, canRetry: false, failure: classifiedRunFailure(input.run) };
+    if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
+      ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
 }
 
 function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionState, now: number): TaskInterruptionPresentation | null {

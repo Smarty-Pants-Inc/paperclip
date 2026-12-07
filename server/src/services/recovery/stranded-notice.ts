@@ -71,6 +71,12 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   acpx_auth_required: "Error: agent login required",
 };
 
+  resultJson?: Record<string, unknown> | null;
+}): NonNullable<TaskInterruptionPresentation["failure"]> & { cause?: NativePromptRefusalCause } {
+  if (code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND) {
+    const cause = nativePromptRefusalCause(run.resultJson?.nativeTurnPromptRefusalCause);
+    return { code, title: nativePromptRefusalTitle(cause), detail: nativePromptRefusalDetail(cause), ...(cause ? { cause } : {}) };
+  }
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "
   + "Paperclip tries again automatically.";
 
@@ -365,6 +371,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     status: string;
     errorCode?: string | null;
     errorSummary?: string | null;
+    resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
   const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
@@ -373,6 +380,12 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
   const seed = workspaceScan ? {
+  const inputFailure = isNativeInputSizeRefusal(input.sourceRun?.errorCode)
+    ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
+      body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
+      nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }
+    : null;
+  const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
     ...workspaceScan,
     body: retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
@@ -380,7 +393,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     tone: "danger" as const,
   } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
   const fallbackBody = input.fallbackBody?.trim();
-  const honest = (text: string) => input.retryOffered === false ? withoutRetryInstruction(text) : text;
+  const honest = (text: string) => !inputFailure && input.retryOffered === false ? withoutRetryInstruction(text) : text;
   const body = honest(seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY));
   const title =
     STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[input.sourceRun?.errorCode?.trim() ?? ""] ??
@@ -411,6 +424,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     const failureCode = input.sourceRun.errorCode?.trim();
     if (failureCode) runRows.push(keyValueRow("Failure code", failureCode));
     const failureSummary = input.sourceRun.errorSummary?.trim();
+    const failureSummary = connectionFailure || inputFailure ? null : input.sourceRun.errorSummary?.trim();
     if (failureSummary) runRows.push(keyValueRow("Failure summary", failureSummary));
   }
 
