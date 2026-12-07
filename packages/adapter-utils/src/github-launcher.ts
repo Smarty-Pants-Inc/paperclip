@@ -242,7 +242,7 @@ ${options.brokerFile ? String.raw`
             try { return decodeURIComponent((/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? new URL(value).pathname : value.split(/[?#]/)[0])).replace(/\/+/g, '/'); }
             catch { return ''; }
           }).filter(endpoint => /^\/?(?:repos|orgs|users|graphql)(?:\/|$)/.test(endpoint));
-          if (endpoints.length !== 1) refuseTarget();
+          if (endpoints.length !== 1) return args.length === 2 && /^\/?user\/?$/.test(args[1]) ? undefined : refuseTarget();
           const endpoint = endpoints[0];
           // Templates deliberately use CLI context; literal owners never fall back.
           const context = /\{(?:owner|repo)\}/.test(endpoint) ? contextRepository()?.split('/') : [];
