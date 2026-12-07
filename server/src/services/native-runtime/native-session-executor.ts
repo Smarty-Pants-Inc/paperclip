@@ -274,6 +274,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
+import { runTookKeptUpBox } from "../per-turn-keepup.js";
 import {
   and,
   desc,
@@ -13888,10 +13889,24 @@ async function executePaperclipNativeSessionAttempt(
       && input.restartRecovery?.kind !== "reattach_existing_runner") {
       const runtimeRoot = posix.join(portTarget.remoteCwd, ".paperclip-runtime", "paperclip-runner");
       const providerLeaseId = portTarget.sandboxLeaseAcquisition?.providerLeaseId ?? null;
+      // A kept-up box (per-turn keep-up: taken, or resumed after its stop was
+      // waited out) may still hold the previous per-turn Runner of this same
+      // session: it must be proven gone too, or its ingress collides with the
+      // new Runner's. Include the own session; a lookup error includes it too
+      // (fail closed). A predecessor of the own session that never finished
+      // suspending is stopped as today's end-of-run box stop would have
+      // stopped it (per_turn has no warm adoption road), never left to drop
+      // the box.
+      const ownSessionDirectory = createHash("sha256").update(nativeSessionKey(input.execution)).digest("hex");
+      const keptUpBox = input.execution.session.lifecyclePolicy.mode === "per_turn" && await runTookKeptUpBox(input.db, {
+        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, providerLeaseId,
+      }).catch(() => true);
       const retirePortHolders = () => retireSandboxRunnerPortHolders({
         db: input.db, companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
         runId: input.execution.binding.runId, runner: portTarget.runner!, runtimeRoot,
-        ownSessionRoot: posix.join(runtimeRoot, "sessions", createHash("sha256").update(nativeSessionKey(input.execution)).digest("hex")),
+        ownSessionRoot: keptUpBox ? posix.join(runtimeRoot, "sessions", ".per-turn-keepup-none")
+          : posix.join(runtimeRoot, "sessions", ownSessionDirectory),
+        ...(keptUpBox ? { stopUnsettledOwnSession: ownSessionDirectory } : {}),
         providerLeaseId, adoptedRunId: remoteWarmRecovery?.identity.runId ?? null,
         retireInProcess: holderRunId => retireInProcessWarmOwnerOnSandbox(holderRunId, providerLeaseId), onLog: input.onLog,
       });

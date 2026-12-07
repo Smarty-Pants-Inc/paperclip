@@ -210,6 +210,10 @@ export async function retireSandboxRunnerPortHolders(input: {
   providerLeaseId: string | null;
   adoptedRunId?: string | null;
   only?: { sessionDirectory: string; runId: string };
+  /** Per-turn keep-up: the run's own session directory on a kept-up box. Its
+   * predecessor Runner of a succeeded run is stopped even when not idle, as
+   * the end-of-run box stop would have stopped it. */
+  stopUnsettledOwnSession?: string;
   retireInProcess: (holderRunId: string) => Promise<boolean>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   waitMs?: number;
@@ -238,7 +242,10 @@ export async function retireSandboxRunnerPortHolders(input: {
     const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
+    const ownKeptUpPredecessor = input.stopUnsettledOwnSession !== undefined && owner.status === "succeeded"
+      && holderSessionDirectory(holder) === input.stopUnsettledOwnSession;
+    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId
+      || (!holder.idle && !ownKeptUpPredecessor)) {
       throw unproven("owner_not_settled");
     }
     let outcome: "stopped" | "killed" = "stopped";
