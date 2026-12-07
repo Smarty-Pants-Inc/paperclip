@@ -1670,6 +1670,7 @@ function createSandboxEnvironmentDriver(
     provider: string;
     // The release or destroy of the lease: resolve again, keep nothing after.
     leaseEnding?: boolean;
+    confirmReadable?: boolean;
   }): Promise<Record<string, unknown>> {
     const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
     // An inspection never reads or fills the kept configs.
@@ -1680,7 +1681,7 @@ function createSandboxEnvironmentDriver(
       : "";
     const now = Date.now();
     const secretWrites = finishedSecretWriteCount();
-    const kept = keep ? leaseRuntimeConfigs.get(input.lease.id) : undefined;
+    const kept = keep && !input.confirmReadable ? leaseRuntimeConfigs.get(input.lease.id) : undefined;
     if (kept && kept.source === source && kept.secretWrites === secretWrites &&
       now - kept.resolvedAt < LEASE_RUNTIME_CONFIG_MAX_AGE_MS) {
       return structuredClone(kept.config);
@@ -3383,6 +3384,7 @@ function createSandboxEnvironmentDriver(
           environment: input.environment,
           lease: input.lease,
           provider: providerKey,
+          confirmReadable: true,
         });
       } catch {
         configResolutionFailed = true;
