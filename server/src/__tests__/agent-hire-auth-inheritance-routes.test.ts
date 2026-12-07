@@ -963,7 +963,10 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "none" }, level: "off" },
     { callerModel: "fable/gpt-6.1-sol", saved: { piRpcThinkingLevel: "auto" }, level: "medium" },
     { callerModel: "fable/gpt-6.1-sol", saved: { modelReasoningEffort: "high" }, level: "high" },
-  ])("pi_rpc caller-runtime hire preserves settings or rejects a missing caller model ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
+    // The other runtimes resolve modelReasoningEffort ?? reasoningEffort ?? effort. Create writes Grok's to reasoningEffort; PATCH can leave either.
+    ...([["gpt-6.1-sol", { provider: "codex" }], ["claude-sonnet-5", { provider: "acpx", acpxAgent: "claude" }], ["grok-4.7", { provider: "acpx", acpxAgent: "grok" }]] as const)
+      .flatMap(([callerModel, runtime]) => ["reasoningEffort", "effort"].map(key => ({ callerModel, saved: { ...runtime, [key]: "high" }, level: "high" }))),
+  ])("caller-runtime hire preserves settings or rejects a missing caller model ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
     const companyId = await seedCompany();
     await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -981,11 +984,14 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    const expected = { piRpcThinkingLevel: level, model: callerModel };
+    const { provider, acpxAgent } = saved as Record<string, string | undefined>;
+    const expected = provider ? { ...saved, model: callerModel } : { piRpcThinkingLevel: level, model: callerModel };
     expect(child!.adapterConfig).toMatchObject(expected);
     expect(res.body.agent.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig).toMatchObject(expected);
+    if (provider) expect(resolvePaperclipRunnerNativeProviderInput({ backend: provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig }))
+      .toMatchObject({ [acpxAgent ? `${acpxAgent}Effort` : "codexReasoningEffort"]: level });
   });
 
   it("rejects native runtime inheritance for a board actor", async () => {
