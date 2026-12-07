@@ -1,6 +1,8 @@
-// @vitest-environment node
+// @vitest-environment jsdom
 
-import { describe, expect, it } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 import { buildTranscript, type RunLogChunk, type TranscriptEntry } from "../../adapters";
@@ -15,17 +17,25 @@ describe("RunTranscriptView", () => {
     expect(html).toContain("Plan completed");
     expect(html).not.toContain("must-not-render");
   });
-  it("opens the exact saved Bash result instead of its preview", () => {
-    const output = "LINE-000001\n" + "long\n".repeat(3000) + "LINE-001800\n";
-    const entries: TranscriptEntry[] = ["short", "bash:long"].map(executionId => ({
-      kind: "provider_activity", ts: "2026-08-21T12:00:00.000Z", family: "tool_execution",
-      eventType: "tool.execution.completed", status: "completed", title: "Bash", summary: "Bash completed",
-      payload: { executionId, name: "bash", transport: "process", output: executionId === "short" ? "short\n" : output },
-    }));
-    const html = renderToStaticMarkup(<RunTranscriptView entries={entries} savedOutputId="bash:long" />);
-    expect(html).toContain(output);
-    expect(html).not.toContain("short\n");
-    expect(html).not.toContain("Output preview");
+  it("shows the saved Bash tail, omission notice, and exit code in the expanded card", () => {
+    const output = "Partial: first 800 lines omitted\n" + "long\n".repeat(3000) + "LAST-LINE\n";
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    try {
+      act(() => root.render(<RunTranscriptView entries={[{
+        kind: "provider_activity", ts: "2026-08-21T12:00:00.000Z", family: "tool_execution",
+        eventType: "tool.execution.completed", status: "failed", title: "Bash", summary: "Bash failed",
+        payload: { executionId: "bash:long", name: "bash", transport: "process", output, outputTruncated: true, exitCode: 7 },
+      }]} />));
+      act(() => host.querySelector("button[aria-expanded]")!.click());
+      expect(host.querySelector("pre")?.textContent).toBe(output);
+      expect(host.textContent).toContain("Partial output. Some text was not saved.");
+      expect(host.textContent).toContain("Command exited with code 7");
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
   it("folds repeated tool_call status updates for the same toolUseId into one block", () => {
     const entries: TranscriptEntry[] = [

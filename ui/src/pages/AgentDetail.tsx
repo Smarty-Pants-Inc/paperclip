@@ -583,7 +583,7 @@ export function AgentDetail() {
     if (activeView === "advanced" && (configSaving || configDirty)) return;
     if (urlRunId) {
       if (routeAgentRef !== canonicalAgentRef) {
-        navigate(`/agents/${canonicalAgentRef}/runs/${urlRunId}${location.search}`, { replace: true });
+        navigate(`/agents/${canonicalAgentRef}/runs/${urlRunId}`, { replace: true });
       }
       return;
     }
@@ -2983,7 +2983,6 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
 function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown> }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { search } = useLocation();
   const { data: hydratedRun } = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
     queryFn: () => heartbeatsApi.get(initialRun.id),
@@ -3537,10 +3536,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
       })()}
 
       {/* Log viewer */}
-      <LogViewer run={run} adapterType={adapterType}
-        runPath={`/agents/${agentRouteId}/runs/${run.id}`}
-        savedOutputId={new URLSearchParams(search).get("output")}
-      />
+      <LogViewer run={run} adapterType={adapterType} />
       <ScrollToBottom />
       <RunnerInspector
         runId={run.id}
