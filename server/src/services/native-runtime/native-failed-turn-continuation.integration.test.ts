@@ -603,11 +603,10 @@ describe("native failed-turn continuation", () => {
           const chatInput = buildNativeExecutionInput({ ...args, issue: chatIssue, normalizedSessionId: sessionId, resumedSession: true,
             wakePayload: preparedContext.paperclipWakePayload });
           const envelope = buildNativeModelEnvelope(chatInput, { resumedSession: true });
-          const compact = !agentChat && ["completed", "turn_completed"].includes(sourceOutcome);
-          expect(envelope.schema === "paperclip.native-continuation.v1").toBe(compact);
-          expect(JSON.stringify(envelope).includes(taskText)).toBe(!compact);
+          expect(envelope.schema).toBe("paperclip.native-model-envelope.v3");
+          expect(JSON.stringify(envelope)).toContain(taskText);
           process.stdout.write(JSON.stringify({ proof: agentChat ? "agent-chat-classifier" : "external-chat-channel",
-            sourceOutcome, retryRunId: retry.id, compact, bytes: Buffer.byteLength(JSON.stringify(envelope)), taskPresent: !compact }) + "\n");
+            sourceOutcome, retryRunId: retry.id, bytes: Buffer.byteLength(JSON.stringify(envelope)), taskPresent: true }) + "\n");
         }
       }
       const checkpoint = { backendKind: "runner", driverKind: first.execution.session.driverKind,
@@ -620,14 +619,11 @@ describe("native failed-turn continuation", () => {
       expect(retained.normalizedSessionId).toBe(sessionId);
       expect(retained.checkpoint?.providerSessionId).toBe("saved-provider-conversation");
       if (stateSource) retained.execution = await prepareRetryState(db, retained.execution as ReturnType<typeof buildNativeExecutionInput>, first.runId, stateSource);
-      const compactExpected = nativeProvider === "pi_rpc" && !beforeSubmit && !hostSubmitFails &&
-        ["completed", "turn_completed"].includes(sourceOutcome) &&
-        (!stateSource || ["current_backup", "own_box"].includes(stateSource));
       const warm = buildNativeModelEnvelope(retained.execution, { resumedSession: true });
       const replacement = buildNativeModelEnvelope(retained.execution);
       expect(replacement.task.prompt).toContain(taskText);
       expect(Buffer.byteLength(JSON.stringify(replacement))).toBeGreaterThan(30_000);
-      const measurements = { sourceOutcome, externalChat, stateSource: stateSource ?? null, compactExpected, proof: diagnostic ? "diagnostic-redaction" : hostSubmitFails ? "host-submit-failed-retry" : beforeSubmit ? "F-before-submit" : unseenInput ? "D-unseen-person-delta" : "stock-retry-prompt", nativeProvider, failedRunId: first.runId, retryRunId: retry.id,
+      const measurements = { sourceOutcome, externalChat, stateSource: stateSource ?? null, proof: diagnostic ? "diagnostic-redaction" : hostSubmitFails ? "host-submit-failed-retry" : beforeSubmit ? "F-before-submit" : unseenInput ? "D-unseen-person-delta" : "stock-retry-prompt", nativeProvider, failedRunId: first.runId, retryRunId: retry.id,
         sessionId, retainedSessionId: retained.normalizedSessionId, warmSchema: warm.schema,
         warmChars: JSON.stringify(warm).length, replacementChars: JSON.stringify(replacement).length,
         warmBytes: Buffer.byteLength(JSON.stringify(warm)), replacementBytes: Buffer.byteLength(JSON.stringify(replacement)),
@@ -663,9 +659,9 @@ describe("native failed-turn continuation", () => {
         expect(sent).toHaveLength(1);
         process.stdout.write(JSON.stringify({ proof: hostSubmitFails ? "host-submit-failed-real-Pi-recovery" : stateSource ? "retry-state-real-Pi-recovery" : "F-real-Pi-recovery", stateSource,
           failedRunId: first.runId, retryRunId: retry.id, recoveries: probe.recoveries(), bytes: Buffer.byteLength(sent[0]),
-          taskPresent: sent[0].includes(taskText), compactExpected }) + "\n");
-        expect(sent[0].includes(taskText)).toBe(!compactExpected);
-        expect(JSON.parse(sent[0]).schema).toBe(compactExpected ? "paperclip.native-continuation.v1" : "paperclip.native-model-envelope.v3");
+          taskPresent: sent[0].includes(taskText) }) + "\n");
+        expect(sent[0]).toContain(taskText);
+        expect(JSON.parse(sent[0]).schema).toBe("paperclip.native-model-envelope.v3");
       }
       if (nativeProvider === "pi_rpc" && !beforeSubmit) for (const resumed of [false, true]) {
         const identity = { runId: retry.id, sessionId, companyId, issueId, agentId };
@@ -705,14 +701,7 @@ describe("native failed-turn continuation", () => {
         const actual = JSON.parse(sent[0]);
         if (resumed) {
           expect(actual).toEqual(warm);
-          if (unseenInput && compactExpected) {
-            expect(sent[0]).toContain("Unseen direction: inspect the new requirement before finishing.");
-            expect(sent[0].match(/Unseen direction/g)).toHaveLength(1);
-            expect(sent[0]).not.toContain(taskText);
-            expect(sent[0]).not.toContain("Prior reply");
-          }
-        }
-        else {
+        } else {
           expect(actual.schema).toBe("paperclip.native-model-envelope.v3");
           expect(actual.task.prompt).toContain(taskText);
           expect(actual.task.prompt).toContain("FULL_FRESH_HANDOVER");
@@ -722,61 +711,26 @@ describe("native failed-turn continuation", () => {
           chars: sent[0].length, bytes: Buffer.byteLength(sent[0]),
           taskPresent: sent[0].includes(taskText), handoverPresent: sent[0].includes("FULL_FRESH_HANDOVER") }) + "\n");
       }
-      if (nativeProvider === "pi_rpc" && !beforeSubmit) {
-        const guardedWakes = [
-          { ...wakePayload, nativeStatusRetry: null },
-          { ...wakePayload, nativeStatusRetry: { cause: "native_run_failed", summary: "Retry", sourceRunId: randomUUID() } },
-          { ...wakePayload, truncated: true }, { ...wakePayload, fallbackFetchNeeded: true },
-          { ...wakePayload, attachmentOmissions: [{}] }, { ...wakePayload, extraContext: "New context" },
-          { ...wakePayload, mcpAppContext: "New selection" }, { ...wakePayload, chatCompletionUpdates: [{}] },
-          { ...wakePayload, executionContinuation: { ...context.executionContinuation, resumeDelta: undefined } },
-          { ...wakePayload, executionContinuation: { ...context.executionContinuation,
-            resumeDelta: { baseRunId: randomUUID(), messages: [] } } },
-          { ...wakePayload, nativeStatusRetry: { ...(wakePayload as Record<string, unknown>).nativeStatusRetry as object, turnSubmitted: false } },
-          { ...wakePayload, nativeStatusRetry: { ...(wakePayload as Record<string, unknown>).nativeStatusRetry as object, sourceTurnCompleted: undefined } },
-          { ...wakePayload, nativeStatusRetry: { ...(wakePayload as Record<string, unknown>).nativeStatusRetry as object, sourceTurnId: undefined } },
-        ];
-        for (const guarded of guardedWakes) {
-          const input = buildNativeExecutionInput({ ...args, normalizedSessionId: sessionId, resumedSession: true, wakePayload: guarded });
-          expect(JSON.stringify(buildNativeModelEnvelope(input, { resumedSession: true }))).toContain(taskText);
-        }
-        for (const overrides of [{ sessionContinuity: "paperclip" }, { resumedSession: false }, { previousTurn: null }, { issue: { ...issue, title: "Changed task" } }, { provider: "codex" as const, sessionContinuity: "continuous" }]) {
-          const input = buildNativeExecutionInput({ ...args, normalizedSessionId: sessionId, resumedSession: true, ...overrides });
-          expect(JSON.stringify(buildNativeModelEnvelope(input, { resumedSession: true }))).toContain(taskText);
-        }
-        process.stdout.write(JSON.stringify({ proof: "retry-guards", retryRunId: retry.id, fullTaskControls: guardedWakes.length + 5 }) + "\n");
-      }
       // The standard task's person-comment delta stays byte-for-byte unchanged.
-      // continued-session.test.ts also retains the exact bare-chat-body controls.
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: "board-user", body: "Please continue exactly here." }).returning();
       for (const conversationMode of [false, true]) {
         const commentContext = { issueId, conversationMode, wakeReason: "issue_commented", wakeCommentId: comment.id,
           executionContinuation: await buildExecutionContinuation({ db, companyId, issueId, agentId,
             context: { wakeReason: "issue_commented", wakeCommentId: comment.id }, previousContextRunId: first.runId, summary: null, exposeLowTrustRaw: false }) };
-        const personWake = await buildPaperclipWakePayload({ db, companyId, agentId, contextSnapshot: commentContext, retainFullCommentBodies: true });
+        const personWake = await buildPaperclipWakePayload({ db, companyId, agentId, contextSnapshot: commentContext });
         const person = buildNativeExecutionInput({ ...args, conversationMode, normalizedSessionId: sessionId, resumedSession: true, wakePayload: personWake });
-        expect(person.continuationPrompt).toBe(nativeProvider === "codex" && conversationMode ? undefined
+        expect(person.continuationPrompt).toBe(conversationMode ? undefined
           : JSON.stringify({ messages: commentContext.executionContinuation!.resumeDelta!.messages }));
         process.stdout.write(JSON.stringify({ proof: "person-comment-control", nativeProvider, conversationMode, prompt: person.continuationPrompt }) + "\n");
       }
-      if (compactExpected) {
-        expect(Buffer.byteLength(JSON.stringify(warm))).toBeLessThan(diagnostic ? 2_500 : 1_000);
-        expect(warm.schema).toBe("paperclip.native-continuation.v1");
-        expect("events" in warm && warm.events).toContain("automatic retry");
-        expect("events" in warm && warm.events).toContain("Status: in_progress");
-        expect("events" in warm && warm.events).toContain(diagnostic ? "Provider disconnected" : "pi_rpc stopped while the turn was running.");
-        if (diagnostic) {
-          const summary = String((retry.contextSnapshot?.nativeStatusRetry as Record<string, unknown>)?.summary);
-          expect(Array.from(summary).length).toBeLessThanOrEqual(1_500);
-          expect(summary).not.toContain(`sk-${"x".repeat(48)}`);
-          expect(summary).not.toContain("privateStack");
-          expect(summary).not.toContain("\n");
-        }
-        expect("events" in warm && warm.events).not.toContain("without opening a second provider session");
-        expect(JSON.stringify(warm)).not.toContain(taskText);
-      } else {
-        expect(warm.schema).not.toBe("paperclip.native-continuation.v1");
-        expect(JSON.stringify(warm)).toContain(taskText);
+      expect(warm.schema).toBe("paperclip.native-model-envelope.v3");
+      expect(JSON.stringify(warm)).toContain(taskText);
+      if (diagnostic) {
+        const summary = String((retry.contextSnapshot?.nativeStatusRetry as Record<string, unknown>)?.summary);
+        expect(Array.from(summary).length).toBeLessThanOrEqual(1_500);
+        expect(summary).not.toContain(`sk-${"x".repeat(48)}`);
+        expect(summary).not.toContain("privateStack");
+        expect(summary).not.toContain("\n");
       }
       if (unseenInput) {
         // Delta messages deliberately omit file descriptors. Even when the
@@ -833,7 +787,7 @@ describe("native failed-turn continuation", () => {
       retryRunId = retry!.id;
       const context = { ...retry!.contextSnapshot, executionContinuation: await buildExecutionContinuation({ db, companyId, issueId,
         agentId, runId: retry!.id, context: retry!.contextSnapshot!, previousContextRunId: first.runId, summary: null, exposeLowTrustRaw: false }) };
-      const wakePayload = await buildPaperclipWakePayload({ db, companyId, agentId, runId: retry!.id, contextSnapshot: context, retainFullCommentBodies: true });
+      const wakePayload = await buildPaperclipWakePayload({ db, companyId, agentId, runId: retry!.id, contextSnapshot: context });
       expect(wakePayload?.reason).toBe("issue_commented");
       const retained = buildNativeExecutionWithCheckpoint({
         previousRun: { ...first.failedRun, runnerProfileJson: { nativeExecutionInput: first.execution,

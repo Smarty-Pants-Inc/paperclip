@@ -703,14 +703,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingUntil: fresh.retryAt.toISOString() });
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
     }
-    // The continuation owner checked this under the issue lock. Do not turn
-    // an answered-held or terminal-retention verdict into a generic fallback wake.
-    if ((fresh?.kind === "person_owned" && fresh.reason === "continuous_held_input_already_answered") ||
-        (fresh?.kind === "not_applicable" && fresh.reason === "retained_chat_session_cannot_resume")) {
-      if (claimed.restoredTo) await revertRestoredBlock(issue, claimed);
-      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason });
-      return { verdict: claimed.verdict, outcome: "left_person_work", retryAt: null };
-    }
     const slot = facts.latestRun
       ? await reserveAutomaticRunCreation(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
     if (slot?.heldUntil) {

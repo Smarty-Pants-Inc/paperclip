@@ -291,11 +291,9 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       ? readCaseProjectionMarker(previousExecution) : null;
   const workflowCase = input.caseContext && previousCaseProjection
     ? projectCaseContinuation(input.caseContext, previousCaseProjection) : null;
-  const continuity = resolveSessionContinuity(input.provider, input.sessionContinuity);
   const piConversation = input.provider === "pi_rpc" && input.conversationMode === true && input.issue.conversationAgentId === input.agentId;
-  const continuationDecision = decideNativeContinuation({ ...input, hasSession: input.resumedSession === true && !!input.previousTurn,
-    taskChanged: !!input.previousTurn && (input.issue.title !== input.previousTurn.task.title || input.issue.description !== input.previousTurn.task.description),
-    wakeReset: input.conversationMode === true, previousRunId: input.previousTurn?.runId });
+  const continuationDecision = decideNativeContinuation({ hasSession: input.resumedSession === true && !!input.previousTurn,
+    wakeReset: input.conversationMode === true });
   const runtimeContext = piConversation ? structuredClone(input.runtimeContext) : input.runtimeContext;
   if (piConversation) {
     runtimeContext.prompt.text = runtimeContext.prompt.text.replace(PAPERCLIP_EXECUTION_FINISH_INSTRUCTION, PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION);
@@ -303,7 +301,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
   }
   const composeContinuationPrompt = (wakePayload: unknown) => continuationDecision.continue && input.previousTurn ? buildNativeContinuationPrompt({
-    wakePayload, promptOnly: continuationDecision.promptOnly, previousRunId: input.previousTurn.runId,
+    wakePayload, previousRunId: input.previousTurn.runId,
     previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
     allowExternalChat: true, issue: input.issue, caseContext: input.caseContext, workflowCase,
   }) : null;
@@ -403,7 +401,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       : input.provider === "pi_rpc"
         ? { kind: "pi_rpc", model: input.model, ...(piConversation ? { conversationMode: true } : {}),
-            sessionContinuity: continuity,
+            sessionContinuity: resolveSessionContinuity(input.provider, input.sessionContinuity),
             ...(input.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: input.piRpcThinkingLevel }) }
       : input.provider === "opencode"
         ? {

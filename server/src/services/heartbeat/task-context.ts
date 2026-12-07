@@ -171,7 +171,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     runId: run.id,
     contextSnapshot: context,
     wakeCommentRows,
-    retainFullCommentBodies: agent.adapterType === "paperclip_runner" && adapterConfig.sessionContinuity === "continuous",
     continuationSummary,
     issueSummary: issueRef
       ? {

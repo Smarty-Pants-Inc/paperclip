@@ -2275,7 +2275,6 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
-  retainFullCommentBodies?: boolean;
   continuationSummary?: {
     key: string;
     title: string | null;
@@ -2380,7 +2379,7 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    if (comments.length >= maxComments && !input.retainFullCommentBodies) {
+    if (comments.length >= maxComments) {
       truncated = true;
       break;
     }
@@ -2395,7 +2394,7 @@ export async function buildPaperclipWakePayload(input: {
       maxCommentChars,
       remainingBodyChars,
     ));
-    if (allowedBodyChars <= 0 && !input.retainFullCommentBodies) {
+    if (allowedBodyChars <= 0) {
       truncated = true;
       break;
     }
@@ -2416,7 +2415,6 @@ export async function buildPaperclipWakePayload(input: {
         (row.authorAgentId ? "agent" : row.authorUserId ? "user" : "system"),
       body,
       bodyTruncated,
-      ...(input.retainFullCommentBodies && !deletedAt ? { fullBody } : {}),
       presentation: deletedAt ? null : (safeRow.presentation ?? null),
       metadata: deletedAt ? null : (safeRow.metadata ?? null),
       deletedAt: deletedAt ? deletedAt.toISOString() : null,

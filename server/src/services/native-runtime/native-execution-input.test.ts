@@ -22,7 +22,6 @@ import { formatDurableQuestionResponseSummary } from "../question-response-deliv
 import { nativeCompletionSource, buildNativeCompletionContract } from "./completion-contracts.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { buildNativeExecutionInput, budgetNativeFreshFallback } from "./native-execution-input.js";
-import { decideNativeContinuation } from "./continued-session.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope, canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -628,13 +627,13 @@ describe("native serialized-command budget", () => {
     expect(original.coverage).not.toHaveProperty("truncated");
     console.log(JSON.stringify({ shape: name, knownCommandBytes: commandEnvelopeBytes(envelope), retainedMessages: retained.messages.length, coverage: retained.coverage }));
   });
-  it.each(["continuous", "paperclip"])("budgets only the selected %s delta and retains the full baseline", sessionContinuity => {
+  it("budgets only the selected delta and retains the full baseline", () => {
     const c = shape(31, 900000);
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const wakePayload = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const extra = { resumedSession: true, sessionContinuity, previousTurn: { runId: "previous", task: args.issue }, wakePayload };
+    const extra = { resumedSession: true, previousTurn: { runId: "previous", task: args.issue }, wakePayload };
     const stock = buildNativeExecutionInput({ ...args, ...extra });
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
     const { input, retained } = prepare(c, extra);
@@ -642,7 +641,6 @@ describe("native serialized-command budget", () => {
     expect(JSON.stringify(input)).toBe(JSON.stringify(stock));
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input, { resumedSession: true }))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
     expect(input.continuationPrompt).not.toContain("History was cut");
-    expect(decideNativeContinuation({ ...args, ...extra, hasSession: true, previousRunId: "previous" }).promptOnly).toBe(sessionContinuity === "continuous");
   });
   it("budgets a failed-resume full bootstrap only when that fallback is selected", () => {
     // Read-operation results may still be shortened; old-generation messages may not.
@@ -652,8 +650,8 @@ describe("native serialized-command budget", () => {
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const wake = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, sessionContinuity: "continuous", previousTurn: { runId: "previous", task: args.issue } });
-    expect(input.continuationPrompt).toBe(c.messages.at(-1)!.body);
+    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
+    expect(JSON.parse(input.continuationPrompt!).messages).toEqual([expect.objectContaining({ body: c.messages.at(-1)!.body })]);
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
     const parsedCopy = parseNativeExecutionInput(input), originalPrompt = input.task.prompt;
     const bounded = budgetNativeFreshFallback(input, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(message => message.id) });
@@ -915,7 +913,7 @@ describe("native serialized-command budget", () => {
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const issue = { ...args.issue, description: body };
-    const extra = { issue, taskPrompt: body, resumedSession: true, sessionContinuity: "paperclip" as const,
+    const extra = { issue, taskPrompt: body, resumedSession: true,
       previousTurn: { runId: "previous", task: issue },
       wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } };
     const selectedBytes = commandEnvelopeBytes(buildNativeModelEnvelope(buildNativeExecutionInput({ ...args, ...extra }), { resumedSession: true }));
@@ -1551,25 +1549,6 @@ describe("Pi thinking native execution projection", () => {
     expect(result.provider).toMatchObject({ kind: "acpx", agent: "pi", piThinkingLevel: mode ?? "low", permissionMode: "deny-all" });
     expect(result.executionMode).toBe("default");
     expect(result.task.workMode).toBe("standard");
-  });
-  it.each([undefined, "continuous", "paperclip"] as const)("stores the resolved Pi RPC continuity for %s independently of Agent Chat", sessionContinuity => {
-    for (const conversationMode of [false, true]) {
-      const f = fixture();
-      const result = buildNativeExecutionInput({ ...f, provider: "pi_rpc", acpxAgent: undefined,
-        piThinkingLevel: undefined, piRpcThinkingLevel: "low", sessionContinuity, conversationMode,
-        issue: { ...f.issue, conversationAgentId: conversationMode ? f.agentId : null } });
-      const parsed = parseNativeExecutionInput(result);
-      expect(parsed.provider).toMatchObject({ kind: "pi_rpc", piRpcThinkingLevel: "low" });
-      for (const provider of [result.provider, parsed.provider]) {
-        expect(provider).toHaveProperty("sessionContinuity", sessionContinuity ?? "paperclip");
-      }
-      if (conversationMode) expect(result.provider).toHaveProperty("conversationMode", true);
-      else expect(result.provider).not.toHaveProperty("conversationMode");
-      const legacy = { ...result, provider: { ...result.provider, sessionContinuity: undefined } };
-      expect(parseNativeExecutionInput(legacy).provider).not.toHaveProperty("sessionContinuity");
-      expect(() => parseNativeExecutionInput({ ...result, provider: { ...result.provider, sessionContinuity: "invalid" } }))
-        .toThrow("input.provider.sessionContinuity must be continuous or paperclip");
-    }
   });
   it("rejects a Pi thinking level attached to another harness", () => {
     expect(() => buildNativeExecutionInput({ ...fixture("low"), acpxAgent: "copilot" })).toThrow("only for Pi");

@@ -294,7 +294,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           contextSnapshot: { issueId: f.issue.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id],
             ...(scenario === "fresh" ? { forceFreshSession: true } : {}) },
         });
-        const expected = scenario === "agent" || scenario === "chat-enabled" || scenario === "person";
+        const expected = scenario === "agent" || scenario === "chat-enabled";
         const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
         const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, recipient.id));
         expect(automaticSteering.sent).toEqual(expected ? [comment.id] : []);
@@ -307,9 +307,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
           expect(wakes.filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
           expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, recipient.id))).toHaveLength(1);
           const activities = await db.select().from(activityLog).where(eq(activityLog.action, "issue.queued_comment_steered"));
-          expect(activities).toEqual([expect.objectContaining(scenario === "person"
-            ? { actorType: "system", actorId: "continuous-person-drain", responsibleUserId: f.user.id }
-            : { actorType: person ? "user" : "agent", actorId })]);
+          expect(activities).toEqual([expect.objectContaining({ actorType: "agent", actorId })]);
           expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id))).toHaveLength(1);
         } else expect(saved.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
         process.stdout.write(`AUTO_STEER_PG ${JSON.stringify({ scenario, runId: run.id, commentId: comment.id,

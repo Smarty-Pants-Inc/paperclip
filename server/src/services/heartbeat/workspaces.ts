@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
-import { paperclipRunnerRetainedAdapterConfig, paperclipRunnerSessionAdapterConfig, paperclipRunnerSessionIssueOverrides, sessionAgentRuntimeConfig, sessionEnvironment } from "./session-fingerprint-inputs.js";
+import { paperclipRunnerSessionAdapterConfig, sessionAgentRuntimeConfig, sessionEnvironment } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
   readGitWorkspaceSnapshot,
@@ -2798,10 +2798,6 @@ export function buildSessionConfigCategoryValues(input: {
   agentConfigRevision: unknown;
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
-  continuousPiFingerprintComposition?: "issue_overrides" | "model_inputs";
-  retainAdapterConfigEnvironment?: boolean;
-  retainSkillKeys?: boolean;
-  retainManagedAiRoutingModels?: boolean;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2833,14 +2829,10 @@ export function buildSessionConfigCategoryValues(input: {
     },
     adapterConfig: legacy || input.adapterType !== "paperclip_runner"
       ? input.effectiveAdapterConfig
-      : input.continuousPiFingerprintComposition === "model_inputs"
-        ? paperclipRunnerRetainedAdapterConfig(input.effectiveAdapterConfig)
-        : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig, input.retainAdapterConfigEnvironment, input.retainSkillKeys, input.retainManagedAiRoutingModels),
+      : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig),
     agentRuntimeConfig: legacy ? input.agentRuntimeConfig : sessionAgentRuntimeConfig(input.agentRuntimeConfig),
     instructions: input.instructions,
-    issueOverrides: legacy || input.continuousPiFingerprintComposition || input.adapterType !== "paperclip_runner"
-      ? input.issueOverrides
-      : paperclipRunnerSessionIssueOverrides(input.issueOverrides, input.effectiveAdapterConfig, input.retainAdapterConfigEnvironment),
+    issueOverrides: input.issueOverrides,
     workspaceConfig,
     environment: legacy ? input.environment : sessionEnvironment(input.environment),
     envBindings: {
@@ -2871,10 +2863,6 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   agentConfigRevision?: unknown;
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
-  continuousPiFingerprintComposition?: "issue_overrides" | "model_inputs";
-  retainAdapterConfigEnvironment?: boolean;
-  retainSkillKeys?: boolean;
-  retainManagedAiRoutingModels?: boolean;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2921,10 +2909,6 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     agentConfigRevision: input.agentConfigRevision ?? null,
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,
-    continuousPiFingerprintComposition: input.continuousPiFingerprintComposition,
-    retainAdapterConfigEnvironment: input.retainAdapterConfigEnvironment,
-    retainSkillKeys: input.retainSkillKeys,
-    retainManagedAiRoutingModels: input.retainManagedAiRoutingModels,
   });
   const fingerprints = createEffectiveRunConfigFingerprints({
     session: categoryValues,
@@ -3256,10 +3240,8 @@ export function resolveTaskSessionConfigFreshness(input: {
   taskSessionParams: Record<string, unknown> | null | undefined;
   configMetadata: EffectiveRunSessionConfigMetadata | null;
   compatibleConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
-  compatibleCategoryMetadata?: readonly EffectiveRunSessionConfigMetadata[];
   wakeResetReason?: string | null;
   preserveLegacySessionWithoutConfigMetadata?: boolean;
-  preserveSessionOnModelChange?: boolean;
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3282,7 +3264,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     configuredModel: input.configuredModel,
     taskSessionParams: input.taskSessionParams,
   });
-  if (!input.preserveSessionOnModelChange && modelChangedSinceTaskSession && taskSessionConfiguredModel) {
+  if (modelChangedSinceTaskSession && taskSessionConfiguredModel) {
     reasons.push(
       `configured model changed from "${taskSessionConfiguredModel}" to "${input.configuredModel}"`,
     );
@@ -3308,18 +3290,11 @@ export function resolveTaskSessionConfigFreshness(input: {
       storedConfig.fingerprint !== input.configMetadata.fingerprint &&
       !input.compatibleConfigMetadata?.some(candidate => candidate.version === storedConfig.version && candidate.fingerprint === storedConfig.fingerprint)
     ) {
-      const changed = changedEffectiveRunSessionConfigCategories({
+      changedCategories = changedEffectiveRunSessionConfigCategories({
         previous: storedConfig.categoryFingerprints,
         next: input.configMetadata.categoryFingerprints,
       });
-      changedCategories = changed.filter(category =>
-        // These two categories changed composition across releases. Compare
-        // their old forms independently when another category also changed.
-        !(category === "adapterConfig" || category === "issueOverrides") ||
-        !input.compatibleCategoryMetadata?.some(candidate => candidate.version === storedConfig.version &&
-          candidate.categoryFingerprints[category] === storedConfig.categoryFingerprints?.[category]),
-      );
-      if (changedCategories.length || !changed.length) reasons.push(
+      reasons.push(
         `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
       );
     }

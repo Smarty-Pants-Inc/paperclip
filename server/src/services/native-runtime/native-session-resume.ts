@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { resolveSessionContinuity } from "./continued-session.js";
 import { logger } from "../../middleware/logger.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
@@ -598,11 +597,6 @@ export function nativeSessionProvidersMatch(
   previous: NativeExecutionInput["provider"],
   current: NativeExecutionInput["provider"],
 ): boolean {
-  if (previous.kind === "pi_rpc" && current.kind === "pi_rpc" &&
-      resolveSessionContinuity(previous.kind, previous.sessionContinuity) === "continuous" &&
-      resolveSessionContinuity(current.kind, current.sessionContinuity) === "continuous")
-    return isDeepStrictEqual({ ...previous, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined },
-      { ...current, model: undefined, piRpcThinkingLevel: undefined, sessionContinuity: undefined });
   return JSON.stringify(previous) === JSON.stringify(current);
 }
 
@@ -654,7 +648,6 @@ export function buildNativeExecutionWithCheckpoint(input: {
   previousRun:
     Parameters<typeof rebindNativeSessionCheckpoint>[0]["previousRun"] | null;
   normalizedSessionId: string;
-  sessionContinuity?: unknown;
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
@@ -682,7 +675,6 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
-        sessionContinuity: input.sessionContinuity,
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
@@ -694,7 +686,6 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
-        sessionContinuity: input.sessionContinuity,
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
@@ -728,21 +719,9 @@ export function nativeRuntimeContextsMatch(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
-  instructionRefreshOnResume = false,
-  packPromptRefreshOnResume = false,
-  skillRefreshOnResume = false,
 ): boolean {
   return previous.aggregateDigest === current.aggregateDigest ||
-    ((instructionRefreshOnResume || packPromptRefreshOnResume || skillRefreshOnResume || toolRefreshOnResume === true) && canonicalNativeRuntimeContextDigest({
-      ...previous,
-      ...(instructionRefreshOnResume ? { instructions: current.instructions } : {}),
-      // Pack-owned execution framing may advance; account instructions and
-      // tool assignments are still retained-session compatibility inputs.
-      ...(packPromptRefreshOnResume ? { prompt: current.prompt } : {}),
-      // A continuous Pi session takes a new skill list at its next launch.
-      ...(skillRefreshOnResume ? { skills: current.skills } : {}),
-      ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
-    }) === current.aggregateDigest);
+    (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
 }
 
 /**
@@ -760,7 +739,6 @@ export function rebindNativeSessionCheckpoint(input: {
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
-  sessionContinuity?: unknown;
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
@@ -815,8 +793,6 @@ export function rebindNativeSessionCheckpoint(input: {
   const checkpointIdentity = record(rawCheckpoint.identity);
   const current = input.currentExecution;
   const normalizedSessionId = current.session.normalizedSessionId;
-  const continuousPi = current.provider.kind === "pi_rpc" &&
-    resolveSessionContinuity(current.provider.kind, current.provider.sessionContinuity) === "continuous";
   if (
     !isNativeSessionId(normalizedSessionId) ||
     input.previousRun.companyId !== current.binding.companyId ||
@@ -855,13 +831,6 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
-  const localContinuousPi = current.provider.kind === "pi_rpc" &&
-    resolveSessionContinuity(current.provider.kind, input.sessionContinuity) === "continuous" &&
-    (input.executionTargetKind ?? "local") === "local";
-  const workspaceChanged = !sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current }) ||
-    (localContinuousPi && previousExecution.workspace.cwd !== current.workspace.cwd);
-  const workspaceContinuation = workspaceChanged && localContinuousPi &&
-    (!rawCheckpoint.goal || record(rawCheckpoint.goal).status === "complete");
   if (
     previousExecution.binding.runId !== input.previousRun.id ||
     previousExecution.binding.companyId !== current.binding.companyId ||
@@ -869,7 +838,7 @@ export function rebindNativeSessionCheckpoint(input: {
     previousExecution.binding.agentId !== current.binding.agentId ||
     previousExecution.session.normalizedSessionId !== normalizedSessionId ||
     previousExecution.session.driverKind !== current.session.driverKind ||
-    (workspaceChanged && !workspaceContinuation) ||
+    !sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current }) ||
     previousExecution.task.workMode !== current.task.workMode ||
     ("executionMode" in previousExecution
       ? previousExecution.executionMode
@@ -879,7 +848,7 @@ export function rebindNativeSessionCheckpoint(input: {
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi))
+      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume))
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -889,11 +858,8 @@ export function rebindNativeSessionCheckpoint(input: {
       else if (previousExecution.binding.agentId !== current.binding.agentId) warnRefusal("execution_agent_id", current.binding.agentId, previousExecution.binding.agentId);
       else if (previousExecution.session.normalizedSessionId !== normalizedSessionId) warnRefusal("execution_session_id", normalizedSessionId, previousExecution.session.normalizedSessionId);
       else if (previousExecution.session.driverKind !== current.session.driverKind) warnRefusal("driver_kind", current.session.driverKind, previousExecution.session.driverKind);
-      else if (workspaceChanged && !workspaceContinuation) {
-        if (!sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current })) {
-          warnRefusal("workspace_scope", nativeCheckpointWorkspaceScope(current, current.binding.runId), nativeCheckpointWorkspaceScope(previousExecution, input.previousRun.id));
-        }
-        if (localContinuousPi && previousExecution.workspace.cwd !== current.workspace.cwd) warnRefusal("workspace_cwd", current.workspace.cwd, previousExecution.workspace.cwd);
+      else if (!sameWorkspaceScope({ previousExecution, previousRunId: input.previousRun.id, currentExecution: current })) {
+        warnRefusal("workspace_scope", nativeCheckpointWorkspaceScope(current, current.binding.runId), nativeCheckpointWorkspaceScope(previousExecution, input.previousRun.id));
       }
       else if (previousExecution.task.workMode !== current.task.workMode) warnRefusal("work_mode", current.task.workMode, previousExecution.task.workMode);
       else if (("executionMode" in previousExecution ? previousExecution.executionMode : "default") !== ("executionMode" in current ? current.executionMode : "default")) {
@@ -905,7 +871,7 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume, continuousPi, continuousPi, continuousPi)) {
+          !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
@@ -935,7 +901,6 @@ export function rebindNativeSessionCheckpoint(input: {
       issueId: current.binding.issueId,
       agentId: current.binding.agentId,
     },
-    ...(workspaceContinuation ? { workingDirectory: current.workspace.cwd ?? undefined } : {}),
     cursor: null,
     semanticResult: null,
     terminal: null,

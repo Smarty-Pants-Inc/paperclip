@@ -9,7 +9,6 @@ import { createRunnerdNativeSessionBackend } from "./backends/codex-native-backe
 import { collectUntilTerminal, FakeCodexTransport, WORKSPACE } from "./drivers/codex/codex-app-server-driver.test-support.js";
 import { canonicalNativeRuntimeContextDigest, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT,
   PAPERCLIP_EXECUTION_PROMPT_REVISION, nativeRuntimePromptDigest } from "./contracts/runtime-context.js";
-import type { ControlPlanePort } from "./contracts/control-plane-port.js";
 import type { NativeSession, PersistedNativeSession } from "./contracts/native-session-backend.js";
 import { executeNativeSession } from "./native-session-runtime.js";
 import { providerTurnWaitDeadline, PROVIDER_TURN_WAIT_TIMEOUT_MARGIN_MS, type ProviderTurnWaitOptions } from "./native-provider-turn-wait.js";
@@ -274,7 +273,7 @@ describe("prepared recovery with the real server-side driver and durable checkpo
     return { ...input, schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null,
       task: { ...input.task, description: requirement, prompt }, workspace: { ...input.workspace, cwd: WORKSPACE },
       session: { ...input.session, driverKind: kind === "pi_rpc" ? "pi_rpc" : "codex_app_server" },
-      provider: kind === "pi_rpc" ? { kind, model: "test/pi", sessionContinuity: "continuous" } : { kind, model: null, approvalPolicy: "never" },
+      provider: kind === "pi_rpc" ? { kind, model: "test/pi" } : { kind, model: null, approvalPolicy: "never" },
       runtimeContext: { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) },
       completionSources: { promptSha256: createHash("sha256").update(prompt).digest("hex"), contractRevision: "1",
         criteria: [{ id: "objective", source: { kind: "description", id: identity.issueId,
@@ -291,65 +290,6 @@ describe("prepared recovery with the real server-side driver and durable checkpo
     transport.push("turn/completed", { threadId: "thread-1", turn: { id, status: "completed", error: null, items: [] } });
     return collectUntilTerminal(session.events());
   }
-
-  it("R0: submits exactly one resultless continuous-Pi disposition repair across attempts 2 and 3", async () => {
-    const executionInput = preparedTask("pi_rpc");
-    const transports = [new FakeCodexTransport(), new FakeCodexTransport(), new FakeCodexTransport()];
-    const pending = [...transports];
-    const backend = createRunnerdNativeSessionBackend(executionInput, {
-      retainedSystemInstructions: "Fixture instructions.", runnerInstanceId: "runner-provider-turn", transportFactory: () => pending.shift()!,
-    });
-    const original = await backend.openSession({ identity, workingDirectory: WORKSPACE });
-    await original.startTurn({ message: { role: "user", text: "Do the task." } });
-    transports[0]!.push("item/completed", { threadId: "thread-1", turnId: "turn-1",
-      item: { id: "old-answer", type: "agentMessage", text: "The task is already done." } });
-    const replay = await finish(original, transports[0]!, "turn-1");
-    let checkpoint = await durableCheckpoint(await original.snapshot());
-    expect(transports[0]!.calls.find(call => call.method === "turn/start")!.params.input)
-      .toMatchObject([{ type: "text", text: "Do the task." }]);
-    await original.close({ reason: "controller restart" });
-    const checkpoints: PersistedNativeSession[] = [];
-    const completeRun = vi.fn(async () => undefined);
-    const port: ControlPlanePort = {
-      async openRun() {},
-      async checkpointSession(value) { checkpoint = await durableCheckpoint(value); checkpoints.push(checkpoint); },
-      async appendEvent(value) { replay.push(structuredClone(value)); return { cursor: value.sourceSeq,
-        highestContiguousSourceSeq: value.sourceSeq, disposition: "committed" }; },
-      async replayEvents(request) { const events = replay.filter(value => value.sourceInstanceId === request.sourceInstanceId
-        && value.sourceSeq > request.afterSourceSeq); return { events, highestContiguousSourceSeq: Math.max(0, ...events.map(value => value.sourceSeq)) }; },
-      completeRun,
-    };
-    const accepted = ["turn-1"];
-    const outcomes: string[] = [];
-    for (const attempt of [2, 3]) {
-      const transport = transports[attempt - 1]!;
-      history(transport, accepted);
-      const turnId = `repair-${attempt}`;
-      transport.turnStartResponse = Promise.resolve({ turn: { id: turnId, status: "inProgress", items: [] } });
-      let settled = false;
-      const execution = executeNativeSession({ input: executionInput, backend, controlPlane: port,
-        persistedSession: structuredClone(checkpoint), runnerInstanceId: "runner-provider-turn", controlPlaneInstanceId: "control-provider-turn",
-        timeoutMs: 5_000, resumeInterruptedTurn: true,
-      }).then(() => "finalized", error => String(error instanceof Error ? error.message : error)).finally(() => { settled = true; });
-      const starts = () => transport.calls.filter(call => call.method === "turn/start");
-      await waitFor(() => settled || starts().length > 0);
-      if (starts().length) {
-        expect(JSON.stringify(starts()[0]!.params)).toContain("Paperclip semantic-result recovery for a prior completed provider turn.");
-        expect(JSON.stringify(starts()[0]!.params)).not.toContain(executionInput.task.prompt);
-        transport.push("turn/completed", { threadId: "thread-1", turn: { id: turnId, status: "completed", error: null, items: [] } });
-        accepted.push(turnId);
-      }
-      outcomes.push(await execution);
-      expect(outcomes.at(-1)).toContain("native_finalization_missing:");
-    }
-    const submissions = transports.slice(1).flatMap(transport => transport.calls.filter(call => call.method === "turn/start"));
-    console.info("R0 durable proof", JSON.stringify({ submissions: submissions.length, outcomes,
-      checkpoint: { consumed: checkpoint.dispositionOnlyRecoveryConsumed, turnId: checkpoint.dispositionOnlyRecoveryTurnId,
-        terminalTurns: checkpoint.terminalTurns }, checkpoints: checkpoints.length, replayEvents: replay.length }));
-    expect(submissions).toHaveLength(1);
-    expect(checkpoint).toMatchObject({ dispositionOnlyRecoveryConsumed: true, dispositionOnlyRecoveryTurnId: "repair-2" });
-    expect(completeRun).not.toHaveBeenCalled();
-  });
 
   it.each(["pi_rpc", "codex"] as const)("Ra/Rc: ordinary prepared %s turns survive two resumes and finish normally", async kind => {
     const transports = [new FakeCodexTransport(), new FakeCodexTransport(), new FakeCodexTransport()];
@@ -429,16 +369,6 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(outcome.completeRun).not.toHaveBeenCalled();
   });
 
-  it("refuses old saved stub output before held Pi original-input resubmission", async () => {
-    const stub = event("old-turn", "item.completed", { answers: [], byteSize: 66888, truncated: true });
-    const checkpoint = { ...restartCheckpoint, driverKind: "pi_rpc" as const, terminalTurns: [] };
-    const outcome = await run({ stream: [], executionInput: heldInput, restart: { recovery: {
-      checkpoint, snapshot: { ...checkpoint, dispositionOnlyRecoveryConsumed: false }, replay: [stub],
-    } } });
-    expect(outcome.outcome).toContain("native_provider_output_without_result:");
-    expect(outcome.startTurn).not.toHaveBeenCalled();
-  });
-
   it.each(["codex", "pi_rpc"] as const)("restores a saved final before the output fence (%s), never submitting again", async kind => {
     const final = event("old-turn", "item.completed", { kind: "agentMessage", channel: "final", text: "Already published.", answers: [] });
     const terminal = event("old-turn", "turn.completed", { status: "completed", error: null });
@@ -454,26 +384,14 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(outcome.resolveMissingResult).toHaveBeenCalledOnce();
   });
 
-  it.each(["tool.execution.completed", "item.completed"] as const)("refuses saved tool/file-only output before held Pi original-input resubmission (%s)", async eventType => {
-    const saved = event("old-turn", eventType, eventType === "item.completed"
-      ? { kind: "fileChange", changes: [{ path: "answer.txt" }] } : { output: "", operation: "edit" });
-    const checkpoint = { ...restartCheckpoint, driverKind: "pi_rpc" as const, terminalTurns: [] };
-    const outcome = await run({ stream: [], executionInput: heldInput, restart: { recovery: {
-      checkpoint, snapshot: { ...checkpoint, dispositionOnlyRecoveryConsumed: false }, replay: [saved],
-    } } });
-    expect(outcome.outcome).toContain("native_provider_output_without_result:");
-    expect(outcome.startTurn).not.toHaveBeenCalled();
-    expect(outcome.completeRun).not.toHaveBeenCalled();
-  });
-
-  it.each([undefined, "continuous"] as const)("allows stock disposition for a completed Pi task with saved output (continuity=%s)", async sessionContinuity => {
+  it("allows stock disposition for a completed Pi task with saved output", async () => {
     const saved = event("old-turn", "item.completed", { kind: "agentMessage", text: "The task is already done." });
     const terminal = event("old-turn", "turn.completed", { status: "completed", error: null });
     const checkpoint = { ...restartCheckpoint, driverKind: "pi_rpc" as const, terminalTurns: [completedTerminal("old-turn")] };
     const outcome = await run({ stream: [event("turn-fresh", "turn.started"),
       event("turn-fresh", "run.result.proposed", result as unknown as Record<string, unknown>),
       event("turn-fresh", "turn.completed", { status: "completed", error: null })],
-      executionInput: { ...heldInput, provider: { kind: "pi_rpc", model: "test/pi", ...(sessionContinuity ? { sessionContinuity } : {}) } },
+      executionInput: { ...heldInput, provider: { kind: "pi_rpc", model: "test/pi" } },
       restart: { recovery: { checkpoint, snapshot: { ...checkpoint, dispositionOnlyRecoveryConsumed: false }, replay: [saved, terminal] } } });
     expect(outcome.outcome).toBe("finalized");
     expect(outcome.startTurn).toHaveBeenCalledOnce();
@@ -486,17 +404,6 @@ describe("the controller consumer with provider-started turn sequences", () => {
     ].join("\n"));
     expect(recovery.task.prompt).not.toContain(input.task.prompt);
     expect(outcome.completeRun).toHaveBeenCalledOnce();
-  });
-
-  it.each(["task", "conversation"] as const)("still refuses saved Pi output without a completed terminal (%s)", async mode => {
-    const saved = event("old-turn", "item.completed", { kind: "agentMessage", text: "Work was interrupted." });
-    const checkpoint = { ...restartCheckpoint, driverKind: "pi_rpc" as const, terminalTurns: [] };
-    const outcome = await run({ stream: [], executionInput: { ...heldInput,
-      provider: { kind: "pi_rpc", model: "test/pi", ...(mode === "conversation" ? { conversationMode: true as const } : {}) } },
-      restart: { recovery: { checkpoint, snapshot: { ...checkpoint, dispositionOnlyRecoveryConsumed: false }, replay: [saved] } } });
-    expect(outcome.outcome).toContain("native_provider_output_without_result:");
-    expect(outcome.startTurn).not.toHaveBeenCalled();
-    expect(outcome.completeRun).not.toHaveBeenCalled();
   });
 
   it("settles a completed Pi conversation without submitting disposition recovery", async () => {

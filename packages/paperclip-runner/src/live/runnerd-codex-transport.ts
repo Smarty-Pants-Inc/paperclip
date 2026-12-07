@@ -7,7 +7,7 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
@@ -594,7 +594,6 @@ function rotatedRunAttachPayload(
     { revision: string; criterionIds: readonly string[] } | undefined,
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
-  refreshPiInstructions = false,
 ): Record<string, unknown> {
   const commands = Array.isArray(state.commands)
     ? state.commands.map(record)
@@ -622,7 +621,6 @@ function rotatedRunAttachPayload(
     completionContract,
     runtimeContext,
     currentInstructions,
-    refreshPiInstructions,
   );
 }
 
@@ -634,7 +632,6 @@ function retargetRunAttachPayload(
     { revision: string; criterionIds: readonly string[] } | undefined,
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
-  refreshPiInstructions = false,
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
   const provider = record(payload.provider);
@@ -659,11 +656,10 @@ function retargetRunAttachPayload(
       provider.runtimeContext = structuredClone(runtimeContext);
     }
     payload.provider = provider;
-  } else if ((provider.kind === "cursor_cloud" || (provider.kind === "pi_rpc" && refreshPiInstructions)) && currentInstructions !== undefined) {
+  } else if (provider.kind === "cursor_cloud" && currentInstructions !== undefined) {
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
-    if (provider.kind === "pi_rpc" && runtimeContext !== undefined) provider.runtimeContext = structuredClone(runtimeContext);
     payload.provider = provider;
   }
   if (authorizedTools !== null) payload.authorizedTools = authorizedTools;
@@ -4107,7 +4103,7 @@ function createSanitizedPiRunnerEnvironment(source: NodeJS.ProcessEnv | undefine
     ...Object.fromEntries(Object.entries(candidate).filter(([key, value]) => typeof value === "string"
       && !key.startsWith("PAPERCLIP_") && key !== "OPENROUTER_API_KEY"
       && (OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has(key) || /^LC_[A-Z0-9_]{1,32}$/.test(key)))),
-    ...Object.fromEntries(["PAPERCLIP_PI_CONTINUOUS", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY",
+    ...Object.fromEntries(["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY",
       "PAPERCLIP_AI_PROVIDER_PROTOCOL", "PAPERCLIP_AI_PROVIDER_AUTH", "PAPERCLIP_AI_PROVIDER_HEADERS",
       "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY"]
       .flatMap(key => source?.[key] === undefined ? [] : [[key, source[key]]])),
@@ -5315,7 +5311,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             input.completionContract ?? this.options.resumeCompletionContract,
             currentRunGrant?.runtimeContext,
             currentRunGrant ? { text: currentRunGrant.instructions, context: currentRunGrant.runtimeContext } : undefined,
-            this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1",
           )
         : rotatedRunAttachPayload(
             core.store.state,
@@ -5325,7 +5320,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             input.completionContract ?? this.options.resumeCompletionContract,
             currentRunGrant?.runtimeContext,
             currentRunGrant ? { text: currentRunGrant.instructions, context: currentRunGrant.runtimeContext } : undefined,
-            this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1",
           );
       if (this.options.prepareLaunch && !staged) {
         const priorProvider = record(runAttachTemplate.provider);
@@ -6314,10 +6308,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     runtimeContext: NativeRuntimeContextSnapshot | null, instructions: string,
     recovery?: PreparedRunnerProviderLaunch,
     recordedRequirements?: RunnerProviderLaunchRequirements,
-    refreshInstructions = false,
   ): Promise<PreparedRunnerProviderLaunch> {
     const prior = record(template.provider);
-    let requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity, {
+    const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity, {
       model: prior.model, approvalPolicy: prior.approvalPolicy,
       permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
         ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
@@ -6329,27 +6322,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("runner_launch_recovery_requirements_unavailable");
     }
     this.#assertStartupOpen();
-    let prepared = await this.options.prepareLaunch!(requirements, recovery);
+    const prepared = await this.options.prepareLaunch!(requirements, recovery);
     validatePreparedRunnerLaunch(requirements, prepared);
-    if (refreshInstructions) {
-      // Reuse the environment's launch, not the first run's instruction text.
-      const currentInstructions = runtimeContext
-        ? retargetComposedInstructions(instructions, runtimeContext, requirements.runtimeContext) : instructions;
-      requirements = { ...requirements, instructions: currentInstructions };
-      prepared = { ...prepared, requirementsDigest: runnerLaunchRequirementsDigest(requirements),
-        provider: { ...prepared.provider, instructions: requirements.runtimeContext
-          ? retargetComposedInstructions(currentInstructions, requirements.runtimeContext,
-            prepared.provider.runtimeContext as NativeRuntimeContextSnapshot | null)
-          : currentInstructions } };
-      validatePreparedRunnerLaunch(requirements, prepared);
-    }
     this.#recordPreparedWorkingDirectory(prepared);
     this.#assertStartupOpen();
     template.provider = prepared.provider;
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity, refreshInstructions);
+      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity);
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
     }
     return prepared;
@@ -7365,10 +7346,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? retargetComposedInstructions(previous.requirements.instructions, previous.requirements.runtimeContext, preparedContext)
           : previous?.requirements.instructions ?? String(record(template.provider).instructions ?? ""));
       environmentPrepared = await this.#prepareOwnedProvider(template, desiredIdentity,
-        preparedContext, preparedInstructions, saved?.prepared, saved?.requirements,
-        rotatedAuthority && provider === "pi_rpc" && this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1"
-          && saved !== undefined && this.options.baseInstructions !== undefined
-          && this.options.baseInstructions !== saved.requirements.instructions);
+        preparedContext, preparedInstructions, saved?.prepared, saved?.requirements);
       this.#runAttachTemplate = structuredClone(template);
     }
     if (rotatedAuthority || sourceAttachmentTarget) {
@@ -7386,7 +7364,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.options.baseInstructions === undefined
           ? undefined
           : { text: this.options.baseInstructions, context: sourceRuntimeContext },
-        this.options.environment?.PAPERCLIP_PI_CONTINUOUS === "1",
       );
       if (!this.options.prepareLaunch && provider === "codex") {
         // These controller-owned, token-free paths belong to the new run.

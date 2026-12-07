@@ -25,7 +25,6 @@ import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-te
 import { commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, type NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import * as nativeTurnBudget from "./native-runtime/native-turn-budget.js";
 import { budgetNativeFreshFallback, buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
-import { decideNativeContinuation } from "./native-runtime/continued-session.js";
 import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { StaleExecutionContinuationError, buildExecutionContinuation, currentContinuationOrigins, projectHumanInteractionResponse } from "./execution-continuation.js";
@@ -512,82 +511,6 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           expect(readState?.providerSessionId).toBe(providerSessionId);
           expect(nativeTurnBudget.nativeContinuationProviderSessionId(savingRun, sessionId)).toBeNull();
         }
-      }
-    });
-    it.each([false, true])("keeps two ordinary comments delta-only on an oversized retained session (fresh cut: %s)", async freshCut => {
-      const taskId = randomUUID(), sessionId = randomUUID();
-      await db.insert(issues).values({ id: taskId, companyId, title: "Retained conversation", status: "in_progress", assigneeAgentId: agentId });
-      const history = Array.from({ length: 30 }, (_, index) => ({ id: randomUUID(), companyId, issueId: taskId, authorType: "user" as const, authorUserId: "local-board",
-        body: `Earlier request ${index}: ` + "x".repeat(30000), createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)), updatedAt: new Date("2026-01-01T01:00:00Z") }));
-      await db.insert(issueComments).values(history);
-      let previousRunId = randomUUID();
-      const baseline = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId,
-        context: { wakeReason: "issue_commented", commentId: history.at(-1)!.id }, summary: null, exposeLowTrustRaw: false });
-      let delivered = baseline;
-      if (freshCut) {
-        buildNativeExecutionInput({ companyId, runId: previousRunId, agentId, provider: "pi_rpc", sessionContinuity: "continuous", normalizedSessionId: sessionId,
-          resumedSession: true, continuationProviderSessionId: "provider-generation-1",
-          issue: { id: taskId, identifier: "BUDGET-1", title: "Retained conversation", description: null, workMode: "standard" }, taskPrompt: "Preserve the objective.",
-          wakePayload: { reason: "issue_commented", executionContinuation: baseline }, boundCommandBytes: true,
-          continuationReadState: { nativeSessionId: sessionId, providerSessionId: "provider-generation-1", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: baseline.messages.map(message => message.id) }, onContinuationBudgeted: value => { delivered = value; },
-          workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
-          completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } } });
-        expect(delivered.messages.length).toBeLessThan(baseline.messages.length);
-        expect(delivered.coverage).toMatchObject({ nativeSessionId: sessionId, omitted: expect.arrayContaining([{ id: history[0]!.id, updatedAt: history[0]!.updatedAt.toISOString() }]) });
-      }
-      Object.assign(delivered.coverage, { providerSessionId: "provider-generation-1" });
-      await db.insert(heartbeatRuns).values({ id: previousRunId, companyId, agentId, nativeSessionId: sessionId, status: "succeeded", contextSnapshot: { issueId: taskId, executionContinuation: delivered } });
-      await db.insert(heartbeatRunEvents).values([
-        { companyId, runId: previousRunId, agentId, seq: 0, eventType: "session.started", payload: { prpEvent: { payload: { providerSessionId: "provider-generation-1" } } } },
-        { companyId, runId: previousRunId, agentId, seq: 1, eventType: "turn.accepted", stream: "system", level: "info" },
-      ]);
-      for (let turn = 1; turn <= 2; turn++) {
-        const commentId = randomUUID(), nextRunId = randomUUID(), body = `Ordinary follow-up ${turn}`;
-        await db.insert(issueComments).values({ id: commentId, companyId, issueId: taskId, authorType: "user", authorUserId: "local-board", body,
-          createdAt: new Date(Date.UTC(2026, 0, 2, 0, turn)), updatedAt: new Date(Date.UTC(2026, 0, 2, 0, turn)) });
-        let readState: NativeContinuationReadState | undefined;
-        const snapshot = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, runId: nextRunId, previousContextRunId: previousRunId, nativeSessionId: sessionId, nativeProviderSessionId: "provider-generation-1",
-          context: { wakeReason: "issue_commented", commentId }, summary: null, exposeLowTrustRaw: false, onNativeReadState: value => { readState = value; } });
-        expect(snapshot.resumeDelta?.messages.map(message => message.id)).toEqual([commentId]);
-        if (freshCut && turn === 1) {
-          expect(readState).toMatchObject({ nativeSessionId: sessionId, providerSessionId: "provider-generation-1" });
-          expect(readState?.readCommentIds).toContain(history[0]!.id);
-          let replacementReads: NativeContinuationReadState | undefined;
-          await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, previousContextRunId: previousRunId,
-            nativeSessionId: sessionId, nativeProviderSessionId: "provider-generation-2", context: { wakeReason: "issue_commented", commentId },
-            summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { replacementReads = state; } });
-          expect(replacementReads?.readCommentIds).toEqual([]);
-          const otherSession = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, previousContextRunId: previousRunId, nativeSessionId: sessionId, nativeProviderSessionId: "provider-generation-2",
-            context: { wakeReason: "issue_commented", commentId }, summary: null, exposeLowTrustRaw: false });
-          expect(otherSession.resumeDelta?.messages.map(message => message.id)).toContain(history[0]!.id);
-          await db.update(issueComments).set({ body: "Edited older requirement", updatedAt: new Date("2026-01-01T02:00:00Z") }).where(eq(issueComments.id, history[0]!.id));
-          const edited = await buildExecutionContinuation({ db, companyId, issueId: taskId, agentId, previousContextRunId: previousRunId, nativeSessionId: sessionId, nativeProviderSessionId: "provider-generation-1",
-            context: { wakeReason: "issue_commented", commentId }, summary: null, exposeLowTrustRaw: false });
-          expect(edited.resumeDelta?.messages.map(message => message.id)).toContain(history[0]!.id);
-          await db.update(issueComments).set({ body: history[0]!.body, updatedAt: history[0]!.updatedAt }).where(eq(issueComments.id, history[0]!.id));
-        }
-        let stored = snapshot;
-        const issue = { id: taskId, identifier: "BUDGET-1", title: "Retained conversation", description: null, workMode: "standard" };
-        const wakePayload = { reason: "issue_commented", commentIds: [commentId], executionContinuation: snapshot };
-        const input = buildNativeExecutionInput({ companyId, runId: nextRunId, agentId, provider: "pi_rpc", sessionContinuity: "continuous", normalizedSessionId: sessionId, resumedSession: true,
-          previousTurn: { runId: previousRunId, task: issue }, issue, taskPrompt: "Preserve the objective.", wakePayload, boundCommandBytes: true,
-          continuationReadState: readState, onContinuationBudgeted: value => { stored = value; },
-          workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
-          completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "output", requirement: "Continue" }] } } });
-        expect(stored).toBe(snapshot);
-        expect(stored.messages).toHaveLength(30 + turn);
-        expect(stored.coverage).not.toHaveProperty("truncated");
-        expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
-        expect(buildNativeModelEnvelope(input, { resumedSession: true })).toMatchObject({ events: body });
-        expect(decideNativeContinuation({ provider: "pi_rpc", sessionContinuity: "continuous", hasSession: true, previousRunId, agentId, wakePayload })).toEqual({ continue: true, promptOnly: true });
-        await db.insert(heartbeatRuns).values({ id: nextRunId, companyId, agentId, nativeSessionId: sessionId, status: "succeeded", contextSnapshot: { issueId: taskId, executionContinuation: stored } });
-        // Each retained follow-up records its own provider evidence, as real
-        // session.resumed events do; a normalized ID alone is not authority.
-        await db.insert(heartbeatRunEvents).values([
-          { companyId, runId: nextRunId, agentId, seq: 0, eventType: "session.resumed", payload: { prpEvent: { payload: { providerSessionId: "provider-generation-1" } } } },
-          { companyId, runId: nextRunId, agentId, seq: 1, eventType: "turn.accepted", stream: "system", level: "info" },
-        ]);
-        previousRunId = nextRunId;
       }
     });
     it("attests the exact latest user comment selected as the objective", async () => {
