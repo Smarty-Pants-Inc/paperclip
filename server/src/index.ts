@@ -96,6 +96,7 @@ import { verifyStoppedNativeSessionForAutomaticReplacement } from "./services/na
 import { registerNativeCleanupReleaseWake } from "./services/native-runtime/native-cleanup-release-wake.js";
 import { logNativeCleanupQuarantines } from "./services/native-runtime/native-cleanup-quarantine-log.js";
 import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
+import { refuseExplicitPiContinuity } from "./pi-continuity-upgrade.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
 import { registerNativeRestartRecheck } from "./services/recovery/ownership-registry.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
@@ -380,6 +381,7 @@ async function startServerWithDatabaseTeardown(
     label: string,
     opts?: EnsureMigrationsOptions,
   ): Promise<MigrationSummary> {
+    await refuseExplicitPiContinuity(connectionString, label);
     const autoApply = opts?.autoApply === true;
     let state = await inspectMigrations(connectionString);
     if (state.status === "needsMigrations" && state.reason === "pending-migrations") {
@@ -538,6 +540,7 @@ async function startServerWithDatabaseTeardown(
   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
   if (startupConfig.databaseUrl) {
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
+    if (migrationUrl !== startupConfig.databaseUrl) await refuseExplicitPiContinuity(startupConfig.databaseUrl, "Runtime PostgreSQL");
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
     db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
@@ -729,6 +732,7 @@ async function startServerWithDatabaseTeardown(
             process.kill(process.pid, "SIGTERM");
           },
         });
+        startupDatabase.close = embeddedPostgresSupervisor.shutdown;
       }
     }
   
