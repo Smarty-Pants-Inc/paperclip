@@ -291,14 +291,11 @@ export function projectPaperclipRunnerTaskConfig(
   return config;
 }
 
-// doc/runner-internals.md: native Pi defaults to low thinking.
 function isPresentPiReasoning(value: unknown): boolean {
   return value !== undefined && value !== null && !(typeof value === "string" && value.trim() === "");
 }
 
 /** Unset Pi reasoning inherits the agent selection, or defaults to medium. */
-  const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? "low";
-  return config.piRpcThinkingLevel !== undefined ? config.piRpcThinkingLevel : effort === "auto" ? "low" : effort === "none" ? "off" : effort;
 export function piRpcThinking(config: Record<string, unknown>): "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" {
   let selected: ReturnType<typeof piRpcThinking> | undefined;
   for (const key of ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"]) {

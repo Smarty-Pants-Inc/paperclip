@@ -26,6 +26,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import { secretService } from "../services/secrets.js";
+import { piRpcThinking, resolvePaperclipRunnerNativeProviderInput } from "../services/native-runtime/provider-profile.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -682,6 +683,100 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(Object.keys(childEnvOf(res))).toHaveLength(0);
+  });
+
+  it.each([
+    { name: "defaults rather than copying the caller level", board: false, callerLevel: "xhigh", requestedLevel: undefined, expectedLevel: "medium" },
+    { name: "keeps an explicitly named level", board: false, callerLevel: "xhigh", requestedLevel: "low", expectedLevel: "low" },
+    { name: "defaults a board hire", board: true, callerLevel: "xhigh", requestedLevel: undefined, expectedLevel: "medium" },
+    { name: "defaults when the caller has no level", board: false, callerLevel: undefined, requestedLevel: undefined, expectedLevel: "medium" },
+  ])("pi_rpc hire thinking level: $name", async ({ board, callerLevel, requestedLevel, expectedLevel }) => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "pi_rpc", model: "openai-codex/gpt-5.6", ...(callerLevel ? { piRpcThinkingLevel: callerLevel } : {}),
+    } }).where(eq(agents.id, parent.id));
+    const res = await hire(board ? userActor() : agentActor(companyId, parent.id), companyId, {
+      name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "openai-codex/gpt-5.6", ...(requestedLevel ? { piRpcThinkingLevel: requestedLevel } : {}) },
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+    expect(child!.adapterConfig.piRpcThinkingLevel).toBe(expectedLevel);
+    expect(res.body.agent.adapterConfig.piRpcThinkingLevel).toBe(expectedLevel);
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
+    ["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"].flatMap(key =>
+      ["high", "low", "off", 5, "unknown"].map(level => ({ endpoint, key, level })),
+    ),
+  ))("pi_rpc $endpoint honors or refuses $key=$level", async ({ endpoint, key, level }) => {
+    const companyId = await seedCompany();
+    const res = await request(createApp(db, userActor()))
+      .post(`/api/companies/${companyId}/${endpoint}`).send({
+        name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "pi_rpc", [key]: level },
+      });
+    if (typeof level !== "string" || level === "unknown") {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toContain(key);
+      expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+      return;
+    }
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    expect(child!.adapterConfig.piRpcThinkingLevel).toBe(level);
+    expect(responseAgent.adapterConfig.piRpcThinkingLevel).toBe(level);
+    expect(resolvePaperclipRunnerNativeProviderInput({
+      backend: "pi_rpc", adapterConfig: child!.adapterConfig,
+    })).toMatchObject({ provider: "pi_rpc", piRpcThinkingLevel: level });
+  });
+
+  it("pi_rpc defaults absent and auto effort to medium in native projection", () => {
+    expect(piRpcThinking({})).toBe("medium");
+    expect(piRpcThinking({ effort: "auto" })).toBe("medium");
+  });
+
+  it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
+    [undefined, null, "", " \t\n"].map(unset => ({ endpoint, unset })),
+  ))("pi_rpc $endpoint persists defaults for unset $unset", async ({ endpoint, unset }) => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "pi_rpc", model: "openai-codex/gpt-5.6", piRpcThinkingLevel: "xhigh",
+    } }).where(eq(agents.id, parent.id));
+    const actor = endpoint === "agents" ? userActor() : agentActor(companyId, parent.id);
+    const res = await request(createApp(db, actor))
+      .post(`/api/companies/${companyId}/${endpoint}`).send({
+        name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "pi_rpc", model: unset, piRpcThinkingLevel: unset },
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
+    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
+    const expected = { piRpcThinkingLevel: "medium", model: "paperclip/claude-opus-5-5" };
+    expect(child!.adapterConfig).toMatchObject(expected);
+    expect(responseAgent.adapterConfig).toMatchObject(expected);
+  });
+
+  it.each([undefined, null, "", " \t", "openai-codex/gpt-5.6"])("pi_rpc caller-runtime hire defaults level and resolves model %j", async callerModel => {
+    const companyId = await seedCompany();
+    await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
+    const parent = await seedParentAgent(companyId, "paperclip_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "pi_rpc", model: callerModel, piRpcThinkingLevel: "xhigh",
+    } }).where(eq(agents.id, parent.id));
+    const res = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
+    const expected = { piRpcThinkingLevel: "medium", model: callerModel?.trim() ? callerModel : "paperclip/claude-opus-5-5" };
+    expect(child!.adapterConfig).toMatchObject(expected);
+    expect(res.body.agent.adapterConfig).toMatchObject(expected);
+    expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
+    expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig).toMatchObject(expected);
   });
 
   it("rejects native runtime inheritance for a board actor", async () => {

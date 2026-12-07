@@ -2524,8 +2524,20 @@ export function agentRoutes(
     } };
   }
 
+  function applyPiRpcCreateDefaults(
+    adapterType: string | null | undefined,
+    adapterConfig: Record<string, unknown> = {},
+    requestedConfig: Record<string, unknown> = adapterConfig,
+  ): Record<string, unknown> {
+    if (adapterType !== "paperclip_runner" || adapterConfig.provider !== "pi_rpc") return adapterConfig;
     validatePiReasoningSelection({ adapterType, adapterConfig: { ...requestedConfig, provider: "pi_rpc" } });
+    return {
+      ...adapterConfig,
       piRpcThinkingLevel: piRpcThinking(requestedConfig),
+      model: asNonEmptyString(adapterConfig.model) ? adapterConfig.model : "paperclip/claude-opus-5-5",
+    };
+  }
+
   function applyCreateDefaultsByAdapterType(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown>,
@@ -4780,6 +4792,7 @@ export function agentRoutes(
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
+    hireInput.adapterConfig = applyPiRpcCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
