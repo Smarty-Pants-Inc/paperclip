@@ -4871,10 +4871,6 @@ export function agentRoutes(
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
       hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
-      if (hireInput.adapterConfig.provider === "pi_rpc") {
-        // The hire runs at the level the caller runs at: its saved setting as PATCH checks it and the runtime resolves it.
-        hireInput.adapterConfig.piRpcThinkingLevel = validatePiReasoningSelection(caller);
-      }
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     } else {
       await inheritCallerEnvironment(req, companyId, hireInput);
