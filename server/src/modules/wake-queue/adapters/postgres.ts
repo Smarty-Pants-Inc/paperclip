@@ -917,7 +917,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
 // Caller holds the issue and exact pending intent locks, with no verified successor or recovery owner.
 export async function recordFailedTurnRefusal(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<string | null> {
-  if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || run.companyId !== issue.companyId || run.nativeIssueId !== issue.id) {
+  if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || run.companyId !== issue.companyId || (run.nativeIssueId !== null && run.nativeIssueId !== issue.id)) {
     throw new Error("wake-queue: retry refusal requires this task's failed native source");
   }
   if (issue.assigneeUserId || recordedUserStop(run)) return null;

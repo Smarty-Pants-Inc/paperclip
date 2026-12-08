@@ -89,7 +89,7 @@ export async function failedTurnRecoveryOwner(tx: Db, { intent, run }: Turn) {
     on s.id = ${uuid(sql`h.evidence->>'continuationRunId'`)} and s.retry_of_run_id = ${run.id} and s.context_snapshot->>'recoveryActionId' = h.id::text
     and (s.company_id, s.issue_id, s.agent_id) = (h.company_id, h.source_issue_id, h.return_owner_agent_id)
     where h.company_id = ${companyId} and h.source_issue_id = ${issueId} and (h.status in ('active', 'escalated') or
-      (h.return_owner_agent_id = ${agentId} and (h.id = ${pending?.recoveryActionId ?? null} or
+      (h.return_owner_agent_id = ${agentId} and (h.id = ${pending?.sourceRunId === run.id ? pending.recoveryActionId : null} or
         (h.id::text = ${typeof ref === "string" ? ref : null} and h.kind = 'active_run_watchdog' and h.evidence->>'runId' = ${run.id}
           and h.cause = 'native_continuation_requires_reconciliation' and h.fingerprint = ${`native-continuation:${run.id}`}) or
         (h.status = 'resolved' and h.evidence#>>'{executionReconciliation,runId}' = ${run.id} and

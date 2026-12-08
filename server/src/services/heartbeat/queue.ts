@@ -3066,7 +3066,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (issueId && await hasAutomaticInteractionDeliveryHold(db, {
       companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
       actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
-    })) return null;
+    })) { await refuseRetry("interaction_hold"); return null; }
     if (issueId) {
       const [pending] = await db.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, agent.companyId), eq(caseHandoffs.issueId, issueId),
         inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1);
@@ -5917,7 +5917,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           claimedAt: null, finishedAt: null, error: null, updatedAt: new Date(), payload: { ...intent.payload, failedTurnWait: waitRef } }).where(eq(agentWakeupRequests.id, intent.id));
         return false;
       }
-      if (stop.kind === "clear" && turn.currentAuthority && !refusal && !budget) return true;
+      if (!refusal) return true; // Stock admission, not this precheck, decides permission to run.
       // The gate may have lifted between preflight and this issue lock. Roll back and use existing dispatch backoff.
       let lifted = refusal === "issue_tree_hold_active" || (refusal === "budget.blocked" && !budget) || (refusal === "company.inactive" && company?.status === "active");
       if (refusal === "agent.not_invokable" || refusal === "heartbeat.wakeOnDemand.disabled") {
@@ -5928,6 +5928,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (refusal === "case_handoff") lifted = !(await tx.select({id: caseHandoffs.id}).from(caseHandoffs).where(and(eq(caseHandoffs.companyId, companyId), eq(caseHandoffs.issueId, issueId), inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1)).length;
       if (refusal === "conversation_policy") lifted = !isWaitingConversation(issue) && (!isConversation(issue) || issue.conversationAgentId === agentId);
       if (refusal === "input_size") lifted = !await hasUnchangedNativeInputRefusal(tx, scope);
+      if (refusal === "interaction_hold") lifted = !await hasAutomaticInteractionDeliveryHold(tx, { ...scope, payload: intent.payload, context: intent.payload?._paperclipWakeContext, actorType: "system" });
       if (lifted) throw new Error("Native retry admission gate lifted before handback");
       hold = await recordFailedTurnRefusal(tx, run, issue, new Date()) ?? undefined;
     }
@@ -6068,7 +6069,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (checkpoint > Date.now()) input.onDeferredDeadline?.(checkpoint);
         deferred++; continue;
       }
-      if (failedTurn && !await db.transaction(tx => failedTurnReady(tx as unknown as Db, failedTurn))) { deferred++; continue; }
+      if (failedTurn) {
+        let ready = false;
+        try { ready = await db.transaction(tx => failedTurnReady(tx as unknown as Db, failedTurn)); }
+        catch (error) { input.onError?.(error); }
+        if (!ready) { deferred++; continue; }
+      }
       const claimed = await db
         .update(agentWakeupRequests)
         .set({
