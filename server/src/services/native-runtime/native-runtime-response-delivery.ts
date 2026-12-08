@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { boardApiKeys, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { HarnessRuntimeRequestResolution } from "../../vendor/paperclip-runner/index.js";
 import { accessService } from "../access.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { loadConfig } from "../../config.js";
 import { conflict } from "../../errors.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -15,6 +16,7 @@ import { assertNativeRuntimeRequestResolverAuthorized, NativeRuntimeRequestResol
 
 type ResponseCommand = {
   commandId: string;
+  boardKeyId?: string | null;
   request: PendingNativeRuntimeRequest;
   actor: NativeRuntimeRequestResolver;
   localImplicit: boolean;
@@ -35,7 +37,7 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
   actor: NativeRuntimeRequestResolver;
   localImplicit: boolean;
   resolution: HarnessRuntimeRequestResolution;
-}) {
+}, boardKeyId?: string | null) {
   assertNativeRuntimeRequestResolverAuthorized(input.request, input.actor);
   const key = requestKey(input.request.requestId);
   const fingerprint = JSON.stringify({ request: input.request, userId: input.actor.userId, resolution: input.resolution });
@@ -58,6 +60,7 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
     }
     assertNativeRuntimeRequestResolverAuthorized(pending, input.actor);
     const command: ResponseCommand = { ...input, request: pending, commandId: `native-runtime-response:${randomUUID()}`, fingerprint, state: "pending" };
+    if (boardKeyId !== undefined) command.boardKeyId = boardKeyId;
     await tx.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, nativeRuntimeResponses: { ...existing, [key]: command } },
       updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     return { commandId: command.commandId };
@@ -73,7 +76,18 @@ async function authorize(db: Db, command: ResponseCommand) {
   }
   const access = accessService(db);
   const local = command.localImplicit && loadConfig().deploymentMode === "local_trusted";
-  const admin = local || await access.isInstanceAdmin(command.actor.userId);
+  let adminAllowed = true;
+  if (crossProcessWorkEnabled() && command.boardKeyId != null) {
+    const [key] = await db.select({ companyId: boardApiKeys.companyId, profile: boardApiKeys.lockedProfile, scopes: boardApiKeys.scopes })
+      .from(boardApiKeys).where(and(eq(boardApiKeys.id, command.boardKeyId), eq(boardApiKeys.userId, command.actor.userId),
+        isNull(boardApiKeys.revokedAt), or(isNull(boardApiKeys.expiresAt), gt(boardApiKeys.expiresAt, sql`clock_timestamp()`)),
+        or(isNull(boardApiKeys.companyId), eq(boardApiKeys.companyId, pending.companyId))));
+    if (!key || Array.isArray(key.scopes?.channels) || (key.scopes?.actions && !key.scopes.actions.some(action => action.trim() === "*"))) {
+      throw new NativeRuntimeRequestResolutionAuthorizationError("native_runtime_request_resolver_denied");
+    }
+    adminAllowed = command.actor.isInstanceAdmin && !key.companyId && !key.profile && !key.scopes;
+  }
+  const admin = local || (adminAllowed && await access.isInstanceAdmin(command.actor.userId));
   if (!local) {
     const membership = await access.getMembership(command.request.companyId, "user", command.actor.userId);
     if (membership?.status !== "active" || (!admin && membership.membershipRole === "viewer")) {
