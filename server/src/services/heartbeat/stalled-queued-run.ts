@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
+import { serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 
 export const QUEUED_RUN_STALLED_CODE = "queued_run_stalled";
 export const QUEUED_RUN_STALLED_MESSAGE =
@@ -8,10 +9,16 @@ export const QUEUED_RUN_STALLED_MESSAGE =
 type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
   "setRunStatusFromLive" | "setWakeupStatus" | "appendRunEvent" | "releaseIssueExecutionAndPromote">;
 
+// Use the same statement-snapshot check for stall detection and cancellation.
+export function stalledRunServerRoomClause() {
+  const limit = serverRunLimit();
+  return limit === null ? sql.empty() : sql` and ${serverRunHasRoomSql(limit)}`;
+}
+
 export function stalledRunUnchangedCondition(fence: { version: string; attachedWakes: number }) {
   return sql`"heartbeat_runs".xmin::text = ${fence.version}
     and (select count(*)::int from agent_wakeup_requests attached where attached.company_id = "heartbeat_runs".company_id
-      and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}`;
+      and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}${stalledRunServerRoomClause()}`;
 }
 
 export function createStalledQueuedRunCancel(lifecycle: StalledRunLifecycle) {

@@ -18,6 +18,7 @@ import { persistActivity } from "../activity-log.js";
 import { QUEUED_RUN_NOT_DISPATCHED, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
+import { serverRunAtCapacity } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -661,13 +662,15 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   if (state.queuedRunDueAt && state.queuedRunDueAt <= now) { state.queuedRunCursor = null; state.queuedRunDueAt = null; }
   const { runs, next } = await readUndispatchedQueuedRuns(db, { pageSize: limit, createdAfter: window.createdAfter,
     after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
+  const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
+  const atCapacity = runs.some(run => run.createdAt.getTime() < cutoff) && await serverRunAtCapacity(db);
   state.queuedRunCursor = next;
   const carried = state.queuedRunDueAt;
-  const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
   const violations: InvariantViolation[] = [];
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
+      if (atCapacity) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {

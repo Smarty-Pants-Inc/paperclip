@@ -23,6 +23,7 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -352,7 +353,7 @@ export async function executionProjectionsForRuns(
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, serverAtCapacity] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -364,6 +365,7 @@ export async function executionProjectionsForRuns(
     distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
+    unstartedQueuedRuns.length ? serverRunAtCapacity(db) : Promise.resolve(false),
   ]);
 
   const settlingPredecessorKeys = new Set<string>();
@@ -402,6 +404,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
+        serverAtCapacity,
       ),
     );
   }
@@ -432,6 +435,7 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
+  serverAtCapacity = false,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -698,6 +702,10 @@ export function projectExecution(
     projection.agentQueue = agentQueue;
     projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
     return set("queued", `Waiting for ${agentQueue.agentName}`);
+  }
+  if (serverAtCapacity && run.status === "queued" && !run.startedAt && !projection.cause && !projection.nextAction) {
+    projection.cause = "server_at_capacity";
+    return set("queued", "Waiting for server capacity");
   }
   return projection;
 }
