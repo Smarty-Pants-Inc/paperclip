@@ -1,5 +1,5 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
-import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -12,7 +12,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
-import { readRunCancellation } from "../../../services/run-cancellation.js";
+import { readRunCancellation, recordedUserStop } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
@@ -24,6 +24,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
+import { failedTurnRecoveryOwner, failedTurnSuccessor, loadFailedTurn } from "./failed-turn-handoff.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
@@ -913,7 +914,27 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
   };
 }
 
-async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
+// Caller holds the issue and exact pending intent locks, with no verified successor or recovery owner.
+export async function recordFailedTurnRefusal(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<string | null> {
+  if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || run.companyId !== issue.companyId || (run.nativeIssueId !== null && run.nativeIssueId !== issue.id)) {
+    throw new Error("wake-queue: retry refusal requires this task's failed native source");
+  }
+  if (issue.assigneeUserId || recordedUserStop(run)) return null;
+  const id = await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now, true);
+  if (typeof id !== "string") return null;
+  // createOnly can return a concurrent owner's row. Commit only an exact stock handback.
+  const h = issueRecoveryActions;
+  const [hold] = await tx.select({ id: h.id }).from(h).where(and(
+    eq(h.id, id), eq(h.companyId, issue.companyId), eq(h.sourceIssueId, issue.id),
+    eq(h.kind, "active_run_watchdog"), eq(h.cause, "native_continuation_requires_reconciliation"),
+    eq(h.fingerprint, `native-continuation:${run.id}`), eq(h.ownerType, "board"), eq(h.returnOwnerAgentId, run.agentId),
+    inArray(h.status, ["active", "escalated"]), sql`${h.evidence}->>'runId' = ${run.id}`,
+  )).for("update");
+  if (!hold) throw new Error("wake-queue: retry refusal lost the recovery action; recheck ownership");
+  return hold.id;
+}
+
+async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date, createOnly = false) {
   const applies =
     run.runtimeMode === "native" &&
     ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
@@ -939,11 +960,12 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
         eq(issueRecoveryActions.sourceIssueId, issue.id),
         or(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
+          createOnly ? undefined : sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
         ),
       ),
     )
     .limit(1);
+  if (createOnly && existing[0]) return existing[0].id; // Never project over an existing owner.
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
@@ -986,9 +1008,10 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
           isNull(nativeRunFinalizations.resultId),
         ),
       );
-    await issueRecoveryActionService(tx).upsertSourceScoped({
+    const action = await issueRecoveryActionService(tx).upsertSourceScoped({
       companyId: issue.companyId,
       sourceIssueId: issue.id,
+      createOnly,
       kind: "active_run_watchdog",
       ownerType: "board",
       returnOwnerAgentId: run.agentId,
@@ -1002,6 +1025,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       wakePolicy: null,
       supersedeOnIdentityChange: true,
     });
+    if (createOnly) return action.id;
   }
   return true;
 }
@@ -1603,6 +1627,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           issueRow?.assigneeAgentId && !issueRow.assigneeUserId && issueRow.assigneeAgentId !== run.agentId
           ? issueRow.assigneeAgentId : undefined;
 
+        const turn = issueRow && run.runtimeMode === "native" && run.finishedAt && (run.status === "failed" || isGovernancePauseStop(run))
+          ? await loadFailedTurn(tx, { companyId: run.companyId, issueId: issueRow.id, agentId: run.agentId, sourceRunId: run.id }) : null;
+        const pending = turn && turn.intent.runId === null && ["queued", "claimed"].includes(turn.intent.status);
+        if (pending) await notifyNativeStatusWakeWork(tx, { companyId: run.companyId, requestId: turn.intent.id });
         if (preDrain.kind === "released" && !handoffAssigneeAgentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
@@ -1672,8 +1700,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        if (!handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
-          && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
+        const checkRecovery = !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run);
+        const retryOwnsRelease = checkRecovery && turn?.run.status === "failed" && turn.run.finishedAt
+          && issueRow.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(issueRow.status)
+          && (issueRow.assigneeUserId || recordedUserStop(turn.run) || (pending && turn.currentAuthority)
+            || (turn.intent.status === "cancelled" && turn.intent.runId === null && turn.intent.finishedAt)
+            || await failedTurnSuccessor(tx, turn) || await failedTurnRecoveryOwner(tx, turn));
+        if (retryOwnsRelease || (checkRecovery && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now))) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -1689,6 +1722,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (isolatedReplacement && isolatedReplacement.continuationPending) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
+
         const executionBlocker = await getExecutionBlocker(tx, issueRow.companyId, issueRow.id);
         const recoveryOnly = Boolean(executionBlocker &&
           executionBlocker.cause === "execution_owner_active" && executionBlocker.runId === run.id &&
