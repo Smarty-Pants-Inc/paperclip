@@ -1383,7 +1383,7 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
-  onRestoreStoppedMessages?: (commentIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
   restoredStoppedCommentIds: ReadonlySet<string>;
   onRestoreReady?: () => void;
   stopResponsePending?: boolean;
@@ -2426,8 +2426,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
   }, [commentsForThread, hiddenThreadCommentIds]);
-  const restoreVisibleStoppedMessages = useCallback((ids: readonly string[]) =>
-    onRestoreStoppedMessages?.(ids, commentsForThread) ?? Promise.resolve(false),
+  const restoreVisibleStoppedMessages = useCallback((ids: readonly string[], orderedIds: readonly string[]) =>
+    onRestoreStoppedMessages?.(ids, orderedIds, commentsForThread) ?? Promise.resolve(false),
   [onRestoreStoppedMessages, commentsForThread]);
 
   const storeQueuedCommentQueue = useCallback(
@@ -6042,7 +6042,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Transfer the whole batch before deleting anything. Only the composer's
   // durable per-comment receipts authorize deletion; text equality and an old
   // in-memory acknowledgment are not custody of this message.
-  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], availableComments: readonly IssueDetailComment[] = []) => {
+  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[], availableComments: readonly IssueDetailComment[] = []) => {
     const byId = new Map([...availableComments, ...threadComments].map(comment => [comment.id, comment]));
     const ids = [...new Set(commentIds)];
     const comments = ids.flatMap(id => {
@@ -6051,7 +6051,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     });
     // Missing text cannot complete a return. The caller retries individual IDs.
     if (comments.length !== ids.length || !comments.length) return false;
-    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments) ?? []);
+    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
     acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
     // Hide accepted IDs in the same paint as the box. Re-read custody on each
     // deletion attempt: the UI fence alone is never a durable receipt.

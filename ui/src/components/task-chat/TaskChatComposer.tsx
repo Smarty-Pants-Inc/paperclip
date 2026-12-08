@@ -505,9 +505,9 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments) => {
+    restoreStoppedMessages: (comments, orderedIds) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments);
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
       changeBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
@@ -1256,9 +1256,9 @@ export function TaskChatComposer({
     if (settledSubmissionIds.current.has(settlementKey)) return;
     settledSubmissionIds.current.add(settlementKey);
     settleSentMode(submission.attemptId);
-    const nextDraft = submission.nextDraftOffset === undefined
+    let nextDraft = submission.nextDraftOffset === undefined
       ? "" : bodyRef.current.slice(submission.nextDraftOffset);
-    if (draftKey) settleDraftSubmission(draftKey, submission.attemptId, nextDraft);
+    if (draftKey && settleDraftSubmission(draftKey, submission.attemptId, nextDraft)) nextDraft = loadDraft(draftKey);
     setUncertainSubmission(null);
     setActionError(null);
     bodyRef.current = nextDraft;

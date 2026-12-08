@@ -13,13 +13,33 @@ const asRecord = (value: unknown): Record<string, unknown> | null => value && ty
 type Run = typeof heartbeatRuns.$inferSelect;
 export type PersonStop = { pressedAt: string; userId: string | null };
 
-/** Keep the stored receipt first, appending only the first occurrence of each ID. */
-export function mergePersonStopReturned(ids: readonly string[]) {
-  return sql`(select coalesce(jsonb_agg(id order by first_position), '[]'::jsonb)
-    from (select id, min(position) as first_position
-      from jsonb_array_elements(coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}', '[]'::jsonb)
-        || ${JSON.stringify(ids)}::jsonb) with ordinality as entries(id, position)
-      group by id) as first_occurrences)`;
+/** Keep each source's order, including explicit queue reorders. Across sources,
+ * use send order, not receipt arrival order: Steer can take a later queued item.
+ * The running max makes a message wait behind its own source's earlier slots. */
+export function mergePersonStopReturned(ids: readonly string[], source: "queued" | "provider" = "queued") {
+  const added = sql`${JSON.stringify(ids)}::jsonb`;
+  return sql`(with provider as (
+      select id, min(position) as position, 1 as source
+      from jsonb_array_elements_text(coalesce(${heartbeatRuns.resultJson}#>'{personStop,returnedProvider}', '[]'::jsonb)
+        || ${source === "provider" ? added : sql`'[]'::jsonb`}) with ordinality as entries(id, position)
+      group by id
+    ), queued as (
+      select id, min(position) as position, 0 as source
+      from jsonb_array_elements_text(coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}', '[]'::jsonb)
+        || ${source === "queued" ? added : sql`'[]'::jsonb`}) with ordinality as entries(id, position)
+      where not exists (select 1 from provider where provider.id = entries.id)
+      group by id
+    ), ordered as (
+      select input.id, input.position, input.source,
+        max(${issueComments.createdAt}) over (partition by input.source order by input.position) as head_sent_at
+      from (select * from queued union all select * from provider) input
+      left join ${issueComments} on ${issueComments.id} = input.id::uuid
+        and ${issueComments.companyId} = ${heartbeatRuns.companyId}
+    ) select jsonb_build_object('returned', coalesce(jsonb_agg(id order by head_sent_at, source, position), '[]'::jsonb))
+      || case when count(*) filter (where source = 1) > 0
+        then jsonb_build_object('returnedProvider', jsonb_agg(id order by position) filter (where source = 1))
+        else '{}'::jsonb end
+    from ordered)`;
 }
 
 /** Shared with first-turn admission: issue -> run -> wake input, never run -> issue.
@@ -108,7 +128,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     }
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',
-        (${heartbeatRuns.resultJson}->'personStop') || jsonb_build_object('returned', ${mergePersonStopReturned(mine)}))` })
+        (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine, "provider")})` })
       .where(eq(heartbeatRuns.id, run.id));
     if (Object.keys(readmitted).length) await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId });
   });
@@ -149,7 +169,7 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   if (mine.length || run.status === "running" || (settleWakeInput && run.resultJson?.personStop)) await target.update(heartbeatRuns).set({ resultJson:
     sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
       ${JSON.stringify({ requestedAt: pressedAt, userId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb) ||
-      jsonb_build_object('returned', ${mergePersonStopReturned(mine)}))` })
+      ${mergePersonStopReturned(mine)})` })
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, run.status))).returning({ id: heartbeatRuns.id }).then(rows => {
       if (!rows.length) logger.info({ runId }, "Run changed while returning stopped input; returning current Stop state");
     });
