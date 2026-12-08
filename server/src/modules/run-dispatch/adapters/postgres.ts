@@ -324,8 +324,8 @@ export function createPostgresRunDispatchAdapter(
   }
 
   /** Accounting phase under issue -> run locks. Gate decisions that combine
-   * many facts (retry promotion, stale-run cancellation) keep one repeatable-
-   * read snapshot. The final dispatch gate passes READ COMMITTED: run-log
+   * many facts (retry promotion) keep one repeatable-read snapshot. Stale-run
+   * cancellation and the final dispatch gate pass READ COMMITTED: run-log
    * appends and output progress update a running row while it waits, and a
    * snapshot taken before the run lock went stale on each one until every
    * retry was spent. Its mutable reads all follow the admission fences and the
@@ -1467,7 +1467,7 @@ export function createPostgresRunDispatchAdapter(
         );
       },
       cancelLockedRun,
-      "read committed",
+      "read committed", // a task create writes the company row this gate then locks
     );
   }
 

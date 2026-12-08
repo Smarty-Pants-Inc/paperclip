@@ -36,6 +36,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "./postgres.js";
+import { issueService } from "../../../services/issues.js";
 import { settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { projectTaskInterruption } from "../../../services/task-interruption-presentation.js";
@@ -1407,6 +1408,24 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_in_backlog", startedAt: null });
       expect(run!.error).toContain("backlog");
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("backlog");
+    });
+
+    it("is not rolled back by a task numbered between its snapshot and its admission lock", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent(), issueId = randomUUID(), numbered: unknown[] = [];
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "todo" });
+      const runId = await seedRun({ companyId, agentId, contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: randomUUID() } });
+      const transaction = db.transaction.bind(db);
+      const race = vi.spyOn(db, "transaction").mockImplementation(async (callback, config) =>
+        !config?.isolationLevel ? transaction(callback, config) : transaction(async tx => {
+          await tx.execute(sql`select 1`); // the gate's snapshot
+          numbered.push((await issueService(db).create(companyId, { title: "Numbered during the gate", status: "todo" })).issueNumber);
+          return callback(tx);
+        }, config));
+      try {
+        expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
+          .toMatchObject({ outcome: "not_stale" });
+      } finally { race.mockRestore(); }
+      expect(numbered).toEqual([1]);
     });
 
     it("still starts a comment wake on a backlog task", async () => {
