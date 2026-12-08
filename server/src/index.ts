@@ -1109,12 +1109,15 @@ async function startServerWithDatabaseTeardown(
       roles: ["controller"],
     });
     const unregisterAgentTimers = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.agentTimers, { roles: ["controller"] });
+    const unregisterFinalizationTopics = [DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.nativeResultCommit]
+      .map(topic => registerCrossProcessWorkTopic(db as any, topic, { roles: ["controller"] }));
     const stop = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
     stopCrossProcessWork = async () => {
       try {
         await stop();
       } finally {
+        for (const unregister of unregisterFinalizationTopics) unregister();
         unregisterAgentTimers();
         unregisterQueuedRunDispatch();
         unregisterNativeTopics();

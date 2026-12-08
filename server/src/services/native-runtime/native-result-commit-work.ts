@@ -2,6 +2,7 @@ import { and, asc, eq, exists, gt, not, notInArray, sql, type SQL } from "drizzl
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations,
   type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeResultCommitScope } from "../native-result-commit-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
@@ -9,7 +10,9 @@ import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-wor
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { finalizeNativeRun, NativeFinalizationDeferredError, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
-import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
+import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
+import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
+import { foreignNativeFinalizationControllerHeld, liveNativeFinalizationReserved, nativeFinalizationControllerColumns } from "./live-native-finalization.js";
 
 const LIVE_HEARTBEAT_RECHECK_MS = 30_000;
 
@@ -40,6 +43,7 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
     return db.select({ id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+      ...nativeFinalizationControllerColumns,
     }).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId)))
@@ -87,9 +91,14 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
     // the recheck still finds the run if that notification is lost.
     if (liveNativeFinalizationReserved(current.id)) return { ...due, dueAt: Math.max(due.dueAt, Date.now() + LIVE_HEARTBEAT_RECHECK_MS) };
     if (due.dueAt > Date.now()) return due;
+    if (await foreignNativeFinalizationControllerHeld(row)) return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
     const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, current.id)));
     if (!run) return null;
+    if (crossProcessWorkEnabled() && hasNativeWorkspaceFinalizationOwner(run.profile)
+      && !await db.transaction(tx => tryLockNativeWorkspaceFinalization(tx as unknown as Db, { companyId: current.companyId, runId: current.id }))) {
+      return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
+    }
     if (signal?.aborted) throw new Error("Native result commit stopped");
     try {
       // This worker often finishes a run in place of its live heartbeat. Post
