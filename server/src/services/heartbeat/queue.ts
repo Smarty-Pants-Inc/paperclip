@@ -1,7 +1,6 @@
 import { nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
-import { nativeResponsePresentationCandidates } from "../native-runtime/native-response-presentation-query.js";
 import { notifyRunStatusTransition } from "./run-lifecycle.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -1083,11 +1082,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`${agentWakeupRequests.payload}->>'commentId' = ${owed.commentId}`)).limit(1);
       if (deferred) owed = (await conversationOwedInputs(tx, companyId, [issueId], source.finishedAt)).get(issueId);
     }
-    if (owed) {
-      const presentation = nativeResponsePresentationCandidates({ companyId, issueId }, undefined, retryOfRunId, current.id)
-        .as("monitor_recovery_source_presentation");
-      if (!(await tx.select({ id: presentation.id }).from(presentation).limit(1)).length) return null;
-    }
+    if (owed) return null;
     const { error, errorCode } = RECOVERY_NO_LONGER_NEEDED;
     // These signals must commit or roll back with the cancellation, including
     // when the connection loses the commit acknowledgement.
