@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -132,14 +132,33 @@ export async function historyReadDeliveredCommentIds(tx: Pick<Db, "select">, inp
 
 export const COMMENT_EVIDENCE_REF_PREFIX = "comment:";
 
-function historyReadDeliveredSql(companyId: string, issueId: string, agentId: string) {
-  const handled = sql`exists (select 1 from ${heartbeatRunEvents} handled
-        where handled.company_id = ${companyId} and handled.run_id = reading_run.id
+function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
+  return sql`exists (select 1 from ${heartbeatRunEvents} handled
+        where handled.company_id = ${companyId} and handled.run_id = ${runId}
           and handled.event_type = 'run.result.accepted'
           and (jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))
             or jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))))`;
+}
+
+function taskHistoryReadRevisionSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
+  return sql`history_read.company_id = ${companyId} and history_read.run_id = ${runId}
+    and history_read.event_type = ${TASK_HISTORY_READ_EVENT}
+    and (history_read.payload->'comments'->>${issueComments.id}::text)::timestamptz
+      >= date_trunc('milliseconds', ${issueComments.updatedAt})`;
+}
+
+/** The same run read the current comment revision and its accepted result cited it. */
+export function readAndCitedCommentSql(run: Pick<typeof heartbeatRuns, "id" | "companyId" | "finishedAt">) {
+  return sql`(${run.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})
+    and exists (select 1 from ${heartbeatRunEvents} history_read
+      where ${taskHistoryReadRevisionSql(run.companyId, run.id)})
+    and ${acceptedResultCitesCommentSql(run.companyId, run.id)})`;
+}
+
+function historyReadDeliveredSql(companyId: string, issueId: string, agentId: string) {
+  const handled = acceptedResultCitesCommentSql(companyId, sql`reading_run.id`);
   return sql`(${historyReadSql(companyId, agentId, sql`reading_run.native_issue_id = ${issueId}`, sql`and reading_run.status = 'succeeded' and ${handled}`)}
     or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, sql`and reading_run.status = 'succeeded' and ${handled}`)})`;
 }
@@ -147,10 +166,7 @@ function historyReadDeliveredSql(companyId: string, issueId: string, agentId: st
 function historyReadSql(companyId: string, agentId: string, binding: SQL, condition: SQL, generationCondition: SQL = sql``) {
   return sql`exists (select 1 from ${heartbeatRuns} reading_run
       cross join lateral (select 1 from ${heartbeatRunEvents} history_read
-        where history_read.company_id = ${companyId} and history_read.run_id = reading_run.id
-          and history_read.event_type = ${TASK_HISTORY_READ_EVENT} ${generationCondition}
-          and (history_read.payload->'comments'->>${issueComments.id}::text)::timestamptz
-            >= date_trunc('milliseconds', ${issueComments.updatedAt})
+        where ${taskHistoryReadRevisionSql(companyId, sql`reading_run.id`)} ${generationCondition}
         limit 1) read_revision
       where reading_run.company_id = ${companyId} and ${binding}
         and reading_run.agent_id = ${agentId} ${condition}

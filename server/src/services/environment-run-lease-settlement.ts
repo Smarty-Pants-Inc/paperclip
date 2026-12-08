@@ -11,8 +11,6 @@ import { OWNER_GONE_ATTESTATION_KEY } from "./recovery/owner-gone-attestation.js
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
-import { perTurnKeepUpMinutesFor } from "./per-turn-keepup.js";
-import { logger } from "../middleware/logger.js";
 
 /** Failure reason written on a run lease the shared ownership path settled. */
 export const ORPHANED_RUN_LEASE_FAILURE_REASON = "orphaned_active_lease_recovered";
@@ -73,11 +71,6 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
 
     const recovery = { recoveredOrphanedRunLease: true, ownerProof: context.proof.reason };
     if (await stopsASandbox(tx, lease)) {
-      if (run?.status === "succeeded" && perTurnKeepUpMinutesFor(lease.environmentId) > 0) {
-        // This road stops the box without the per-turn deferral: name it (WARN).
-        logger.warn({ leaseId: lease.id, runId, environmentId: lease.environmentId, reason: "orphaned_run_lease_settlement" },
-          "per-turn stop not deferred");
-      }
       const stopped = await prepareSandboxStopAndRetain(tx, lease, recovery);
       return stopped ? { settled: true, reason: context.proof.reason } : { settled: false, reason: "lease_no_longer_active" };
     }

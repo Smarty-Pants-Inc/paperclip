@@ -7,7 +7,6 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
-import { preparedStatements } from "./prepared-statements.js";
 
 /**
  * A run row's `error` without SQL statement text. Rows saved before run errors
@@ -30,25 +29,6 @@ const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${h
 // chat turns must not consume the chat-list preview's bounded run budget.
 const hasRegisteredSecrets = sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
   and ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`;
-
-const NOTIFICATION_MAX_RUNS = 128;
-// A task notification counts every run of the task against its budget, as
-// upstream does. Only our chat-list preview (`registeredOnly`) leaves out runs
-// without registered values, so a busy chat keeps its preview.
-const notificationRegistryStatementsFor = (registeredOnly: boolean) => preparedStatements((db: Db, shape: "issue" | "paperclipIssue") => {
-  const boundedSnapshot = sql`case when octet_length(coalesce((${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions')::text, '')) <= 16384
-    then ${registrySnapshot} else null end`;
-  const binding = shape === "issue"
-    ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${sql.placeholder("issueId")}`
-    : sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${sql.placeholder("issueId")}`;
-  const order = shape === "issue" ? desc(heartbeatRuns.createdAt) : sql`${heartbeatRuns.createdAt} desc nulls last`;
-  return db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), binding, registeredOnly ? hasRegisteredSecrets : undefined))
-    .orderBy(order).limit(NOTIFICATION_MAX_RUNS + 1)
-    .prepare(`notification_redaction_${shape}${registeredOnly ? "_registered" : ""}`);
-});
-const notificationRegistryStatements = notificationRegistryStatementsFor(false);
-const chatPreviewRegistryStatements = notificationRegistryStatementsFor(true);
 
 export function runSecretRedactionVersionSql() {
   return sql<string>`md5(coalesce((${heartbeatRuns.contextSnapshot}->${REGISTRY_KEY})::text, ''))`;
@@ -197,13 +177,23 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return valuesForRuns(rows);
   }
 
-  async function notificationValuesForIssue(companyId: string, issueId: string, statements = notificationRegistryStatements) {
-    const maxRuns = NOTIFICATION_MAX_RUNS;
+  // A task notification counts every run of the task against its budget, as
+  // upstream does. Only our chat-list preview (`registeredOnly`) leaves out runs
+  // without registered values, so a busy chat keeps its preview.
+  async function notificationValuesForIssue(companyId: string, issueId: string, registeredOnly = false) {
+    const maxRuns = 128;
     const maxValues = 64;
     const maxMaterialBytes = 64 * 1024;
+    const boundedSnapshot = sql`case when octet_length(coalesce((${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions')::text, '')) <= 16384
+      then ${registrySnapshot} else null end`;
     const rowsById = new Map<string, { contextSnapshot: unknown }>();
-    for (const shape of ["issue", "paperclipIssue"] as const) {
-      const rows = await statements(db, shape).execute({ companyId, issueId });
+    for (const [binding, order] of [
+      [sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, desc(heartbeatRuns.createdAt)],
+      [sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${issueId}`, sql`${heartbeatRuns.createdAt} desc nulls last`],
+    ]) {
+      const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), binding, registeredOnly ? hasRegisteredSecrets : undefined))
+        .orderBy(order).limit(maxRuns + 1);
       if (rows.length > maxRuns || rows.some(row => row.contextSnapshot === null)) throw new Error("Task notification redaction budget exceeded");
       for (const row of rows) rowsById.set(row.id, row);
       if (rowsById.size > maxRuns) throw new Error("Task notification redaction budget exceeded");
@@ -292,7 +282,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),
     redactForChatPreview: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
-      redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId, chatPreviewRegistryStatements)),
+      redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId, true)),
     redactForIssue: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await valuesForIssue(companyId, issueId)),
   };
