@@ -34,11 +34,13 @@ export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyI
  * or one from another task, assignee, person or conversation generation.
  * Caller holds the issue lock and already authenticated the person's Retry. */
 export async function personRetryOwedQuestionIds(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string;
+  companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean;
 }): Promise<string[]> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration')`,
-    generation: issues.conversationSessionGeneration,
+    generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
+      and (select e.payload->'remoteRunnerRecovery' @> '{"stage":"process_verification","reason":"process_not_running","runnerLifecycle":"connecting"}' from heartbeat_run_events e where e.run_id = heartbeat_runs.id and e.event_type = 'native.remote_runner_recovery_failed' order by e.seq desc limit 1)
+      and not exists (select 1 from heartbeat_run_events e where e.run_id = heartbeat_runs.id and (e.event_type like 'turn.%' or e.event_type like 'tool.%')))`,
   }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId),
     eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
@@ -50,10 +52,8 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? [])]);
   const owed = (await (await import("./conversation-owed-input.js")).conversationOwedInputs(tx, input.companyId, [input.issueId])).get(input.issueId);
-  // Historical Retry/recovery wakes already lost their source question IDs.
-  // The current owed question can still be submitted by this person's Retry
-  // when it predates that source attempt; never claim a later queued message.
-  return owed && (ids.has(owed.commentId) || owed.createdAt <= source.createdAt) ? [owed.commentId] : [];
+  // A Retry the server requests takes the owed question only through `held`: its own Agent Chat outbox receipt, bound to a source run whose Runner is proven gone before it connected. A person's Retry may also submit one that predates a source whose wake lost its IDs; never a later message.
+  return owed && (input.automatic ? source.held.includes(`conversation-comment:${owed.commentId}`) : ids.has(owed.commentId) || owed.createdAt <= source.createdAt) ? [owed.commentId] : [];
 }
 
 export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
