@@ -590,6 +590,19 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // (the reaper or a Stop) settles it first, then the fallback continues.
   const aliveWait = writer === "alive" ? pending("previous_process_running", new Date(now.getTime() + step)) : null;
   if (aliveWait) return aliveWait;
+  // No-replay holds that earlier runs of this task left. This run superseded
+  // those runs, so their checks never come due and no later decision names
+  // them: they follow this one. A person's gate, a restore hold and a hold
+  // whose saved-work recovery is still under way stay.
+  const supersededHolds = (await tx.select({ hold: issueRecoveryActions, error: heartbeatRuns.error }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      sql`${heartbeatRuns.id} = ${sourceRunKey(heldRunIdSql())}`,
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.status, "resolved"), sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`))
+    .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update", { of: issueRecoveryActions }))
+    .filter(row => isOwnedReconciliationHold(row.hold, row)
+      && !EXACT_RECOVERY_STATES.includes(readSystemRecovery(row.hold.evidence)?.state ?? "")).map(row => row.hold);
   const fenced = await fenceSourceWorkspace(tx, run);
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
@@ -680,6 +693,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
+  }
+  if (supersededHolds.length) {
+    const [primary] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.id, primaryId)));
+    // The Blocked status this decision owns is released below, once.
+    await settleLateHolds(tx, { companyId, issue: issue.status === "blocked" ? { ...issue, status: "todo" } : issue, run,
+      prior: primary!, holds: supersededHolds, now });
   }
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.
