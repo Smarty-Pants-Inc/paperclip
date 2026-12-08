@@ -1,3 +1,4 @@
+import { trace22682 } from "./trace-22682.js";
 import type { LiveEvent } from "@paperclipai/shared";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 
@@ -38,7 +39,7 @@ export function createLiveEventDelivery(input: {
   let negotiated = false;
   let revision = 0;
   let interests = new Set<string>();
-  let queued: Array<{ event: LiveEvent; bytes: number; epoch: number; seq: number }> = [];
+  let queued: Array<{ event: LiveEvent; bytes: number; epoch: number; seq: number; timing?: { at: number; pub: number | undefined } }> = [];
   let enqueuedSeq = 0;
   let reads: LiveDeliveryReads = new Map();
   let readsCoverSeq = 0;
@@ -91,6 +92,7 @@ export function createLiveEventDelivery(input: {
     if (control({ type: "live.resync", version: 1, revision, reason: resyncReason })) notifiedRevision = revision;
   }
   function overflow(reason = "delivery_overflow") {
+    if (reason === "delivery_overflow") trace22682?.overflow();
     if (!negotiated) { socket.close(1013, "event backlog"); return; }
     epoch += 1;
     for (const item of queued) { retainedBytes -= item.bytes; retainedItems -= 1; }
@@ -124,11 +126,14 @@ export function createLiveEventDelivery(input: {
     try {
       while (queued.length && isOpen()) {
         const item = queued.shift()!;
+        let authStart: number | undefined, authEnd: number | undefined;
         try {
           if (item.epoch !== epoch || !wants(item.event)) continue;
           pendingReadTimer = setTimeout(closeBacklog, CONGESTION_DEADLINE_MS);
           pendingReadTimer.unref?.();
+          authStart = trace22682?.since("enqueueToAuth", item.timing?.at);
           const visible = await input.authorize(item.event, readsFor(item.seq));
+          authEnd = trace22682?.since("authToSettle", authStart);
           if (!visible || item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
           const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
             ? visible : await input.decorate(visible);
@@ -138,11 +143,15 @@ export function createLiveEventDelivery(input: {
           if (bytes > LIVE_DELIVERY_MAX_BYTES || retainedBytes - item.bytes + bytes + (socket.bufferedAmount ?? 0) > LIVE_DELIVERY_MAX_BYTES) {
             overflow(); continue;
           }
+          const send = trace22682?.since("settleToSend", authEnd);
+          trace22682?.since("publishToSend", item.timing?.pub, send);
           socket.send(encoded, error => {
+            trace22682?.since("sendToCallback", send);
             if (error) socket.close(1011, "live delivery failed");
             else resync();
           });
         } catch (error) {
+          if (authStart !== undefined && authEnd === undefined) trace22682?.since("authToSettle", authStart);
           if (!isOpen()) continue;
           input.onError(error);
           if (negotiated) overflow();
@@ -196,7 +205,7 @@ export function createLiveEventDelivery(input: {
       if (!event) return;
       const bytes = Buffer.byteLength(JSON.stringify(event));
       if (!room(bytes)) { overflow(); return; }
-      queued.push({ event, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
+      queued.push({ event, bytes, epoch, seq: ++enqueuedSeq, timing: trace22682?.enqueue(source, retainedItems + 1) }); retainedBytes += bytes; retainedItems += 1;
       void drain();
     },
     requestResync: () => overflow("controller_change"),

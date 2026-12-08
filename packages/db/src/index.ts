@@ -70,4 +70,4 @@ export * from "./schema/index.js";
 
 export { databaseWorkScopeKey, primeDatabaseWorkTransactionId, signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";
 export { withDatabaseOperation } from "./response-capture.js";
-export { databaseStatementCount, recordRawDatabaseStatement, statementSourceEventContext } from "./statement-count.js";
+export { databaseStatementCount, recordRawDatabaseStatement, statementSourceEventContext, takeStatementTrace22682 } from "./statement-count.js";
