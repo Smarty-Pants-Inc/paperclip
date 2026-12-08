@@ -539,7 +539,7 @@ const guarded = new WeakSet<DurablePrpControlPlane>();
  * prompt addition, before DurablePrpControlPlane can persist or dispatch it.
  */
 export function guardNativeTurnCommands(authority: DurablePrpControlPlane): void {
-  if (guarded.has(authority)) return;
+  if (guarded.has(authority) || typeof authority.queueCommand !== "function") return;
   const queue = authority.queueCommand.bind(authority);
   authority.queueCommand = (type, payload = {}, commandId, deliverImmediately) => {
     if (type === "turn.start") payload = nativeFreshFallbackPayload(authority.store.state.identity.runId, payload);

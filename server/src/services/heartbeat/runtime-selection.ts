@@ -2,6 +2,8 @@ import { resolveSessionContinuity } from "../native-runtime/continued-session.js
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
+import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
+import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
@@ -635,12 +637,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         );
       if ("runtimeContext" in nativeExecution) {
         const savedVersions = parseObject(run.contextSnapshot?.skillVersions);
-        const accessibleKeys = new Set(runtimeSkillEntries.filter(entry => entry.sourceStatus !== "missing").map(entry => entry.key));
-        if (nativeExecution.runtimeContext.skills.some(skill =>
-          Object.prototype.hasOwnProperty.call(savedVersions, skill.key) && !accessibleKeys.has(skill.key))) {
+        const currentEntries = new Map(runtimeSkillEntries.map(entry => [entry.key, entry]));
+        const savedSkills = nativeExecution.runtimeContext.skills.filter(skill =>
+          Object.prototype.hasOwnProperty.call(savedVersions, skill.key));
+        if (savedSkills.some(skill => !currentEntries.has(skill.key))) {
           throw new ConfigurationIncompleteFailure("Project skill access changed while this execution was suspended. Restore access or start a new execution.", {
             configurationIncomplete: { reason: "skill_access_changed", actionUrl: "/skills" },
           });
+        }
+        const unprepared = savedSkills.find(skill => currentEntries.get(skill.key)?.sourceStatus === "missing");
+        if (unprepared) {
+          const detail = currentEntries.get(unprepared.key)?.missingDetail?.trim() || "its saved files are unavailable";
+          throw new Error(`Saved skill "${unprepared.key}" could not be prepared for this resumed execution: ${detail}`);
         }
       }
       // Recover only the originally admitted request. A stored idle
@@ -799,7 +807,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const museBinding = nativeRuntimeResolution.profile.backend === "muse_external"
         ? await museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(parseObject(agent.adapterConfig).museBindingId ?? "")) : undefined;
       const dotBinding = ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
-        ? await dotRunnerBroker(db).snapshot(agent.companyId, agent.id, String(parseObject(agent.adapterConfig)[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? "")) : undefined;
+        ? await dotRunnerBroker(db).snapshot(
+            agent.companyId,
+            agent.id,
+            String(parseObject(agent.adapterConfig)[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
+            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+          )
+        : undefined;
       const nativeRuntimeContext = await measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
         db,
         agent,
@@ -856,6 +870,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? await readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }) : null;
+      // A trusted /swarm runs Google Antigravity's native swarm on the CLI route.
+      const antigravitySwarm = agent.adapterType === "paperclip_runner"
+        && await resolveAntigravitySwarmRun(db, {
+          companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
+          context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
+        });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               agentKeyId: agentIdentity?.keyId,
@@ -950,6 +970,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                     }
                   : null,
               ...nativeProvider,
+              // The swarm's only instruction: the verified request, in its own field (never task.prompt).
+              ...(antigravitySwarm ? { antigravitySwarmRequest: antigravitySwarm.request } : {}),
               lifecyclePolicy: effectiveLifecyclePolicy,
               sessionContinuity: parseObject(agent.adapterConfig).sessionContinuity,
               interactionResponses,
@@ -1001,8 +1023,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           (previous.binding.executionWorkspaceId !== previous.binding.runId || nativeExecution.binding.executionWorkspaceId !== nativeExecution.binding.runId)))
         workspaceContinuationSource = previous;
     }
-    if (nativeResumeCheckpoint && nativeExecution.provider.kind === "acpx"
-      && nativeExecution.provider.agent === "antigravity") {
+    if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({

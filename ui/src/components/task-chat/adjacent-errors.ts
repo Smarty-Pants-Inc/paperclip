@@ -85,7 +85,7 @@ export function compactAdjacentErrors(items: readonly TaskChatItem[]): {
   return { items: result, retryMarkers };
 }
 
-const LEGACY_RETRYABLE_FAILURE_LABELS = new Set(["Run failed", "Usage limit reached", "Model unavailable"]);
+const LEGACY_RETRYABLE_FAILURE_LABELS = new Set(["Run failed", "Usage limit reached", "Model unavailable", "Swarm did not finish"]);
 
 export function isRetryableFailureMarker(marker: Pick<TaskChatMarkerItem, "variant" | "label" | "retryable">) {
   // Production run markers carry the code/status-derived decision. Display copy

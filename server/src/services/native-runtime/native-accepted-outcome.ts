@@ -85,3 +85,9 @@ export function nativeRetainsWarmSession(input: {
   return (input.terminal.runTerminalState === "succeeded" || input.acceptedOutcome !== null)
     && input.continuationKind !== "case_handoff";
 }
+
+/** A person's Stop asks whether the run already ended well. Neither read is a stored result: the saved
+ * prpRunTerminalState is written effective at acceptance, and the other is the control plane's own terminal event. */
+export const nativeRunSavedSucceeded = (resultJson: unknown) => record(resultJson).prpRunTerminalState === "succeeded";
+export const nativeTerminalEventSucceededSql = (payload: AnyColumn | SQL) =>
+  sql`${payload}#>>'{prpEvent,payload,runTerminalState}' = 'succeeded'`;
