@@ -26,10 +26,13 @@ export const nativeFinalizationControllerColumns = {
   updatedAt: nativeRunFinalizations.updatedAt,
 };
 
-export async function foreignNativeFinalizationControllerHeld(row: Pick<typeof nativeRunFinalizations.$inferSelect,
-  keyof typeof nativeFinalizationControllerColumns>): Promise<boolean> {
-  if (!crossProcessWorkEnabled() || !row.controllerBootId || row.controllerBootId === currentControllerBootId()) return false;
-  const proof = await proveOwnerGone({ ...nativeControllerOwnerStamp(row, "native_finalization"), touchedAt: row.updatedAt.toISOString() });
+export async function foreignNativeFinalizationControllerHeld(row: Partial<Pick<typeof nativeRunFinalizations.$inferSelect,
+  keyof typeof nativeFinalizationControllerColumns>>): Promise<boolean> {
+  const { controllerBootId, controllerPid, controllerProcessStartedAt, updatedAt } = row;
+  if (!crossProcessWorkEnabled() || !controllerBootId || controllerBootId === currentControllerBootId()) return false;
+  if (!updatedAt || controllerPid === undefined || controllerProcessStartedAt === undefined) return true;
+  const stamp = nativeControllerOwnerStamp({ ...row, controllerBootId, controllerPid, controllerProcessStartedAt }, "native_finalization");
+  const proof = await proveOwnerGone({ ...stamp, touchedAt: updatedAt.toISOString() });
   return proof.verdict !== "gone";
 }
 
