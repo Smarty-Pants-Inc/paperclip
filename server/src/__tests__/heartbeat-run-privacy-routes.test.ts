@@ -78,7 +78,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     if (externalDatabaseUrl) await db.$client.end({ timeout: 1 });
   });
 
-  async function seedFixture() {
+  async function seedFixture(issuePrefix = "RPR") {
     const companyId = randomUUID();
     const ownerAgentId = randomUUID();
     const grantedAgentId = randomUUID();
@@ -93,7 +93,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.insert(companies).values({
       id: companyId,
       name: "Run Privacy",
-      issuePrefix: "RPR",
+      issuePrefix,
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(authUsers).values([ownerUserId, otherUserId].map((id) => ({
@@ -146,7 +146,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      identifier: "RPR-1",
+      identifier: `${issuePrefix}-1`,
       title: "Confidential email triage",
       description: "private@example.test",
       visibility: "private",
@@ -583,7 +583,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     { scenario: "late provider receipt for the earlier message", providerFirst: true },
     { scenario: "late provider receipt for a newer manually steered message", providerFirst: false },
   ])("keeps send order with a $scenario", async ({ providerFirst }) => {
-    const f = await seedFixture();
+    const f = await seedFixture(providerFirst ? "RPS" : "RPQ");
     const idPrefix = randomUUID().split("-").slice(0, 4).join("-");
     const commentId = (suffix: number) => `${idPrefix}-${String(suffix).padStart(12, "0")}`;
     const heardId = commentId(1), queuedId = commentId(2), providerReturnedId = commentId(3), afterStopId = commentId(4);
