@@ -1134,7 +1134,7 @@ export async function createApp(
     },
   );
   runtimePluginLoader = loader;
-  const stopPluginWorkerSync = startPluginWorkerSync(db, workerManager, loader);
+  const stopPluginWorkerSync = crossProcessWorkEnabled() ? startPluginWorkerSync(db, workerManager, loader) : undefined;
   workerManager.setActivationTimeoutRecovery?.(plugin => loader.requestActivationTimeoutRecovery(plugin));
   const browserUse = browserUseService(db, undefined,
     { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
@@ -1554,7 +1554,7 @@ export async function createApp(
   const shutdownAppServices = (): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
-      stopPluginWorkerSync();
+      stopPluginWorkerSync?.();
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
       unregisterMcpOwners();

@@ -68,6 +68,7 @@ import { onboardingGreetingNeeded } from "../onboarding-chat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { createWorkScheduler } from "../work-scheduler.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
@@ -275,7 +276,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
   refreshRunAdmission?: () => Promise<void> | null;
   canStartNewExternalBotWork: (agent: typeof agents.$inferSelect) => Promise<boolean>;
-  executeRun: (runId: string) => Promise<void>;
+  executeRun: (runId: string, options?: { publishStartAfterPreparation: true }) => Promise<void>;
   releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
@@ -1044,13 +1045,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
-  const pluginWorkerWaits = pluginWorkerWaitsByDb.get(db) ?? new Map<string, PluginWorkerWait>();
-  pluginWorkerWaitsByDb.set(db, pluginWorkerWaits);
-  const pluginWorkerRedispatch = createWorkScheduler();
+  const synchronizePluginWorkers = crossProcessWorkEnabled();
+  const pluginWorkerWaits = synchronizePluginWorkers ? pluginWorkerWaitsByDb.get(db) ?? new Map<string, PluginWorkerWait>() : null;
+  if (pluginWorkerWaits) pluginWorkerWaitsByDb.set(db, pluginWorkerWaits);
+  const pluginWorkerRedispatch = synchronizePluginWorkers ? createWorkScheduler() : null;
   const PLUGIN_WORKER_REDISPATCH_DELAY_MS = 1_000;
   let pluginWorkerRedispatchStopped = false;
 
   async function releaseRunForPluginWorker(run: HeartbeatRun, pending: Promise<boolean>) {
+    if (!pluginWorkerWaits || !pluginWorkerRedispatch) return;
     const wait: PluginWorkerWait = { scheduler: pluginWorkerRedispatch };
     if (!pluginWorkerRedispatchStopped) pluginWorkerWaits.set(run.id, wait);
     const clearWait = () => pluginWorkerWaits.get(run.id) === wait && pluginWorkerWaits.delete(run.id);
@@ -1072,6 +1075,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   function stopPluginWorkerRedispatch() {
+    if (!pluginWorkerWaits || !pluginWorkerRedispatch) return;
     pluginWorkerRedispatchStopped = true;
     pluginWorkerRedispatch.stop();
     for (const [runId, wait] of pluginWorkerWaits) {
@@ -1087,7 +1091,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     slots?: { refused: "agent" | "server" | null },
   ) {
     if (run.status !== "queued") return run;
-    if (pluginWorkerWaits.has(run.id)) return null;
+    if (pluginWorkerWaits?.has(run.id)) return null;
     // Every start path ends here (dispatch passes, executeRun of a queued run,
     // a delivered continuation). A server whose run admission is closed (it
     // received SIGTERM and is draining) or that yields new starts to a
@@ -2011,7 +2015,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           : null,
       },
     });
-    publishRunLifecyclePluginEvent(claimed);
+    if (!synchronizePluginWorkers) publishRunLifecyclePluginEvent(claimed);
 
     if (!nativeReviewContext && parseObject(claimed.resultJson?.configurationSupersession).state !== "ready") {
       crashPoint("wake.claim.after_run_running_before_wakeup_claimed");
@@ -2821,7 +2825,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
-      let queuedRuns = (await listQueuedRunCandidates(agentId, cutoff)).filter(run => !pluginWorkerWaits.has(run.id));
+      const candidates = await listQueuedRunCandidates(agentId, cutoff);
+      let queuedRuns = pluginWorkerWaits ? candidates.filter(run => !pluginWorkerWaits.has(run.id)) : candidates;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
@@ -2935,7 +2940,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
     function startClaimedRun(claimedRun: typeof heartbeatRuns.$inferSelect) {
-      const execution = outsideAgentDispatch(() => executeRun(claimedRun.id)).catch((err) => {
+      const execution = outsideAgentDispatch(() => synchronizePluginWorkers
+        ? executeRun(claimedRun.id, { publishStartAfterPreparation: true })
+        : executeRun(claimedRun.id)).catch((err) => {
         logger.error(
           { err, runId: claimedRun.id },
           "queued heartbeat execution failed",

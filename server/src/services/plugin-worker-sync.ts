@@ -14,6 +14,7 @@ import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 
 const PLUGIN_WORKER_PRE_LEASE_WAIT_MS = 2_000;
+const MAX_PENDING_PLUGIN_HINTS = 128;
 const runtimes = new WeakMap<PluginWorkerManager, Pick<PluginLoader, "isRuntimeCurrent" | "reconcileRuntime">>();
 
 export function startPluginWorkerSync(db: Db, manager: PluginWorkerManager, loader: PluginLoader): () => void {
@@ -22,39 +23,68 @@ export function startPluginWorkerSync(db: Db, manager: PluginWorkerManager, load
     roles: ["api", "controller"], payload: "batch",
   });
   runtimes.set(manager, loader);
-  const known = new Set<string>();
   let stopped = false;
+  let pending: Set<string> | "all" | undefined;
+  let running: Promise<void> | undefined;
+
+  function startPendingPass() {
+    if (stopped || running || !pending) return;
+    running = Promise.resolve().then(async () => {
+      while (!stopped && pending) {
+        const hints = pending;
+        pending = undefined;
+        await reconcile(hints === "all" ? undefined : hints)
+          .catch(err => logger.warn({ err }, "Could not reconcile local plugin workers"));
+      }
+    }).finally(() => {
+      running = undefined;
+      startPendingPass();
+    });
+  }
+
   const unsubscribe = subscribeDatabaseWork(db, PLUGIN_WORKER_SYNC_TOPIC, (event, hints) => {
-    if (event !== "settled") return;
-    void reconcile(hints).catch(err => logger.warn({ err }, "Could not reconcile local plugin workers"));
+    if (event !== "settled" || stopped) return;
+    if (!hints) pending = "all";
+    else if (pending !== "all") {
+      pending ??= new Set();
+      for (const hint of hints) {
+        pending.add(hint);
+        if (pending.size > MAX_PENDING_PLUGIN_HINTS) {
+          pending = "all";
+          break;
+        }
+      }
+    }
+    startPendingPass();
   });
 
   async function reconcile(hints: ReadonlySet<string> | undefined) {
     const changed = new Map<string, Set<string>>();
     if (hints) {
       for (const hint of hints) {
-        const { pluginId, companyId } = JSON.parse(hint) as { pluginId?: unknown; companyId?: unknown };
-        if (typeof pluginId !== "string") continue;
+        let parsed: { pluginId?: unknown; companyId?: unknown } | null;
+        try { parsed = JSON.parse(hint); } catch { continue; }
+        if (typeof parsed?.pluginId !== "string") continue;
+        const { pluginId, companyId } = parsed;
         const companies = changed.get(pluginId) ?? new Set<string>();
         if (typeof companyId === "string") companies.add(companyId);
         changed.set(pluginId, companies);
       }
     } else {
       const registry = await pluginRegistryService(db).list();
-      for (const id of known) changed.set(id, new Set());
+      for (const id of loader.runtimePluginIds()) changed.set(id, new Set());
       for (const row of registry) changed.set(row.id, new Set());
     }
     if (stopped || changed.size === 0) return;
     announcePluginManifestChange();
-    await Promise.all([...changed].map(async ([pluginId, companies]) => {
-      known.add(pluginId);
-      const active = await loader.reconcileRuntime(pluginId, hints ? (companies.size ? companies : undefined) : "all");
-      if (!active) known.delete(pluginId);
-    }));
+    await Promise.all([...changed].map(([pluginId, companies]) =>
+      loader.reconcileRuntime(pluginId, hints ? (companies.size ? companies : undefined) : "all")
+        .catch(err => logger.warn({ err, pluginId }, "Could not reconcile local plugin worker"))));
   }
 
   return () => {
     stopped = true;
+    pending = undefined;
     unsubscribe();
     unregister();
     runtimes.delete(manager);

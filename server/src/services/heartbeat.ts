@@ -582,6 +582,7 @@ import {
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 
 import {
@@ -1142,7 +1143,7 @@ export function heartbeatService(
     pluginWorkerManager: options.pluginWorkerManager,
     enterShutdown: () => {
       shutdownInProgress = true;
-      heartbeatQueue.stopPluginWorkerRedispatch();
+      if (crossProcessWorkEnabled()) heartbeatQueue.stopPluginWorkerRedispatch();
     },
     scheduleBoundedRetryForRun,
     appendRunEvent,
@@ -1996,6 +1997,7 @@ export function heartbeatService(
       nativeLeaseOwner?: string;
       nativeRestartRecovery?: NativeRestartRecoveryClaim;
       portablePreparationLeaseId?: string;
+      publishStartAfterPreparation?: true;
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
     } = {},
   ) {
@@ -2040,7 +2042,7 @@ export function heartbeatService(
   async function executeRunAttempt(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
-      onNativeExecutionLeaseAcquired?: () => Promise<void> },
+      publishStartAfterPreparation?: true; onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
@@ -2065,6 +2067,7 @@ export function heartbeatService(
     if (!run) return;
     if (run.status !== "queued" && run.status !== "running") return;
 
+    let publishStartAfterPreparation = runOptions.publishStartAfterPreparation === true;
     if (run.status === "queued") {
       const claimed = await claimQueuedRun(run);
       if (!claimed) {
@@ -2072,6 +2075,7 @@ export function heartbeatService(
         return;
       }
       run = claimed;
+      publishStartAfterPreparation = crossProcessWorkEnabled();
     }
 
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
@@ -3012,11 +3016,12 @@ export function heartbeatService(
         return { ...selection, sourceWorkspaceConfig };
       };
       let workspaceSelection = await selectWorkspace();
-      if (!runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
+      if (crossProcessWorkEnabled() && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
         pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
           options.pluginWorkerManager, executionControl.controller.signal);
         if (pluginWorkerWait) return;
       }
+      if (publishStartAfterPreparation) publishRunLifecyclePluginEvent(run);
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, issueLaunchConfiguration: issueContext,
