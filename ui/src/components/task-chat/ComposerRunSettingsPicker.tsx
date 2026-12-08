@@ -259,7 +259,7 @@ export function ComposerRunSettingsPicker({
 
   const chooseAssignee = (value: string) => {
     if (value) trackRecentAssigneeSelection(value, companyId);
-    if (value !== assigneeValue) {
+    if (value !== assigneeValue || value === "") {
       onAssigneeChange(value);
       onSettingsChange(null);
     }
