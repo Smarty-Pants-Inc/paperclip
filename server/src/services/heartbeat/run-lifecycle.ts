@@ -2380,9 +2380,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const prepared = events.map((event) => prepareRunEvent(run, event, eventAt, currentUserRedactionOptions));
     const receipts = await appendHeartbeatRunEventBatch(db, prepared.map(({ input }) => input));
+    // Publish every committed row, as single appends would: a listener that throws on one
+    // receipt must not keep the later receipts of the same batch from live clients.
+    let publishFailed = false;
+    let publishError: unknown;
     for (const [index, receipt] of receipts.entries()) {
-      publishRunEvent(run, prepared[index]!, receipt);
+      try {
+        publishRunEvent(run, prepared[index]!, receipt);
+      } catch (error) {
+        if (!publishFailed) publishError = error;
+        publishFailed = true;
+      }
     }
+    if (publishFailed) throw publishError;
   }
 
   async function persistRunProcessMetadata(
