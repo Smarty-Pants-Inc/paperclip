@@ -99,14 +99,6 @@ function newerPersonComment(binding: MonitorBinding, finishedAt: Date) {
     sql`length(trim(${issueComments.body})) > 0`);
 }
 
-// A committed comment can invalidate a machine decision before its wake has
-// been admitted. Only the receipt-backed reader below grants person authority.
-export async function hasNewerMonitorPersonComment(db: Db, binding: MonitorBinding, finishedAt: Date) {
-  const [comment] = await db.select({ id: issueComments.id }).from(issueComments)
-    .where(newerPersonComment(binding, finishedAt)).limit(1);
-  return Boolean(comment);
-}
-
 export type NativeSupersededMonitorWait = {
   agentId: string; resultId: string; wakeId: string; commentId: string; successorRunId: string | null;
 };

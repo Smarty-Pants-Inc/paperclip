@@ -29,7 +29,7 @@ import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
-import { hasNewerMonitorPersonComment, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { LOST_MONITOR_WAIT, readNativeMonitorRecoveryHandoff, type NativeMonitorRecoveryHandoff } from "./native-monitor-recovery-handoff.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
@@ -1954,7 +1954,6 @@ export async function commitNativeStatusDecision(input: {
           reasonCode !== (isConversation(issue) ? "conversation_turn_finished" : "scheduled_monitor_superseded") ||
           input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
           input.decision.effects.length !== 0 || input.requireSupersededMonitorWait || !run.finishedAt ||
-          await hasNewerMonitorPersonComment(tx as unknown as Db, { ...input, agentId: expected.agentId }, run.finishedAt) ||
           await readNativeSupersededMonitorWait(tx as unknown as Db, { ...input, agentId: expected.agentId }, issue, true) ||
           !await readNativeMonitorRecoveryHandoff(tx as unknown as Db, { ...input, agentId: expected.agentId,
             resultId: expected.resultId, sourceAssessmentId: expected.assessmentId,
