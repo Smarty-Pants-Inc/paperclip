@@ -9,8 +9,8 @@ export function registerScheduledWork(
   coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">,
   options: {
     retryMs: number;
-    tickAgentTimers: (signal: AbortSignal, canContinue: () => boolean) => Promise<unknown>;
-    nextAgentTimerAt: (canContinue: () => boolean) => Promise<number | null>;
+    tickAgentTimers: (signal: AbortSignal, canContinue?: () => boolean) => Promise<unknown>;
+    nextAgentTimerAt: (canContinue?: () => boolean) => Promise<number | null>;
     tickIssueMonitors: (signal: AbortSignal) => Promise<unknown>;
     nextIssueMonitorAt: () => Promise<number | null>;
     tickRoutines: (signal: AbortSignal) => Promise<unknown>;
@@ -31,36 +31,53 @@ export function registerScheduledWork(
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
   });
-  const elect = crossProcessWorkEnabled();
-  const mayRunTimers = () => !elect || isAgentTimerLeader();
-  const canRunTimers = () => options.canRun() && readTaskDrain(new Date()) === null;
-  const canContinueTimers = () => canRunTimers() && mayRunTimers();
-  let unsubscribe: (() => void) | undefined;
-  const timers = registerDeadlineWork(coordinator, DELIVERY_QUEUES.agentTimers, {
-    run: async signal => {
-      if (mayRunTimers()) await options.tickAgentTimers(signal, canContinueTimers);
-    },
-    next: () => mayRunTimers() ? options.nextAgentTimerAt(canContinueTimers) : Promise.resolve(null),
-    canRun: canRunTimers,
-    onStop: () => unsubscribe?.(),
+  const timerTask = {
+    run: options.tickAgentTimers,
+    next: options.nextAgentTimerAt,
+    canRun: () => options.canRun() && readTaskDrain(new Date()) === null,
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
     minimumSpacingMs: options.retryMs,
-  });
-  if (elect) {
-    let elected = mayRunTimers();
-    unsubscribe = subscribeRunControllerReadiness(() => {
-      const next = mayRunTimers();
-      if (next === elected) return;
-      elected = next;
-      timers.wake();
-    });
+  };
+  if (!crossProcessWorkEnabled()) {
+    return { routines, monitors, timers: registerDeadlineWork(coordinator, DELIVERY_QUEUES.agentTimers, timerTask) };
   }
+  const canContinue = () => timerTask.canRun() && timerLeadership() === "leader";
+  let unsubscribe: (() => void) | undefined;
+  const timers = registerDeadlineWork(coordinator, DELIVERY_QUEUES.agentTimers, {
+    ...timerTask,
+    run: async signal => {
+      if (canContinue()) await options.tickAgentTimers(signal, canContinue);
+    },
+    next: async () => {
+      const status = timerLeadership();
+      if (status === "standby") return null;
+      if (status === "unready") return Date.now() + options.retryMs;
+      let interrupted = false;
+      const deadline = await options.nextAgentTimerAt(() => {
+        if (!canContinue()) interrupted = true;
+        return !interrupted;
+      });
+      if (interrupted || timerLeadership() !== "leader") {
+        return timerLeadership() === "standby" ? null : Date.now() + options.retryMs;
+      }
+      return deadline;
+    },
+    onStop: () => unsubscribe?.(),
+  });
+  let elected = timerLeadership() === "leader";
+  unsubscribe = subscribeRunControllerReadiness(() => {
+    const next = timerLeadership() === "leader";
+    if (next !== elected) timers.wake();
+    elected = next;
+  });
   return { routines, monitors, timers };
 }
 
-function isAgentTimerLeader(): boolean {
+function timerLeadership() {
   const { self, peers } = readRunControllerReadiness();
-  return self !== null && !peers.some(peer => peer.epoch < self.epoch
-    || peer.epoch === self.epoch && peer.bootId < self.bootId);
+  if (!self) return "unready";
+  if (!self.timerWorker || peers.some(peer => peer.timerWorker && (peer.epoch < self.epoch
+    || peer.epoch === self.epoch && peer.bootId < self.bootId))) return "standby";
+  return "leader";
 }

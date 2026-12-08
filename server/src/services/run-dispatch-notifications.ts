@@ -8,12 +8,14 @@ export type QueuedRunAgentScope = { companyId: string; agentId?: string };
 export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
-  const targeted = crossProcessWorkEnabled() && !scope?.everyTask;
-  const hint = scope && serverRunLimit() === null ? {
-    companyId: scope.companyId,
-    ...(targeted && (scope.agentId ? { agentId: scope.agentId } : scope.runId ? { runId: scope.runId } : {})),
-  } : undefined;
-  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch, hint ? JSON.stringify(hint) : "*");
+  const unlimited = serverRunLimit() === null;
+  if (crossProcessWorkEnabled() && unlimited && scope && !scope.everyTask && (scope.agentId || scope.runId)) {
+    const hint = scope.agentId ? { companyId: scope.companyId, agentId: scope.agentId } : { companyId: scope.companyId, runId: scope.runId };
+    await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch, JSON.stringify(hint));
+    return;
+  }
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
+    scope && unlimited ? JSON.stringify({ companyId: scope.companyId }) : "*");
 }
 
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {

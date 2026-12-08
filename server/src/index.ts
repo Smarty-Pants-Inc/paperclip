@@ -1384,12 +1384,14 @@ async function startServerWithDatabaseTeardown(
   // leaves new run starts to it (and starts them again if this server stops).
   // Only where servers overlap and hear each other's notifications.
   const crossProcessRunStarts = crossProcessWork && mayOwnRuns;
+  let timerWorkerRegistered = false;
   const volumeFreeRunHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled;
   const runStartHandover = crossProcessRunStarts || volumeFreeRunHandover
     ? createRunStartHandover({
       db: db as any,
       coordinator: deliveryWork,
       crossProcessWork: crossProcessRunStarts,
+      hasTimerWorker: crossProcessRunStarts ? () => timerWorkerRegistered : undefined,
       canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
         && readTaskDrain(new Date()) === null,
       onResume: () => {
@@ -2133,12 +2135,12 @@ async function startServerWithDatabaseTeardown(
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async (signal, canContinue) => {
-          const result = await heartbeat.tickAgentTimers(new Date(),
-            () => !signal.aborted && canContinue() && readTaskDrain(new Date()) === null && !isWarmStandby() && !heartbeatSchedulerStopped);
+          const result = await heartbeat.tickAgentTimers(new Date(), canContinue ? () => !signal.aborted && canContinue()
+            : () => !signal.aborted && readTaskDrain(new Date()) === null && !isWarmStandby() && !heartbeatSchedulerStopped);
           if (result.enqueued > 0) logger.info({ ...result }, "heartbeat timer tick enqueued runs");
         },
         canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-        nextAgentTimerAt: canContinue => heartbeat.nextAgentTimerAt(new Date(), canContinue),
+        nextAgentTimerAt: canContinue => canContinue ? heartbeat.nextAgentTimerAt(new Date(), canContinue) : heartbeat.nextAgentTimerAt(),
         nextIssueMonitorAt: () => heartbeat.nextIssueMonitorAt(),
         tickIssueMonitors: signal => heartbeat.tickIssueMonitors(new Date(),
           () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped),
@@ -2148,6 +2150,7 @@ async function startServerWithDatabaseTeardown(
           if (result.triggered > 0) logger.info({ ...result }, "routine scheduler tick enqueued runs");
         }),
       });
+      if (crossProcessRunStarts) timerWorkerRegistered = true;
       idleDeadlineOwners.quota = bindIdleDeadlineOwner(scheduled.monitors.reconciliationSnapshot, readIdleQuotaSchedule,
         snapshot => ({ issueWaits: snapshot.issueWaits }));
       trackHeartbeatSchedulerWork(Promise.all([scheduled.timers.ready, scheduled.monitors.ready, scheduled.routines.ready]));

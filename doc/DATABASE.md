@@ -456,8 +456,9 @@ The controller reads the durable queue on notification or reconnect.
 
 With cross-process work enabled, queued-run wakes can name an agent or run.
 Startup, reconnect, and company-wide policy changes still reconcile broadly.
-Agent timer discovery runs on the ready controller with the lowest lease
-creation epoch (boot ID breaks ties). A readiness change triggers fresh
+Agent timer discovery runs on the ready controller with a registered timer
+worker and the lowest lease creation epoch (boot ID breaks ties). Controllers
+without that worker can still claim queued runs. A readiness change triggers fresh
 schedule discovery; the existing database claim still protects each due slot.
 Issue monitors and routine schedules are not part of this election.
 
