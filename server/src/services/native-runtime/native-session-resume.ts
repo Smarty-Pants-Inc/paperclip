@@ -348,7 +348,6 @@ async function isUnstartedInheritedFollowUp(
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
-      identity.companyId !== input.companyId || identity.agentId !== input.agentId || identity.issueId !== input.issueId ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
   return nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true });
@@ -367,6 +366,13 @@ export async function nativeRunHasNoProviderWork(db: Db,
     dispatchHandedOffAt: sql<unknown>`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}'`,
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
+    ...(options.allowProcessStartup && {
+      status: heartbeatRuns.status,
+      cancellationSource: sql<string | null>`${heartbeatRuns.resultJson}#>>'{cancellation,source}'`,
+      personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
+        (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
+      beforeStart: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{nativeCancellation,beforeStart}' = 'true'::jsonb`,
+    }),
     phase: nativeRunFinalizations.phase,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -391,6 +397,24 @@ export async function nativeRunHasNoProviderWork(db: Db,
   // record at all. Absence of actual work, not the failure label, is the proof.
   const recovery = record(evidence?.executionRecovery);
   const checkpoint = record(evidence?.profile?.sessionCheckpoint);
+  if (options.allowProcessStartup && evidence) {
+    const identity = record(checkpoint.identity);
+    const startup = record(evidence.startupCleanup);
+    const hasCleanup = evidence.startupCleanup != null;
+    if (hasCleanup && (startup.schema !== "paperclip.native-startup-cleanup.v1" || startup.runId !== runId ||
+        startup.state !== "complete" || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null)) return false;
+
+    // A person's Stop or an ordinary failed startup has no timeout proof. Keep its full checkpoint binding.
+    const ordinary = (evidence.status === "cancelled" && evidence.personStop === true) || (!hasCleanup && (
+      evidence.status === "failed" || (evidence.cancellationSource !== "control_plane" &&
+        (evidence.beforeStart === true || (recovery.kind === "bootstrap" && recovery.providerWorkStarted === false)))));
+    if (!(["companyId", "agentId", "issueId"] as const).every(key =>
+      identity[key] === input[key] || (!ordinary && identity[key] === undefined))) return false;
+    // Only a settled timeout can use a checkpoint bound by run and session alone.
+    if (!ordinary && (evidence.status !== "cancelled" || !hasCleanup || startup.beforeProviderWork !== true ||
+        identity.runId !== runId || checkpoint.cursor !== null || evidence.profile?.nativeControllerRecovery != null ||
+        evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
+  }
   return Boolean(evidence && (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
     evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
