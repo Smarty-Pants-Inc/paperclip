@@ -4,6 +4,8 @@ import { logger } from "../middleware/logger.js";
 import {
   currentControllerBootId, currentProcessSpaceHash, onControllerStamp,
 } from "./controller-process-identity.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { readRunControllerReadiness } from "./run-start-handover.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
@@ -244,22 +246,30 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 
-/**
- * The lease state of another boot, for a record it last wrote at `touchedAt`. The boot's last
- * sign of life is the later of its lease expiry and that write plus the TTL (a boot that resumed
- * after an idle lapse renews on its first stamp). Within the grace after it, the owner is still
- * treated as alive so the record stays watched; past it, the boot is fenced (only by a newer
- * epoch) and its records are gone. A boot that held work exits before this point.
- */
+function mayFenceBoot(epoch: number, crossProcess: boolean) {
+  const older = sql`${controllerInstances.epoch} < ${epoch}`;
+  const self = crossProcess ? readRunControllerReadiness().self : null;
+  if (!self || self.epoch !== epoch) return older;
+  return sql`(${older} or (${controllerInstances.bootId} <> ${self.bootId}
+    and ${controllerInstances.dispatchingAt} is not null and ${controllerInstances.dispatchLeaseExpiresAt} is not null
+    and exists (select 1 from controller_instances prover where prover.boot_id = ${self.bootId}
+      and prover.dispatching_at is not null and prover.dispatch_lease_expires_at > now()
+      and prover.fenced_at is null and prover.stopped_at is null)))`;
+}
+
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
   options: { readOnly?: boolean } = {}): Promise<ControllerInstanceState | null> {
+  const crossProcess = crossProcessWorkEnabled();
+  const expires = crossProcess ? sql`greatest(${controllerInstances.leaseExpiresAt},
+    case when ${controllerInstances.dispatchingAt} is not null then ${controllerInstances.dispatchLeaseExpiresAt} end)`
+    : controllerInstances.leaseExpiresAt;
+  const pastGrace = sql<boolean>`greatest(${expires}, ${touchedAt?.toISOString() ?? null}::timestamptz
+    + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval) < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`;
   const [row] = await db.select({
     fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
     stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
-    live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
-    pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
-      ${touchedAt?.toISOString() ?? null}::timestamptz + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
-      < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
+    live: sql<boolean>`${expires} > now()`,
+    pastGrace,
   }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
   if (!row) return null;
   if (row.stopped) return "stopped";
@@ -269,15 +279,11 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
   if (!row.pastGrace) return "grace";
   // A read-only pass reports; only a mutating pass fences (or creates this boot's row).
   if (options.readOnly) return "expired";
-  // Only a boot that holds a lease row of its own may fence, and only an older epoch.
   const epoch = await ownEpoch();
   if (epoch === null) return "expired";
   const [fenced] = await db.update(controllerInstances).set({ fencedAt: sql`now()`, fencedByEpoch: epoch })
     .where(and(eq(controllerInstances.bootId, bootId), isNull(controllerInstances.fencedAt), isNull(controllerInstances.stoppedAt),
-      sql`greatest(${controllerInstances.leaseExpiresAt}, ${touchedAt.toISOString()}::timestamptz
-        + ${`${CONTROLLER_LEASE_TTL_MS} milliseconds`}::interval)
-        < now() - ${`${CONTROLLER_LEASE_FENCE_GRACE_MS} milliseconds`}::interval`,
-      sql`${controllerInstances.epoch} < ${epoch}`))
+      pastGrace, mayFenceBoot(epoch, crossProcess)))
     .returning({ bootId: controllerInstances.bootId });
   if (fenced) return "fenced";
   const [after] = await db.select({ fenced: sql<boolean>`${controllerInstances.fencedAt} is not null` })
