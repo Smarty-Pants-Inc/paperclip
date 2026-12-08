@@ -93,6 +93,9 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
 
 export type QueuedRunRedrivePlan = { companyIds: string[]; nextAt: number | null };
 
+const companyRedrivePlan = (companyIds: string[], nextAt: number | null) => ({ companyIds, nextAt });
+const scopedRedrivePlan = (hints: string[], nextAt: number | null) => ({ hints, nextAt });
+
 export function queuedRunScopeKey({ companyId, agentId }: QueuedRunAgentScope): string {
   return JSON.stringify(agentId === undefined ? { companyId } : { companyId, agentId });
 }
@@ -103,40 +106,41 @@ export function queuedRunScopeKey({ companyId, agentId }: QueuedRunAgentScope): 
  * never reads another company's queue. */
 export function createQueuedRunRedriveSchedule(now: () => number = Date.now) {
   const tracked = new Map<string, { run: UndispatchedQueuedRun; count: number; dueAt: number }>();
-  function refreshWhere(matches: (run: UndispatchedQueuedRun) => boolean, runs: readonly UndispatchedQueuedRun[]) {
+  function refreshKeys<T>(scope: "all" | ReadonlySet<string>, runs: readonly UndispatchedQueuedRun[], byAgent: boolean,
+    plan: (keys: string[], nextAt: number | null) => T): T {
     const current = now();
     const live = new Set(runs.map(run => run.runId));
     for (const [runId, entry] of tracked) {
-      if (matches(entry.run) && !live.has(runId)) tracked.delete(runId);
+      if (live.has(runId)) continue;
+      if (scope === "all" || (byAgent
+        ? scope.has(queuedRunScopeKey({ companyId: entry.run.companyId })) || scope.has(queuedRunScopeKey(entry.run))
+        : scope.has(entry.run.companyId))) tracked.delete(runId);
     }
     for (const run of runs) {
       const prior = tracked.get(run.runId);
       tracked.set(run.runId, prior ? { ...prior, run }
         : { run, count: 0, dueAt: run.createdAt.getTime() + QUEUED_RUN_REDRIVE_AFTER_MS });
     }
-    const due: UndispatchedQueuedRun[] = [];
+    const due = new Set<string>();
     let nextAt: number | null = null;
     for (const [runId, entry] of tracked) {
       let dueAt = entry.dueAt;
       if (entry.dueAt <= current) {
-        due.push(entry.run);
+        due.add(byAgent ? queuedRunScopeKey(entry.run) : entry.run.companyId);
         tracked.set(runId, { ...entry, count: entry.count + 1,
           dueAt: current + Math.min(QUEUED_RUN_REDRIVE_AFTER_MS * 2 ** entry.count, QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS) });
         dueAt = current + QUEUED_RUN_REDRIVE_DELAY_MS;
       }
       nextAt = nextAt === null ? dueAt : Math.min(nextAt, dueAt);
     }
-    return { due, nextAt };
+    return plan([...due], nextAt);
   }
   return {
     refresh(scope: "all" | ReadonlySet<string>, runs: readonly UndispatchedQueuedRun[]): QueuedRunRedrivePlan {
-      const { due, nextAt } = refreshWhere(run => scope === "all" || scope.has(run.companyId), runs);
-      return { companyIds: [...new Set(due.map(run => run.companyId))], nextAt };
+      return refreshKeys(scope, runs, false, companyRedrivePlan);
     },
-    refreshScoped(scope: "all" | ReadonlyMap<string, QueuedRunAgentScope>, runs: readonly UndispatchedQueuedRun[]) {
-      const { due, nextAt } = refreshWhere(run => scope === "all" || scope.has(queuedRunScopeKey({ companyId: run.companyId }))
-        || scope.has(queuedRunScopeKey(run)), runs);
-      return { hints: [...new Set(due.map(queuedRunScopeKey))], nextAt };
+    refreshScoped(scope: "all" | ReadonlySet<string>, runs: readonly UndispatchedQueuedRun[]) {
+      return refreshKeys(scope, runs, true, scopedRedrivePlan);
     },
   };
 }

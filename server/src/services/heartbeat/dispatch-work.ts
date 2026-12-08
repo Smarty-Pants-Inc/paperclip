@@ -33,10 +33,11 @@ export function registerRunDispatchWork(
     },
     next: () => suppressed ? Promise.resolve(null) : owner.nextScheduledRetryAt(),
   });
-  const scopes = new Set<string>(["*"]);
-  const redrive = createQueuedRunRedriveSchedule();
   const scoped = crossProcessWorkEnabled();
-  let dispatched: "all" | Map<string, QueuedRunAgentScope> = new Map();
+  const Hints = scoped ? BoundedDispatchHints : Set<string>;
+  const scopes = new Hints(["*"]);
+  const redrive = createQueuedRunRedriveSchedule();
+  let dispatched: "all" | Set<string> = new Hints();
   let unsubscribeRefresh: (() => void) | undefined;
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
@@ -60,16 +61,21 @@ export function registerRunDispatchWork(
           return;
         }
         try {
-          const hint = dispatchScope(requested[index]!, scoped);
-          let scope: QueuedRunAgentScope | undefined;
-          if (hint) {
-            const agentId = hint.agentId ?? (hint.runId ? await owner.resolveQueuedRunAgent?.(hint.companyId, hint.runId) : undefined);
-            if (hint.runId && !agentId) continue;
-            scope = agentId ? { companyId: hint.companyId, agentId } : { companyId: hint.companyId };
+          const hint = requested[index]!;
+          let scope: RunDispatchScope | undefined;
+          if (scoped) {
+            scope = dispatchScope(hint);
+            if (scope?.runId) {
+              const agentId = await owner.resolveQueuedRunAgent?.(scope.companyId, scope.runId);
+              if (!agentId) continue;
+              scope = { companyId: scope.companyId, agentId };
+            }
+          } else {
+            scope = hint === "*" ? undefined : JSON.parse(hint) as RunDispatchScope;
           }
           await owner.resumeQueuedRunsAfterDrain(scope);
           if (!scope) dispatched = "all";
-          else if (dispatched !== "all") dispatched.set(queuedRunScopeKey(scope), scope);
+          else if (dispatched !== "all") dispatched.add(scoped ? queuedRunScopeKey(scope) : scope.companyId);
         } catch (error) {
           for (const hint of requested.slice(index)) scopes.add(hint);
           throw error;
@@ -79,24 +85,31 @@ export function registerRunDispatchWork(
     next: async () => {
       if (!owner.listUndispatchedQueuedRuns) return owner.localDispatch ? nextAffinityAt() : null;
       const list = owner.listUndispatchedQueuedRuns;
-      const refreshed = dispatched;
-      dispatched = new Map();
+      const refreshed = dispatched === "all" || (scoped && dispatched.has("*")) ? "all" : dispatched;
+      dispatched = new Hints();
       const keep = () => {
         if (refreshed === "all" || dispatched === "all") dispatched = "all";
-        else for (const [key, scope] of refreshed) dispatched.set(key, scope);
+        else for (const key of refreshed) dispatched.add(key);
       };
       let nextAt: number | null;
       try {
         if (await owner.schedulingSuppressed()) { keep(); return null; }
-        const runs = refreshed === "all" ? await list()
-          : (await Promise.all([...refreshed.values()].map(scope => list(scope)))).flat();
         if (scoped) {
+          const runs = refreshed === "all" ? await list() : [];
+          if (refreshed !== "all") {
+            for (const hint of refreshed) {
+              const rows = await list(JSON.parse(hint) as QueuedRunAgentScope);
+              for (const row of rows) runs.push(row);
+            }
+          }
           const plan = redrive.refreshScoped(refreshed, runs);
           for (const hint of plan.hints) scopes.add(hint);
           nextAt = plan.nextAt;
         } else {
-          const plan = redrive.refresh(refreshed === "all" ? "all" : new Set([...refreshed.values()].map(scope => scope.companyId)), runs);
-          for (const companyId of plan.companyIds) scopes.add(queuedRunScopeKey({ companyId }));
+          const runs = refreshed === "all" ? await list()
+            : (await Promise.all([...refreshed].map(companyId => list({ companyId })))).flat();
+          const plan = redrive.refresh(refreshed, runs);
+          for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
           nextAt = plan.nextAt;
         }
       } catch (error) {
@@ -134,9 +147,19 @@ export function registerRunDispatchWork(
 
 const isUuid = (id: unknown): id is string => typeof id === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
 
-function dispatchScope(hint: string, scoped: boolean): RunDispatchScope | undefined {
+class BoundedDispatchHints extends Set<string> {
+  override add(hint: string): this {
+    if (this.has("*")) return this;
+    if (hint === "*" || (this.size >= 128 && !this.has(hint))) {
+      this.clear();
+      return super.add("*");
+    }
+    return super.add(hint);
+  }
+}
+
+function dispatchScope(hint: string): RunDispatchScope | undefined {
   if (hint === "*") return undefined;
-  if (!scoped) return { companyId: (JSON.parse(hint) as RunDispatchScope).companyId };
   try {
     const scope = JSON.parse(hint) as RunDispatchScope | null;
     if (!scope || !isUuid(scope.companyId)) return undefined;
