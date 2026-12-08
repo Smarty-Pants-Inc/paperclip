@@ -599,8 +599,9 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
 export function createBoardQueuedCommentSteering(db: Db) {
   const adapter = createQueuedCommentSteeringAdapter(db);
   const local = createSteerQueuedComment(adapter);
+  if (!crossProcessWorkEnabled()) return local;
   return async (input: SteerQueuedCommentInput, authority?: SteeringAuthority) => {
-    if (!authority || !crossProcessWorkEnabled()) return local(input);
+    if (!authority) return local(input);
     const target: SteerQueuedCommentInput = {
       issue: { id: input.issue.id, companyId: input.issue.companyId },
       actor: { actorType: "user", actorId: authority.userId, agentId: null, runId: null, agentApiKeyId: null },

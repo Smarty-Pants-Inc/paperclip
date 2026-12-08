@@ -168,5 +168,5 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
     hasPending: async () => false,
   });
   const unsubscribe = subscribeNativeCommandOwnerAttachment(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); await worker.stop(); } };
+  return { ready: worker.ready, async stop() { unsubscribe?.(); await worker.stop(); } };
 }

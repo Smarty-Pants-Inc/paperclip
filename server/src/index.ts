@@ -1119,7 +1119,9 @@ async function startServerWithDatabaseTeardown(
   const runtimeResponseDelivery = ownsNativeCommands ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
   const steeringDelivery = mayOwnRuns && crossProcessWork ? registerBoardQueuedCommentSteering(db as any, deliveryWork) : null;
   await deploymentHints?.ready();
-  await Promise.all([cancellationDelivery?.ready, runtimeResponseDelivery?.ready, steeringDelivery?.ready]);
+  await cancellationDelivery?.ready;
+  await runtimeResponseDelivery?.ready;
+  if (steeringDelivery) await steeringDelivery.ready;
 
   let startupListenerBound = false;
   try {
