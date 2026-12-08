@@ -1,0 +1,1 @@
+ALTER TABLE "controller_instances" ADD COLUMN IF NOT EXISTS "timer_worker" boolean;

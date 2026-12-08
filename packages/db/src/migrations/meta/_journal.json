@@ -3655,6 +3655,13 @@
       "when": 1796747236932,
       "tag": "0523_brave_black_bird",
       "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1796749974257,
+      "tag": "0524_cuddly_nitro",
+      "breakpoints": true
     }
   ]
 }
