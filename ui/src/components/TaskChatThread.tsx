@@ -4795,7 +4795,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A person-stopped older run must not hide Retry for a later ordinary message.
   const blockedCapabilityIsCurrent = latestRun && props.interruption?.observedRunId === latestRun.id &&
     (!latestUserComment || toMs(latestUserComment.createdAt) <= toMs(blockedNoticeRun?.finishedAt ?? latestRun.createdAt));
-  const blockedChatNotice = blockedChat && !(repairRunId && blockedCapabilityIsCurrent && owedMessage) ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
+  // Page recovery owns Retry for this saved input regardless of when the failed run finished.
+  const blockedChatNotice = blockedChat && !(repairRunId && owedMessage) ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
     presentation={!retryAllowed || blockedCapabilityIsCurrent ? props.interruption : null}
     observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
     issueId={issueId ?? undefined}
