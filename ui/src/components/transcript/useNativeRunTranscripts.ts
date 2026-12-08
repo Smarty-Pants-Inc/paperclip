@@ -5,6 +5,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { QueryClientContext } from "@tanstack/react-query";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
+import { errorCodes } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
 import { readTranscriptRequest } from "./read-transcript-request";
@@ -275,7 +276,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           });
         } catch (error) {
           if (cancelled) return;
-          failed = true;
+          // Missing stored activity is not a transport failure. Leave Retry to the reader.
+          failed = !errorCodes(error).includes("native_run_activity_missing");
           setErrorsByRun((previous) => {
             if (previous.has(run.id)) return previous;
             const next = new Map(previous);
