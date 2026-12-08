@@ -163,17 +163,28 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(savedWake).toEqual(wake);
     expect(JSON.stringify(savedWake)).not.toBe(JSON.stringify(wake));
     const readState = { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id) };
-    if (chars > 100) {
-      expect(() => budgetNativeFreshFallback(input, savedWake, readState)).toThrow(expect.objectContaining({
-        code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "unread_messages" }),
-      }));
-      expect(input.task.prompt).toBe(originalPrompt);
-      expect((savedWake as typeof wake).executionContinuation.messages).toEqual(messages);
-      console.info(JSON.stringify({ jsonbFallback: "fresh-refused-old-generation-cuts", chars, unicodeKeys, messagesKept: messages.length }));
-      return;
-    }
     const bounded = budgetNativeFreshFallback(input, savedWake, readState);
-    expect(input.task.prompt).toBe(originalPrompt);
+    if (chars > 100) {
+      expect(input.task.prompt).not.toBe(originalPrompt);
+      expect(bounded!.messages.length).toBeLessThan(messages.length);
+      expect(bounded!.messages).toContainEqual(messages[30]);
+      const omitted = messages.filter(message => !bounded!.messages.some(retained => retained.id === message.id));
+      expect(omitted.length).toBeGreaterThan(0);
+      expect(omitted.every(message => message.authorType === "agent")).toBe(true);
+      expect(bounded!.coverage).toMatchObject({ truncated: true, nativeSessionId: "session",
+        omittedMessages: omitted.length, omittedCompletedActions: 0, shortenedCompletedActions: 0,
+        omitted: omitted.map(({ id, updatedAt }) => ({ id, updatedAt })) });
+      expect(bounded!.completedActions).toEqual(continuation.completedActions);
+      expect(input.task.prompt).toContain("History was cut for this turn:");
+      expect(input.task.prompt).toContain("0 receipts omitted");
+      expect(input.task.prompt).toContain('call_api with operationId="GET /api/issues/{id}/comments/{commentId}"');
+    } else {
+      expect(input.task.prompt).toBe(originalPrompt);
+      expect(bounded).toEqual(continuation);
+    }
+    expect(savedWake).toEqual(wake);
+    expect((savedWake as typeof wake).executionContinuation.messages).toEqual(messages);
+    expect((await readRun(f.runId)).contextSnapshot!.paperclipWake).toEqual(wake);
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
     expect(input.task.prompt.split(body)).toHaveLength(2);
     expect(input.task.prompt).toContain(body);

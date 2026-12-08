@@ -30,7 +30,7 @@ export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "description-once-1";
+export const NATIVE_TURN_BUILD_REVISION = "fresh-history-cut-1";
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -199,11 +199,12 @@ export function nativeSessionHandoffMaxBytes(promptOrEnvelope: string | object):
 export type NativeContinuationReadState = {
   lastRunAt: string | null;
   readCommentIds: string[];
+  owedComments?: Array<{ id: string; updatedAt: string }>;
   nativeSessionId?: string | null;
   providerSessionId?: string | null;
 };
 export type NativeContinuationCoverage = ExecutionContinuationEnvelope["coverage"] & {
-  omitted?: Array<{ id: string; updatedAt: string }>;
+  omitted?: Array<{ id: string; updatedAt: string; read?: boolean }>;
   nativeSessionId?: string;
   providerSessionId?: string;
 };
@@ -248,6 +249,7 @@ export function boundNativeExecutionContinuation(
   isReadOperation: (operationId: string) => boolean = () => false,
   refusalCause?: NativePromptRefusalCause | (() => NativePromptRefusalCause),
   isWriteOperation: (operationId: string) => boolean = () => false,
+  fresh = false,
 ): ExecutionContinuationEnvelope {
   if (measure(original) <= NATIVE_TURN_KNOWN_MAX_BYTES) return original;
   const continuation = { ...original, messages: [...original.messages], completedActions: [...(original.completedActions ?? [])],
@@ -276,33 +278,43 @@ export function boundNativeExecutionContinuation(
     return { ...identity(resource), ...Object.fromEntries(Object.entries(resource)
       .filter(([, child]) => findable(record(child))).map(([key, child]) => [key, identity(child)])) };
   };
-  for (const write of [false, true]) for (const { receipt, index, serialized, bytes } of receipts) {
+  for (const pass of fresh ? ["read", "write", "unconfirmed"] : ["read", "write"]) for (const { receipt, index, serialized, bytes } of receipts) {
+    const write = pass !== "read";
     if (write ? isReadOperation(receipt.operationId) || !isWriteOperation(receipt.operationId) : !isReadOperation(receipt.operationId)) continue;
     const result = record(receipt.result);
     if (result.resultOmittedForSize === true) continue;
-    // Failed/unknown writes are evidence, not successful save receipts. Keep
-    // their errors, outcome and retry guidance whole, even under size pressure.
-    if (write && (result.ok !== true || result.status !== undefined
+    // Only a fresh turn can shorten an unconfirmed write, and never call it a save.
+    const unconfirmed = write && (result.ok !== true || result.status !== undefined
       && !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
-      || result.outcome === "unknown" || result.error)) continue;
-    if (write && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
-    const topIdentity = write ? identity(result) : {};
-    const dataIdentity = write ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
+      || result.outcome === "unknown" || Boolean(result.error));
+    if (unconfirmed !== (pass === "unconfirmed")) continue;
+    if (write && !unconfirmed && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
+    const topIdentity = write && !unconfirmed ? identity(result) : {};
+    const dataIdentity = write && !unconfirmed ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
     const hasResourceIdentity = (value: Record<string, unknown>) => findable(value) || Object.values(value).some(child => findable(record(child)));
     // Every bulk target must remain findable. In particular, never hide the
     // targets after the 20-element cap behind a misleading re-read note.
     if (write && Array.isArray(dataIdentity) && !dataIdentity.every(hasResourceIdentity)) continue;
     const artifact = record(result.artifact);
-    if (write && !findable(topIdentity) && !(Array.isArray(dataIdentity)
+    if (write && !unconfirmed && !findable(topIdentity) && !(Array.isArray(dataIdentity)
       ? dataIdentity.length > 0 : hasResourceIdentity(dataIdentity))
       && !locator(artifact.artifactId) && !locator(artifact.url)) continue;
-    const shortened = { ...pick(result, ["operationId", "ok", "status", "kind", "target"]), ...topIdentity,
+    const resultSha256 = `sha256:${createHash("sha256").update(serialized).digest("hex")}`;
+    const documentConflict = unconfirmed && receipt.operationId === "PUT /api/issues/{id}/documents/{key}" && result.status === 409;
+    const currentRevisionId = documentConflict ? record(record(result.data).details).currentRevisionId : undefined;
+    const hasRevisionId = typeof currentRevisionId === "string" && currentRevisionId.length === 36
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(currentRevisionId);
+    const shortened = unconfirmed ? { operationId: receipt.operationId, ...pick(result, ["ok", "status", "outcome"]),
+      ...(hasRevisionId ? { data: { details: { currentRevisionId } } } : {}),
+      resultOmittedForSize: true, note: "Result shortened for size. Success was not confirmed; verify the outcome before retrying."
+        + (documentConflict ? " GET the current document and read its body and latestRevisionId before retrying with that revision as baseRevisionId." : ""),
+      resultSha256 }
+      : { ...pick(result, ["operationId", "ok", "status", "kind", "target"]), ...topIdentity,
       ...(Object.keys(dataIdentity).length ? { data: dataIdentity } : {}),
       ...(write && result.artifact !== undefined ? { artifact: result.artifact } : {}),
       resultOmittedForSize: true, note: write
         ? "Result omitted for size; the write succeeded. Re-read the target by its id if needed."
-        : "Result omitted for size; re-read if needed.",
-      resultSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
+        : "Result omitted for size; re-read if needed.", resultSha256 };
     if (commandTextBytes(JSON.stringify(shortened)) >= bytes) continue;
     continuation.completedActions[index] = { ...receipt, result: shortened };
     mark(); coverage.shortenedCompletedActions! += 1;
@@ -310,14 +322,15 @@ export function boundNativeExecutionContinuation(
   }
   const read = new Set(readState?.readCommentIds ?? []);
   const lastRunAt = Date.parse(readState?.lastRunAt ?? "");
-  const latestPerson = original.messages.findLast(message => message.authorType === "user" && !message.createdByRunId && !message.deleted);
-  const protectedIds = new Set([...original.originCommentIds, original.objectiveSource?.id, latestPerson?.id]);
+  const isPerson = (message: ExecutionContinuationEnvelope["messages"][number]) => message.authorType === "user" && !message.createdByRunId && !message.deleted;
+  const protectedIds = new Set([...original.originCommentIds, original.objectiveSource?.id, original.messages.findLast(isPerson)?.id,
+    ...(fresh ? [original.messages.find(isPerson)?.id] : [])]);
   for (const message of original.messages) {
     const createdAt = Date.parse(message.createdAt), updatedAt = Date.parse(message.updatedAt);
-    if (protectedIds.has(message.id) || !read.has(message.id) || !Number.isFinite(lastRunAt)
-      || !Number.isFinite(createdAt) || !Number.isFinite(updatedAt) || createdAt >= lastRunAt || updatedAt >= lastRunAt) continue;
+    if (protectedIds.has(message.id) || (!fresh && (!read.has(message.id) || !Number.isFinite(lastRunAt)
+      || !Number.isFinite(createdAt) || !Number.isFinite(updatedAt) || createdAt >= lastRunAt || updatedAt >= lastRunAt))) continue;
     continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
-    continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
+    continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt, read: !fresh && read.has(message.id) });
     mark(); coverage.omittedMessages! += 1;
     if (measure(continuation) <= NATIVE_TURN_KNOWN_MAX_BYTES) return continuation;
   }

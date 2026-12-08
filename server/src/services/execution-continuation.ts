@@ -443,8 +443,10 @@ export async function buildExecutionContinuation(input: {
   const omittedRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => omitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt);
   // Both the native delta and the read set need the same delivery witness,
   // even when the caller does not request read-state budget metadata.
-  let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
-  if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
+  let readWitness = sameGeneration && accepted
+    ? { envelope: priorEnvelope, nativeInputRevision: previousRun?.context?.nativeInputRevision }
+    : null;
+  if (!readWitness && previousRun && input.nativeSessionId && input.nativeProviderSessionId
     && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
     // A predecessor that proves no delivery neither delivers its snapshot nor
     // erases earlier delivery: a refused preparation, a failure before the run
@@ -455,7 +457,10 @@ export async function buildExecutionContinuation(input: {
     // the direct path: the provider at that run's FIRST acceptance, not at a
     // later replacement, else the provider sealed into its cut coverage.
     // Never look beyond the predecessor.
-    const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
+    const [lastAccepted] = await db.select({
+      envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
+      nativeInputRevision: sql<unknown>`${heartbeatRuns.contextSnapshot}->'nativeInputRevision'`,
+    })
       .from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
         sql`coalesce(${heartbeatRuns.nativeSessionId}::text, ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId') = ${input.nativeSessionId}`,
@@ -476,19 +481,42 @@ export async function buildExecutionContinuation(input: {
           order by generation.seq desc limit 1),
           ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId') = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+    readWitness = lastAccepted ?? null;
   }
+  const readEnvelope = readWitness ? object(readWitness.envelope) : null;
   const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
   const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
   const readCoverage = object(readEnvelope?.coverage);
   const readOmitted = readEnvelope === priorEnvelope ? omitted
     : readCoverage.nativeSessionId === input.nativeSessionId && readCoverage.providerSessionId === input.nativeProviderSessionId
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
+  const allowsLegacyUnmarkedRead = () => {
+    const { descriptionRevision, messages: savedMessages, fingerprint } = object(readWitness?.nativeInputRevision);
+    const sha256 = /^[0-9a-f]{64}$/;
+    if (typeof descriptionRevision !== "string" || !sha256.test(descriptionRevision) || !Array.isArray(savedMessages)
+      || typeof fingerprint !== "string" || !sha256.test(fingerprint)) return false;
+    // Rebuild the writer's key order (JSONB reorders object keys), keeping the saved array order.
+    const revisions: Array<{ id: string; revision: string; deleted: boolean }> = [];
+    for (const entry of savedMessages) {
+      const { id, revision, deleted } = object(entry);
+      if (typeof id !== "string" || !id || typeof revision !== "string"
+        || !Number.isFinite(Date.parse(revision)) || typeof deleted !== "boolean") return false;
+      revisions.push({ id, revision, deleted });
+    }
+    // Only early fresh-history-cut-1 builds could save an unread omission without a mark.
+    return fingerprint !== createHash("sha256").update(JSON.stringify({
+      descriptionRevision, messages: revisions, turnBuild: "fresh-history-cut-1",
+    })).digest("hex");
+  };
+  let legacyUnmarkedRead: boolean | undefined;
+  // Any accepted omission can suppress a delta, but not every omission earns a read.
+  const acceptedOmissionRevision = (message: ExecutionContinuationEnvelope["messages"][number], earnedOnly = false) =>
+    !!readMessages && readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt
+      && (!earnedOnly || prior.read === true || (prior.read === undefined && (legacyUnmarkedRead ??= allowsLegacyUnmarkedRead()))));
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
     const prior = deliveredById.get(message.id);
-    return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
-      || !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
+    return !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
       && prior.deleted === message.deleted && prior.authorId === message.authorId
       && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust));
   };
@@ -501,7 +529,8 @@ export async function buildExecutionContinuation(input: {
               originCommentIds.includes(message.id) ||
               // A saved snapshot without provider evidence is not authority
               // to hide a body from a selected native generation, either.
-              !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
+              !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message)
+                || acceptedOmissionRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
                 (prior) =>
                   prior.id === message.id &&
                   prior.updatedAt === message.updatedAt &&
@@ -546,7 +575,9 @@ export async function buildExecutionContinuation(input: {
     for (const message of messages) if (legacyReadRevision(message)) read.add(message.id);
     // A stored snapshot alone is not delivery proof: size refusal can precede
     // acceptance. Only a prior accepted turn can make its exact revisions read.
-    for (const message of messages) if (acceptedSnapshotRevision(message)) read.add(message.id);
+    for (const message of messages) {
+      if (acceptedSnapshotRevision(message) || acceptedOmissionRevision(message, true)) read.add(message.id);
+    }
     // Earlier-turn reads only need to resolve revisions not already proven read.
     const unmarkedIds = messages.filter(message => !read.has(message.id)).map(message => message.id);
     if (unmarkedIds.length) {
@@ -554,8 +585,12 @@ export async function buildExecutionContinuation(input: {
         commentIds: unmarkedIds, currentRunId: input.runId, retainedGeneration: generation });
       for (const id of earlierReads) read.add(id);
     }
+    // Unmarked older cuts are unproven too: don't pay that debt by saving a baseline.
+    const owedComments = messages.filter(message => !read.has(message.id) && acceptedOmissionRevision(message))
+      .map(({ id, updatedAt }) => ({ id, updatedAt }));
     const lastRun = priorRuns.findLast(run => run.id !== input.runId);
-    input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
+    input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null,
+      readCommentIds: [...read], ...(owedComments.length ? { owedComments } : {}) });
   }
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(

@@ -33,7 +33,7 @@ import type { agentInstructionWorkingCopyService } from "../agent-instruction-wo
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentHarnessType, CHAT_PROVIDERS } from "@paperclipai/shared";
+import { agentHarnessType, CHAT_PROVIDERS, type ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import {
   type agents,
   completionContracts,
@@ -94,7 +94,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@pap
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { nativeContinuationProviderSessionId, nativeContinuationReadState, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
+import { nativeContinuationProviderSessionId, nativeContinuationReadState, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeInputRevision } from "../native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -869,8 +869,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
           context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
         });
-      const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
-            buildNativeExecutionInput({
+      let budgetedContinuation: ExecutionContinuationEnvelope | undefined;
+      const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+        // Discovery and rejected resume candidates must not change the next build's wake.
+        budgetedContinuation = undefined;
+        return buildNativeExecutionInput({
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
@@ -894,13 +897,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               inputRevision: context.nativeInputRevision as NativeInputRevision | undefined,
               continuationReadState: nativeContinuationReadState(context.nativeContinuationReadState),
               continuationProviderSessionId: nativeContinuationProviderSessionId(previousNativeRun, normalizedSessionId, previousProviderSessionId),
-              onContinuationBudgeted: bounded => {
-                // Called only for a full-render cut. Delta turns retain the
-                // unbounded snapshot so later deltas never resurrect old IDs.
-                // The lazy handoff loader retains this object; update in place.
-                Object.assign(parseObject(context.executionContinuation), bounded);
-                parseObject(context.paperclipWake).executionContinuation = bounded;
-              },
+              onContinuationBudgeted: bounded => { budgetedContinuation = bounded; },
               caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
@@ -975,12 +972,26 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 sources: "sources" in completionContract ? completionContract.sources : undefined,
               },
               runtimeContext: nativeRuntimeContext,
-            });
-      const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({
-        normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
-      })));
-      toolRefreshOnResume = backendDescriptor.capabilities.toolRefreshOnResume === true;
-      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        });
+      };
+      const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", async () => {
+        let candidate: NativeExecutionInput;
+        try {
+          candidate = buildExecution({
+            normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
+          });
+        } catch (error) {
+          if (!previousNativeRun || !(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
+          // The speculative resume did not fit; let the fresh path apply its own budget.
+          return null;
+        }
+        return describeRunnerdNativeSessionBackend(candidate);
+      });
+      toolRefreshOnResume = backendDescriptor?.capabilities.toolRefreshOnResume === true;
+      const nativeExecutionWithCheckpoint = backendDescriptor === null ? (() => {
+        const normalizedSessionId = randomUUID();
+        return { execution: buildExecution({ normalizedSessionId, resumedSession: false }), checkpoint: null, normalizedSessionId };
+      })() : buildNativeExecutionWithCheckpoint({
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
@@ -988,6 +999,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         refreshTools: context.refreshTools === true,
         buildExecution,
       });
+      if (backendDescriptor === null) {
+        const freshDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () =>
+          describeRunnerdNativeSessionBackend(nativeExecutionWithCheckpoint.execution));
+        toolRefreshOnResume = freshDescriptor.capabilities.toolRefreshOnResume === true;
+      }
+      if (budgetedContinuation) {
+        // Publish only the selected full-render cut; deltas keep the unbounded
+        // snapshot. Retain the continuation object's identity for handoff.
+        Object.assign(parseObject(context.executionContinuation), budgetedContinuation);
+        parseObject(context.paperclipWake).executionContinuation = budgetedContinuation;
+      }
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
       if (
@@ -997,6 +1019,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeRunnerInstanceId = randomUUID();
       }
       nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
+    }
+    let savedContinuation = context.executionContinuation;
+    const readState = context.nativeContinuationReadState as NativeContinuationReadState | undefined;
+    if (executionContinuation && nativeResumeCheckpoint && nativeExecution.continuationPrompt && readState?.owedComments?.length) {
+      const sent = JSON.parse(nativeExecution.continuationPrompt).messages as ExecutionContinuationEnvelope["messages"];
+      const owed = readState.owedComments.filter(({ id, updatedAt }) => !sent.some(message =>
+        message.id === id && message.updatedAt === updatedAt && executionContinuation.messages.some(source =>
+          source.id === id && source.updatedAt === updatedAt && source.body === message.body)));
+      if (owed.length) savedContinuation = { ...executionContinuation,
+        messages: executionContinuation.messages.filter(message => !owed.some(entry => entry.id === message.id && entry.updatedAt === message.updatedAt)),
+        coverage: { ...executionContinuation.coverage, nativeSessionId, omitted: owed.map(entry => ({ ...entry, read: false })) } };
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
@@ -1114,9 +1147,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         .update(heartbeatRuns)
         .set({
           runtimeMode: "native",
-          // Full renders save their bounded projection; delta renders keep
-          // the full baseline of messages already held by the same session.
-          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
+          // Keep the full wake for fresh fallback, but don't claim an owed
+          // revision was delivered just because it was in the delta baseline.
+          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: savedContinuation })}::jsonb` } : {}),
           legacyProcessSettlement: null,
           controllerBootId: null,
           controllerLeaseExpiresAt: null,
