@@ -652,6 +652,22 @@ describe("native serialized-command budget", () => {
     promptCause: { kind: "command", measure: "command" },
     promptMeasure: { limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, totalBytes: expect.any(Number) },
   };
+  const messageRemedies = ["edit_message", "delete_own_message", "new_followup_task"];
+  const asciiPart = (kind: string, bytes: number) => ({ kind, bytes, encodedBytes: bytes, copies: 1 });
+  async function expectSpecificRefusal(prepared: Prepared, promptCause: { kind: string; bytes: number; remedies: string[]; count?: number },
+    part: { kind: string; bytes: number; encodedBytes?: number; copies: number }, options?: Composition) {
+    const { envelope } = composed(prepared, options);
+    // A cause names the input; the measurement still reports the original whole command.
+    const totalBytes = Buffer.byteLength(JSON.stringify({ schema: "paperclip.prp.command.v1", commandId: "composed",
+      controllerSeq: Number.MAX_SAFE_INTEGER, type: "turn.start", issuedAt: "2026-01-01T00:00:00.000Z",
+      payload: { text: JSON.stringify(envelope) }, status: "pending", result: null }));
+    expect(totalBytes).toBeGreaterThan(500_000);
+    await expect(submit(prepared, options)).rejects.toMatchObject({
+      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND,
+      promptCause,
+      promptMeasure: { limitBytes: 500_000, totalBytes, parts: expect.arrayContaining([part]) },
+    });
+  }
   it.each([["long-receipts 156/87", 156, 235936, 87], ["resumed reopen", 31, 690000, 0], ["resumed task_retry", 31, 690000, 0]] as const)("fits %s's full snapshot and preserves every receipt", async (name, count, chars, actions) => {
     const c = shape(count, chars, actions);
     for (const receipt of c.completedActions!) receipt.result = { ok: true, status: 200, data: { id: receipt.receiptId, body: "r".repeat(3000) } };
@@ -867,7 +883,10 @@ describe("native serialized-command budget", () => {
     if (kind === "newest_message") c.messages.at(-1)!.body = body;
     const prepared = prepare(c, kind === "task_description" ? { issue: { ...args.issue, description: body }, taskPrompt: body } : {});
     expect(prepared.input.task.prompt).toContain(body);
-    await expect(submit(prepared, { resumed: true, readState: readHistory(c) })).rejects.toMatchObject(measuredRefusal);
+    const bytes = Buffer.byteLength(body);
+    await expectSpecificRefusal(prepared, { kind, bytes,
+      remedies: kind === "task_description" ? ["edit_task_description", "new_followup_task"] : messageRemedies,
+    }, asciiPart(kind, bytes), { resumed: true, readState: readHistory(c) });
     if (kind === "task_description") for (const size of [72_853, 100_000]) longBriefGoesOnce(size);
   });
   function longBriefGoesOnce(size: number) {
@@ -955,8 +974,12 @@ describe("native serialized-command budget", () => {
   it.each([2, 10])("refuses 600000 bytes split across %i unread messages but admits a short link-only follow-up", async count => {
     const c = shape(count, 0);
     c.originCommentIds = [];
-    for (const message of c.messages) { message.authorType = "user"; message.body = "x".repeat(600_000 / count); }
-    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
+    const bytes = 600_000 / count;
+    for (const message of c.messages) { message.authorType = "user"; message.body = "x".repeat(bytes); }
+    // One 300 KB message can account for the excess; one 60 KB message cannot.
+    await expectSpecificRefusal(prepare(c), count === 2
+      ? { kind: "unread_message", bytes, remedies: messageRemedies }
+      : { kind: "unread_messages", bytes: 600_000, count, remedies: messageRemedies }, asciiPart("unread_message", bytes));
     const short = buildNativeExecutionInput({ ...args,
       issue: { ...args.issue, id: "follow-up", title: "Read linked request", description: "Read the long request at https://example.test/saved-text" },
       taskPrompt: "Read the long request at https://example.test/saved-text" });
@@ -972,7 +995,7 @@ describe("native serialized-command budget", () => {
     const wakes = shouldWakeAssigneeForIssueComment({ selfComment: false, resumeRequested: false,
       issueAtCommentStart: {}, reopened: false, currentStatus: "blocked" });
     expect(wakes).toBe(true);
-    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
+    await expectSpecificRefusal(prepare(c), { kind: "unread_message", bytes: 600_000, remedies: messageRemedies }, asciiPart("unread_message", 600_000));
     // execution-continuation projects a tombstoned comment as deleted + empty body.
     c.messages[0]!.body = "";
     c.messages[0]!.deleted = true;
@@ -1052,26 +1075,31 @@ describe("native serialized-command budget", () => {
   });
   it("carries a 480 KB unread comment whole or refuses the complete oversized command", async () => {
     const c = shape(3, 100);
-    c.messages[1]!.body = "UNREAD: " + "u".repeat(480000) + " END OF UNREAD WORDS";
+    const message = c.messages[1]!;
+    message.authorType = "user";
+    message.body = "UNREAD: " + "u".repeat(480000) + " END OF UNREAD WORDS";
     const prepared = prepare(c);
     expect(await submit(prepared)).toEqual(buildNativeModelEnvelope(prepared.input));
-    expect(prepared.input.task.prompt).toContain(c.messages[1]!.body);
-    c.messages[1]!.body = "u".repeat(600000);
-    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
+    expect(prepared.input.task.prompt).toContain(message.body);
+    message.body = "u".repeat(600000);
+    await expectSpecificRefusal(prepare(c), { kind: "unread_message", bytes: 600_000, remedies: messageRemedies }, asciiPart("unread_message", 600_000));
   });
   it.each(["humanResponses", "interactionResponses"] as const)("carries long %s answers whole or refuses the complete command", async channel => {
     const c = shape(3, 100);
-    const build = (body: string) => {
-      const result = { version: 1, answers: [{ questionId: "scope", optionIds: [], otherText: body }] };
+    const answer = (body: string) => ({ version: 1, answers: [{ questionId: "scope", optionIds: [], otherText: body }] });
+    const build = (result: ReturnType<typeof answer>) => {
       c.humanResponses = channel === "humanResponses" ? [{ id: "answer", kind: "ask_user_questions", status: "answered",
         resolvedByUserId: "board", resolvedAt: "2026-01-01T00:00:00Z", result }] : [];
       return prepare(c, { interactionResponses: channel === "interactionResponses"
         ? [{ interactionId: "answer", kind: "ask_user_questions", response: { status: "answered", result } }] : [] });
     };
     const body = "PERSON'S ANSWER " + "a".repeat(100000) + " END OF ANSWER";
-    const envelope = await submit(build(body));
+    const envelope = await submit(build(answer(body)));
     expect(JSON.stringify(envelope)).toContain(body);
-    await expect(submit(build("a".repeat(600000)))).rejects.toMatchObject(measuredRefusal);
+    const oversized = answer("a".repeat(600000));
+    const bytes = Buffer.byteLength(JSON.stringify(oversized));
+    await expectSpecificRefusal(build(oversized), { kind: "human_response", bytes, remedies: ["new_followup_task"] },
+      { kind: "human_response", bytes, copies: 1 });
   });
   it("does not label an uncut delta with its full snapshot's earlier cut", () => {
     const c = shape(3, 100);

@@ -2,7 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativePromptRefusalRemedies, NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, shortenNativeHandoffReplies, type NativeContinuationReadState, type NativeContinuationCoverage } from "./native-turn-budget.js";
+import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativePromptRefusalRemedies, NATIVE_TURN_COMMAND_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, shortenNativeHandoffReplies, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation } from "./continued-session.js";
@@ -463,6 +463,57 @@ export function assertNativeFreshFallbackCoverage(execution: NativeExecutionInpu
   }
 }
 
+/** Diagnose only a refused composed command. Removing text here is a byte
+ * comparison for guidance, never a change to the turn or stored input. */
+function explainNativeTurnRefusal(execution: NativeExecutionInput, text: string, totalBytes: number, remainingBytes: number,
+  continuation?: ExecutionContinuationEnvelope, readState?: NativeContinuationReadState) {
+  const messages = continuation?.messages.filter(message => message.authorType === "user" && !message.createdByRunId && !message.deleted) ?? [];
+  const read = new Set(readState?.readCommentIds);
+  const newest = messages.at(-1);
+  const sources: Array<{ kind: NativePromptRefusalCause["kind"]; body: string; unread?: boolean }> = [
+    { kind: "task_description", body: execution.task.description ?? "" },
+    ...[...(continuation?.humanResponses ?? []).map(answer => answer.result), ...execution.interactionResponses.map(answer => answer.response.result)]
+      .map(result => ({ kind: "human_response", body: JSON.stringify(result) ?? "null" })),
+    ...messages.filter(message => message === newest || !read.has(message.id)).map(message => ({
+      kind: message === newest ? "newest_message" : "unread_message", body: message.body, unread: !read.has(message.id),
+    })),
+  ];
+  const escape = (value: string) => JSON.stringify(value).slice(1, -1);
+  const rendered = Buffer.from(text);
+  const located: Array<{ start: number; end: number }> = [];
+  const parts = sources.sort((a, b) => b.body.length - a.body.length).flatMap(({ kind, body, unread }) => {
+    if (!body.trim()) return [];
+    const safe = body.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
+    // History fields are encoded again inside the fenced wake JSON; an
+    // assignment or highlighted request can instead be plain prompt text.
+    for (const value of new Set([escape(escape(safe).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")), escape(body), escape(body.trim()),
+      ...(kind === "human_response" ? [body] : [])])) {
+      const needle = Buffer.from(value);
+      if (!needle.length) continue;
+      let start = rendered.indexOf(needle);
+      while (start >= 0 && located.some(part => start < part.end && start + needle.length > part.start)) {
+        start = rendered.indexOf(needle, start + needle.length);
+      }
+      if (start < 0) continue;
+      located.push({ start, end: start + needle.length });
+      return [{ kind, bytes: Buffer.byteLength(body), encodedBytes: Buffer.byteLength(escape(value)), copies: 1, unread }];
+    }
+    return [];
+  });
+  const deficit = remainingBytes - NATIVE_TURN_COMMAND_MAX_BYTES;
+  const single = parts.find(part => part.encodedBytes >= deficit);
+  const unread = parts.filter(part => part.unread);
+  const group = unread.length > 1 && unread.reduce((sum, part) => sum + part.encodedBytes, 0) >= deficit;
+  const error = new NativeTurnPromptExceedsCommandBoundError(single
+    ? { kind: single.kind, bytes: single.bytes, remedies: nativePromptRefusalRemedies(single.kind) }
+    : group ? { kind: "unread_messages", bytes: unread.reduce((sum, part) => sum + part.bytes, 0), count: unread.length,
+        remedies: nativePromptRefusalRemedies("unread_messages") }
+      : { kind: "command", bytes: totalBytes, measure: "command", remedies: nativePromptRefusalRemedies("command") });
+  error.promptMeasure = { totalBytes, limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES,
+    parts: parts.sort((a, b) => b.encodedBytes - a.encodedBytes).slice(0, 8).map(({ kind, bytes, encodedBytes, copies }) => ({ kind, bytes, encodedBytes, copies })) };
+  return error;
+}
+
 /** Run the existing budgeter on the owned full-history part of an oversized command. */
 export function fitComposedNativeTurn(payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, input: {
   execution: NativeExecutionInput; wakePayload: unknown; readState?: NativeContinuationReadState;
@@ -485,8 +536,9 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   const candidate = (prompt: string, packet = selectedHandoff) => ({ ...payload,
     text: prefix + JSON.stringify({ ...envelope, task: { ...envelope.task, prompt: compose(prompt, packet) } }) });
   const wake = normalizePaperclipWakePayload(input.wakePayload);
-  const continuation = wake?.executionContinuation?.issueId === execution.binding.issueId
-    && wake.executionContinuation.companyId === execution.binding.companyId
+  if (wake?.executionContinuation && (wake.executionContinuation.issueId !== execution.binding.issueId
+    || wake.executionContinuation.companyId !== execution.binding.companyId)) return;
+  const continuation = wake?.executionContinuation
     ? (input.wakePayload as { executionContinuation?: ExecutionContinuationEnvelope }).executionContinuation : undefined;
   const originalPrompt = execution.task.prompt;
   try {
@@ -505,7 +557,15 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
     return true;
   });
   if (handoffFit) return handoffFit;
-  if (continuation?.version !== 1) return;
+  const readState = resumed ? input.readState : undefined;
+  const refuse = (prompt: string, shown?: ExecutionContinuationEnvelope): undefined => {
+    if (input.dryRun) return;
+    const total = measure(payload);
+    if (total <= NATIVE_TURN_COMMAND_MAX_BYTES) return;
+    const remaining = candidate(prompt);
+    throw explainNativeTurnRefusal(execution, String(remaining.text), total, measure(remaining), shown, readState);
+  };
+  if (continuation?.version !== 1) return refuse(originalPrompt);
   const caseWake = caseWakeWithInstructionReference(input.wakePayload, input.caseContext);
   let assignmentMarkdown = originalPrompt;
   const render = (value: ExecutionContinuationEnvelope) => selectPaperclipPromptSections({
@@ -524,20 +584,21 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   };
   let originalWake = locate();
   if (!originalWake) { assignmentMarkdown = ""; originalWake = locate(); }
-  let prompt = originalPrompt;
+  let prompt = originalPrompt, shown = continuation;
   try {
     boundNativeExecutionContinuation(continuation, value => {
       if (value !== continuation) (value.coverage as NativeContinuationCoverage).nativeSessionId = execution.session.normalizedSessionId ?? undefined;
+      if (originalWake) shown = value;
       prompt = originalWake && value !== continuation ? originalPrompt.replace(originalWake, () => render(value)) : originalPrompt;
       return measure(candidate(prompt));
-    }, resumed ? input.readState : undefined,
+    }, readState,
     operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } },
     operationId => ["PATCH /api/issues/{id}", "POST /api/issues/{id}/comments", "PUT /api/issues/{id}/documents/{key}"].includes(operationId)
       && isNativeWriteOperation(operationId),
     "completionSources" in execution ? execution.completionSources?.criteria.flatMap(({ source }) => source.kind === "comment" ? [source.id] : []) : undefined,
     input.dryRun);
   } catch (error) {
-    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return; // The unchanged guard saves measured whole-command refusal.
+    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return refuse(prompt, originalWake ? shown : undefined);
     throw error;
   }
   return candidate(prompt);
