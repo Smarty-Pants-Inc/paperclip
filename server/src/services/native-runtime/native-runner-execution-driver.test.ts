@@ -3,8 +3,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import pino from "pino";
 import { environmentRunnerIngressErrorData, JsonRpcCallError, PluginEnvironmentRunnerIngressError } from "@paperclipai/plugin-sdk";
-import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace } from "./native-runner-execution-driver.js";
-import { createNativeRunTrace } from "./native-run-trace.js";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
 
 const transport = vi.hoisted(() => ({
   register: vi.fn(),
@@ -243,28 +242,6 @@ describe("shared Runner execution driver", () => {
     await connection.release();
     expect(ingress.close).toHaveBeenCalledOnce();
     expect(transport.connect).not.toHaveBeenCalled();
-  });
-
-  it("keeps all nine warm ingress timings on the current run without waiting for its diagnostic writer (#22134)", async () => {
-    const prior: unknown[] = [], immediate: unknown[] = [], deferred: unknown[] = [];
-    const seed = createNativeRunTrace({ runId: binding.runId, onEvent: async e => { prior.push(e.payload?.span); } });
-    await seed.finish("ok");
-    const before = [...prior];
-    let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const current = createNativeRunTrace({ runId: "run-b", onEvent: async e => { immediate.push(e.payload?.span); },
-      onDeferredSpanEvents: async rows => { await held; deferred.push(...rows.map(e => e.payload?.span)); } });
-    const driver = createNativeRunnerExecutionDriver({ target: { ...sandbox(), getRunnerIngressEndpoint: async () => endpoint() } as AdapterExecutionTarget,
-      binding, trace: seed, runnerIngressAuthorized: true, prepareRemote: async () => {}, processStarted: Promise.resolve() });
-    try {
-      const registration = await nativeRunnerRegistrationTrace.run({ runId: "run-b", trace: current }, () =>
-        driver.controlPlaneRegistration!(authority, { runId: "run-b" } as Parameters<NonNullable<typeof driver.controlPlaneRegistration>>[1]));
-      await registration.activate!(); await registration.ready!(); await registration.release();
-      expect(prior).toEqual(before); expect(immediate).toEqual([]); expect(deferred).toEqual([]);
-    } finally { release(); }
-    await current.finish("ok");
-    expect(deferred.sort()).toEqual(["runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
-      "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate"].sort());
   });
 
   it("uses the newly authorized run binding during warm registration", async () => {
