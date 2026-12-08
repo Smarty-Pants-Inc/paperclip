@@ -4529,6 +4529,9 @@ export function environmentRuntimeService(
             providerResourceDisposition === "keep_running" &&
             leaseSnapshot.leasePolicy === "reuse_by_environment"
           ) {
+            // A lease that stays warm gets no release RPC, so the wrapper never runs
+            // for it. Drop the finished run's exec parent here; the next run sets its own.
+            runExecParentByLeaseId.delete(leaseRow.id);
             const lease = await environmentsSvc.releaseLease(
               leaseRow.id,
               "retained",
