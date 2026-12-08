@@ -14,6 +14,8 @@ import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime/native-runtime-response-delivery.js";
+import { registerNativeCommandTopics } from "./services/native-runtime/native-command-delivery.js";
+import { registerBoardQueuedCommentSteering } from "./modules/wake-queue/index.js";
 import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
@@ -1098,18 +1100,23 @@ async function startServerWithDatabaseTeardown(
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
   const crossProcessWork = crossProcessWorkEnabled();
   if (crossProcessWork) {
-    stopCrossProcessWork = await startCrossProcessWork(db as any,
+    const unregisterNativeTopics = registerNativeCommandTopics(db as any);
+    const stop = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
+    stopCrossProcessWork = async () => {
+      try { await stop(); } finally { unregisterNativeTopics(); }
+    };
   }
   const deploymentHints = mayOwnRuns && deploymentListenUrl !== null
     ? deploymentNotifications(db as any, deliveryWork, {
       directDatabaseUrl: deploymentListenUrl, isWarmStandby,
     }) : null;
-  const cancellationDelivery = mayOwnRuns && deploymentListenUrl !== null ? registerNativeCancellationDelivery(db as any, deliveryWork) : null;
-  const runtimeResponseDelivery = mayOwnRuns && deploymentListenUrl !== null ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
+  const ownsNativeCommands = mayOwnRuns && (deploymentListenUrl !== null || crossProcessWork);
+  const cancellationDelivery = ownsNativeCommands ? registerNativeCancellationDelivery(db as any, deliveryWork) : null;
+  const runtimeResponseDelivery = ownsNativeCommands ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
+  const steeringDelivery = mayOwnRuns && crossProcessWork ? registerBoardQueuedCommentSteering(db as any, deliveryWork) : null;
   await deploymentHints?.ready();
-  await cancellationDelivery?.ready;
-  await runtimeResponseDelivery?.ready;
+  await Promise.all([cancellationDelivery?.ready, runtimeResponseDelivery?.ready, steeringDelivery?.ready]);
 
   let startupListenerBound = false;
   try {
@@ -2314,9 +2321,10 @@ async function startServerWithDatabaseTeardown(
     unsubscribeRetainedNativeSessionCleanup?.();
     // B can accept Stop/answers while A still owns an execution. Preserve the
     // owner command workers and their transport until the handoff below ends.
-    const deliveryWorkStop = await preDrain.run("delivery_work_stop", () => deliveryWork.stop(deploymentHints ? new Set([
-      DELIVERY_QUEUES.nativeCancellation, DELIVERY_QUEUES.nativeRuntimeResponses, DELIVERY_QUEUES.question,
-      DELIVERY_QUEUES.deploymentNotifications, DELIVERY_QUEUES.liveInvalidations,
+    const deliveryWorkStop = await preDrain.run("delivery_work_stop", () => deliveryWork.stop(ownsNativeCommands ? new Set([
+      DELIVERY_QUEUES.nativeCancellation, DELIVERY_QUEUES.nativeRuntimeResponses,
+      ...(steeringDelivery ? [DELIVERY_QUEUES.nativeSteering] : []),
+      ...(deploymentHints ? [DELIVERY_QUEUES.question, DELIVERY_QUEUES.deploymentNotifications, DELIVERY_QUEUES.liveInvalidations] : []),
     ]) : undefined));
     await afterStalledShutdownStep(deliveryWorkStop, () => abortStuckMultipartUploads(signal));
     await preDrain.run("run_evidence_migration_stop", async () => {
@@ -2428,6 +2436,7 @@ async function startServerWithDatabaseTeardown(
     const postDrain = createPostDrainShutdownBudget({ signal, log: logger });
     await postDrain.run("cancellation_delivery_stop", async () => { await cancellationDelivery?.stop(); });
     await postDrain.run("runtime_response_delivery_stop", async () => { await runtimeResponseDelivery?.stop(); });
+    if (steeringDelivery) await postDrain.run("steering_delivery_stop", () => steeringDelivery.stop());
     await postDrain.run("deployment_hints_stop", async () => { await deploymentHints?.stop(); });
     await postDrain.run("delivery_work_final_stop", () => deliveryWork.stop());
     await postDrain.run("managed_environment_recovery_stop", () => managedEnvironmentRecovery.stop());
