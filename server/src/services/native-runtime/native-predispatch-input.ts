@@ -16,8 +16,7 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   if (!person || run.responsibleUserId !== person || issue.assigneeAgentId !== run.agentId ||
       issue.executionRunId && issue.executionRunId !== run.id ||
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
-        run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) ||
-      parseObject(run.resultJson?.personStop).requestedAt !== undefined) return;
+        run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
   const wakes = await tx.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -35,7 +34,8 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
   if (!ids.length) return;
   // Requested opening IDs, an unaccepted seal, and an uncited history read
-  // do not prove delivery. The evidence can come from different runs.
+  // do not prove delivery. A later Stop does not revoke an accepted seal,
+  // whether its own release or a later run's release settles the receipt.
   const delivered = await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
     .from(heartbeatRuns).innerJoin(issueComments, and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
@@ -47,7 +47,6 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
       eq(heartbeatRuns.responsibleUserId, person), isNotNull(heartbeatRuns.finishedAt),
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
-      sql`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}' is null`,
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
       sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
