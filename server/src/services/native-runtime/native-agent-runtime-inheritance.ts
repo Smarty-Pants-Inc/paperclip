@@ -53,9 +53,10 @@ function inheritedScalar(key: string, value: unknown): unknown {
   return typeof value === "string" || typeof value === "boolean" ? value : undefined;
 }
 
-export function nativeRunnerHireProvider(adapterConfig: Record<string, unknown> | null | undefined): string | undefined {
-  const provider = adapterConfig?.provider;
-  return typeof provider === "string" ? provider : undefined;
+export function nativePiHireProvider(config: Record<string, unknown> | null | undefined): "pi_rpc" | "acpx" | undefined {
+  if (config?.provider === "pi_rpc") return "pi_rpc";
+  if (config?.provider === "acpx" && config.acpxAgent === "pi") return "acpx";
+  return undefined;
 }
 
 export function inheritNativeRunnerAdapterConfig(adapterConfig: unknown): Record<string, unknown> {

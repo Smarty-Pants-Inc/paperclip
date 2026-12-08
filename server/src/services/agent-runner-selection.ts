@@ -4,6 +4,7 @@ import { agentHarnessName, agentHarnessType, paperclipRunnerProfileForHarness, i
 import { normalizeLegacyRunnerProvider, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { resolveClaudeModel } from "@paperclipai/adapter-claude-local";
 import { DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
+import { findServerAdapter, listServerAdapters as listSelectableAdapters } from "../adapters/index.js";
 import { findActiveServerAdapter, hasActiveAdapterOverride, waitForExternalAdapters } from "../adapters/registry.js";
 import { getDisabledAdapterTypes } from "./adapter-plugin-store.js";
 import { adapterSettingsService, effectiveDisabledAdapterTypes } from "./adapter-settings.js";
@@ -276,15 +277,15 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     }
     if (harness === "pi_local") {
       if (!native) return { adapterType, adapterConfig: config };
-      const thinking = config.thinking ?? config.piThinkingLevel ?? "low";
+      const thinking = config.piRpcThinkingLevel ?? config.piThinkingLevel ?? config.thinking ?? "low";
       const unsupported = [
         ...(config.acpxPermissionMode !== undefined && config.acpxPermissionMode !== "approve-all" ? ["acpxPermissionMode"] : []),
         ...(config.lifecycleMode !== undefined && config.lifecycleMode !== "per_turn" ? ["lifecycleMode"] : []),
         ...(config.acpxSessionMode !== undefined ? ["acpxSessionMode"] : []),
-        ...(!["off", "minimal", "low", "medium", "high", "xhigh"].includes(String(thinking)) ? [config.thinking !== undefined ? "thinking" : "piThinkingLevel"] : []),
+        ...(!["off", "minimal", "low", "medium", "high", "xhigh"].includes(String(thinking)) ? [config.piRpcThinkingLevel !== undefined ? "piRpcThinkingLevel" : config.piThinkingLevel !== undefined ? "piThinkingLevel" : "thinking"] : []),
       ];
       if (unsupported.length) throw unprocessable(`Legacy Pi cannot honor these settings: ${unsupported.join(", ")}. Keep Paperclip Runner or explicitly choose compatible settings.`, { code: "agent_runner_config_incompatible", fields: unsupported });
-      for (const key of ["provider", "acpxAgent", "acpxPermissionMode", "acpxSessionMode", "piThinkingLevel", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
+      for (const key of ["provider", "acpxAgent", "acpxPermissionMode", "acpxSessionMode", "piThinkingLevel", "piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
       return { adapterType: "pi_local", adapterConfig: { ...config, thinking } };
     }
     if (harness === "opencode_local") {
@@ -452,25 +453,66 @@ export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, company
   }
 }
 
-export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & {
+export function assertKnownAdapterType(type: string | null | undefined): string {
+  const adapterType = typeof type === "string" ? type.trim() : "";
+  if (!adapterType) throw unprocessable("Adapter type is required");
+  if (!findServerAdapter(adapterType)) throw unprocessable(`Unknown adapter type: ${adapterType}`);
+  return adapterType;
+}
+
+export async function assertEnabledHireAdapter(db: Db, adapterType: string) {
+  const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
+  if (!disabled.has(adapterType)) return adapterType;
+  const available = listSelectableAdapters().map(a => a.type).filter(t => !disabled.has(t)).sort();
+  throw unprocessable(`Adapter "${adapterType}" is not available on this instance. `
+    + `Available adapters: ${available.length > 0 ? available.join(", ") : "(none configured)"}`);
+}
+
+type CompanyRunnerSelection = AgentRunnerSelection & {
   defaultEnvironmentId?: string | null;
   pluginWorkers?: PluginRunnerTaskWorkers;
-}) {
+};
+
+export function isNativePi(input: AgentRunnerSelection) {
+  return input.adapterType === "paperclip_runner" && input.adapterConfig?.provider === "pi_rpc";
+}
+
+export function isPiRunnerInput(input: AgentRunnerSelection) {
+  return agentHarnessType(input.adapterType ?? "process", input.adapterConfig) === "pi_local";
+}
+
+async function nativePiDriverAvailable(required: boolean) {
+  const unavailable = () => unprocessable(
+    "The native Pi driver is unavailable. Restore the installed provider pack and retry; no ACPX Pi fallback was used.",
+    { code: "pi_rpc_driver_unavailable" },
+  );
+  const { installedNativePiDriverAvailable } = await import("./native-runtime/remote-provider-pack.js");
+  let installed: boolean;
+  try { installed = await installedNativePiDriverAvailable(); }
+  catch { throw unavailable(); }
+  if (required && !installed) throw unavailable();
+  return installed;
+}
+
+/** Check an execution adapter without applying card defaults or choosing a different runner. */
+export async function assertStoredPiRunnerAvailable(db: Db, companyId: string,
+  selected: CompanyRunnerSelection & { adapterType: string; adapterConfig: Record<string, unknown> }) {
+  if (isNativePi(selected)) {
+    await nativePiDriverAvailable(true);
+    const target = await resolveAgentRunnerTargetForCompany(db, companyId, selected.defaultEnvironmentId);
+    assertRunnerTargetSupportsHarness(target, selected);
+    resolveNativePiRunnerConfig(selected.adapterConfig);
+    return;
+  }
+  await assertRunnerTaskEnvironmentSupportsHarness(db, companyId, selected);
+}
+
+export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: CompanyRunnerSelection) {
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
-  const piCard = input.adapterType === "pi_local" && input.runner !== "legacy";
-  const nativePi = input.adapterConfig?.provider === "pi_rpc" && input.runner !== "legacy"
-    && (input.adapterType === "pi_local" || input.adapterType === "paperclip_runner");
-  if (piCard || nativePi) {
-    const unavailable = () => unprocessable(
-      "The native Pi driver is unavailable. Restore the installed provider pack and retry; no ACPX Pi fallback was used.",
-      { code: "pi_rpc_driver_unavailable" },
-    );
-    const { installedNativePiDriverAvailable } = await import("./native-runtime/remote-provider-pack.js");
-    let installed: boolean;
-    try { installed = await installedNativePiDriverAvailable(); }
-    catch { throw unavailable(); }
-    if (nativePi && !installed) throw unavailable();
+  const piCard = input.adapterType === "pi_local";
+  if (input.runner !== "legacy" && (piCard || isNativePi(input))) {
+    const installed = await nativePiDriverAvailable(input.adapterConfig?.provider === "pi_rpc");
     if (installed) {
       const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, disabledTypes);
       // Only fresh Pi-card selections need the legacy harness availability check.
@@ -479,7 +521,9 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
         "The installed native Pi driver requires Paperclip Runner in a supported environment. Enable its adapters, choose a supported Computer or explicitly select Legacy.",
         { code: "agent_runner_unavailable" },
       );
-      return { adapterType: "paperclip_runner", adapterConfig: resolveNativePiRunnerConfig(input.adapterConfig ?? {}, input.setupOnly) };
+      const selected = { adapterType: "paperclip_runner", adapterConfig: resolveNativePiRunnerConfig(input.adapterConfig ?? {}, input.setupOnly) };
+      assertRunnerTargetSupportsHarness(target, selected);
+      return selected;
     }
   }
   const cursor = agentHarnessType(input.adapterType ?? "process", input.adapterConfig) === "cursor_cloud";
