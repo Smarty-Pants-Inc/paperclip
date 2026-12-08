@@ -13713,16 +13713,18 @@ async function executePaperclipNativeSessionAttempt(
           let turnAttachmentPrompt = "", turnHandoff = "", freshReplacement = false;
           let turnQueuedInput: string | null | undefined;
           let turnExecution = runnerExecution;
+          const resumesTurn = () => !turnHandoff && !freshReplacement && Boolean(persistedWarmSession || existingWarmSession);
+          const fitTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, queuedInput: string | null) => {
+            const resumed = resumesTurn();
+            return fitComposedNativeTurn(payload, measure, {
+              execution: turnExecution, wakePayload: input.turnHistory?.wake, caseContext: input.turnHistory?.caseContext,
+              readState: nativeContinuationReadState(input.turnHistory?.readState, resumed && !existingWarmSession && persistedWarmSession ? {
+                nativeSessionId: turnExecution.session.normalizedSessionId, providerSessionId: persistedWarmSession.providerSessionId ?? null,
+              } : null), handoff: turnHandoff, attachmentPrompt: turnAttachmentPrompt, queuedInput, resumed,
+            });
+          };
           return withComposedNativeTurnBudget(input.execution.binding.runId, () => turnQueuedInput !== undefined,
-            (payload, measure) => {
-              const resumed = !turnHandoff && !freshReplacement && Boolean(persistedWarmSession || existingWarmSession);
-              return fitComposedNativeTurn(payload, measure, {
-                execution: turnExecution, wakePayload: input.turnHistory?.wake, caseContext: input.turnHistory?.caseContext,
-                readState: nativeContinuationReadState(input.turnHistory?.readState, resumed && !existingWarmSession && persistedWarmSession ? {
-                  nativeSessionId: turnExecution.session.normalizedSessionId, providerSessionId: persistedWarmSession.providerSessionId ?? null,
-                } : null), handoff: turnHandoff, attachmentPrompt: turnAttachmentPrompt, queuedInput: turnQueuedInput ?? null, resumed,
-              });
-            }, async () => executeNativeSession({
+            (payload, measure) => fitTurn(payload, measure, turnQueuedInput ?? null), async () => executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
             providerTurnWait,
@@ -13777,26 +13779,24 @@ async function executePaperclipNativeSessionAttempt(
               const finalGuardInstalled = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true;
               turnQueuedInput = await claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
                 if (queuedInput === null) return;
-                // Runner only prepends a handoff on its fresh branch. Measure
-                // that branch's actual input, even if a saved resume was tried.
-                const budgetInput = turnHandoff ? turnExecution : runnerExecution;
-                const freshEnvelope = buildNativeModelEnvelope(budgetInput);
-                const selectedEnvelope = !turnHandoff && persistedWarmSession
-                  ? buildNativeModelEnvelope(budgetInput, { resumedSession: true }) : freshEnvelope;
+                // A failed resume can start fresh even when the handoff is empty.
+                const resumed = resumesTurn();
+                const freshEnvelope = buildNativeModelEnvelope(turnExecution);
+                const selectedEnvelope = resumed ? buildNativeModelEnvelope(turnExecution, { resumedSession: true }) : freshEnvelope;
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
                 return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
                   ...stockAdditions,
                   freshEnvelope, attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
                   constraints: turnBudgetBackend?.preparedTaskConstraints,
-                  skillInvocation: budgetInput.provider.kind === "codex",
-                  workingDirectory: stockAdditions?.workingDirectory ?? (!turnHandoff ? persistedWarmSession?.workingDirectory : null) ?? budgetInput.workspace.cwd,
-                  ...(budgetInput.provider.kind === "codex" && "reasoningEffort" in budgetInput.provider
-                    ? { effort: budgetInput.provider.reasoningEffort } : {}),
+                  skillInvocation: turnExecution.provider.kind === "codex",
+                  workingDirectory: stockAdditions?.workingDirectory ?? (resumed ? persistedWarmSession?.workingDirectory : null) ?? turnExecution.workspace.cwd,
+                  ...(turnExecution.provider.kind === "codex" && "reasoningEffort" in turnExecution.provider
+                    ? { effort: turnExecution.provider.reasoningEffort } : {}),
                   // Other providers/legacy task-wrapping sessions have no
                   // measured composition contract here. Whole queued claims
                   // require the separate positive final-guard signal below.
-                  unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(budgetInput.provider.kind, budgetInput.schema, stockAdditions),
-                }, finalGuardInstalled ? input.execution.binding.issueId : undefined);
+                  unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(turnExecution.provider.kind, turnExecution.schema, stockAdditions),
+                }, finalGuardInstalled ? (payload, measure) => fitTurn(payload, measure, null) : undefined);
               }, { finalGuardInstalled }).catch((error) => {
                 if (error instanceof NativeTurnPromptExceedsCommandBoundError) throw error;
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
