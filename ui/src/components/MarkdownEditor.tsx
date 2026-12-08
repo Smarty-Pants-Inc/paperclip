@@ -90,7 +90,7 @@ export interface MentionOption {
 
 interface MarkdownEditorProps {
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string, wholeBoxPaste?: boolean) => void;
   ariaLabel?: string;
   placeholder?: string;
   className?: string;
@@ -578,6 +578,21 @@ function isPasteInsideCodeLikeElement(
   const active = typeof document !== "undefined" ? document.activeElement : null;
   if (active instanceof Node && nodeInsideCodeLike(container, active)) return true;
   return isSelectionInsideCodeLikeElement(container);
+}
+
+function hasFullEditorSelection(editable: HTMLElement): boolean {
+  const selection = editable.ownerDocument.getSelection();
+  if (selection?.rangeCount !== 1 || selection.isCollapsed) return false;
+  const { startContainer, startOffset, endContainer, endOffset } = selection.getRangeAt(0);
+  function atEdge(node: Node, offset: number, end: boolean) {
+    const length = node.nodeType === Node.TEXT_NODE ? node.textContent?.length : node.childNodes.length;
+    if (!editable.contains(node) || offset !== (end ? length : 0)) return false;
+    for (; node !== editable; node = node.parentNode!) {
+      if (end ? node.nextSibling : node.previousSibling) return false;
+    }
+    return true;
+  }
+  return atEdge(startContainer, startOffset, false) && atEdge(endContainer, endOffset, true);
 }
 
 /** The human title of an issue mention — `name` minus its leading identifier. */
@@ -1366,11 +1381,33 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     return Array.from(evt.dataTransfer?.types ?? []).includes("Files");
   }
 
+  const wholeBoxPasteRef = useRef<Event | null>(null);
+  const noteWholeBoxPaste = useCallback((event: Event) => {
+    wholeBoxPasteRef.current = event;
+    // Lexical can commit in a microtask. A paste with no edit must not mark the next input.
+    setTimeout(() => {
+      if (wholeBoxPasteRef.current === event) wholeBoxPasteRef.current = null;
+    }, 0);
+  }, []);
+  function commitEditorEdit(next: string, replacedSelection: boolean) {
+    const wholeBoxPaste = wholeBoxPasteRef.current !== null && replacedSelection && next !== "";
+    wholeBoxPasteRef.current = null;
+    if (wholeBoxPaste) onChange(next, true);
+    else onChange(next);
+  }
+
   const canDropFile = fileDropTarget === "editor" && Boolean(imageUploadHandler || onDropFile);
   const handlePasteCapture = useCallback((event: ClipboardEvent<HTMLDivElement>) => {
     const clipboard = event.clipboardData;
     if (!clipboard || !ref.current) return;
     const types = new Set(Array.from(clipboard.types));
+    const editable = event.target instanceof Element
+      ? event.target.closest<HTMLElement>('[contenteditable="true"]') : null;
+    if (!readOnly && !event.defaultPrevented && !types.has("Files") &&
+        (types.has("text/plain") || types.has("text/html")) &&
+        editable?.classList.contains("paperclip-mdxeditor-content") && hasFullEditorSelection(editable)) {
+      noteWholeBoxPaste(event.nativeEvent);
+    }
     if (types.has("Files") || types.has("text/html")) return;
     if (isPasteInsideCodeLikeElement(containerRef.current, event)) return;
 
@@ -1382,7 +1419,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     // inserted here, prevent that handler from inserting the plain text again.
     event.stopPropagation();
     ref.current.insertMarkdown(escapeUnsupportedAngleBrackets(normalizeMarkdown(rawText)));
-  }, []);
+  }, [noteWholeBoxPaste, readOnly]);
 
   const handleRichEditorRenderError = useCallback((error: unknown) => {
     setRichEditorError({ code: "MDE-RENDER", message: richEditorErrorMessage(error) });
@@ -1436,9 +1473,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           value={value}
           placeholder={placeholder}
           readOnly={readOnly}
+          onPaste={(event) => {
+            const { value, selectionStart, selectionEnd } = event.currentTarget;
+            if (!readOnly && value && selectionStart === 0 && selectionEnd === value.length &&
+                event.clipboardData.types.includes("text/plain")) noteWholeBoxPaste(event.nativeEvent);
+          }}
           onChange={(event) => {
             if (readOnly) return;
-            onChange(event.target.value);
+            commitEditorEdit(event.target.value, (event.nativeEvent as InputEvent).inputType === "insertFromPaste");
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
@@ -1698,7 +1740,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             // an escaped bracket look like a pending prop sync and trigger a
             // redundant `setMarkdown` that resets the caret.
             latestValueRef.current = prepareMarkdownForEditor(next);
-            onChange(next);
+            // Pasting a link onto selected text can format it without replacing it.
+            commitEditorEdit(next, containerRef.current?.ownerDocument.getSelection()?.isCollapsed === true);
           }}
           onBlur={() => onBlur?.()}
           onError={(payload) => {

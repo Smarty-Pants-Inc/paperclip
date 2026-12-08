@@ -38,9 +38,15 @@ type ReturnedRange = [start: number, end: number];
 interface IncludedComment { id: string; range: ReturnedRange | null }
 const includedComments = new Map<string, IncludedComment[]>();
 
-export function trackStoppedDraftEdit(draftKey: string, before: string, after: string) {
+export function trackStoppedDraftEdit(draftKey: string, before: string, after: string, wholeBoxPaste = false) {
   const included = includedComments.get(draftKey);
-  if (!included?.length || before === after) return;
+  if (!included?.length) return;
+  if (wholeBoxPaste) {
+    // The editor verified the selection before paste. Release placement, not custody.
+    includedComments.set(draftKey, included.map(({ id }) => ({ id, range: null })));
+    return;
+  }
+  if (before === after) return;
   let start = 0, oldEnd = before.length, newEnd = after.length;
   while (start < oldEnd && start < newEnd && before[start] === after[start]) start++;
   while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) {
