@@ -684,24 +684,27 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   const candidate = (history: string, prompt: string) => ({ ...payload,
     text: prefix + JSON.stringify({ ...envelope, task: { ...envelope.task, prompt: compose(history, prompt) } }) });
   const max = NATIVE_TURN_COMMAND_MAX_BYTES;
-  const reducedHandoff = handoff && shortenNativeHandoffFinals(handoff, execution.binding.issueId,
-    commandTextBytes(handoff) - (measure(payload) - max));
-  if (reducedHandoff !== handoff) {
-    const reduced = candidate(reducedHandoff, execution.task.prompt);
-    if (measure(reduced) <= max) return reduced;
-  }
   const wake = normalizePaperclipWakePayload(input.wakePayload);
-  if (wake?.executionContinuation?.issueId !== execution.binding.issueId || wake.executionContinuation.companyId !== execution.binding.companyId) return;
-  const copy = { ...execution, task: { ...execution.task } };
-  try {
-    budgetNativeFreshFallback(copy, input.wakePayload, input.readState, input.caseContext, {
-      measure: prompt => measure(candidate(reducedHandoff, prompt)), retained: resumed,
-    });
-  } catch (error) {
-    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return; // The unchanged guard saves measured whole-command refusal.
-    throw error;
-  }
-  return candidate(reducedHandoff, copy.task.prompt);
+  const fitWake = (history: string) => {
+    if (wake?.executionContinuation?.issueId !== execution.binding.issueId || wake.executionContinuation.companyId !== execution.binding.companyId) return;
+    const copy = { ...execution, task: { ...execution.task } };
+    try {
+      budgetNativeFreshFallback(copy, input.wakePayload, input.readState, input.caseContext, {
+        measure: prompt => measure(candidate(history, prompt)), retained: resumed,
+      });
+    } catch (error) {
+      if (error instanceof NativeTurnPromptExceedsCommandBoundError) return; // The unchanged guard saves measured whole-command refusal.
+      throw error;
+    }
+    return candidate(history, copy.task.prompt);
+  };
+  const recoverable = fitWake(handoff);
+  if (recoverable || !handoff) return recoverable;
+  const reducedHandoff = shortenNativeHandoffFinals(handoff, execution.binding.issueId,
+    history => measure(candidate(history, execution.task.prompt)) <= max);
+  if (reducedHandoff === handoff) return;
+  const reduced = candidate(reducedHandoff, execution.task.prompt);
+  return measure(reduced) <= max ? reduced : fitWake(reducedHandoff);
 }
 
 /** Verify source identities and revisions, never guess provenance from requirement text. */
