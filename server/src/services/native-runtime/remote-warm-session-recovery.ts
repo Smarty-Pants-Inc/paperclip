@@ -245,7 +245,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       checkpoint.activeTurnId !== null || checkpoint.pendingRuntimeRequests?.length !== 0) return deny("checkpoint_unsettled");
   const control = input.readControlState();
   // A finalized Pi conversation has a server terminal but may lack a Runner terminal.
-  const completedPiConversation = previous.provider.kind === "pi_rpc" && previous.provider.conversationMode === true;
+  const completedPiConversation = previous.provider?.kind === "pi_rpc" && previous.provider.conversationMode === true;
   if (!isSettledRemoteWarmControlState(control, identity, completedPiConversation)) return deny("journal_unsettled");
   const assertPriorStopped = async () => {
     const persistedRecovery = readNativeControllerRecovery(prior.run.runnerProfileJson?.nativeControllerRecovery,
@@ -296,8 +296,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       if (!current || current.run.status !== "running" || current.run.resultJson?.nativeCancellation ||
           current.company.status !== "active" || current.agent.lifecycleState !== "ready" ||
           ["paused", "terminated", "pending_approval"].includes(current.agent.status) ||
-          current.issue.executionRunId !== binding.runId || current.issue.assigneeAgentId !== binding.agentId ||
-          current.issue.status !== "in_progress") return refuseCurrentRun("current_run_not_admitted");
+          current.issue.executionRunId !== binding.runId || current.issue.assigneeAgentId !== binding.agentId) return refuseCurrentRun("current_run_not_admitted");
       if (current.owner.leaseOwner !== leaseOwner || !current.owner.leaseExpiresAt ||
           current.owner.leaseExpiresAt <= new Date() || current.owner.resultId ||
           current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid) {

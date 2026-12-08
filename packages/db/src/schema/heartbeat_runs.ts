@@ -228,20 +228,6 @@ export const heartbeatRuns = pgTable(
       table.issueId,
       table.createdAt,
     ),
-    // The latest run of one task, for each of the three ways a run names its
-    // task. The task list asks for it per listed task; without these it reads
-    // and sorts every run the task ever had.
-    companyNativeIssueCreatedIdx: index("heartbeat_runs_company_native_issue_created_idx")
-      .on(table.companyId, table.nativeIssueId, table.createdAt, table.id)
-      .concurrently(),
-    companyIssueUnboundCreatedIdx: index("heartbeat_runs_company_issue_unbound_created_idx")
-      .on(table.companyId, table.issueId, table.createdAt, table.id)
-      .where(sql`${table.nativeIssueId} is null`)
-      .concurrently(),
-    companyCtxIssueUnboundCreatedIdx: index("heartbeat_runs_company_ctx_issue_unbound_created_idx")
-      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`, table.createdAt, table.id)
-      .where(sql`${table.nativeIssueId} is null and ${table.issueId} is null`)
-      .concurrently(),
     companyResponsibleUserIdx: index("heartbeat_runs_company_responsible_user_idx").on(
       table.companyId,
       table.responsibleUserId,
@@ -278,6 +264,16 @@ export const heartbeatRuns = pgTable(
       table.companyId,
       table.createdAt.desc(),
     ),
+    // Inbox recovery checks look for a newer successful or running attempt on the same task.
+    attentionResumedIdx: index("heartbeat_runs_attention_resumed_idx")
+      .on(table.companyId, sql`coalesce(${table.issueId}::text, ${table.nativeIssueId}::text,
+        ${table.contextSnapshot}->>'issueId', ${table.contextSnapshot}->>'taskId')`, table.createdAt)
+      .where(sql`${table.status} in ('running', 'succeeded')`)
+      .concurrently(),
+    attentionHistoryIdx: index("heartbeat_runs_attention_history_idx")
+      .on(table.companyId, table.createdAt.desc(), table.id.desc())
+      .where(sql`${table.status} in ('failed', 'timed_out') or ${table.errorCode} = 'provider_limit_wait'`)
+      .concurrently(),
     companyCtxIssueCreatedIdx: index("heartbeat_runs_company_ctx_issue_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'issueId')`,
@@ -312,6 +308,18 @@ export const heartbeatRuns = pgTable(
         nullif(${table.contextSnapshot}->>'taskId', ''),
         nullif(${table.contextSnapshot}->>'taskKey', '')
       )`)
+      .concurrently(),
+    companyAgentUnkeyedCreatedIdx: index("heartbeat_runs_company_agent_unkeyed_created_idx")
+      .on(table.companyId, table.agentId, table.createdAt.desc())
+      .where(sql`coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId', '') = ''`)
+      .concurrently(),
+    companyNativeIssueCreatedIdx: index("heartbeat_runs_company_native_issue_created_idx")
+      .on(table.companyId, table.nativeIssueId, table.createdAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(sql`${table.nativeIssueId} IS NOT NULL`)
+      .concurrently(),
+    companyLiveCtxIssueIdx: index("heartbeat_runs_company_live_ctx_issue_idx")
+      .on(table.companyId, sql`(coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId'))`)
+      .where(sql`${table.status} IN ('queued', 'running', 'scheduled_retry')`)
       .concurrently(),
   }),
 );

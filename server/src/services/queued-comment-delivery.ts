@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { parseObject } from "../adapters/utils.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
@@ -38,15 +38,56 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and (delivered_run.native_issue_id = ${issueId} or delivered_run.context_snapshot->>'issueId' = ${issueId})
         and delivered_run.started_at > ${issueComments.createdAt}
         and delivered_run.started_at >= ${issueComments.updatedAt}
+        and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
     or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
-    or ${historyReadDeliveredSql(companyId, issueId, input.agentId)})`,
+    or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
+    or ${replacedSwarmRequestSql(companyId)})`,
   ));
   return new Set(rows.map(row => row.id));
+}
+
+/**
+ * A trusted /swarm run (services/antigravity-swarm.ts) sends the provider only
+ * its recorded request comment. Other comments merged into its wake stay
+ * undelivered and wait for an ordinary run.
+ */
+function swarmRunDeliversOnlyItsRequest(run: SQL) {
+  return sql`(${run}.context_snapshot->>'antigravitySwarmCommentId' is null
+    or ${run}.context_snapshot->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`;
+}
+
+/**
+ * SQL: the comment row `comment` (an `issue_comments` reference or alias) is a
+ * signed-in user's recorded /swarm request on its task: the user wrote it and
+ * the server recorded the request for that user (services/antigravity-swarm.ts).
+ */
+export function recordedSwarmRequestSql(companyId: string, comment: SQL) {
+  return sql`(${comment}.author_user_id is not null and ${comment}.author_agent_id is null
+    and exists (select 1 from ${activityLog} swarm_record
+      where swarm_record.company_id = ${companyId} and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
+        and swarm_record.entity_id = ${comment}.issue_id::text and swarm_record.actor_type = 'user'
+        and swarm_record.actor_id = ${comment}.author_user_id
+        and swarm_record.details->>'commentId' = ${comment}.id::text))`;
+}
+
+/**
+ * A later user /swarm replaces an earlier one: once a newer recorded request
+ * exists on the task, the earlier request is handled. It never runs, neither
+ * as a swarm nor as ordinary work, and no backstop replays it.
+ */
+function replacedSwarmRequestSql(companyId: string) {
+  const newer = sql.raw("newer_swarm_request");
+  return sql`(${recordedSwarmRequestSql(companyId, sql`${issueComments}`)}
+    and exists (select 1 from ${issueComments} ${newer}
+      where ${newer}.company_id = ${companyId} and ${newer}.issue_id = ${issueComments.issueId}
+        and ${newer}.deleted_at is null
+        and (${newer}.created_at, ${newer}.id) > (${issueComments.createdAt}, ${issueComments.id})
+        and ${recordedSwarmRequestSql(companyId, newer)}))`;
 }
 
 export const TASK_HISTORY_READ_EVENT = "task_history.read";
@@ -158,32 +199,10 @@ export async function commentsArrivedDuringRun(db: Pick<Db, "select">, input: {
     && Math.max(comment.createdAt.getTime(), comment.updatedAt.getTime()) > startedAt.getTime()).map(comment => comment.id);
 }
 
-export function taskHistoryHandlingGuidance(commentIds: readonly string[],
-  run?: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "resultJson">) {
-  const context = run?.contextSnapshot ?? {};
-  const result = run?.resultJson ?? {};
-  const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(reply => {
-    const ids = parseObject(reply).questionCommentIds;
-    return Array.isArray(ids) ? ids : [];
-  }));
-  // This is an in-progress read projection, not a consumption receipt.
-  // Saved answers and inputs returned by Stop are no longer being answered here.
-  const returned = parseObject(result.personStop).returned;
-  const excluded = new Set([...answered, ...(Array.isArray(returned) ? returned : [])]);
-  const delivered = Object.entries(parseObject(result.queuedSteeringAcknowledgements))
-    .filter(([, receipt]) => parseObject(receipt).status === "acknowledged").map(([id]) => id);
-  const current = [...new Set([
-    ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []), context.wakeCommentId, ...delivered,
-  ])].filter((id): id is string => typeof id === "string" && !excluded.has(id));
-  return {
-    ...(current.length ? {
-      beingAnsweredByYouInThisTurn: current.map(id => `${COMMENT_EVIDENCE_REF_PREFIX}${id}`),
-      currentTurnHandling: "These requests opened or were delivered into your current run and are being answered by you in this turn. Saved task history does not include your in-progress reply. Continue from work already performed in this turn; do not repeat it merely because no saved reply appears yet.",
-    } : {}),
-    ...(commentIds.length ? {
-      arrivedDuringThisTurn: commentIds.map(id => `${COMMENT_EVIDENCE_REF_PREFIX}${id}`),
-      handling: "These comments arrived while this turn was running. For each one this turn applies, include its ref in the evidence of paperclip_finish or paperclip_block. Paperclip delivers any comment that is not cited to you again in a new turn after this one.",
-    } : {}),
+export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
+  return commentIds.length === 0 ? {} : {
+    arrivedDuringThisTurn: commentIds.map(id => `${COMMENT_EVIDENCE_REF_PREFIX}${id}`),
+    handling: "These comments arrived while this turn was running. For each one this turn applies, include its ref in the evidence of paperclip_finish or paperclip_block. Paperclip delivers any comment that is not cited to you again in a new turn after this one.",
   };
 }
 

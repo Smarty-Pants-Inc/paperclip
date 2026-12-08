@@ -27,12 +27,15 @@ const OUTPUT_SECRET_KEY = "paperclipOutputSecretRedactions";
 // Project only the registry: run contexts can contain megabytes of prompt data.
 const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions')`;
 // Only runs with registered values belong to issue redaction history. Ordinary
-// chat turns must not consume the bounded notification lookup's run budget.
+// chat turns must not consume the chat-list preview's bounded run budget.
 const hasRegisteredSecrets = sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
   and ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`;
 
 const NOTIFICATION_MAX_RUNS = 128;
-const notificationRegistryStatements = preparedStatements((db: Db, shape: "issue" | "paperclipIssue") => {
+// A task notification counts every run of the task against its budget, as
+// upstream does. Only our chat-list preview (`registeredOnly`) leaves out runs
+// without registered values, so a busy chat keeps its preview.
+const notificationRegistryStatementsFor = (registeredOnly: boolean) => preparedStatements((db: Db, shape: "issue" | "paperclipIssue") => {
   const boundedSnapshot = sql`case when octet_length(coalesce((${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions')::text, '')) <= 16384
     then ${registrySnapshot} else null end`;
   const binding = shape === "issue"
@@ -40,10 +43,12 @@ const notificationRegistryStatements = preparedStatements((db: Db, shape: "issue
     : sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${sql.placeholder("issueId")}`;
   const order = shape === "issue" ? desc(heartbeatRuns.createdAt) : sql`${heartbeatRuns.createdAt} desc nulls last`;
   return db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), binding, hasRegisteredSecrets))
+    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), binding, registeredOnly ? hasRegisteredSecrets : undefined))
     .orderBy(order).limit(NOTIFICATION_MAX_RUNS + 1)
-    .prepare(`notification_redaction_${shape}`);
+    .prepare(`notification_redaction_${shape}${registeredOnly ? "_registered" : ""}`);
 });
+const notificationRegistryStatements = notificationRegistryStatementsFor(false);
+const chatPreviewRegistryStatements = notificationRegistryStatementsFor(true);
 
 export function runSecretRedactionVersionSql() {
   return sql<string>`md5(coalesce((${heartbeatRuns.contextSnapshot}->${REGISTRY_KEY})::text, ''))`;
@@ -151,6 +156,11 @@ export function createRunOutputSecretStore(db: Db) {
   };
 }
 
+export type PreloadedRunRedactionRow = {
+  contextSnapshot: unknown;
+  credentialConnectionName?: string | null;
+};
+
 export function createRunSecretRedactionRegistry(db: Db) {
   const provider = getSecretProvider("local_encrypted");
 
@@ -187,13 +197,13 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return valuesForRuns(rows);
   }
 
-  async function notificationValuesForIssue(companyId: string, issueId: string) {
+  async function notificationValuesForIssue(companyId: string, issueId: string, statements = notificationRegistryStatements) {
     const maxRuns = NOTIFICATION_MAX_RUNS;
     const maxValues = 64;
     const maxMaterialBytes = 64 * 1024;
     const rowsById = new Map<string, { contextSnapshot: unknown }>();
     for (const shape of ["issue", "paperclipIssue"] as const) {
-      const rows = await notificationRegistryStatements(db, shape).execute({ companyId, issueId });
+      const rows = await statements(db, shape).execute({ companyId, issueId });
       if (rows.length > maxRuns || rows.some(row => row.contextSnapshot === null)) throw new Error("Task notification redaction budget exceeded");
       for (const row of rows) rowsById.set(row.id, row);
       if (rowsById.size > maxRuns) throw new Error("Task notification redaction budget exceeded");
@@ -206,35 +216,70 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return valuesForRuns(rows);
   }
 
+  async function prepareRedactorForRuns(
+    companyId: string,
+    runIds: readonly string[],
+    viewerUserId: string | null = null,
+    options?: {
+      preloadedRegistries?: ReadonlyMap<string, PreloadedRunRedactionRow>;
+    },
+  ) {
+    const uniqueIds = [...new Set(runIds)];
+    if (uniqueIds.length === 0) {
+      return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => withoutSqlRunError(run));
+    }
+    const preloaded = options?.preloadedRegistries;
+    const usePreloaded = Boolean(preloaded && uniqueIds.every((id) => preloaded.has(id)));
+    const rows = usePreloaded
+      ? uniqueIds.map((id) => {
+          const entry = preloaded!.get(id)!;
+          return {
+            id,
+            contextSnapshot: entry.contextSnapshot,
+            credentialConnectionName: entry.credentialConnectionName ?? null,
+          };
+        })
+      : await db.select({ id: heartbeatRuns.id, contextSnapshot: registrySnapshot, credentialConnectionName: credentialAccessConnectionNameSql(viewerUserId) })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, uniqueIds)));
+    // Resolve each encrypted value once per request, but apply only each run's
+    // own registry. Do not retain plaintext secrets across requests.
+    const resolved = new Map<string, Promise<string>>();
+    const valuesByRun = new Map(await Promise.all(rows.map(async (row) => {
+      const values = await Promise.all(registryEntries(row.contextSnapshot).map((entry) => {
+        let value = resolved.get(entry.fingerprintSha256);
+        if (!value) {
+          value = provider.resolveVersion({ material: entry.material, externalRef: null });
+          resolved.set(entry.fingerprintSha256, value);
+        }
+        return value;
+      }));
+      return [row.id, { values: values.sort((a, b) => b.length - a.length), credentialConnectionName: row.credentialConnectionName ?? null }] as const;
+    })));
+    return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
+      const disclosure = valuesByRun.get(run.id);
+      return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
+    });
+  }
+
   return {
     redactionValuesForRun: async (companyId: string, runId: string) => valuesForRuns(await db
       .select({ contextSnapshot: registrySnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))),
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
-    redactForRuns: async <T extends { id: string }>(companyId: string, runs: T[], viewerUserId: string | null = null): Promise<T[]> => {
+    prepareRedactorForRuns,
+    redactForRuns: async <T extends { id: string }>(
+      companyId: string,
+      runs: T[],
+      viewerUserId: string | null = null,
+      options?: {
+        preloadedRegistries?: ReadonlyMap<string, PreloadedRunRedactionRow>;
+      },
+    ): Promise<T[]> => {
       if (runs.length === 0) return [];
-      const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: registrySnapshot, credentialConnectionName: credentialAccessConnectionNameSql(viewerUserId) })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runs.map((run) => run.id))));
-      // Resolve each encrypted value once per request, but apply only each run's
-      // own registry. Do not retain plaintext secrets across requests.
-      const resolved = new Map<string, Promise<string>>();
-      const valuesByRun = new Map(await Promise.all(rows.map(async (row) => {
-        const values = await Promise.all(registryEntries(row.contextSnapshot).map((entry) => {
-          let value = resolved.get(entry.fingerprintSha256);
-          if (!value) {
-            value = provider.resolveVersion({ material: entry.material, externalRef: null });
-            resolved.set(entry.fingerprintSha256, value);
-          }
-          return value;
-        }));
-        return [row.id, { values: values.sort((a, b) => b.length - a.length), credentialConnectionName: row.credentialConnectionName ?? null }] as const;
-      })));
-      return runs.map((run) => {
-        const disclosure = valuesByRun.get(run.id);
-        return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
-      });
+      const redact = await prepareRedactorForRuns(companyId, runs.map((run) => run.id), viewerUserId, options);
+      return redact(runs);
     },
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
@@ -246,6 +291,8 @@ export function createRunSecretRedactionRegistry(db: Db) {
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),
+    redactForChatPreview: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
+      redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId, chatPreviewRegistryStatements)),
     redactForIssue: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await valuesForIssue(companyId, issueId)),
   };

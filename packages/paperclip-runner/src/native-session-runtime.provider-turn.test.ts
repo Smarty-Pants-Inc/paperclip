@@ -313,7 +313,7 @@ describe("prepared recovery with the real server-side driver and durable checkpo
     const port: ControlPlanePort = {
       async openRun() {},
       async checkpointSession(value) { checkpoint = await durableCheckpoint(value); checkpoints.push(checkpoint); },
-      async appendEvent(value) { replay.push(structuredClone(value)); return { cursor: value.sourceSeq,
+      async appendEvent(value: PrpEvent) { replay.push(structuredClone(value)); return { cursor: value.sourceSeq,
         highestContiguousSourceSeq: value.sourceSeq, disposition: "committed" }; },
       async replayEvents(request) { const events = replay.filter(value => value.sourceInstanceId === request.sourceInstanceId
         && value.sourceSeq > request.afterSourceSeq); return { events, highestContiguousSourceSeq: Math.max(0, ...events.map(value => value.sourceSeq)) }; },

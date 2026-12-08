@@ -52,6 +52,8 @@ import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
+import { listEditingPlugin } from "../lib/list-editing";
+import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
 import { normalizeMarkdown } from "../lib/normalize-markdown";
 import {
@@ -213,7 +215,7 @@ function hasMeaningfulEditorContent(node: Node | null): boolean {
   }
 
   const element = node as HTMLElement;
-  if (["IMG", "HR", "TABLE", "VIDEO", "IFRAME"].includes(element.tagName)) {
+  if (["IMG", "HR", "TABLE", "VIDEO", "IFRAME", "LI"].includes(element.tagName)) {
     return true;
   }
 
@@ -784,6 +786,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   readOnly = false,
 }: MarkdownEditorProps, forwardedRef) {
   const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
+  const submitKeyRef = useRef(submitKey);
+  submitKeyRef.current = submitKey;
   function isSubmitShortcut(event: KeyboardEvent<HTMLElement>): boolean {
     return !readOnly
       && event.key === "Enter"
@@ -1054,6 +1058,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
       linkDialogPlugin(),
       mentionDeletionPlugin(),
+      listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
       thematicBreakPlugin(),
       codeBlockPlugin({
@@ -1442,7 +1447,36 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               event.preventDefault();
               event.stopPropagation();
               onSubmit();
+              return;
             }
+            if (readOnly) return;
+            const textarea = event.currentTarget;
+            const next = applyTextareaListKeyDown(
+              {
+                value,
+                selectionStart: textarea.selectionStart ?? value.length,
+                selectionEnd: textarea.selectionEnd ?? value.length,
+              },
+              {
+                key: event.key,
+                shiftKey: event.shiftKey,
+                metaKey: event.metaKey,
+                ctrlKey: event.ctrlKey,
+                altKey: event.altKey,
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.keyCode,
+              },
+              { submitKey },
+            );
+            if (!next) return;
+            event.preventDefault();
+            onChange(next.value);
+            requestAnimationFrame(() => {
+              if (fallbackTextareaRef.current) {
+                fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                autoSizeFallbackTextarea(fallbackTextareaRef.current);
+              }
+            });
           }}
           className={cn(
             "min-h-(--sz-12rem) w-full resize-none bg-transparent px-3 pb-3 pt-2 font-mono text-sm leading-6 outline-none",
@@ -1478,13 +1512,20 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       }}
       onKeyDownCapture={(e) => {
         if (readOnly || e.nativeEvent.isComposing || e.keyCode === 229) return;
-        if (e.key === "Enter" && (e.shiftKey || e.altKey)) return;
+        const targetInsideEditable =
+          e.target instanceof HTMLElement
+          && Boolean(e.target.closest('[contenteditable="true"]'));
+        if (e.key === "Enter" && (e.shiftKey || e.altKey)) {
+          if (targetInsideEditable) {
+            initialChildOnChangeRef.current = false;
+          }
+          return;
+        }
         if (
-          (e.key === "Backspace" || e.key === "Delete")
-          && e.target instanceof HTMLElement
-          && e.target.closest('[contenteditable="true"]')
+          (e.key === "Backspace" || e.key === "Delete" || e.key === "Tab")
+          && targetInsideEditable
         ) {
-          // Lexical handles deletion on keydown and may suppress DOM input.
+          // Lexical handles deletion/indentation on keydown and may suppress DOM input.
           initialChildOnChangeRef.current = false;
         }
         // An explicit Cmd/Ctrl+Enter sends even while autocomplete is open.
@@ -1529,7 +1570,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               return;
             }
             if (
-              shouldAcceptAutocompleteKey(
+              !(e.key === "Tab" && e.shiftKey)
+              && shouldAcceptAutocompleteKey(
                 e.key,
                 mentionStateRef.current?.trigger ?? null,
                 skillEnterArmedRef.current,

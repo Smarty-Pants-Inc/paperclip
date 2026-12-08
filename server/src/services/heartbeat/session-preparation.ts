@@ -28,6 +28,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { carrySmartyWorkspaceConfig, hasRequiredSmartyConfigReset } from "./smarty-workspace-carry.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
@@ -236,7 +237,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
   });
   // Adapter config exemptions are per-key in the fingerprint, never per-category.
-  // Instruction content, binding/secret revisions and skill lists may advance here;
+  // Instruction content, binding/secret revisions and skill lists may advance here (a changed environment is a move: it resets);
   // each run resolves current values; missing/versioned metadata and mixed changes still reset.
   const continuableConfigChange = continuousPi && sessionConfigFreshness.changedCategories.length > 0 &&
     sessionConfigFreshness.changedCategories.every(category =>
@@ -381,6 +382,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         sessionConfigMetadata.version, sessionConfigFreshness, wakeSessionResetReason) ||
       (context.wakeReason === "heartbeat_timer" && !deriveTaskKey(context, null)),
   }).continue) resetTaskSession = false;
+  // Upstream (run content deletion): a run whose content was deleted never hands its session on, for any provider.
+  if (!resetTaskSession && await runContentDeleted(db, agent.companyId, taskSession?.lastRunId)) resetTaskSession = true;
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
