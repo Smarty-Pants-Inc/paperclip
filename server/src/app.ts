@@ -276,6 +276,7 @@ import { createPluginEventBus } from "./services/plugin-event-bus.js";
 import { setPluginEventBus } from "./services/activity-log.js";
 import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
 import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
+import { startPluginWorkerSync } from "./services/plugin-worker-sync.js";
 import { pluginRegistryService } from "./services/plugin-registry.js";
 import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
 import type { BetterAuthSessionResult } from "./auth/better-auth.js";
@@ -1101,6 +1102,10 @@ export async function createApp(
         deploymentMode: opts.deploymentMode,
         deploymentExposure: opts.deploymentExposure,
       },
+      disposeHostHandlers: (pluginId) => {
+        hostServicesDisposers.get(pluginId)?.();
+        hostServicesDisposers.delete(pluginId);
+      },
       buildHostHandlers: (pluginId, manifest) => {
         const notifyWorker = (method: string, params: unknown) => {
           const handle = workerManager.getWorker(pluginId);
@@ -1127,6 +1132,7 @@ export async function createApp(
     },
   );
   runtimePluginLoader = loader;
+  const stopPluginWorkerSync = startPluginWorkerSync(db, workerManager, loader);
   workerManager.setActivationTimeoutRecovery?.(plugin => loader.requestActivationTimeoutRecovery(plugin));
   const browserUse = browserUseService(db, undefined,
     { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
@@ -1547,6 +1553,7 @@ export async function createApp(
   const shutdownAppServices = (): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
+      stopPluginWorkerSync();
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
       unregisterAgentLifecycleTopic?.();

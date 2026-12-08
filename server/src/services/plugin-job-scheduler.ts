@@ -35,6 +35,7 @@ export interface PluginJobScheduler {
   start(coordinator: Coordinator): Promise<void>;
   stop(): Promise<void>;
   registerPlugin(pluginId: string): Promise<void>;
+  detachPlugin?(pluginId: string): void;
   unregisterPlugin(pluginId: string): Promise<void>;
   triggerJob(jobId: string, trigger?: "manual" | "retry"): Promise<TriggerJobResult>;
   tick(signal?: AbortSignal): Promise<void>;
@@ -189,6 +190,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     return ticking;
   }
 
+  function detachPlugin(pluginId: string) {
+    unregistered.add(pluginId);
+    subscriptions.get(pluginId)?.();
+    subscriptions.delete(pluginId);
+    worker?.wake();
+  }
+
   return {
     async start(coordinator) {
       if (worker) { await worker.ready; return; }
@@ -220,10 +228,9 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       }
       worker?.wake();
     },
+    detachPlugin,
     async unregisterPlugin(pluginId) {
-      unregistered.add(pluginId);
-      subscriptions.get(pluginId)?.(); subscriptions.delete(pluginId);
-      worker?.wake();
+      detachPlugin(pluginId);
       const runs = await db.select().from(pluginJobRuns).where(and(
         eq(pluginJobRuns.pluginId, pluginId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
       ));
