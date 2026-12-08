@@ -1780,6 +1780,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
+    // A failed attempt can precede its automatic retry. The linked-run read
+    // invalidated by this event can show their relationship; the socket can't.
+    if (status === "failed" || status === "timed_out") return;
     if (event.companyId === companyId && event.type === "heartbeat.run.status" &&
       typeof runId === "string" && typeof status === "string" && isTerminalRunStatus(status) && runs.some((run) => run.id === runId))
       setTerminalStatuses((current) => new Map(current).set(runId, status));
