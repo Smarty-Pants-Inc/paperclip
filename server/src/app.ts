@@ -18,6 +18,7 @@ import { fastResponseService } from "./services/fast-responses.js";
 import { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { processMayOwnRuns } from "./services/server-process-role.js";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "./services/cross-process-work.js";
+import { useCommitBoundDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { createLifecycleDriver } from "./services/agent-lifecycle-driver.js";
 import { startAgentLifecycle } from "./services/agent-lifecycle.js";
@@ -548,8 +549,9 @@ export async function createApp(
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
   const mayOwnRuns = processMayOwnRuns();
-  const canReconcileControllerWork = () => mayOwnRuns && !isWarmStandby();
-  const canRunControllerWork = () => canReconcileControllerWork() && !isIdleTaskDrainActive();
+  if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
+  const canReconcileControllerWork = mayOwnRuns ? () => !isWarmStandby() : () => false;
+  const canRunControllerWork = mayOwnRuns ? () => !isWarmStandby() && !isIdleTaskDrainActive() : () => false;
   const health = healthRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
@@ -983,7 +985,7 @@ export async function createApp(
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
-    async input => await resourceLifecycleDelivery?.prepareForIdleSleep(input) ?? "none"));
+    input => resourceLifecycleDelivery?.prepareForIdleSleep(input) ?? Promise.resolve("none")));
   api.use(ephemeralEnrollmentRoutes(db));
   if (opts.databaseBackupService) {
     api.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));
@@ -1387,8 +1389,9 @@ export async function createApp(
   });
   app.locals.deliveryWork = deliveryWork;
   if (mayOwnRuns) await scheduler.start(deliveryWork);
-  const unregisterAgentLifecycleTopic = crossProcessWorkEnabled()
-    ? registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.agentLifecycle, { roles: ["controller"] }) : undefined;
+  const unregisterControllerWorkTopics = crossProcessWorkEnabled()
+    ? [DELIVERY_QUEUES.agentLifecycle, DELIVERY_QUEUES.scheduledBoardPosts, DELIVERY_QUEUES.pluginSchedules].map(queue =>
+      registerCrossProcessWorkTopic(db, queue, { roles: ["controller"] })) : undefined;
   const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
     retryMs: 1_000,
     run: () => agentLifecycle.sweep(),
@@ -1549,12 +1552,12 @@ export async function createApp(
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
-      unregisterAgentLifecycleTopic?.();
+      unregisterControllerWorkTopics?.forEach(unregister => unregister());
       unregisterMcpOwners();
       await publicMcpEvents?.stop();
       await dotMcpEvents?.stop();
       jobCoordinator.stop();
-      await finishServiceShutdown(async () => { await resourceLifecycleDelivery?.dispose(); }, async () => {
+      await finishServiceShutdown(() => resourceLifecycleDelivery?.dispose() ?? Promise.resolve(), async () => {
         importSpoolCleanup.unsubscribe();
         await deliveryWork.stop();
         devWatcher?.close();

@@ -10,7 +10,7 @@ All environment variables that Paperclip uses for server configuration.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
-| `PAPERCLIP_SERVER_ROLE` | (unset) | `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. Other values fail startup. See [Split server processes](#split-server-processes). |
+| `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -51,6 +51,12 @@ to the `api` process. Keep the `controller` port private (for example, bind it
 with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
 callbacks on that port. Keep the heartbeat scheduler enabled on controllers.
 The role does not override bind settings or Cloud HTTP and WebSocket admission.
+Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
+
+Controllers deliver scheduled board posts and execute manual plugin jobs. A
+manual trigger returns the ID of a persisted job run. It can remain pending
+until a controller with the plugin worker is available. Drain pending work
+before switching back to a combined server with cross-process work off.
 
 Size PostgreSQL for the sum of the process budgets, migrations, and other
 clients. For this configuration, budget the following connections per process:

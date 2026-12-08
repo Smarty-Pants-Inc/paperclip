@@ -447,6 +447,10 @@ items of at most 7,000 JSON-encoded UTF-8 bytes. A batch exceeding either bound
 sends one unscoped wake instead. A listener reconnect or an unscoped wake
 requires consumers to rediscover work from durable state.
 
+An API-only process does not run local delivery workers. Its queue writes
+publish settlement only after commit and do not keep a local XID to reconcile.
+The controller reads the durable queue on notification or reconnect.
+
 ## Plugin database namespaces
 
 The plugin runtime tracks plugin-owned database namespaces and migrations in `plugin_database_namespaces` and `plugin_migrations`. Hosted deployments that separate runtime and migration connections should set `DATABASE_MIGRATION_URL`; plugin namespace migration work uses the migration connection when present.

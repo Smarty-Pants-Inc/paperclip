@@ -63,6 +63,7 @@ export interface CreateJobRunInput {
   pluginId: string;
   /** What triggered this run. */
   trigger: PluginJobRunTrigger;
+  status?: "pending";
 }
 
 /**
@@ -368,7 +369,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             jobId: input.jobId,
             pluginId: input.pluginId,
             trigger: input.trigger,
-            status: "queued",
+            status: input.status ?? "queued",
           })
           .returning();
 

@@ -997,7 +997,8 @@ async function startServerWithDatabaseTeardown(
   // so a crashed old server's runs end or resume without another server boot.
   if (heartbeat) registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds));
   const decisionServiceOptions = {
-    wakeOriginAgent: createDecisionWakeOriginAgent(config.heartbeatSchedulerEnabled ? accountingHeartbeat.wakeup : null),
+    wakeOriginAgent: createDecisionWakeOriginAgent(mayOwnRuns
+      ? heartbeat?.wakeup ?? null : config.heartbeatSchedulerEnabled ? accountingHeartbeat.wakeup : null),
   };
   // Managed instances drive bundled plugin auto-install from the managed-config
   // document parsed fail-closed above (`plugins.autoInstall`). Absent env means
@@ -1579,13 +1580,13 @@ async function startServerWithDatabaseTeardown(
     deploymentListenUrl ? undefined : config.heartbeatSchedulerIntervalMs));
   // Preserve the existing task-scoped activity fast path. Claims in the
   // delivery service arbitrate with the coordinator's startup/recovery sweep.
-  const unsubscribeChatCompletions = subscribeAllCompanyLiveEvents(event => {
-    if (!mayOwnRuns || isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped || event.type !== "activity.logged" ||
+  const unsubscribeChatCompletions = mayOwnRuns ? subscribeAllCompanyLiveEvents(event => {
+    if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped || event.type !== "activity.logged" ||
       event.payload.action !== "issue.updated" || typeof event.payload.entityId !== "string") return;
     trackHeartbeatSchedulerWork(chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
       .catch(err => logger.error({ err }, "post-commit chat completion delivery failed")));
-  });
-  server.on("close", unsubscribeChatCompletions);
+  }) : undefined;
+  if (unsubscribeChatCompletions) server.on("close", unsubscribeChatCompletions);
   const cleanupInspectionRuntime = environmentRuntimeService(db as any, { pluginWorkerManager });
   const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   const historicalCleanup = historicalCleanupVerificationService(db as any, {
@@ -2297,7 +2298,7 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
-    unsubscribeChatCompletions();
+    unsubscribeChatCompletions?.();
     unsubscribeNativeResponsePresentation?.();
     unsubscribeNativeWorkspaceFinalization?.();
     unsubscribeRetainedNativeSessionCleanup?.();

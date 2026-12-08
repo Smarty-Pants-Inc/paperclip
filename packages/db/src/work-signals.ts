@@ -8,7 +8,7 @@ import { workSignalDebug } from "./work-signal-debug.js";
 type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => void;
 type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>; xid?: Promise<string>; uncertain: boolean };
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
-  reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string };
+  reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean };
 type RegisteredTopic = { payload?: "batch"; selfDelivery?: boolean; accepts: (receiver: string) => boolean };
 type Batch = { chunks: string[][]; lastBytes: number; baseBytes: number };
 type PendingNotification = { hints: Set<string>; unscoped: boolean; batch?: Batch };
@@ -78,6 +78,10 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
   const state = context.transaction;
   if (!state) throw new Error("Database work must be registered inside a transaction");
   if (workSignalDebug.enabled) workSignalDebug.signal(topic, hint, signalDatabaseWork);
+  if (context.scope.commitBoundProducer) {
+    publishDatabaseWorkSettled(connection, topic, hint);
+    return;
+  }
   state.topics.add(topic);
   // Broad invalidation dominates scoped hints, regardless of their order or
   // nested savepoint. Settlement and uncertain-outcome reconciliation use the
@@ -100,6 +104,12 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
   try { await state.xid; }
   catch (error) { state.xid = undefined; throw error; }
   if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
+}
+
+export function useCommitBoundDatabaseWorkSignals(owner: object): void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Commit-bound work signals require createDb");
+  scope.commitBoundProducer = true;
 }
 
 export function primeDatabaseWorkTransactionId(connection: object, xid: string): void {
