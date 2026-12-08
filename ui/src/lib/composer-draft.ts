@@ -47,8 +47,13 @@ export function trackStoppedDraftEdit(draftKey: string, before: string, after: s
     oldEnd--;
     newEnd--;
   }
-  // Insertion at the last right edge belongs to the new draft, not the return.
-  const move = (point: number) => point <= start ? point : point >= oldEnd ? point + newEnd - oldEnd : newEnd;
+  // Same-line typing at a return's right edge stays with that line. A newline
+  // and anything typed after it stay outside the return.
+  const edge = start === oldEnd && before[start - 1] !== "\n" &&
+    included.some(({ range }) => range && range[0] < start && range[1] === start)
+    ? start + after.slice(start, newEnd).split("\n", 1)[0].length : start;
+  const move = (point: number) => point < start ? point : point === start ? edge
+    : point >= oldEnd ? point + newEnd - oldEnd : newEnd;
   includedComments.set(draftKey, included.map(({ id, range }) => ({ id,
     range: range && [move(range[0]), move(range[1])],
   })));
@@ -73,6 +78,28 @@ function mergeStoppedOrder(existing: readonly string[], received: readonly strin
 function readStoppedBody(draftKey: string, id: string): string | undefined {
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;
+}
+
+/** Older builds wrote IDs but no offsets, and could append returns under typed text. */
+function recoverLegacyStoppedRanges(draftKey: string, body: string, ids: string[]) {
+  const copies = ids.map(id => readStoppedBody(draftKey, id));
+  if (!copies.length || copies.some(copy => !copy)) return null;
+  const block = copies.join("\n\n");
+  const atStart = body === block || body.startsWith(`${block}\n`);
+  if (!atStart && !body.endsWith(`\n\n${block}`)) return null;
+  // Only reattach one exact, line-bounded block of durable copies. Do not
+  // guess where edited, missing, or duplicate text belongs.
+  const bounded = `\n${body}\n`;
+  const needle = `\n${block}\n`;
+  if (bounded.indexOf(needle) !== bounded.lastIndexOf(needle)) return null;
+  let cursor = 0;
+  const included = ids.map((id, i): IncludedComment => {
+    const start = cursor;
+    const end = start + copies[i]!.length;
+    cursor = end + 2;
+    return { id, range: [start, end] };
+  });
+  return { body: atStart ? body : `${block}\n\n${body.slice(0, -block.length - 2)}`, included };
 }
 
 function mergeStoppedDraft(body: string, existing: IncludedComment[], order: string[], added: ReadonlyMap<string, string>, offset = 0) {
@@ -176,6 +203,7 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
   if (body === null) {
     try { body = localStorage.getItem(restoredKey(draftKey)) ?? ""; } catch { /* Do not mask a usable session draft. */ }
   }
+  const pending = loadDraftSubmission(draftKey);
   let included: IncludedComment[] = [];
   try {
     const snapshot = JSON.parse(draftStorage(draftKey).getItem(includedKey(draftKey)) ?? "null");
@@ -188,9 +216,13 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
         floor = range[1];
         return { id, range: [range[0], range[1]] };
       });
+      // Do not move text in a retained send snapshot: its offset is already fixed.
+      if (body && snapshot.ranges === undefined && !pending) {
+        const recovered = recoverLegacyStoppedRanges(draftKey, body, snapshot.ids);
+        if (recovered) ({ body, included } = recovered);
+      }
     }
   } catch { /* Missing identity hints may duplicate, never discard text. */ }
-  const pending = loadDraftSubmission(draftKey);
   const submitted = new Set(pending?.stoppedCommentIds ?? []);
   const offset = pending?.nextDraftOffset;
   // With no known next draft, leave the copies parked until confirmation clears

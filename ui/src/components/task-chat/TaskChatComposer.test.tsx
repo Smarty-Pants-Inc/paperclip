@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, createRef, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
+import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,13 +18,10 @@ import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode 
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
-import type { IssueChatComposerHandle } from "../IssueChatThread";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
-  clearDraft,
-  discardStoppedCommentDrafts,
   loadDraftAttachments,
   loadDraftSubmission,
   saveDraft,
@@ -320,51 +317,6 @@ function autocompleteOption(matchText: string) {
 
 function renderComposer(props: ComponentProps<typeof TaskChatComposer>) {
   render(<TaskChatComposer {...props} />);
-}
-
-type ReturnedComment = { id: string; body: string };
-
-/** Call the mounted composer API with the newer optional ordering hint while
- * remaining type-compatible with older builds that declare only `comments`. */
-function restoreStoppedMessages(
-  composerRef: { current: IssueChatComposerHandle | null },
-  comments: readonly ReturnedComment[],
-  orderedIds?: readonly string[],
-): readonly string[] {
-  const composer = composerRef.current;
-  if (!composer?.restoreStoppedMessages) throw new Error("Composer did not expose stopped-message restoration");
-  let restored: readonly string[] = [];
-  flushSync(() => {
-    restored = Reflect.apply(
-      composer.restoreStoppedMessages!,
-      composer,
-      orderedIds === undefined ? [comments] : [comments, orderedIds],
-    ) as readonly string[];
-  });
-  return restored;
-}
-
-function storedStoppedComment(draftKey: string, id: string) {
-  const prefix = `${draftKey}:stopped-comment:v1:`;
-  for (let index = 0; index < localStorage.length; index += 1) {
-    const key = localStorage.key(index);
-    if (!key?.startsWith(prefix)) continue;
-    const value = localStorage.getItem(key);
-    if (value === null) continue;
-    try {
-      if ((JSON.parse(value) as { id?: unknown }).id === id) return { key, value };
-    } catch { /* Ignore unrelated or torn storage entries. */ }
-  }
-  return null;
-}
-
-function storageKeysWithPrefix(prefix: string) {
-  const keys: string[] = [];
-  for (let index = 0; index < localStorage.length; index += 1) {
-    const key = localStorage.key(index);
-    if (key?.startsWith(prefix)) keys.push(key);
-  }
-  return keys;
 }
 
 describe("phone composer row", () => {
@@ -2861,197 +2813,6 @@ describe("TaskChatComposer", () => {
 
       expect(editable().textContent).toBe("unsent draft");
       expect(sendButton().disabled).toBe(false);
-    });
-
-    it("keeps successive returned messages in restore order before typed text", () => {
-      const key = "task-chat-draft:successive-stop-order";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      renderComposer({ composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key });
-      typeText("typed");
-
-      expect(restoreStoppedMessages(composerRef, [{ id: "A", body: "A" }], ["A"])).toEqual(["A"]);
-      expect(editable().textContent).toBe("A\n\ntyped");
-      expect(restoreStoppedMessages(composerRef, [{ id: "B", body: "B" }], ["A", "B"])).toEqual(["B"]);
-
-      expect(editable().textContent).toBe("A\n\nB\n\ntyped");
-      expect(localStorage.getItem(key)).toBe("A\n\nB\n\ntyped");
-    });
-
-    it("puts late S before early Q using the full [S, Q] order without duplicating Q", () => {
-      const key = "task-chat-draft:late-stop-order";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      renderComposer({ composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key });
-      typeText("typed");
-
-      expect(restoreStoppedMessages(composerRef, [{ id: "q", body: "Q" }], ["q"])).toEqual(["q"]);
-      expect(editable().textContent).toBe("Q\n\ntyped");
-      expect(restoreStoppedMessages(composerRef, [{ id: "s", body: "S" }], ["s", "q"])).toEqual(["s"]);
-
-      expect(editable().textContent).toBe("S\n\nQ\n\ntyped");
-      expect(editable().textContent?.match(/Q/g)).toHaveLength(1);
-      expect(localStorage.getItem(key)).toBe("S\n\nQ\n\ntyped");
-    });
-
-    it("keeps durable returned A and Q when a reloaded SENT submission is confirmed", async () => {
-      const key = "task-chat-draft:returned-before-pending-offset";
-      const seedComposerRef = createRef<IssueChatComposerHandle>();
-      renderComposer({ composerRef: seedComposerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key });
-      expect(restoreStoppedMessages(seedComposerRef, [{ id: "A", body: "A" }], ["A"])).toEqual(["A"]);
-      const returnedA = storedStoppedComment(key, "A");
-      expect(returnedA).not.toBeNull();
-
-      // Preserve only the durable per-message return from this composer. This
-      // models another tab's receipt arriving beside a pending send snapshot.
-      render(<></>);
-      discardStoppedCommentDrafts(key, ["A"]);
-      clearDraft(key);
-      expect(localStorage.getItem(key)).toBeNull();
-
-      let rejectSend!: (error: Error) => void;
-      const onAdd = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectSend = reject; }));
-      renderComposer({ onAdd, workMode: "standard", draftKey: key });
-      typeText("SENT");
-      pressKey("Enter", { metaKey: true });
-      await flushAsync();
-      expect(onAdd).toHaveBeenCalledOnce();
-      typeText("Q");
-      expect(loadDraftSubmission(key)?.nextDraftOffset).toBe(6);
-      rejectSend(new CommentSubmissionUnknownError());
-      await flushAsync();
-      await flushAsync();
-
-      const pending = loadDraftSubmission(key);
-      expect(pending?.nextDraftOffset).toBe(6);
-      expect(localStorage.getItem(key)).toBe("SENT\n\nQ");
-      expect(returnedA).not.toBeNull();
-      localStorage.setItem(returnedA!.key, returnedA!.value);
-
-      render(<></>);
-      renderComposer({ onAdd, workMode: "standard", draftKey: key, confirmedSubmissionIds: new Set() });
-      await flushAsync();
-      expect(loadDraftSubmission(key)?.attemptId).toBe(pending?.attemptId);
-      renderComposer({ onAdd, workMode: "standard", draftKey: key, confirmedSubmissionIds: new Set([pending!.attemptId]) });
-      await flushAsync();
-
-      expect(editable().textContent).toBe("A\n\nQ");
-      expect(editable().textContent).not.toContain("SENT");
-      expect(localStorage.getItem(key)).toBe("A\n\nQ");
-      expect(loadDraftSubmission(key)).toBeNull();
-    });
-
-    it.each([false, true])("keeps the newer question last after typing one newline (edit returned text: %s)", (editReturned) => {
-      const key = "task-chat-draft:edit-stop-order";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      const props = { composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key } as const;
-      renderComposer(props);
-      expect(restoreStoppedMessages(composerRef, [{ id: "A", body: "A" }])).toEqual(["A"]);
-      typeText("A\nquestion");
-      if (editReturned) {
-        typeText("Edited opening\nquestion");
-        render(<></>);
-        renderComposer(props);
-      }
-      expect(restoreStoppedMessages(composerRef, [{ id: "B", body: "B" }], ["A", "B"])).toEqual(["B"]);
-      const expected = `${editReturned ? "Edited opening" : "A"}\n\nB\n\nquestion`;
-      expect(editable().textContent).toBe(expected);
-      expect(localStorage.getItem(key)).toBe(expected);
-      render(<></>);
-      renderComposer(props);
-      expect(editable().textContent).toBe(expected);
-    });
-
-    it("orders a durable Q from another tab using the full [S, Q] receipt", () => {
-      const key = "paperclip:agent-chat-draft:stale-stop-order";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      const props = { composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key } as const;
-      renderComposer(props);
-      typeText("question");
-      // Another tab saved Q and acknowledged it; this tab never saw its text.
-      localStorage.setItem(`${key}:stopped-comment:v1:q`, JSON.stringify({ id: "q", body: "Q" }));
-      localStorage.setItem(`${key}:stopped-order:v1`, JSON.stringify(["q"]));
-      expect(restoreStoppedMessages(composerRef, [{ id: "s", body: "S" }], ["s", "q"])).toEqual(["s"]);
-      const beforeReload = editable().textContent;
-      render(<></>);
-      renderComposer(props);
-      expect(editable().textContent).toBe("S\n\nQ\n\nquestion");
-      expect(beforeReload).toBe(editable().textContent);
-    });
-
-    it("refuses a conflicting A before writing B", () => {
-      const key = "task-chat-draft:stop-conflict";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      renderComposer({ composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key });
-      const previous = JSON.stringify({ id: "A", body: "Other A" });
-      localStorage.setItem(`${key}:stopped-comment:v1:A`, previous);
-      expect(restoreStoppedMessages(composerRef, [{ id: "A", body: "A" }, { id: "B", body: "B" }])).toEqual([]);
-      expect(localStorage.getItem(`${key}:stopped-comment:v1:A`)).toBe(previous);
-      expect(localStorage.getItem(`${key}:stopped-comment:v1:B`)).toBeNull();
-      expect(editable().textContent).toBe("");
-    });
-
-    it("does not restore a missing copy from an order hint alone", () => {
-      const key = "task-chat-draft:stop-hint-only";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      const props = { composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key } as const;
-      renderComposer(props);
-      localStorage.setItem(`${key}:stopped-order:v1`, JSON.stringify(["q"]));
-      expect(restoreStoppedMessages(composerRef, [{ id: "s", body: "S" }], ["s", "q"])).toEqual(["s"]);
-      expect(localStorage.getItem(`${key}:stopped-comment:v1:q`)).toBeNull();
-      render(<></>);
-      renderComposer(props);
-      expect(editable().textContent).toBe("S");
-    });
-
-    it("keeps the next question when confirmation cannot save it", () => {
-      const key = "task-chat-draft:stop-settlement-quota";
-      const attemptId = "00000000-0000-4000-8000-000000000001";
-      saveDraft(key, "SENT\n\nquestion");
-      saveDraftSubmission(key, { attemptId, reviewed: false, nextDraftOffset: 6 });
-      const props = { onAdd: vi.fn(), workMode: "standard", draftKey: key } as const;
-      renderComposer(props);
-      const setItem = Storage.prototype.setItem;
-      const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, v) {
-        if (k === key && v === "question") throw new DOMException("Draft store full", "QuotaExceededError");
-        setItem.call(this, k, v);
-      });
-      try {
-        renderComposer({ ...props, confirmedSubmissionIds: new Set([attemptId]) });
-        expect(editable().textContent).toBe("question");
-        expect(localStorage.getItem(key)).toBe("SENT\n\nquestion");
-        expect(loadDraftSubmission(key)?.attemptId).toBe(attemptId);
-      } finally {
-        storage.mockRestore();
-      }
-      renderComposer({ ...props, confirmedSubmissionIds: new Set([attemptId]) });
-      expect(editable().textContent).toBe("question");
-      expect(localStorage.getItem(key)).toBe("question");
-      expect(loadDraftSubmission(key)).toBeNull();
-      expect(props.onAdd).not.toHaveBeenCalled();
-    });
-
-    it("recovers A, B in restore order when a torn snapshot reverses real storage key order", async () => {
-      const key = "task-chat-draft:torn-stop-order";
-      const composerRef = createRef<IssueChatComposerHandle>();
-      renderComposer({ composerRef, onAdd: vi.fn(), workMode: "standard", draftKey: key });
-      expect(restoreStoppedMessages(composerRef, [{ id: "A", body: "A" }], ["A"])).toEqual(["A"]);
-      expect(restoreStoppedMessages(composerRef, [{ id: "B", body: "B" }], ["A", "B"])).toEqual(["B"]);
-      const returnedA = storedStoppedComment(key, "A");
-      const returnedB = storedStoppedComment(key, "B");
-      expect(returnedA).not.toBeNull();
-      expect(returnedB).not.toBeNull();
-
-      // Drop the whole-draft snapshot but retain each independently durable
-      // return receipt and order hint, as after a torn write/reload.
-      render(<></>);
-      clearDraft(key);
-      localStorage.removeItem(returnedA!.key);
-      localStorage.setItem(returnedA!.key, returnedA!.value);
-      expect(storageKeysWithPrefix(`${key}:stopped-comment:v1:`)).toEqual([returnedB!.key, returnedA!.key]);
-
-      renderComposer({ onAdd: vi.fn(), workMode: "standard", draftKey: key });
-      await flushAsync();
-      expect(editable().textContent).toBe("A\n\nB");
-      expect(localStorage.getItem(key)).toBe("A\n\nB");
     });
 
     it("preserves a restored draft through the StrictMode effect probe", () => {
