@@ -1,3 +1,4 @@
+import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { and, eq, or, sql } from "drizzle-orm";
 import { environmentLeases } from "@paperclipai/db";
 import { notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
@@ -33,6 +34,7 @@ export async function notifyEnvironmentCleanup(transaction: object, scope?: Envi
   await notifyQueuedRunDispatch(transaction, scope);
   // A settled run lease can make that run's abandoned native owner releasable.
   if (scope?.runId) {
+    await notifyNativeStatusReassessment(transaction, { companyId: scope.companyId, runId: scope.runId });
     await notifyInstructionCopyStopEvidence(transaction, { companyId: scope.companyId, runId: scope.runId });
     await notifyDeliveryWork(transaction, DELIVERY_QUEUES.executionFinalization);
     await notifyDeliveryWork(transaction, DELIVERY_QUEUES.executionReplacement);
