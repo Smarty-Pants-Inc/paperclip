@@ -1,5 +1,6 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
-import { notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../../../services/deferred-execution-notifications.js";
+import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { notifyNativeStatusWakeWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -12,7 +13,10 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
-import { readRunCancellation, recordedUserStop } from "../../../services/run-cancellation.js";
+import { hasRecordedUserStopRequest } from "../../../services/acknowledged-native-stop.js";
+import { readChatControlRecoveryStop } from "../../../services/chat-control-recovery-stop.js";
+import { readRunCancellation } from "../../../services/run-cancellation.js";
+import { recordedUserStop } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
@@ -25,7 +29,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
-import { failedTurnRecoveryOwner, failedTurnSuccessor, loadFailedTurn } from "./failed-turn-handoff.js";
+import { failedTurnRecoveryOwner, failedTurnSuccessor, loadFailedTurn, type FailedTurnRecoveryOwner } from "./failed-turn-handoff.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
@@ -915,13 +919,30 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
   };
 }
 
-// Caller holds the issue and exact pending intent locks and has verified a refusal with no successor.
+// Callers hold the issue lock and have ruled out a delivered successor and a
+// published chat Stop. A blocking action still needs stock's task projection.
+export async function projectHeldFailedTurn(tx: Db, turn: Parameters<typeof failedTurnRecoveryOwner>[1], issue: IssueRow, owner: FailedTurnRecoveryOwner, now: Date, releasing = false) {
+  const { run } = turn;
+  if (!owner.blocking || run.status !== "failed" || !run.finishedAt || issue.status === "blocked"
+    || (issue.executionRunId && !(releasing && issue.executionRunId === run.id)) || agentRunSupersededByFreshContinuation(run)) return;
+
+  // Admission may queue the next run without stamping either issue pointer.
+  const [live] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, issue.companyId), ne(heartbeatRuns.id, run.id),
+    inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+    or(eq(heartbeatRuns.nativeIssueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+      issue.checkoutRunId ? eq(heartbeatRuns.id, issue.checkoutRunId) : undefined),
+  )).limit(1);
+  if (!live) await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now);
+}
+
+// Caller holds the issue and exact pending intent locks and has verified a refusal with no successor or published chat Stop.
 export async function recordFailedTurnRefusal(tx: Db, turn: Parameters<typeof failedTurnRecoveryOwner>[1], issue: IssueRow, now: Date): Promise<string | null> {
   const { run } = turn;
   if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || run.companyId !== issue.companyId || (run.nativeIssueId !== null && run.nativeIssueId !== issue.id)) {
     throw new Error("wake-queue: retry refusal requires this task's failed native source");
   }
-  if (issue.assigneeUserId || recordedUserStop(run)) return null;
+  if (issue.assigneeUserId || recordedUserStop(run) || hasRecordedUserStopRequest(run)) return null;
 
   // Lock the open slot, but retire it only on positive proof of reset obsolescence.
   const h = issueRecoveryActions;
@@ -934,7 +955,10 @@ export async function recordFailedTurnRefusal(tx: Db, turn: Parameters<typeof fa
     from ${h} where ${h.companyId} = ${issue.companyId} and ${h.sourceIssueId} = ${issue.id}
       and ${h.status} in ('active', 'escalated') for update`);
   const owner = await failedTurnRecoveryOwner(tx, turn);
-  if (owner) return owner.id;
+  if (owner) {
+    await projectHeldFailedTurn(tx, turn, issue, owner, now);
+    return owner.id;
+  }
   if (slot && !slot.obsolete) {
     // Preserve the unrelated row and use the stock blocked projection, without binding the intent to that row.
     await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now);
@@ -1733,12 +1757,22 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
         const checkRecovery = !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run);
-        const retryOwnsRelease = checkRecovery && turn?.run.status === "failed" && turn.run.finishedAt
-          && issueRow.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(issueRow.status)
-          && (issueRow.assigneeUserId || recordedUserStop(turn.run) || (pending && turn.currentAuthority)
+        if (checkRecovery && turn?.run.status === "failed" && turn.run.finishedAt
+          && issueRow.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(issueRow.status)) {
+          const scope = { companyId: run.companyId, issueId: issueRow.id, agentId: run.agentId, sourceRunId: run.id };
+          if (issueRow.assigneeUserId || recordedUserStop(turn.run) || hasRecordedUserStopRequest(turn.run)
+            || turn.run.resultJson?.reassignmentStopRequested === true
             || (turn.intent.status === "cancelled" && turn.intent.runId === null && turn.intent.finishedAt)
-            || await failedTurnSuccessor(tx, turn) || await failedTurnRecoveryOwner(tx, turn));
-        if (retryOwnsRelease || (checkRecovery && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now))) {
+            || await failedTurnSuccessor(tx, turn) || (await readChatControlRecoveryStop(tx, scope, true)).kind === "stopped") {
+            return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          }
+          const retryPending = pending && turn.currentAuthority;
+          const owner = retryPending && issueRow.status === "blocked" ? null : await failedTurnRecoveryOwner(tx, turn);
+          if (owner) await projectHeldFailedTurn(tx, turn, issueRow, owner, input.now, true);
+          if (owner || retryPending) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
+        if (!handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
+          && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
