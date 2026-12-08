@@ -655,7 +655,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             level: persisted.row.level,
             payload: persisted.row.payload,
           },
-        });
+        }, { runEventId: persisted.row.id });
       } catch {
       }
       await this.#onCommittedEvent?.(event, persisted.row.seq);
