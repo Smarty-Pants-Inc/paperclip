@@ -66,8 +66,9 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
     const runs = new Set(original.flatMap(id => owners.get(id) ?? []));
     await tx.update(agentWakeupRequests).set({ updatedAt: now,
       ...(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left) } : {
-        status: "coalesced", finishedAt: now,
-        // Keep a run binding only when that run actually received all these IDs.
+        // Coalesced wakes require one target run for idle sleep. Split delivery
+        // has no single target, but every ID has already been delivered.
+        status: runs.size === 1 ? "coalesced" : "completed", finishedAt: now,
         runId: runs.size === 1 ? [...runs][0] : null,
       }),
     }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
