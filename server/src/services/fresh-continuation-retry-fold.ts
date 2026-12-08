@@ -44,8 +44,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   const ids = new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? [])]);
   const owed = (await (await import("./conversation-owed-input.js")).conversationOwedInputs(tx, input.companyId, [input.issueId])).get(input.issueId);
-  // A Retry the server requests takes the owed question only through `held`: its own Agent Chat outbox receipt, bound to a source run whose Runner is proven gone before it connected. A person's Retry may also submit one that predates a source whose wake lost its IDs; never a later message.
-  return owed && (input.automatic ? source.held.includes(`conversation-comment:${owed.commentId}`) : ids.has(owed.commentId) || owed.createdAt <= source.createdAt) ? [owed.commentId] : [];
+  return owed && (input.automatic ? source.held.includes(`conversation-comment:${owed.commentId}`) : ids.has(owed.commentId)) ? [owed.commentId] : [];
 }
 
 export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
