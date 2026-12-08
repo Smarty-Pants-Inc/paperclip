@@ -54,7 +54,8 @@ import { logger } from "../../middleware/logger.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { emitTerminalRunFailure, isNewTerminalRunFailure } from "../run-failure-report.js";
 import { nativeControllerAuthorityDigest, isNativeRunnerOwnershipHeld, readNativeRemoteExecutionOwnership } from "./native-runner-ownership.js";
-import { liveNativePreparationControllerExpiresAt, nativePreparationClaimBootId, selectLiveNativePreparationController } from "./native-preparation-owner.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { nativePreparationClaimBootId, nativePreparationRetryAt, selectUnreleasedNativePreparation } from "./native-preparation-owner.js";
 import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
@@ -1313,11 +1314,11 @@ export async function claimNativeRestartRecoveries(input: {
           reason: "result_already_persisted",
         } as const;
       }
-      const preparationBootId = row.coordinator.phase === "observed" && !row.coordinator.controllerBootId && !row.coordinator.leaseOwner
+      const preparationBootId = crossProcessWorkEnabled() && row.coordinator.phase === "observed" && !row.coordinator.controllerBootId && !row.coordinator.leaseOwner
         ? nativePreparationClaimBootId(row.run) : null;
       if (preparationBootId) {
-        const [owner] = await selectLiveNativePreparationController(tx, row.run, preparationBootId);
-        if (owner) return { kind: "awaiting_evidence", runId: row.run.id, reason: "controller_lease_held", retryAt: owner.expiresAt } as const;
+        const retryAt = await nativePreparationRetryAt(tx as unknown as Db, row.run, preparationBootId);
+        if (retryAt) return { kind: "awaiting_evidence", runId: row.run.id, reason: "controller_lease_held", retryAt } as const;
       }
       const retiredSuperseded = !input.liveRunExecutions?.has(row.run.id)
         ? await retireSupersededNativeRetry(tx as unknown as Db, {
@@ -2184,7 +2185,7 @@ export async function claimNativeRestartRecoveries(input: {
             eq(nativeRunFinalizations.runId, row.run.id),
             eq(nativeRunFinalizations.attempt, row.coordinator.attempt),
             eq(nativeRunFinalizations.phase, row.coordinator.phase),
-            preparationBootId ? notExists(selectLiveNativePreparationController(tx, row.run, preparationBootId)) : undefined,
+            preparationBootId ? notExists(selectUnreleasedNativePreparation(tx, row.run, preparationBootId)) : undefined,
             row.coordinator.leaseOwner === null
               ? isNull(nativeRunFinalizations.leaseOwner)
               : eq(
@@ -2353,7 +2354,7 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
         || row.coordinator.resultId) return waiting;
       const leaseExpiresAt = row.coordinator.leaseExpiresAt?.getTime() ?? 0;
       // A controller that still renews its lease is alive: never ended early.
-      if (leaseExpiresAt > now.getTime() || await liveNativePreparationControllerExpiresAt(tx, row.run)) return waiting;
+      if (leaseExpiresAt > now.getTime() || (crossProcessWorkEnabled() && await nativePreparationRetryAt(tx as unknown as Db, row.run))) return waiting;
       const detail = (row.coordinator.failureDetail ?? {}) as Record<string, unknown>;
       const since = typeof detail.restartEvidenceWaitSince === "string" ? Date.parse(detail.restartEvidenceWaitSince) : NaN;
       if (!Number.isFinite(since)) {
