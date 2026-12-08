@@ -17,7 +17,7 @@ import { fastResponseRoutes } from "./routes/fast-responses.js";
 import { fastResponseService } from "./services/fast-responses.js";
 import { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { processMayOwnRuns } from "./services/server-process-role.js";
-import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "./services/cross-process-work.js";
+import { crossProcessWorkEnabled } from "./services/cross-process-work.js";
 import { useCommitBoundDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { createLifecycleDriver } from "./services/agent-lifecycle-driver.js";
@@ -1383,15 +1383,13 @@ export async function createApp(
   const deliveryWork = createDeliveryWorkCoordinator({
     owner: db,
     enabled: mayOwnRuns,
+    crossProcessQueues: crossProcessWorkEnabled(),
     canRun: canRunControllerWork,
     canReconcile: canReconcileControllerWork,
     onError: (err, queue) => logger.error({ err, queue }, "Delivery reconciliation failed"),
   });
   app.locals.deliveryWork = deliveryWork;
   if (mayOwnRuns) await scheduler.start(deliveryWork);
-  const unregisterControllerWorkTopics = crossProcessWorkEnabled()
-    ? [DELIVERY_QUEUES.agentLifecycle, DELIVERY_QUEUES.scheduledBoardPosts, DELIVERY_QUEUES.pluginSchedules].map(queue =>
-      registerCrossProcessWorkTopic(db, queue, { roles: ["controller"] })) : undefined;
   const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
     retryMs: 1_000,
     run: () => agentLifecycle.sweep(),
@@ -1456,7 +1454,7 @@ export async function createApp(
   );
 
 
-  if (mayOwnRuns) void companyTransferRunService
+  void companyTransferRunService
     .recoverStrandedApplyingRuns(db)
     .then((recovered) => {
       if (recovered.length > 0) {
@@ -1552,7 +1550,6 @@ export async function createApp(
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
-      unregisterControllerWorkTopics?.forEach(unregister => unregister());
       unregisterMcpOwners();
       await publicMcpEvents?.stop();
       await dotMcpEvents?.stop();

@@ -53,10 +53,19 @@ callbacks on that port. Keep the heartbeat scheduler enabled on controllers.
 The role does not override bind settings or Cloud HTTP and WebSocket admission.
 Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
 
-Controllers deliver scheduled board posts and execute manual plugin jobs. A
-manual trigger returns the ID of a persisted job run. It can remain pending
-until a controller with the plugin worker is available. Drain pending work
-before switching back to a combined server with cross-process work off.
+API writes wake registered controller queues after commit, including claim
+lease expiry and managed pool changes. A manual plugin trigger returns the ID
+of a pending run. Once a controller claims it, loss of that controller marks
+the run failed with an interrupted-outcome message. It does not replay the
+invocation. A new manual request or a future scheduled occurrence can run.
+
+Import applies execute on the process that accepted the upload. Restarting a
+peer does not release a live claim. After proven owner loss, verify whether
+the import had effects before retrying. Both import and plugin recovery check
+the recorded boot, OS process identity and PID namespace. An unprovable or
+unstamped execution is not taken over automatically. Use a shared PID space
+as well as a shared instance directory. Drain in-flight work before upgrading
+from a release without claim ownership, or switching cross-process work off.
 
 Size PostgreSQL for the sum of the process budgets, migrations, and other
 clients. For this configuration, budget the following connections per process:

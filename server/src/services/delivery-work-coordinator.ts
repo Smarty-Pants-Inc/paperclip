@@ -1,12 +1,13 @@
-import { subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "@paperclipai/db/work-signals";
+import { subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork, registerDatabaseWorkNotificationDefaults } from "@paperclipai/db/work-signals";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { createWorkScheduler } from "./work-scheduler.js";
-import { type DeliveryQueue } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 
 export function createDeliveryWorkCoordinator(input: {
   owner: object;
   enabled?: boolean;
+  crossProcessQueues?: boolean;
   canRun: () => boolean;
   // Idle drain may reconcile admitted writes without dispatching new work.
   // Warm standby can disable both operations.
@@ -16,6 +17,14 @@ export function createDeliveryWorkCoordinator(input: {
   const scheduler = createWorkScheduler();
   const workers = new Map<DeliveryQueue, { wake: () => void; stop: () => Promise<void> }>();
   let stopped = false;
+  let unregisterDefaults: (() => void) | undefined;
+  if (input.crossProcessQueues) {
+    const queues = new Set<string>(Object.values(DELIVERY_QUEUES));
+    unregisterDefaults = registerDatabaseWorkNotificationDefaults(input.owner, {
+      publishes: topic => queues.has(topic),
+      accepts: (topic, role) => role === "controller" && input.enabled !== false && workers.has(topic as DeliveryQueue),
+    });
+  }
 
   return {
     // Only these registered tasks are represented; not yet the whole instance.
@@ -161,7 +170,7 @@ export function createDeliveryWorkCoordinator(input: {
     // stop() closes the retained workers and the shared scheduler as well.
     async stop(keepQueues?: ReadonlySet<DeliveryQueue>) {
       stopped = true;
-      if (!keepQueues?.size) scheduler.stop();
+      if (!keepQueues?.size) { unregisterDefaults?.(); scheduler.stop(); }
       await Promise.all(Array.from(workers, async ([queue, worker]) => {
         if (keepQueues?.has(queue)) return;
         await worker.stop();

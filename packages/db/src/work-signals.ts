@@ -8,7 +8,9 @@ import { workSignalDebug } from "./work-signal-debug.js";
 type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => void;
 type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>; xid?: Promise<string>; uncertain: boolean };
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
-  reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean };
+  reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean;
+  notificationDefaults?: NotificationDefaults };
+type NotificationDefaults = { publishes: (topic: string) => boolean; accepts: (topic: string, role: string) => boolean };
 type RegisteredTopic = { payload?: "batch"; selfDelivery?: boolean; accepts: (receiver: string) => boolean };
 type Batch = { chunks: string[][]; lastBytes: number; baseBytes: number };
 type PendingNotification = { hints: Set<string>; unscoped: boolean; batch?: Batch };
@@ -233,12 +235,24 @@ export function enableRegisteredDatabaseWorkNotifications(owner: object, receive
   return () => { if (scope.receiver === receiver) scope.receiver = undefined; };
 }
 
+export function registerDatabaseWorkNotificationDefaults(owner: object, defaults: NotificationDefaults): () => void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Database work notifications require createDb");
+  if (scope.notificationDefaults) throw new Error("Database work notification defaults already registered");
+  scope.notificationDefaults = defaults;
+  return () => { if (scope.notificationDefaults === defaults) scope.notificationDefaults = undefined; };
+}
+
 function notifies(scope: Scope, topic: string): boolean {
-  return scope.receiver ? scope.topics?.has(topic) === true : scope.notify;
+  if (!scope.receiver) return scope.notify;
+  return scope.topics?.has(topic) === true || scope.notificationDefaults?.publishes(topic) === true;
 }
 
 function accepts(scope: Scope, topic: string): boolean {
-  return !scope.receiver || scope.topics?.get(topic)?.accepts(scope.receiver()) === true;
+  if (!scope.receiver) return true;
+  const explicit = scope.topics?.get(topic);
+  const role = scope.receiver();
+  return explicit ? explicit.accepts(role) : scope.notificationDefaults?.accepts(topic, role) === true;
 }
 
 export async function batchDatabaseWorkOnCommit(connection: object, topic: string, items: readonly string[]): Promise<void> {

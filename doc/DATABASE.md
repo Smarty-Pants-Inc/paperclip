@@ -438,8 +438,11 @@ transaction pooler, set `PAPERCLIP_DATABASE_LISTEN_URL` to a direct PostgreSQL
 connection to the same database. Leave the setting unset for process-local
 behavior. Volume-free mode continues to use its existing overlap listener.
 
-Only explicitly registered topics cross the connection. Their receipt roles
-limit which processes consume them, not which processes can publish. A batch
+Durable delivery queues cross the connection. Any process can publish a queue
+write even if it has no worker for that queue. By default only controllers
+with a registered worker receive it. An explicit topic registration overrides
+that default (including its receipt roles and payload options); other topics
+do not cross. Receipt roles limit consumption, not publication. A batch
 publisher can opt in to receiving its own commits through the listener, in
 PostgreSQL commit order. Batches use one notifying statement at outer commit,
 with up to 32 envelopes per topic, each under 8,000 UTF-8 bytes and containing

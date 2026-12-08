@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { pluginJobs, pluginJobRuns, type Db } from "@paperclipai/db";
 import { pluginJobStore, type PluginJobStore } from "./plugin-job-store.js";
@@ -5,6 +6,8 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { recordProcessWorkClaim, releaseProcessWorkClaim } from "./process-work-claims.js";
+import { reconcilePluginJobClaims } from "./plugin-job-claims.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { parseCron, nextCronTick, validateCron } from "./cron.js";
 import { trackIdleWork } from "./task-admission.js";
@@ -79,11 +82,11 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     if (pendingSettlements.get(jobId) === entry) pendingSettlements.delete(jobId);
   }
 
-  async function execute(job: Job, runId: string, trigger: Trigger, alreadyClaimed = false) {
+  async function execute(job: Job, runId: string, trigger: Trigger, claimId?: string) {
     const startedAt = Date.now();
     let error: string | undefined;
     try {
-      if (!alreadyClaimed) await jobStore.markRunning(runId);
+      if (!claimId) await jobStore.markRunning(runId);
       await workerManager.call(job.pluginId, "runJob", {
         job: { jobKey: job.jobKey, runId, trigger,
           scheduledAt: (trigger === "schedule" ? job.nextRunAt! : new Date()).toISOString() },
@@ -95,6 +98,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const finishedAt = new Date();
     pendingSettlements.set(job.id, { persist: () => db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', ${String(settlementTimeoutMs)}, true)`);
+      if (claimId && !await releaseProcessWorkClaim(tx as unknown as Db, { pluginJobRunId: runId }, claimId)) return;
       const store = pluginJobStore(tx);
       await store.completeRun(runId, {
         status: error === undefined ? "succeeded" : "failed", error,
@@ -121,6 +125,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     }
     if (automatic && activeJobs.size >= maxConcurrentJobs) return null;
     activeJobs.add(job.id);
+    const claimId = crossProcessJobs ? randomUUID() : undefined;
     try {
       const run = await db.transaction(async tx => {
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
@@ -133,6 +138,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
             eq(pluginJobRuns.id, requestId), eq(pluginJobRuns.jobId, job.id), eq(pluginJobRuns.status, "pending"),
           )).for("update");
           if (!requested) return null;
+          await recordProcessWorkClaim(tx as unknown as Db, { pluginJobRunId: requested.id }, claimId);
           await pluginJobStore(tx).markRunning(requested.id);
           return requested;
         }
@@ -140,7 +146,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           eq(pluginJobRuns.jobId, job.id), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
         )).limit(1);
         if (outstanding) return null;
-        return pluginJobStore(tx).createRun({ jobId: job.id, pluginId: job.pluginId, trigger });
+        const store = pluginJobStore(tx);
+        const created = await store.createRun({ jobId: job.id, pluginId: job.pluginId, trigger });
+        if (claimId) {
+          await recordProcessWorkClaim(tx as unknown as Db, { pluginJobRunId: created.id }, claimId);
+          await store.markRunning(created.id);
+        }
+        return created;
       });
       if (!run) {
         activeJobs.delete(job.id);
@@ -148,13 +160,14 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         if (!automatic) throw new Error(`Job "${job.jobKey}" is no longer available`);
         return null;
       }
-      const completion = track(execute(job, run.id, trigger, requestId !== undefined));
+      const completion = track(execute(job, run.id, trigger, claimId));
       void completion.catch(err => { log.error({ err, jobId: job.id }, "plugin job settlement deferred"); worker?.wake(); });
       return { runId: run.id, jobId: job.id };
     } catch (err) { activeJobs.delete(job.id); throw err; }
   }
 
   async function enqueueTrigger(jobId: string, trigger: "manual" | "retry"): Promise<TriggerJobResult> {
+    await reconcilePluginJobClaims(db, jobId);
     return db.transaction(async tx => {
       const [job] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, jobId)).for("update");
       if (!job) throw new Error(`Job not found: ${jobId}`);
@@ -186,6 +199,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   async function refresh(signal?: AbortSignal) {
     const settlements = await Promise.allSettled([...pendingSettlements.keys()].map(settle));
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.status, "active"));
+    const watchingClaims = crossProcessJobs && await reconcilePluginJobClaims(db);
     if (crossProcessJobs) await dispatchRequested(jobs, signal);
     const runnable = jobs.filter(job => !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
       && !activeJobs.has(job.id) && !pendingSettlements.has(job.id) && job.schedule && !validateCron(job.schedule));
@@ -195,7 +209,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const blocked = new Set(outstanding.map(run => run.jobId));
     const now = new Date();
     const dispatches: Promise<unknown>[] = [];
-    next = null;
+    next = watchingClaims ? now.getTime() + tickIntervalMs : null;
     for (const job of runnable) {
       if (!canRun() || signal?.aborted) break;
       if (blocked.has(job.id) || activeJobs.has(job.id) || pendingSettlements.has(job.id)) continue;
@@ -274,7 +288,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           const [current] = await tx.select().from(pluginJobRuns).where(eq(pluginJobRuns.id, run.id)).for("update");
           // A completion may have committed after the discovery read. Never
           // overwrite its result, or the result still retained for persistence.
-          if (!current || !["running", "queued", "pending"].includes(current.status)
+          if (!current || (crossProcessJobs && current.status === "running") || !["running", "queued", "pending"].includes(current.status)
             || activeJobs.has(current.jobId) || pendingSettlements.has(current.jobId)) return;
           await pluginJobStore(tx).completeRun(current.id, { status: "cancelled", error: "Plugin unregistered",
             durationMs: current.startedAt ? Date.now() - current.startedAt.getTime() : null });
