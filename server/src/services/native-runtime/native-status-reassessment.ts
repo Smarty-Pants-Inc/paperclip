@@ -6,9 +6,11 @@ import { and, desc, eq, gt, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, completionContracts, heartbeatRuns, issueComments, issueWorkProducts, issues, nativeRunFinalizations, nativeRunResults,
   statusDecisions, workAssessments, workspaceOperations, type Db } from "@paperclipai/db";
 import { issueService } from "../issues.js";
+import { conversationNativeDecision, isConversation } from "../agent-conversations.js";
 import { decisionHasRetiredAutomaticReview } from "./automatic-completion-reviews.js";
 import { classifyNativeEvidence } from "./evidence-classifier.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
+import { readNativeMonitorRecoveryHandoff } from "./native-monitor-recovery-handoff.js";
 import { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
 import { pendingNativeGovernance, resolveNativeFinalizerStatus } from "./native-run-finalizer.js";
 import { gateDoneOnConfiguredReview, NATIVE_STATUS_ARBITER_POLICY_VERSION, supersedeStaleOwnerCompletion, type NativeAuthoritativeIssueStatus, type NativeStatusDecision } from "./status-arbiter.js";
@@ -46,6 +48,7 @@ export type NativeStatusReassessmentSource = {
   coordinatorPhase: string; assessmentId: string; decisionId: string | null;
   nativeStatusWakeIntentId: unknown;
   answeredConversationStatus?: boolean;
+  monitorRecoveryHandoff?: boolean;
 };
 
 type Outcome = { kind: "unchanged" | "superseded" } | { kind: "deferred"; retry?: boolean } | {
@@ -162,10 +165,16 @@ export async function reassessNativeStatusFromSource(
   // In the chat cycle a committed preserve decision settles the run for status-only triggers: only new evidence or a retired review reopens it.
   if (row.coordinatorPhase === "committed" && currentDecision?.reasonCode === "prior_status_terminal_preserved"
     && ["in_progress", "in_review"].includes(row.issueStatus) && !changedEvidence && !retiredAutomaticReview) return { kind: "unchanged" };
+  const readIssue = () => db.select().from(issues)
+    .where(and(eq(issues.id, row.issueId), eq(issues.companyId, row.companyId))).then((entries) => entries[0]);
+  const handoffIssue = options.onlyWhenDue && row.monitorRecoveryHandoff && !authoritativeStatusChanged ? await readIssue() : null;
+  const monitorRecoveryHandoff = handoffIssue && assessment && currentDecision
+    ? await readNativeMonitorRecoveryHandoff(db, { ...row, resultId: assessment.resultId,
+        sourceAssessmentId: assessment.id, sourceDecisionId: currentDecision.id }, handoffIssue) : null;
   let reassessment = null;
   let resultRow = null;
   let contractRow = null;
-  if (assessment && (authoritativeStatusChanged || changedEvidence || retiredAutomaticReview)) {
+  if (assessment && (authoritativeStatusChanged || changedEvidence || retiredAutomaticReview || monitorRecoveryHandoff)) {
     [resultRow, contractRow] = await Promise.all([
       db.select().from(nativeRunResults).where(and(
         eq(nativeRunResults.id, assessment.resultId),
@@ -199,12 +208,11 @@ export async function reassessNativeStatusFromSource(
     : newEvidenceSatisfiesContract
       ? { newEvidenceSatisfiesContract: true }
       : {};
-  if (Object.keys(facts).length > 0 || retiredAutomaticReview) {
+  if (Object.keys(facts).length > 0 || retiredAutomaticReview || monitorRecoveryHandoff) {
     if (!assessment || !reassessment || !resultRow || !contractRow) {
       throw new Error("native_reconciliation_reassessment_missing");
     }
-    const currentIssue = await db.select().from(issues)
-      .where(and(eq(issues.id, row.issueId), eq(issues.companyId, row.companyId))).then((entries) => entries[0]);
+    const currentIssue = handoffIssue ?? await readIssue();
     const readiness = retiredAutomaticReview ? await issueService(db).getDependencyReadiness(row.issueId, db) : null;
     const currentRun = retiredAutomaticReview ? await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, row.runId)).then((entries) => entries[0]) : null;
     const latestContract = retiredAutomaticReview ? await db.select({ id: completionContracts.id }).from(completionContracts)
@@ -239,6 +247,7 @@ export async function reassessNativeStatusFromSource(
       priorDecisionId: row.issueDecisionId,
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       assessment: reassessment,
+      monitorRecoveryHandoff,
       supersedesAssessmentId: assessment.id,
     });
     const hasUnresolvedIssueBlockers = (readiness?.unresolvedBlockerCount ?? 0) > 0;
@@ -249,7 +258,14 @@ export async function reassessNativeStatusFromSource(
     // The configured review policy gates Done here exactly as in the finalizer.
     const reviewStage = currentIssue && !currentIssue.conversationAgentId
       ? completionReviewStageEntry(currentIssue, row.agentId) : { kind: "none" as const };
-    let decision = retiredAutomaticReview && currentIssue
+    let decision = monitorRecoveryHandoff
+      ? conversationNativeDecision({ conversation: isConversation(currentIssue), terminalState: "succeeded",
+          workspaceFinalizeStatus: "succeeded", hasGovernanceGate: false,
+          priorStatus: row.issueStatus as NativeAuthoritativeIssueStatus,
+          decision: { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "preserve",
+            toStatus: row.issueStatus as NativeAuthoritativeIssueStatus, reasonCode: "scheduled_monitor_superseded",
+            unblockDescriptor: null, effects: [] } })
+      : retiredAutomaticReview && currentIssue
       ? resolveNativeFinalizerStatus({
           hasPendingChildCompletion,
           executionReviewStageStarts: reviewStage.kind === "starts",
@@ -322,7 +338,8 @@ export async function reassessNativeStatusFromSource(
         decision,
         requireReassessmentSource: options.onlyWhenDue ? {
           phase: row.coordinatorPhase, resultId: resultRow.id, assessmentId: assessment.id,
-          decisionId: row.decisionId, agentId: row.agentId, retiredAutomaticReview: retiredAutomaticReview ? { contractId: contractRow.id, governanceGate, hasUnresolvedIssueBlockers } : null,
+          decisionId: row.decisionId, agentId: row.agentId, monitorRecoveryHandoff,
+          retiredAutomaticReview: retiredAutomaticReview ? { contractId: contractRow.id, governanceGate, hasUnresolvedIssueBlockers } : null,
         } : undefined,
         requireNoPendingChildCompletion: decision.statusAction === "done" ? childCompletionRecipient : undefined,
         supersedesCommittedDecisionId: row.coordinatorPhase === "committed"

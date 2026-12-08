@@ -5,6 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeStatusReassessmentScope } from "../native-status-reassessment-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
+import { queuedMonitorRecoveryHandoffs, recordedLostMonitorWaitCondition } from "./native-monitor-recovery-handoff.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { answeredConversationStatusCondition, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 
@@ -38,7 +39,9 @@ export function nativeStatusReassessmentWork(db: Db) {
         or ${statusDecisions.decisionJson}->'effects' @> jsonb_build_array(jsonb_build_object('gate',
           jsonb_build_object('kind', 'interaction', 'id', ${issueThreadInteractions.id}::text))))`,
     )));
-    return db.select({ answeredConversationStatus, runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    const monitorRecoveryHandoff = sql<boolean>`coalesce(${and(recordedLostMonitorWaitCondition(),
+      exists(queuedMonitorRecoveryHandoffs(db)))}, false)`;
+    return db.select({ answeredConversationStatus, monitorRecoveryHandoff, runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: issues.id, issueStatus: issues.status, issueStatusVersion: issues.statusVersion,
       issueDecisionId: issues.lastStatusDecisionId, coordinatorPhase: nativeRunFinalizations.phase,
       assessmentId: workAssessments.id, decisionId: nativeRunFinalizations.decisionId, nativeStatusWakeIntentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'nativeStatusWakeIntentId'`,
@@ -61,7 +64,7 @@ export function nativeStatusReassessmentWork(db: Db) {
           and ${issues.lastStatusDecisionId} <> ${nativeRunFinalizations.decisionId}
           and not coalesce(${statusDecisions.decisionJson}->>'statusAction' = 'preserve'
             and ${workAssessments.priorDecisionId} = ${issues.lastStatusDecisionId}, false), false)`,
-        or(statusChanged, evidenceChanged, and(matchesDecision, retiredReview)),
+        or(statusChanged, evidenceChanged, and(matchesDecision, retiredReview), monitorRecoveryHandoff),
         notExists(db.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
           eq(statusDecisionEffects.companyId, nativeRunFinalizations.companyId), eq(statusDecisionEffects.issueId, nativeRunFinalizations.issueId),
           eq(statusDecisionEffects.decisionId, nativeRunFinalizations.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]),

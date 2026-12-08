@@ -27,7 +27,7 @@ export async function readNativePreservedMonitorWait(
 
 type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
 
-async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding) {
+export async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding) {
   const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (
     select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
       then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt

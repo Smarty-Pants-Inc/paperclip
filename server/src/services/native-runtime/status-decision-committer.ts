@@ -30,6 +30,7 @@ import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-g
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { LOST_MONITOR_WAIT, readNativeMonitorRecoveryHandoff, type NativeMonitorRecoveryHandoff } from "./native-monitor-recovery-handoff.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
@@ -1813,6 +1814,7 @@ export async function commitNativeStatusDecision(input: {
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
   requireReassessmentSource?: {
     phase: string; resultId: string; assessmentId: string; decisionId: string | null; agentId: string;
+    monitorRecoveryHandoff?: NativeMonitorRecoveryHandoff | null;
     retiredAutomaticReview: { contractId: string; governanceGate: NativeGovernanceGate | null; hasUnresolvedIssueBlockers: boolean } | null;
   };
   requireModelRejectionOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
@@ -1829,6 +1831,7 @@ export async function commitNativeStatusDecision(input: {
     throw new Error("native_status_reason_code_required");
   }
   const reasonCode = input.decision.reasonCode;
+  const monitorRecoveryHandoff = input.requireReassessmentSource?.monitorRecoveryHandoff;
   if (reasonCode === "native_provider_model_rejected" && !input.requireModelRejectionOwner) {
     throw new Error("native_model_rejection_owner_required");
   }
@@ -1854,7 +1857,9 @@ export async function commitNativeStatusDecision(input: {
     if (retiredReview && !await lockCurrentNativeCompletionContract(tx as unknown as Db, {
       companyId: input.companyId, issueId: input.issueId, contractId: retiredReview.contractId,
     })) throw new NativeStatusRaceError();
-    if (retiredReview && !await tryLockNativeWorkspaceFinalization(tx as unknown as Db, input)) throw new NativeStatusRaceError();
+    if ((retiredReview || monitorRecoveryHandoff) && !await tryLockNativeWorkspaceFinalization(tx as unknown as Db, input)) {
+      throw new NativeStatusRaceError();
+    }
     const coordinator = await tx
       .select()
       .from(nativeRunFinalizations)
@@ -1945,9 +1950,17 @@ export async function commitNativeStatusDecision(input: {
         )).limit(1).then(rows => rows[0]) : null;
       if (pendingEffect) throw new NativeStatusRaceError();
       try {
+        if (monitorRecoveryHandoff && (
+          reasonCode !== (isConversation(issue) ? "conversation_turn_finished" : "scheduled_monitor_superseded") ||
+          input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+          input.decision.effects.length !== 0 || input.requireSupersededMonitorWait ||
+          !await readNativeMonitorRecoveryHandoff(tx as unknown as Db, { ...input, agentId: expected.agentId,
+            resultId: expected.resultId, sourceAssessmentId: expected.assessmentId,
+            sourceDecisionId: monitorRecoveryHandoff.sourceDecisionId }, issue, monitorRecoveryHandoff)
+        )) throw new NativeStatusRaceError();
         if (!await lockCurrentNativeWorkAssessmentEvidence(tx as unknown as Db, {
           companyId: input.companyId, issueId: input.issueId, runId: input.runId,
-          resultId: expected.resultId, assessmentId: input.assessmentId,
+          resultId: expected.resultId, assessmentId: input.assessmentId, monitorRecoveryHandoff,
         })) throw new NativeStatusRaceError();
       } catch (error) {
         if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
@@ -2101,7 +2114,7 @@ export async function commitNativeStatusDecision(input: {
         issue.checkoutRunId !== input.runId && await readNativeMonitorDelivery(tx as unknown as Db, input)) {
       throw new NativeStatusRaceError();
     }
-    if (reasonCode === "scheduled_monitor_superseded") {
+    if (reasonCode === "scheduled_monitor_superseded" && !monitorRecoveryHandoff) {
       const expected = input.requireSupersededMonitorWait;
       let actual: Awaited<ReturnType<typeof readNativeSupersededMonitorWait>> = null;
       try {
@@ -2322,6 +2335,22 @@ export async function commitNativeStatusDecision(input: {
       }
     }
     const recordCoordinatorDecision = async (decisionId: string) => {
+      if (monitorRecoveryHandoff) {
+        // Retire only the watchdog materialized by the superseded error, not
+        // an independent recovery/cleanup hold on the task or run.
+        const now = new Date();
+        await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
+          resolutionNote: "The queued recovery continuation superseded the lost monitor wait.", resolvedAt: now, updatedAt: now,
+        }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+          eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, LOST_MONITOR_WAIT),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+          sql`${issueRecoveryActions.evidence}->>'decisionId' = ${monitorRecoveryHandoff.sourceDecisionId}`,
+          sql`exists (select 1 from ${statusDecisionEffects} where ${statusDecisionEffects.decisionId} = ${monitorRecoveryHandoff.sourceDecisionId}
+            and ${statusDecisionEffects.effectKind} = 'record_finalization_error'
+            and ${statusDecisionEffects.deliveryState} = 'delivered' and ${statusDecisionEffects.targetType} = 'issue_recovery_action'
+            and ${statusDecisionEffects.targetId} = ${issueRecoveryActions.id}::text)`));
+      }
       const finalizationError = input.decision.effects.find(
         effect => effect.kind === "record_finalization_error",
       );
@@ -2374,6 +2403,7 @@ export async function commitNativeStatusDecision(input: {
       ...(boardResponseWaitOrigin ? { boardResponseWaitOrigin } : {}),
       ...(planWait ? { planWait: planWait.source, planWaitResult } : {}),
       ...(reasonCode === "scheduled_monitor_dispatched" ? { monitorDelivery: input.requireMonitorDelivery } : {}),
+      ...(monitorRecoveryHandoff ? { monitorRecoveryHandoff } : {}),
       priorStatusVersion: input.priorStatusVersion,
       projectedStatusVersion:
         input.decision.statusAction === "preserve"
