@@ -171,6 +171,14 @@ export function getRunExecutionTraceContext(runId: string): Context | undefined 
   return endpointEnabled() && owned?.runId === runId && !owned.ended ? owned.parent : undefined;
 }
 
+/** True when the current async scope is a step of a run that has ended, or of a run other
+ * than `runId`. A callback kept from an earlier run still carries that run's scope.
+ * False outside any run scope. */
+export function isOutsideLiveRunScope(runId: string | null): boolean {
+  const owned = ownership.getStore();
+  return owned !== undefined && (owned.ended || (runId !== null && owned.runId !== runId));
+}
+
 /** Inspect only the current async scope; unrelated authorization must not consume its detail budget. */
 export function isRunPhaseActive(phase: ExecutionPhase): boolean {
   const owned = ownership.getStore();

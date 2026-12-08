@@ -88,6 +88,7 @@ import {
   type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { ROOT_CONTEXT, isSpanContextValid, trace, type Context } from "@opentelemetry/api";
+import { isOutsideLiveRunScope } from "./execution-preparation-timing.js";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
@@ -3024,7 +3025,10 @@ function createSandboxEnvironmentDriver(
         // `sandbox.exec` span reads. Keep only a defined context; a local or SSH
         // target with no host trace context yields undefined and stores nothing.
         const execParentContext = activeStep?.parentContext;
-        if (execParentContext !== undefined) {
+        // Record only from a live step of the lease's own run. A callback a kept
+        // session holds from an earlier turn still runs commands under that turn's
+        // lease, in that turn's scope or inside a later run; it must not record.
+        if (execParentContext !== undefined && !isOutsideLiveRunScope(input.lease.heartbeatRunId)) {
           runExecParentByLeaseId.set(input.lease.id, execParentContext);
         }
         // Bypass the persistent session for any command that runs with no active
