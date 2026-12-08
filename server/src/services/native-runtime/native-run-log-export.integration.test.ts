@@ -17,7 +17,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { createS3StorageProvider } from "../../storage/s3-provider.js";
 import { createObjectRunLogStore } from "../object-run-log-store.js";
-import { createNativeRunLogExporter, formatNativeRunLogEvent } from "./native-run-log-export.js";
+import { createNativeRunLogExporter, formatNativeRunLogEvent, nativeRunLogPrefixCursor } from "./native-run-log-export.js";
 import { recoverSettledNativeRunLog, readRecoverableRunLog } from "./native-run-log-recovery.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -31,7 +31,7 @@ import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../heartb
 import { localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
 import { createHeartbeatRunOutput } from "../heartbeat/run-output.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
-import { ObjectJournalConflictError } from "../object-byte-journal.js";
+import { createObjectByteJournal, ObjectJournalConflictError } from "../object-byte-journal.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { mergeRunSpanEvents, readRunSpanEvents, runSpanEventSnapshotColumns } from "../heartbeat/run-span-events.js";
 import { latestRunSpanAtSql, runSpanCountSql } from "../heartbeat/run-span-index.js";
@@ -824,6 +824,31 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       undefined,
     ]);
     expect(events[2]?.message).toBe("valid DB event after successor span");
+  });
+  it.each([
+    { shape: "a nonempty zero-output prefix that cannot be proved", sequence: 0, sourceDelta: 0, verified: false },
+    { shape: "a verified zero-output prefix claiming a source cursor", sequence: 0, sourceDelta: 0, verified: true },
+    { shape: "a verified positive sequence claiming a missing source cursor", sequence: 1, sourceDelta: 1, verified: true },
+  ])("rejects $shape on restart", async ({ sequence, sourceDelta, verified }) => {
+    const f = await fixture();
+    const source = f.event(1);
+    const { cursor } = await f.port.appendEvent(source);
+    const watermark = verified ? cursor + sourceDelta : 0;
+    const { companyId, agentId, runId } = f.binding;
+    const journal = createObjectByteJournal({ provider: f.provider, prefix: `logs/segments-v1/${companyId}/${agentId}/${runId}` });
+    const writer = await journal.claim({ assertAuthority: async () => undefined });
+    const bytes = Buffer.from(verified
+      ? `${JSON.stringify({ ts: source.emittedAt, stream: "stdout", chunk: formatNativeRunLogEvent(source) })}\n`
+      : "not a complete NDJSON record\n");
+    const written = await journal.append(writer, bytes, undefined, sequence, watermark);
+    if (verified) await journal.recordVerifiedSourcePrefix(written, watermark);
+    const store = f.store();
+    const handle = await store.begin(f.begin);
+    expect(handle).toMatchObject({ initialBytes: bytes.length, initialSequence: sequence,
+      initialSourceCursor: watermark, initialSourcePrefixVerified: verified });
+    await expect(nativeRunLogPrefixCursor({ db, companyId, runId, store, handle, redactChunks: chunk => [chunk] }))
+      .rejects.toThrow("native_log_source_coverage_unproven");
+    await store.finalize(handle, { computeDigest: false });
   });
   it("keeps native spans in DB when S3 span journaling is disabled", async () => {
     vi.stubEnv("PAPERCLIP_RUN_LOG_SPANS_IN_S3", "false");
