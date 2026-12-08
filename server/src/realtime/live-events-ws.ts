@@ -260,6 +260,7 @@ export function setupLiveEventsWebSocketServer(
   opts: {
     deploymentMode: DeploymentMode;
     subscribeInvalidation?: (companyId: string, resync: () => void) => () => void;
+    subscribeLiveEvents?: (companyId: string, listener: (event: LiveEvent) => void, resync: () => void) => () => void;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     /**
      * Resolves a Cloud-proxied browser's identity from the trusted
@@ -440,7 +441,9 @@ export function setupLiveEventsWebSocketServer(
       },
       onError: err => logger.warn({ err, companyId: context.companyId }, "live event authorization failed"),
     });
-    const unsubscribe = subscribeCompanyLiveEvents(context.companyId, event => delivery.enqueue(event));
+    const unsubscribe = opts.subscribeLiveEvents
+      ? opts.subscribeLiveEvents(context.companyId, delivery.enqueue, delivery.requestResync)
+      : subscribeCompanyLiveEvents(context.companyId, delivery.enqueue);
     const unsubscribeInvalidation = opts.subscribeInvalidation?.(context.companyId, delivery.requestResync);
     socket.on("message", (data, isBinary) => {
       if (isBinary) { socket.close(1003, "text messages required"); return; }

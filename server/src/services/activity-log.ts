@@ -181,7 +181,7 @@ export function publishActivity(publication: ActivityPublication) {
       companyId: publication.companyId,
       type: "activity.logged",
       payload: publication.payload,
-    });
+    }, publication.activityId ? { activityId: publication.activityId } : undefined);
     if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
   } finally { finish(); }
 }
@@ -224,6 +224,7 @@ function buildActivityPublication(
   input: LogActivityInput,
   redactedDetails: Record<string, unknown> | null,
   responsibleUserId: string | null,
+  activityId?: string,
 ): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
@@ -258,6 +259,7 @@ function buildActivityPublication(
     : null;
   return {
     companyId: input.companyId,
+    ...(activityId ? { activityId } : {}),
     payload,
     pluginEvent,
   };
@@ -316,6 +318,7 @@ export async function persistActivity(
       input,
       prepared.redactedDetails,
       prepared.responsibleUserId,
+      activity?.id,
     ),
   };
 }
@@ -352,13 +355,14 @@ export async function logActivitiesBatch(
     inputs.map((input) => prepareActivityRow(db, input, redactor)),
   );
 
+  const activityIds = preparedRows.map(() => randomUUID());
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
       await notifyIssueActivitySideEffects(runner, input);
     }
     return runner
       .insert(activityLog)
-      .values(preparedRows.map((prepared) => buildActivityLogRow(prepared)))
+      .values(preparedRows.map((prepared, index) => buildActivityLogRow(prepared, { id: activityIds[index]! })))
       .returning({ id: activityLog.id });
   };
 
@@ -368,11 +372,12 @@ export async function logActivitiesBatch(
       ? await db.transaction(async (tx) => insertBatch(tx as unknown as Db))
       : await insertBatch(db);
 
-  for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
+  for (const [index, { input, redactedDetails, responsibleUserId }] of preparedRows.entries()) {
     const publication = buildActivityPublication(
       input,
       redactedDetails,
       responsibleUserId,
+      activityIds[index],
     );
     if (postCommitPublications) {
       postCommitPublications.push(publication);

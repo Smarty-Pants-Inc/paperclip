@@ -1029,7 +1029,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .where(eq(activityLog.id, claimed.activityId));
     for (const publication of claimed.publications) {
       const details = json(publication.payload.details);
-      publishActivity({ ...publication, payload: { ...publication.payload, details: { ...details, ...update } } });
+      publishActivity({ companyId: publication.companyId, pluginEvent: publication.pluginEvent,
+        payload: { ...publication.payload, details: { ...details, ...update } } });
     }
   }
 
