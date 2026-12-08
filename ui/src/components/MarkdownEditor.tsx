@@ -580,19 +580,12 @@ function isPasteInsideCodeLikeElement(
   return isSelectionInsideCodeLikeElement(container);
 }
 
-function hasFullEditorSelection(editable: HTMLElement): boolean {
+/** True when the selection holds all the text in the box, wherever its ends sit. */
+function selectionCoversAllText(editable: HTMLElement): boolean {
   const selection = editable.ownerDocument.getSelection();
-  if (selection?.rangeCount !== 1 || selection.isCollapsed) return false;
-  const { startContainer, startOffset, endContainer, endOffset } = selection.getRangeAt(0);
-  function atEdge(node: Node, offset: number, end: boolean) {
-    const length = node.nodeType === Node.TEXT_NODE ? node.textContent?.length : node.childNodes.length;
-    if (!editable.contains(node) || offset !== (end ? length : 0)) return false;
-    for (; node !== editable; node = node.parentNode!) {
-      if (end ? node.nextSibling : node.previousSibling) return false;
-    }
-    return true;
-  }
-  return atEdge(startContainer, startOffset, false) && atEdge(endContainer, endOffset, true);
+  const text = editable.textContent?.trim();
+  return Boolean(text) && selection?.rangeCount === 1 && !selection.isCollapsed &&
+    selection.getRangeAt(0).toString().trim() === text;
 }
 
 /** The human title of an issue mention — `name` minus its leading identifier. */
@@ -1389,6 +1382,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       if (wholeBoxPasteRef.current === event) wholeBoxPasteRef.current = null;
     }, 0);
   }, []);
+  // Typing over a selection has no paste event. Read the selection as the edit starts.
+  useEffect(() => {
+    const el = containerRef.current;
+    const onBeforeInput = (event: Event) => {
+      const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[contenteditable="true"], textarea') : null;
+      if (target instanceof HTMLTextAreaElement
+        ? target.value && target.selectionStart === 0 && target.selectionEnd === target.value.length
+        : target?.classList.contains("paperclip-mdxeditor-content") && selectionCoversAllText(target)) noteWholeBoxPaste(event);
+    };
+    el?.addEventListener("beforeinput", onBeforeInput, true);
+    return () => el?.removeEventListener("beforeinput", onBeforeInput, true);
+  }, [noteWholeBoxPaste, richEditorError]);
   function commitEditorEdit(next: string, replacedSelection: boolean) {
     const wholeBoxPaste = wholeBoxPasteRef.current !== null && replacedSelection && next !== "";
     wholeBoxPasteRef.current = null;
@@ -1405,7 +1410,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ? event.target.closest<HTMLElement>('[contenteditable="true"]') : null;
     if (!readOnly && !event.defaultPrevented && !types.has("Files") &&
         (types.has("text/plain") || types.has("text/html")) &&
-        editable?.classList.contains("paperclip-mdxeditor-content") && hasFullEditorSelection(editable)) {
+        editable?.classList.contains("paperclip-mdxeditor-content") && selectionCoversAllText(editable)) {
       noteWholeBoxPaste(event.nativeEvent);
     }
     if (types.has("Files") || types.has("text/html")) return;
@@ -1473,14 +1478,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           value={value}
           placeholder={placeholder}
           readOnly={readOnly}
-          onPaste={(event) => {
-            const { value, selectionStart, selectionEnd } = event.currentTarget;
-            if (!readOnly && value && selectionStart === 0 && selectionEnd === value.length &&
-                event.clipboardData.types.includes("text/plain")) noteWholeBoxPaste(event.nativeEvent);
-          }}
           onChange={(event) => {
             if (readOnly) return;
-            commitEditorEdit(event.target.value, (event.nativeEvent as InputEvent).inputType === "insertFromPaste");
+            commitEditorEdit(event.target.value, true);
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
