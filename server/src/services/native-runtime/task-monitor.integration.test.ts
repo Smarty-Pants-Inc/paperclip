@@ -1,13 +1,16 @@
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { heartbeatService, startTaskDrain, stopTaskDrain } from "../heartbeat.js";
+import { issueService } from "../issues.js";
 import { buildIssueMonitorTriggeredPatch, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
+import { nativeSha256 } from "./canonical.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import * as monitorDelivery from "./native-monitor-delivery.js";
@@ -41,6 +44,170 @@ describeEmbeddedPostgres("native task monitors", () => {
     const call = (args: Record<string, unknown>) => authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: args });
     const read = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     return { ...binding, binding, authority, monitor, call, read };
+  }
+
+  async function acceptedMonitorResult(value: Awaited<ReturnType<typeof fixture>>) {
+    await value.call({ idempotencyKey: "accepted-monitor-schedule", monitor: value.monitor });
+    const contractId = randomUUID(), resultId = randomUUID();
+    const contractJson = { revision: "test", criteria: [] };
+    const contractSha256 = `sha256:${nativeSha256({
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "task-monitor-regression-v1",
+      risk: "standard", completionAuthority: "server_arbiter", contract: contractJson,
+    })}`;
+    await db.insert(completionContracts).values({
+      id: contractId, companyId: value.companyId, issueId: value.issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "task-monitor-regression-v1",
+      risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson, canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test",
+    });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId, completionContractSha256: contractSha256 })
+      .where(eq(heartbeatRuns.id, value.runId));
+    const result: PrpStructuredRunResult = {
+      schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Compare the next task run.",
+      completionClaim: { contractRevision: "test", objectiveSatisfied: false, criteria: [],
+        remainingWork: [{ description: "Compare the next task run", blocksCompletion: true }] },
+      continuation: { kind: "monitor", summary: "Wait for the saved task check", idempotencyKey: "provider-selected-key" },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [],
+    };
+    const terminal = {
+      schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed",
+      reportedWorkDisposition: "yielded",
+    };
+    const resultJson = { result, terminal };
+    const canonicalSha256 = `sha256:${nativeSha256({ result, terminal, turnId: null })}`;
+    const serverFingerprint = `sha256:${nativeSha256({ runId: value.runId,
+      completionContractSha256: contractSha256, canonicalSha256 })}`;
+    await db.insert(nativeRunResults).values({
+      id: resultId, companyId: value.companyId, issueId: value.issueId, runId: value.runId,
+      completionContractId: contractId, serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson,
+    });
+
+    // The accepted result predates the real, authorized manual clear.
+    const clearResult = await value.call({ idempotencyKey: "accepted-monitor-manual-clear", monitor: null });
+    // The real native checkout owns both fences until this finalization releases it.
+    await db.update(issues).set({ checkoutRunId: value.runId }).where(eq(issues.id, value.issueId));
+    const clearedIssue = await value.read();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, value.runId));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: value.companyId, issueId: value.issueId, runId: value.runId,
+      phase: "result_accepted", resultId,
+    });
+    return { resultId, clearResult, clearedIssue };
+  }
+
+  async function enqueueRunnableSuccessor(value: Awaited<ReturnType<typeof fixture>>) {
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: value.companyId, principalType: "user",
+      principalId: userId, membershipRole: "owner" });
+    const comment = await issueService(db).addComment(value.issueId, "Please continue with the next check.", { userId });
+    // Use real comment admission without launching a provider in this test.
+    startTaskDrain({});
+    try {
+      return await heartbeatService(db).wakeup(value.agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId,
+        payload: { issueId: value.issueId, commentId: comment.id, mutation: "comment" },
+        contextSnapshot: { issueId: value.issueId, taskId: value.issueId, commentId: comment.id,
+          wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" },
+      });
+    } finally {
+      stopTaskDrain();
+    }
+  }
+
+  async function assertFreshClearedMonitorSettles() {
+    const value = await fixture();
+    const accepted = await acceptedMonitorResult(value);
+    expect(accepted.clearResult).toMatchObject({ taskId: value.issueId, monitor: { status: "cleared" }, replayed: false });
+    expect(accepted.clearedIssue.executionState).toMatchObject({ monitor: { status: "cleared", clearReason: "manual" } });
+
+    await finalizeNativeRun({ db, runId: value.runId, workspaceFinalizeStatus: "succeeded" });
+    const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, value.runId));
+    expect(finalization, JSON.stringify(finalization, null, 2)).toMatchObject({
+      phase: "committed", failureCode: null, resultId: accepted.resultId,
+    });
+    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, value.runId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ reasonCode: "scheduled_monitor_cleared", applicationState: "applied",
+      decisionJson: { effects: [{ kind: "release_checkout" }] } });
+    expect(await value.read()).toMatchObject({ status: "in_progress", assigneeAgentId: value.agentId,
+      statusVersion: accepted.clearedIssue.statusVersion, executionRunId: null, checkoutRunId: null, monitorNextCheckAt: null });
+    expect(await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, value.companyId), eq(agentWakeupRequests.reason, "issue_monitor_due"),
+    ))).toEqual([]);
+
+    const successor = await enqueueRunnableSuccessor(value);
+    expect(successor).not.toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successor!.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null, contextSnapshot: { issueId: value.issueId } });
+    await finalizeNativeRun({ db, runId: value.runId, workspaceFinalizeStatus: "succeeded" });
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, value.runId))).toEqual(decisions);
+    expect(await value.read()).toMatchObject({ executionRunId: null, checkoutRunId: null });
+    expect(await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, value.companyId), eq(agentWakeupRequests.reason, "issue_monitor_due"),
+    ))).toEqual([]);
+  }
+
+  async function assertPreviouslyFailedMonitorSettles() {
+    const value = await fixture();
+    const accepted = await acceptedMonitorResult(value);
+    const clearedExecutionState = accepted.clearedIssue.executionState;
+    const clearedState = clearedExecutionState && typeof clearedExecutionState === "object" && !Array.isArray(clearedExecutionState)
+      ? clearedExecutionState as Record<string, unknown> : {};
+    const { monitor: _omittedMonitor, ...executionStateWithoutMonitor } = clearedState;
+    const beforeFailure = await value.read();
+    await db.update(issues).set({ executionState: executionStateWithoutMonitor }).where(eq(issues.id, value.issueId));
+    expect(await value.read()).toMatchObject({
+      status: beforeFailure.status, statusVersion: beforeFailure.statusVersion,
+      executionRunId: value.runId, checkoutRunId: beforeFailure.checkoutRunId,
+      lastStatusDecisionId: beforeFailure.lastStatusDecisionId,
+    });
+
+    await finalizeNativeRun({ db, runId: value.runId, workspaceFinalizeStatus: "succeeded" });
+    const [oldFinalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, value.runId));
+    expect(oldFinalization, JSON.stringify(oldFinalization, null, 2)).toMatchObject({
+      phase: "retryable_failure", failureCode: "monitor_wait_authority_lost", resultId: accepted.resultId,
+    });
+    const oldDecision = (await db.select().from(statusDecisions).where(eq(statusDecisions.runId, value.runId)))[0];
+    expect(oldDecision).toMatchObject({ reasonCode: "monitor_wait_authority_lost", applicationState: "applied" });
+    expect(await value.read()).toMatchObject({ status: beforeFailure.status, statusVersion: beforeFailure.statusVersion,
+      lastStatusDecisionId: beforeFailure.lastStatusDecisionId, executionRunId: value.runId,
+      checkoutRunId: value.runId, monitorNextCheckAt: null });
+    expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, accepted.resultId)))[0])
+      .toMatchObject({ schemaStatus: "accepted", id: accepted.resultId });
+
+    // Emulate only the old build's missing monitor evidence; preserve the exact accepted clear and all other issue state.
+    await db.update(issues).set({ executionState: clearedExecutionState }).where(eq(issues.id, value.issueId));
+    expect((await value.read()).executionState).toEqual(clearedExecutionState);
+    await finalizeNativeRun({ db, runId: value.runId, workspaceFinalizeStatus: "succeeded" });
+    const [replayedFinalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, value.runId));
+    expect(replayedFinalization, JSON.stringify(replayedFinalization, null, 2)).toMatchObject({ phase: "committed", failureCode: null });
+    const readDecisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, value.runId))
+      .orderBy(asc(statusDecisions.decisionVersion));
+    const decisions = await readDecisions();
+    expect(decisions).toHaveLength(2);
+    expect(decisions.map(decision => [decision.reasonCode, decision.applicationState])).toEqual([
+      ["monitor_wait_authority_lost", "applied"], ["scheduled_monitor_cleared", "applied"],
+    ]);
+    expect(decisions[0]).toEqual(oldDecision);
+    expect(new Set(decisions.map(decision => decision.assessmentId)).size).toBe(2);
+    const assessments = await db.select().from(workAssessments)
+      .where(inArray(workAssessments.id, decisions.map(decision => decision.assessmentId)));
+    expect(assessments).toHaveLength(2);
+    expect(assessments.find(assessment => assessment.id === decisions[1]!.assessmentId))
+      .toMatchObject({ supersedesAssessmentId: oldDecision!.assessmentId, assessmentJson: { monitorWaitCleared: true } });
+    expect(replayedFinalization).toMatchObject({ resultId: accepted.resultId,
+      assessmentId: decisions[1]!.assessmentId, decisionId: decisions[1]!.id });
+    await finalizeNativeRun({ db, runId: value.runId, workspaceFinalizeStatus: "succeeded" });
+    expect(await readDecisions()).toEqual(decisions);
+    expect(await value.read()).toMatchObject({ status: "in_progress", assigneeAgentId: value.agentId,
+      executionRunId: null, checkoutRunId: null, monitorNextCheckAt: null });
+    expect(await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, value.companyId), eq(agentWakeupRequests.reason, "issue_monitor_due"),
+    ))).toEqual([]);
   }
 
   it("advertises the enforced notes limit and rejects oversized notes without writes", async () => {
@@ -401,4 +568,7 @@ describeEmbeddedPostgres("native task monitors", () => {
     }
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, value.companyId))).toEqual([wake]);
   });
+
+  it("commits an accepted monitor result after an authoritative manual clear and leaves runnable work", assertFreshClearedMonitorSettles);
+  it("replays an applied old monitor-authority failure after restoring the verified clear", assertPreviouslyFailedMonitorSettles);
 });
