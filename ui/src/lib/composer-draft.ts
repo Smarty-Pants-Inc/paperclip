@@ -33,7 +33,26 @@ const stoppedPrefix = (draftKey: string) => `${draftKey}:stopped-comment:v1:`;
 const stoppedKey = (draftKey: string, id: string) => `${stoppedPrefix(draftKey)}${encodeURIComponent(id)}`;
 const includedKey = (draftKey: string) => `${draftKey}:included-stopped:v1`;
 const stoppedOrderKey = (draftKey: string) => `${draftKey}:stopped-order:v1`;
-const includedComments = new Map<string, string[]>();
+// Old snapshots can identify included IDs without locating them in the draft.
+type ReturnedRange = [start: number, end: number];
+interface IncludedComment { id: string; range: ReturnedRange | null }
+const includedComments = new Map<string, IncludedComment[]>();
+
+export function trackStoppedDraftEdit(draftKey: string, before: string, after: string) {
+  const included = includedComments.get(draftKey);
+  if (!included?.length || before === after) return;
+  let start = 0, oldEnd = before.length, newEnd = after.length;
+  while (start < oldEnd && start < newEnd && before[start] === after[start]) start++;
+  while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  // Insertion at the last right edge belongs to the new draft, not the return.
+  const move = (point: number) => point <= start ? point : point >= oldEnd ? point + newEnd - oldEnd : newEnd;
+  includedComments.set(draftKey, included.map(({ id, range }) => ({ id,
+    range: range && [move(range[0]), move(range[1])],
+  })));
+}
 
 function readStoppedOrder(draftKey: string): string[] {
   try {
@@ -56,27 +75,43 @@ function readStoppedBody(draftKey: string, id: string): string | undefined {
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;
 }
 
-function mergeStoppedDraft(body: string, existing: readonly string[], order: readonly string[], bodies: ReadonlyMap<string, string | undefined>): string {
-  const oldBodies = existing.map(id => bodies.get(id));
-  const oldBlock = oldBodies.join("\n\n");
-  // Rewrite only an unchanged returned prefix; never replace a person's edits.
-  const untouched = existing.length === 0 || (oldBodies.every(Boolean) &&
-    (body === oldBlock || body.startsWith(`${oldBlock}\n\n`)));
-  const suffix = untouched && oldBlock ? body.slice(oldBlock.length + 2) : body;
-  const returned = (untouched ? order : order.filter(id => !existing.includes(id))).flatMap(id => bodies.get(id) ?? []);
-  return [...returned, ...(suffix ? [suffix] : [])].join("\n\n");
+function mergeStoppedDraft(body: string, existing: IncludedComment[], order: string[], added: ReadonlyMap<string, string>, offset = 0) {
+  if (order.length === existing.length && order.every((id, i) => id === existing[i].id)) return { body, included: existing };
+  const texts = new Map<string, string | null>();
+  let cursor = offset, hasRange = false;
+  const withoutSeparator = (text: string) => text.replace(/^\n{1,2}/, "");
+  for (const { id, range } of existing) {
+    if (!range || range[0] < cursor) { texts.set(id, null); continue; }
+    const [start, end] = range;
+    texts.set(id, withoutSeparator(body.slice(cursor, start)) + body.slice(start, end));
+    cursor = end;
+    hasRange = true;
+  }
+  const suffix = hasRange ? withoutSeparator(body.slice(cursor)) : body.slice(cursor);
+  let block = "";
+  const included = order.map((id): IncludedComment => {
+    const text = texts.has(id) ? texts.get(id)! : added.get(id)!;
+    if (text === null) return { id, range: null };
+    if (block && text) block += "\n\n";
+    const start = offset + block.length;
+    block += text;
+    return { id, range: [start, offset + block.length] };
+  });
+  return { body: body.slice(0, offset) + [block, suffix].filter(Boolean).join("\n\n"), included };
 }
 
-function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? []) {
-  draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify({ body, ids }));
+function saveIncludedComments(draftKey: string, body: string, included = includedComments.get(draftKey) ?? []) {
+  draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify({ body,
+    ids: included.map(({ id }) => id), ranges: included.map(({ range }) => range),
+  }));
 }
 
 /** Only an explicit discard or a confirmed send can release these IDs. */
-export function discardStoppedCommentDrafts(draftKey: string, ids = includedComments.get(draftKey) ?? []) {
+export function discardStoppedCommentDrafts(draftKey: string, ids = (includedComments.get(draftKey) ?? []).map(({ id }) => id)) {
   for (const id of ids) {
     try { localStorage.removeItem(stoppedKey(draftKey, id)); } catch { /* Retain on failure. */ }
   }
-  includedComments.set(draftKey, (includedComments.get(draftKey) ?? []).filter(id => !ids.includes(id)));
+  includedComments.set(draftKey, (includedComments.get(draftKey) ?? []).filter(({ id }) => !ids.includes(id)));
   try {
     const remaining = readStoppedOrder(draftKey).filter(id => localStorage.getItem(stoppedKey(draftKey, id)) !== null);
     if (remaining.length) localStorage.setItem(stoppedOrderKey(draftKey), JSON.stringify(remaining));
@@ -97,7 +132,8 @@ export function restoreStoppedCommentDrafts(
     if (draftStorage(draftKey).getItem(`${draftKey}:submission:v1`) !== null) return null;
     if (comments.some(comment => !comment.id || !comment.body)) return null;
     const included = includedComments.get(draftKey) ?? [];
-    const known = new Map(included.map(id => [id, readStoppedBody(draftKey, id)]));
+    const includedIds = included.map(({ id }) => id);
+    const added = new Map<string, string>();
     for (const comment of comments) {
       const key = stoppedKey(draftKey, comment.id);
       const value = JSON.stringify({ id: comment.id, body: comment.body });
@@ -105,19 +141,24 @@ export function restoreStoppedCommentDrafts(
       if (previous !== null && previous !== value) return null;
       localStorage.setItem(key, value);
       if (localStorage.getItem(key) !== value) return null;
-      known.set(comment.id, comment.body);
+      added.set(comment.id, comment.body);
     }
-    const received = [...new Set([...orderedIds.filter(id => known.has(id)), ...comments.map(comment => comment.id)])];
-    const order = mergeStoppedOrder(readStoppedOrder(draftKey), received);
+    // The full receipt also orders copies already acknowledged by another tab.
+    const durable = [...new Set([...orderedIds, ...added.keys()])].filter(id => {
+      const text = added.get(id) ?? readStoppedBody(draftKey, id);
+      if (!text) return false;
+      added.set(id, text);
+      return true;
+    });
+    const order = mergeStoppedOrder(readStoppedOrder(draftKey), durable);
     const storedOrder = JSON.stringify(order);
     localStorage.setItem(stoppedOrderKey(draftKey), storedOrder);
     if (localStorage.getItem(stoppedOrderKey(draftKey)) !== storedOrder) return null;
-    const nextIds = mergeStoppedOrder(included, received);
-    body = mergeStoppedDraft(body, included, nextIds, known);
-    draftStorage(draftKey).setItem(draftKey, body);
-    saveIncludedComments(draftKey, body, nextIds);
-    includedComments.set(draftKey, nextIds);
-    return { body, commentIds: comments.map((comment) => comment.id) };
+    const next = mergeStoppedDraft(body, included, mergeStoppedOrder(includedIds, durable), added);
+    draftStorage(draftKey).setItem(draftKey, next.body);
+    saveIncludedComments(draftKey, next.body, next.included);
+    includedComments.set(draftKey, next.included);
+    return { body: next.body, commentIds: comments.map((comment) => comment.id) };
   } catch {
     // No acknowledgment on ANY storage failure. The source stays in the thread.
     return null;
@@ -135,10 +176,19 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
   if (body === null) {
     try { body = localStorage.getItem(restoredKey(draftKey)) ?? ""; } catch { /* Do not mask a usable session draft. */ }
   }
-  let ids: string[] = [];
+  let included: IncludedComment[] = [];
   try {
     const snapshot = JSON.parse(draftStorage(draftKey).getItem(includedKey(draftKey)) ?? "null");
-    if (snapshot?.body === body && Array.isArray(snapshot.ids) && snapshot.ids.every((id: unknown) => typeof id === "string")) ids = snapshot.ids;
+    if (snapshot?.body === body && Array.isArray(snapshot.ids) && snapshot.ids.every((id: unknown) => typeof id === "string")) {
+      let floor = 0;
+      included = snapshot.ids.map((id: string, i: number) => {
+        const range = snapshot.ranges?.[i];
+        if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isSafeInteger) ||
+            range[0] < floor || range[1] < range[0] || range[1] > (body?.length ?? 0)) return { id, range: null };
+        floor = range[1];
+        return { id, range: [range[0], range[1]] };
+      });
+    }
   } catch { /* Missing identity hints may duplicate, never discard text. */ }
   const pending = loadDraftSubmission(draftKey);
   const submitted = new Set(pending?.stoppedCommentIds ?? []);
@@ -147,26 +197,28 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
   // the send fence. Otherwise insert only into the suffix that confirmation keeps.
   if (!pending || (offset !== undefined && offset < (body?.length ?? 0))) {
     try {
-      const existing = ids.filter(id => !submitted.has(id));
-      const originals = new Set(existing);
-      const bodies = new Map(existing.map(id => [id, readStoppedBody(draftKey, id)]));
+      const existing = included.filter(({ id }) => !submitted.has(id));
+      const ids = new Set(existing.map(({ id }) => id));
+      const added = new Map<string, string>();
       const prefix = stoppedPrefix(draftKey);
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
         if (!key?.startsWith(prefix)) continue;
         const id = decodeURIComponent(key.slice(prefix.length));
-        if (submitted.has(id) || key !== stoppedKey(draftKey, id)) continue;
+        if (submitted.has(id) || ids.has(id) || key !== stoppedKey(draftKey, id)) continue;
         const text = readStoppedBody(draftKey, id);
-        if (text) bodies.set(id, text);
+        if (text) added.set(id, text);
       }
-      if ([...bodies.keys()].some(id => !originals.has(id))) {
-        const order = [...new Set([...readStoppedOrder(draftKey), ...bodies.keys()])].filter(id => bodies.has(id));
-        body = (body ?? "").slice(0, offset ?? 0) + mergeStoppedDraft((body ?? "").slice(offset ?? 0), existing, order, bodies);
-        ids = [...ids.filter(id => submitted.has(id)), ...order];
+      const received = readStoppedOrder(draftKey).filter(id => ids.has(id) || added.has(id));
+      const order = mergeStoppedOrder([...ids], [...new Set([...received, ...added.keys()])]);
+      if (order.length) {
+        const next = mergeStoppedDraft(body ?? "", existing, order, added, offset);
+        body = next.body;
+        included = [...included.filter(({ id }) => submitted.has(id)), ...next.included];
       }
     } catch { /* Receipt failure must not block the ordinary draft. */ }
   }
-  includedComments.set(draftKey, ids);
+  includedComments.set(draftKey, included);
   if (body !== null) {
     try {
       draftStorage(draftKey).setItem(draftKey, body);
@@ -362,7 +414,7 @@ export function saveDraftSubmission(
     draftStorage(draftKey).setItem(
       `${draftKey}:submission:v1`,
       JSON.stringify({ version: 1, draftKey, ...submission,
-        stoppedCommentIds: submission.stoppedCommentIds ?? loadDraftSubmission(draftKey, true)?.stoppedCommentIds ?? includedComments.get(draftKey) ?? [],
+        stoppedCommentIds: submission.stoppedCommentIds ?? loadDraftSubmission(draftKey, true)?.stoppedCommentIds ?? (includedComments.get(draftKey) ?? []).map(({ id }) => id),
       }),
     );
     syncDraftRecoveryMarker(draftKey);
@@ -386,14 +438,29 @@ export function clearDraftSubmission(draftKey: string, attemptId: string) {
 export function settleDraftSubmission(draftKey: string, attemptId: string, nextDraft?: string): boolean {
   const submission = loadDraftSubmission(draftKey);
   if (submission?.attemptId !== attemptId) return false;
-  nextDraft ??= submission.nextDraftOffset === undefined
-    ? "" : loadDraft(draftKey).slice(submission.nextDraftOffset);
+  const body = nextDraft ?? (submission.nextDraftOffset === undefined
+    ? "" : loadDraft(draftKey).slice(submission.nextDraftOffset));
   const nextAttachments = submission.submittedAttachmentIds === undefined ? []
     : loadDraftAttachments(draftKey).filter(item => !submission.submittedAttachmentIds!.includes(item.attachmentId));
+  // Replace the retained text in place. If quota rejects the write, the old
+  // draft (including its suffix) and its submission fence remain intact.
+  try {
+    const storage = draftStorage(draftKey);
+    if (body) storage.setItem(draftKey, body);
+    else storage.removeItem(draftKey);
+    storage.removeItem(`${draftKey}:submission:v1`);
+  } catch { return false; }
   discardStoppedCommentDrafts(draftKey, submission.stoppedCommentIds ?? []);
-  clearDraft(draftKey, attemptId);
-  if (nextDraft) saveDraft(draftKey, nextDraft);
-  if (nextAttachments.length) saveDraftAttachments(draftKey, nextAttachments);
+  const offset = submission.nextDraftOffset ?? 0;
+  includedComments.set(draftKey, (includedComments.get(draftKey) ?? []).map(({ id, range }) => ({ id,
+    range: range && range[0] >= offset && range[1] - offset <= body.length
+      ? [range[0] - offset, range[1] - offset] : null,
+  })));
+  try {
+    localStorage.removeItem(restoredKey(draftKey));
+    saveIncludedComments(draftKey, body);
+  } catch { /* The next draft is already saved. */ }
+  saveDraftAttachments(draftKey, nextAttachments);
   return true;
 }
 

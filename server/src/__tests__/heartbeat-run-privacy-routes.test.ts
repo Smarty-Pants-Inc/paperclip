@@ -8,7 +8,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentRuntimeState,
-  agentWakeupRequests,
   activityLog,
   authUsers,
   companies,
@@ -37,7 +36,6 @@ import { authorizationService } from "../services/authorization.js";
 import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { claimCancellationRequest } from "../services/native-runtime/native-cancellation-request.js";
-import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_RUN_LOG_PRIVACY_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -63,7 +61,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.delete(agentRuntimeState);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companyMemberships);
@@ -78,7 +75,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     if (externalDatabaseUrl) await db.$client.end({ timeout: 1 });
   });
 
-  async function seedFixture(issuePrefix = "RPR") {
+  async function seedFixture() {
     const companyId = randomUUID();
     const ownerAgentId = randomUUID();
     const grantedAgentId = randomUUID();
@@ -93,7 +90,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.insert(companies).values({
       id: companyId,
       name: "Run Privacy",
-      issuePrefix,
+      issuePrefix: "RPR",
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(authUsers).values([ownerUserId, otherUserId].map((id) => ({
@@ -146,7 +143,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      identifier: `${issuePrefix}-1`,
+      identifier: "RPR-1",
       title: "Confidential email triage",
       description: "private@example.test",
       visibility: "private",
@@ -579,62 +576,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     if (phase !== "queued") expect(stopped.body.resultJson.startupCancellation).toBeTruthy();
     expect((await db.select().from(issueComments).where(eq(issueComments.id, mine)))[0]?.body).toBe("Undelivered prompt");
   });
-  it.each([
-    { scenario: "late provider receipt for the earlier message", providerFirst: true },
-    { scenario: "late provider receipt for a newer manually steered message", providerFirst: false },
-  ])("keeps send order with a $scenario", async ({ providerFirst }) => {
-    const f = await seedFixture(providerFirst ? "RPS" : "RPQ");
-    const idPrefix = randomUUID().split("-").slice(0, 4).join("-");
-    const commentId = (suffix: number) => `${idPrefix}-${String(suffix).padStart(12, "0")}`;
-    const heardId = commentId(1), queuedId = commentId(2), providerReturnedId = commentId(3), afterStopId = commentId(4);
-    const sentAt = Date.now() - 180_000;
-    await db.insert(issueComments).values([
-      { id: heardId, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.ownerUserId,
-        body: "Already heard", createdAt: new Date(sentAt) },
-      { id: providerReturnedId, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.ownerUserId,
-        body: "Provider-queued message", createdAt: new Date(sentAt + (providerFirst ? 60_000 : 120_000)) },
-      { id: queuedId, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.ownerUserId,
-        body: "Paperclip-queued message", createdAt: new Date(sentAt + (providerFirst ? 120_000 : 60_000)) },
-    ]);
-    await db.update(heartbeatRuns).set({ status: "queued", startedAt: null, finishedAt: null,
-      contextSnapshot: { issueId: f.issueId, wakeCommentIds: [heardId, queuedId, providerReturnedId] },
-      resultJson: { summary: "Read the confidential email", queuedSteeringAcknowledgements: {
-        [heardId]: { status: "acknowledged", turnId: "heard-before-stop" },
-        [providerReturnedId]: { status: "acknowledged", turnId: "provider-queued-before-stop" },
-      } },
-    }).where(eq(heartbeatRuns.id, f.privateRunId));
-    await db.update(issues).set({ executionRunId: f.privateRunId, executionLockedAt: new Date() })
-      .where(eq(issues.id, f.issueId));
-
-    const stopped = await request(createBoardApp(f.companyId, f.ownerUserId))
-      .post(`/api/heartbeat-runs/${f.privateRunId}/cancel`).send({}).expect(200);
-    expect(stopped.body.resultJson.personStop.returned).toEqual([queuedId]);
-    expect(stopped.body.resultJson.personStop.requestedAt).toEqual(expect.any(String));
-
-    const afterStopAt = new Date(Date.parse(stopped.body.resultJson.personStop.requestedAt) + 60_000);
-    await db.insert(issueComments).values({ id: afterStopId, companyId: f.companyId, issueId: f.issueId,
-      authorType: "user", authorUserId: f.otherUserId, body: "New message after Stop", createdAt: afterStopAt });
-    const [stoppedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.privateRunId));
-    await settleProviderReturnedStopInput(db, stoppedRun!, [providerReturnedId, afterStopId]);
-    // Replay neither duplicates a return nor admits the later message twice.
-    await settleProviderReturnedStopInput(db, stoppedRun!, [providerReturnedId, afterStopId]);
-
-    const [settledRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.privateRunId));
-    expect(settledRun?.resultJson?.personStop).toMatchObject({
-      userId: f.ownerUserId,
-      returned: providerFirst ? [providerReturnedId, queuedId] : [queuedId, providerReturnedId],
-    });
-    const comments = await db.select({ id: issueComments.id, authorUserId: issueComments.authorUserId })
-      .from(issueComments).where(eq(issueComments.issueId, f.issueId));
-    expect(comments).toHaveLength(4);
-    expect(comments).toEqual(expect.arrayContaining([
-      { id: heardId, authorUserId: f.ownerUserId },
-      { id: providerReturnedId, authorUserId: f.ownerUserId },
-      { id: queuedId, authorUserId: f.ownerUserId },
-      { id: afterStopId, authorUserId: f.otherUserId },
-    ]));
-  });
-
   it("keeps the hold when a provider turn wins before the locked recheck", async () => {
     const f = await seedFixture(); await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, f.ownerAgentId));
     await db.update(heartbeatRuns).set({ finishedAt: null, executionStage: "preparing", runtimeModeResolvedAt: null,

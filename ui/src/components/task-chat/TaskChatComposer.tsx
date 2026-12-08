@@ -38,6 +38,7 @@ import {
   saveDraftSubmission,
   clearDraftSubmission,
   settleDraftSubmission,
+  trackStoppedDraftEdit,
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
@@ -481,6 +482,9 @@ export function TaskChatComposer({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
   function changeBody(value: string) {
+    if (draftKey && !creation && !queuedEdit && !submittingRef.current && !uncertainSubmission) {
+      trackStoppedDraftEdit(draftKey, bodyRef.current, value);
+    }
     bodyRef.current = value;
     if (creation) {
       creation.onChange(value);
@@ -509,7 +513,8 @@ export function TaskChatComposer({
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
-      changeBody(restored.body);
+      bodyRef.current = restored.body;
+      setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
     },
@@ -1188,8 +1193,11 @@ export function TaskChatComposer({
       }
       // Navigation does not invalidate the server receipt. Settle the captured
       // task before checking whether this composer is still on screen.
-      if (draftKey) settleDraftSubmission(draftKey, attemptId,
-        mountedTaskKey.current === draftKey ? bodyRef.current : undefined);
+      if (draftKey && !settleDraftSubmission(draftKey, attemptId,
+        mountedTaskKey.current === draftKey ? bodyRef.current : undefined) && mountedTaskKey.current === draftKey) {
+        const retained = loadDraftSubmission(draftKey);
+        if (retained?.attemptId === attemptId) keepConfirmedDraft(retained, bodyRef.current);
+      }
       if (mountedTaskKey.current !== draftKey) return;
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
@@ -1249,16 +1257,31 @@ export function TaskChatComposer({
 
   /** A confirmed receipt for the retained send: drop its text, keep any next draft. */
   const settledSubmissionIds = useRef(new Set<string>());
+  const unsavedConfirmedDraft = useRef<string | null>(null);
   const confirmedSubmissionIdsRef = useRef(confirmedSubmissionIds);
   confirmedSubmissionIdsRef.current = confirmedSubmissionIds;
+  function keepConfirmedDraft(submission: ComposerDraftSubmission, nextDraft: string) {
+    unsavedConfirmedDraft.current = JSON.stringify([draftKey, submission.attemptId]);
+    bodyRef.current = nextDraft;
+    setBody(nextDraft);
+    setUncertainSubmission(submission);
+    setActionError("Message sent, but the next draft could not be saved. Copy it before leaving this task.");
+  }
   function settleUncertainSubmission(submission: ComposerDraftSubmission) {
     const settlementKey = JSON.stringify([draftKey, submission.attemptId]);
     if (settledSubmissionIds.current.has(settlementKey)) return;
+    let nextDraft = unsavedConfirmedDraft.current === settlementKey ? bodyRef.current
+      : submission.nextDraftOffset === undefined ? "" : bodyRef.current.slice(submission.nextDraftOffset);
+    if (draftKey && loadDraftSubmission(draftKey)?.attemptId === submission.attemptId) {
+      if (!settleDraftSubmission(draftKey, submission.attemptId, nextDraft)) {
+        keepConfirmedDraft(submission, nextDraft);
+        return;
+      }
+      nextDraft = loadDraft(draftKey);
+    }
+    if (unsavedConfirmedDraft.current === settlementKey) unsavedConfirmedDraft.current = null;
     settledSubmissionIds.current.add(settlementKey);
     settleSentMode(submission.attemptId);
-    let nextDraft = submission.nextDraftOffset === undefined
-      ? "" : bodyRef.current.slice(submission.nextDraftOffset);
-    if (draftKey && settleDraftSubmission(draftKey, submission.attemptId, nextDraft)) nextDraft = loadDraft(draftKey);
     setUncertainSubmission(null);
     setActionError(null);
     bodyRef.current = nextDraft;
@@ -1269,13 +1292,15 @@ export function TaskChatComposer({
       : []);
   }
 
+  const retainedSendConfirmed = Boolean(uncertainSubmission && (confirmedSubmissionIds?.has(uncertainSubmission.attemptId) ||
+    unsavedConfirmedDraft.current === JSON.stringify([draftKey, uncertainSubmission.attemptId])));
   useLayoutEffect(() => {
     const confirmed = uncertainSubmission && confirmedSubmissionIds?.has(uncertainSubmission.attemptId);
-    onRetainedSubmissionChange?.(confirmed ? null : uncertainSubmission?.attemptId ?? null);
+    onRetainedSubmissionChange?.(retainedSendConfirmed ? null : uncertainSubmission?.attemptId ?? null);
     // The receipt can arrive via the queue poll before the POST response.
     // Transfer box -> thread before paint, never through a second tray row.
     if (confirmed) settleUncertainSubmission(uncertainSubmission);
-  }, [confirmedSubmissionIds, draftKey, uncertainSubmission, onRetainedSubmissionChange]);
+  }, [confirmedSubmissionIds, draftKey, uncertainSubmission, onRetainedSubmissionChange, retainedSendConfirmed]);
 
   async function resendUncertainSubmission(): Promise<SendOutcome> {
     if (!isCurrentAccount()) return "pending";
@@ -1316,7 +1341,7 @@ export function TaskChatComposer({
   const resendSourceId = useId();
   const autoResend = useAutoResend({
     sourceId: `task-chat-composer:${resendSourceId}`,
-    active: Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
+    active: !retainedSendConfirmed && Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
     resend: resendUncertainSubmission,
   });
 
@@ -1559,7 +1584,7 @@ export function TaskChatComposer({
         onPasteCapture={handlePasteCapture}
       >
         {creation?.header}
-        {uncertainSubmission ? (
+        {uncertainSubmission && !retainedSendConfirmed ? (
           <PendingSendNotice
             className="mb-3"
             noun="message"
