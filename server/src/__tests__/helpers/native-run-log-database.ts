@@ -3,11 +3,13 @@ import type { Db } from "@paperclipai/db";
 
 export async function createNativeRunLogTestTables(db: Db) {
   await db.execute(sql`create table heartbeat_runs(id uuid primary key, company_id uuid not null, agent_id uuid not null,
-    status text not null, runtime_mode text not null default 'native', native_session_id text, runner_instance_id text,
-    native_issue_id uuid, issue_id uuid, context_snapshot jsonb,
-    log_store text, log_ref text, log_bytes bigint,
+    status text not null, error text, error_code text, runtime_mode text not null default 'native',
+    native_session_id text, runner_instance_id text,
+    native_issue_id uuid, issue_id uuid, context_snapshot jsonb, result_json jsonb,
+    log_store text, log_ref text, log_span_index jsonb, log_bytes bigint,
     log_sha256 text, last_output_seq bigint not null default 0, last_output_at timestamptz, last_output_stream text,
-    last_output_bytes bigint, next_event_seq bigint not null default 1, controller_lease_expires_at timestamptz,
+    last_output_bytes bigint, next_event_seq bigint not null default 1, native_source_cursors jsonb,
+    controller_lease_expires_at timestamptz,
     created_at timestamptz not null default now(), updated_at timestamptz not null default now())`);
   await db.execute(sql`create table heartbeat_run_events(id bigserial primary key, company_id uuid not null,
     run_id uuid not null, agent_id uuid not null, seq bigint not null, event_type text not null, stream text,
