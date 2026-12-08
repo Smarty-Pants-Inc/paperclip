@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentRuntimeState,
+  agentWakeupRequests,
   activityLog,
   authUsers,
   companies,
@@ -62,6 +63,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.delete(agentRuntimeState);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companyMemberships);
