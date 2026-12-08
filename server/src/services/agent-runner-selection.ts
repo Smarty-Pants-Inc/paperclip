@@ -4,13 +4,14 @@ import { agentHarnessName, agentHarnessType, paperclipRunnerProfileForHarness, i
 import { normalizeLegacyRunnerProvider, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { resolveClaudeModel } from "@paperclipai/adapter-claude-local";
 import { DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
-import { findActiveServerAdapter, hasActiveAdapterOverride, waitForExternalAdapters } from "../adapters/registry.js";
+import { findActiveServerAdapter, findServerAdapter, hasActiveAdapterOverride, waitForExternalAdapters } from "../adapters/registry.js";
 import { getDisabledAdapterTypes } from "./adapter-plugin-store.js";
 import { adapterSettingsService, effectiveDisabledAdapterTypes } from "./adapter-settings.js";
 import { listServerAdapters } from "../adapters/registry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { claudeRunnerUnsupportedSettings, PaperclipRunnerProviderProfileError, resolvePaperclipRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
 import { forbidden, unprocessable } from "../errors.js";
+import { normalizePiHireConfig } from "../adapters/pi-model-selection.js";
 import { runSshCommand } from "@paperclipai/adapter-utils/ssh";
 import { parseEnvironmentDriverConfig, resolveEnvironmentDriverConfigForRuntime, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
 import { localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
@@ -452,15 +453,54 @@ export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, company
   }
 }
 
-export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & {
+export function assertKnownAdapterType(type: string | null | undefined): string {
+  const adapterType = typeof type === "string" ? type.trim() : "";
+  if (!adapterType) throw unprocessable("Adapter type is required");
+  if (!findServerAdapter(adapterType)) throw unprocessable(`Unknown adapter type: ${adapterType}`);
+  return adapterType;
+}
+
+export async function assertEnabledHireAdapter(db: Db, adapterType: string) {
+  const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
+  if (!disabled.has(adapterType)) return adapterType;
+  const available = listServerAdapters().map(a => a.type).filter(t => !disabled.has(t)).sort();
+  throw unprocessable(`Adapter "${adapterType}" is not available on this instance. `
+    + `Available adapters: ${available.length > 0 ? available.join(", ") : "(none configured)"}`);
+}
+
+type CompanyRunnerSelection = AgentRunnerSelection & {
   defaultEnvironmentId?: string | null;
   pluginWorkers?: PluginRunnerTaskWorkers;
-}) {
+};
+
+function isNativePi(input: AgentRunnerSelection) {
+  return input.adapterType === "paperclip_runner" && input.adapterConfig?.provider === "pi_rpc";
+}
+
+function isPiCard(input: AgentRunnerSelection) {
+  return input.adapterType === "pi_local" && input.runner !== "legacy";
+}
+
+/** A runner default is not a choice made by the person proposing the hire. */
+export async function prepareHireRunnerSelection(db: Db, companyId: string, input: CompanyRunnerSelection,
+  requested: Record<string, unknown>, mode: "hire" | "proposal" | "inherit" = "hire") {
+  // Unrelated stored approvals retain their original adapter and config, including their defaults.
+  if (mode === "proposal" && !isPiCard(input) && !isNativePi(input)) return undefined;
+  if (mode !== "inherit" && isNativePi(input)) {
+    input = { ...input, adapterConfig: normalizePiHireConfig(input.adapterConfig ?? {}, requested, input.setupOnly) };
+  }
+  const selected = await resolveNewAgentRunnerForCompany(db, companyId, input);
+  if (mode !== "inherit" && isNativePi(selected)) {
+    return { ...selected, adapterConfig: normalizePiHireConfig(selected.adapterConfig, requested, input.setupOnly) };
+  }
+  return mode === "proposal" ? undefined : selected;
+}
+
+export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: CompanyRunnerSelection) {
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
-  const piCard = input.adapterType === "pi_local" && input.runner !== "legacy";
-  const nativePi = input.adapterConfig?.provider === "pi_rpc" && input.runner !== "legacy"
-    && (input.adapterType === "pi_local" || input.adapterType === "paperclip_runner");
+  const piCard = isPiCard(input);
+  const nativePi = input.runner !== "legacy" && (isNativePi(input) || (piCard && input.adapterConfig?.provider === "pi_rpc"));
   if (piCard || nativePi) {
     const unavailable = () => unprocessable(
       "The native Pi driver is unavailable. Restore the installed provider pack and retry; no ACPX Pi fallback was used.",
