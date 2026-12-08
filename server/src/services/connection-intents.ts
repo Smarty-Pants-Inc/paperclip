@@ -19,7 +19,7 @@ import {
   aiConnectionSourceSlug,
   isAgentUsingCloudTrialInference,
 } from "@paperclipai/shared";
-import { aiBindingForAuthRecovery, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import { aiBindingForAuthRecovery, authenticationProvider, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
   isGitHubWorkspaceCloneAuthFailure,
@@ -1565,7 +1565,9 @@ export function connectionIntentService(db: Db) {
       // a driver's provider name can identify the upstream protocol instead.
       if (!attribution && !isAiAuthenticationRepairable(run, binding.provider)) return null;
       if (attribution && attribution.provider !== binding.provider) return null;
-      if (isAiAuthenticationFailure(run.errorCode) && (saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {
+      // Configuration gaps can offer repair without invalidating a shared credential.
+      if ((isAiAuthenticationFailure(run.errorCode) || authenticationProvider(run))
+        && (saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {
         await aiConnectionService(db).markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
           runStartedAt: run.startedAt ?? run.createdAt,
           attribution: attribution as unknown as AiConnectionAttribution & { identity: string } });

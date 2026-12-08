@@ -45,7 +45,7 @@ const AUTHENTICATION_PROVIDERS = new Map<string, AiProvider>([
   ["gemini", "google"], ["antigravity", "google"], ["copilot", "github"],
 ]);
 
-function authenticationProvider(run: AuthenticationFailure): AiProvider | undefined {
+export function authenticationProvider(run: AuthenticationFailure): AiProvider | undefined {
   const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
   if (failure?.category !== "authentication") return undefined;
   return AI_PROVIDERS.find(provider => provider === failure.provider) ?? AUTHENTICATION_PROVIDERS.get(failure.provider);
