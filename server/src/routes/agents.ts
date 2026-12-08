@@ -231,6 +231,7 @@ import {
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
+import { requestPersonStopInterrupt } from "../services/native-runtime/native-person-stop-delivery.js";
 import { renderOrgChartSvg, renderOrgChartPng, type OrgNode, type OrgChartStyle, ORG_CHART_STYLES } from "./org-chart-svg.js";
 import {
   instanceSettingsService,
@@ -7695,16 +7696,18 @@ export function agentRoutes(
               : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
           await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop,returned}', coalesce(${heartbeatRuns.resultJson}->'personStop'->'returned', '[]'::jsonb) || ${JSON.stringify(mine)}::jsonb)` }).where(eq(heartbeatRuns.id, runId)); }); };
       await mark(true);
-      const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
+      const routed = crossProcessWorkEnabled();
+      const outcome = preparing ? "no_turn" : routed ? await requestPersonStopInterrupt(db, existing.companyId, runId)
+        : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       // Attached with no live turn and a result already accepted: the run is finishing, so Stop is a no-op.
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
-      const landed = outcome !== null && outcome !== "no_turn";
+      const landed = typeof outcome === "object" && outcome !== null;
       if (landed) await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages"));
       const hasTurn = async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]))).limit(1)).length > 0;
-      if (outcome === "no_turn" && !finishing?.resultId && !await hasTurn()) {
+      if (outcome === "pending" || (outcome === "no_turn" && !finishing?.resultId && !await hasTurn())) {
         // Before the first provider turn, Stop returns the prompt instead of delivering it.
-        const stoppedBeforeTurn = await settleStartupStop();
+        const stoppedBeforeTurn = outcome === "pending" ? null : await settleStartupStop();
         if (stoppedBeforeTurn) {
           await returnQueued().catch(error => logger.warn({ error, runId }, "person Stop could not return queued messages"));
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
@@ -7714,15 +7717,20 @@ export function agentRoutes(
           }
           return;
         }
-        await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
+        if (outcome !== "pending") await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStopHeld', coalesce(${heartbeatRuns.resultJson} -> 'personStopHeld', ${JSON.stringify({ pressedAt, userId: req.actor.userId ?? null })}::jsonb))` })
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running")));
         res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, existing, getActorInfo(req).actorId));
         if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
         void (async () => { for (;;) {
-            const current = await heartbeat.getRun(runId); if (current?.status !== "running") { why = "terminal"; return; }
-            if (current.runtimeMode === "native" && asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind !== "pi_rpc") { why = "non_pi"; await cancelStoppedRun(); return; }
-            const state = await getNativeSessionSteeringState(runId);
-            if (state.activeTurnId) { await mark(true);
+            const current = await heartbeat.getRun(runId);
+            if (current?.status === "running" && current.runtimeMode === "native" && asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind !== "pi_rpc") { why = "non_pi"; await cancelStoppedRun(); return; }
+            if (routed && (current?.runtimeMode === "native" || outcome === "pending")) {
+              const sent = await requestPersonStopInterrupt(db, existing.companyId, runId);
+              if (typeof sent === "object") { await returnQueued(); return; }
+              if (sent === "pending" && current?.status === "running") continue;
+            }
+            if (current?.status !== "running") { why = "terminal"; return; }
+            if (!routed && (await getNativeSessionSteeringState(runId)).activeTurnId) { await mark(true);
               const sent = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: 10_000 }).catch(() => null);
               if (sent && sent !== "no_turn") { await returnQueued().catch(() => undefined); return; }
               await mark(false);

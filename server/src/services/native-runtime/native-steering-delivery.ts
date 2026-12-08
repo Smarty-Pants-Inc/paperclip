@@ -7,7 +7,7 @@ import type { AuthorizationActor } from "../authorization.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
-import { notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
+import { notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -48,20 +48,8 @@ export async function reserveNativeSteering(tx: Tx, command: NativeSteeringComma
 
 export const steeringMessageDigest = (message: string) => createHash("sha256").update(message).digest("hex");
 
-async function readActiveSteeringTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
-  const activeEvents = ["turn.started", "turn.accepted"];
-  const [event] = await db.select({ type: heartbeatRunEvents.eventType,
-    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`,
-  }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
-    inArray(heartbeatRunEvents.eventType, [...activeEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is not null`,
-  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  return event && activeEvents.includes(event.type) ? event.turnId : null;
-}
-
 export async function readRemoteSteeringDisposition(db: Pick<Db, "select">, companyId: string, runId: string) {
-  if (!await readActiveSteeringTurn(db, companyId, runId)) return "temporarily_unavailable";
+  if (!await readActiveNativeTurn(db, companyId, runId)) return "temporarily_unavailable";
   const [run] = await db.select({ providerKind: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->>'kind'` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
   if (run?.providerKind === "codex") return "available";
@@ -93,7 +81,7 @@ export async function enqueueNativeSteering(tx: Tx, input: SteerQueuedCommentInp
   }
   if (run?.status !== "running" || run.mode !== "native") throw conflict("The queued message targets a stale run");
   const message = await readMessage();
-  const turnId = await readActiveSteeringTurn(tx, input.issue.companyId, input.targetRunId);
+  const turnId = await readActiveNativeTurn(tx, input.issue.companyId, input.targetRunId);
   if (!turnId) throw conflict("The target turn is not active.", { code: "steering_temporarily_unavailable", retryable: true });
   const command: NativeSteeringCommand = { input, authority, attemptId: randomUUID(), messageDigest: steeringMessageDigest(message), turnId, state: "pending" };
   await notifyNativeCommand(tx, topic, input.targetRunId);

@@ -1,7 +1,20 @@
-import type { Db } from "@paperclipai/db";
+import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
+
+export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
+  const activeEvents = ["turn.started", "turn.accepted"];
+  const [event] = await db.select({ type: heartbeatRunEvents.eventType,
+    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`,
+  }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+    inArray(heartbeatRunEvents.eventType, [...activeEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is not null`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  return event && activeEvents.includes(event.type) ? event.turnId : null;
+}
 
 export function durableNativeResponsesEnabled(): boolean {
   return process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" || crossProcessWorkEnabled();
