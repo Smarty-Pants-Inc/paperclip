@@ -41,6 +41,24 @@ export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<bool
   return row.at_capacity;
 }
 
+/** The queued-run watchdog's view of the limit, read in one statement: full as
+ * admission counts it, and whether a run left `running` after `since` (it
+ * finished, or it had started and is queued or in retry again). With room now
+ * and no slot freed since, there was room the whole time. A release that
+ * stamps neither `finished_at` nor `updated_at` is not seen. */
+export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
+  const limit = serverRunLimit();
+  if (limit === null) return null;
+  const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
+  const [row] = await db.execute<{ at_capacity: boolean; freed: boolean }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity,
+    (exists (select 1 from ${companies} cross join lateral (select 1 from ${r}
+      where ${r.companyId} = ${companies.id} and ${r.finishedAt} > ${at} limit 1) as finished)
+    or exists (select 1 from ${companies} cross join lateral (select 1 from ${r}
+      where ${r.companyId} = ${companies.id} and ${r.status} in ('queued', 'scheduled_retry')
+        and ${r.startedAt} is not null and ${r.updatedAt} > ${at} limit 1) as requeued)) as freed`);
+  return { atCapacity: row.at_capacity, freed: row.freed };
+}
+
 // Correlated to heartbeatRuns. A saved owner message must be proven by this run's own primary receipt.
 export function ownerChatRunSql() {
   const r = heartbeatRuns, w = agentWakeupRequests, i = issues, c = issueComments;
@@ -75,7 +93,7 @@ export async function readOwnerChatRunIds(db: Pick<Db, "select">, runIds: string
 
 type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
 
-export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
+export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun): Promise<boolean> {
   const previousRunId = (run.contextSnapshot as Record<string, unknown> | null)?.previousRunId;
   const replaced = [run.id, run.retryOfRunId, typeof previousRunId === "string" ? previousRunId : null]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
@@ -84,10 +102,18 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">,
     notInArray(heartbeatRuns.id, replaced)));
   const [agent] = await tx.select({ limit: maxConcurrentRunsSql() }).from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
-  if (!agent) return;
+  if (!agent) return false;
   const count = Number(running?.count ?? 0);
   const limit = Number(agent.limit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  return true;
+}
+
+export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
+  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
+}
+
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
   if (serverRunLimit() === null) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.

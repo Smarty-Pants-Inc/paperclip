@@ -15,10 +15,10 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { persistActivity } from "../activity-log.js";
-import { QUEUED_RUN_NOT_DISPATCHED, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
+import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
-import { readOwnerChatRunIds, serverRunAtCapacity } from "../heartbeat/run-slot-admission.js";
+import { readOwnerChatRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -663,23 +663,30 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   const { runs, next } = await readUndispatchedQueuedRuns(db, { pageSize: limit, createdAfter: window.createdAfter,
     after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
   const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
-  const atCapacity = runs.some(run => run.createdAt.getTime() < cutoff) && await serverRunAtCapacity(db);
-  const ownerChatRunIds = atCapacity
-    ? await readOwnerChatRunIds(db, runs.filter(run => run.createdAt.getTime() < cutoff).map(run => run.runId)) : null;
+  const aged = runs.filter(run => run.createdAt.getTime() < cutoff);
+  // Under the server limit an ordinary waiter is lost only once a slot has stayed
+  // free for the re-drive interval: a slot freed later may not be refilled yet.
+  const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS;
+  const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
+  const waiting = slots !== null && (slots.atCapacity || slots.freed);
+  const ownerChatRunIds = waiting ? await readOwnerChatRunIds(db, aged.map(run => run.runId)) : null;
+  // Read a freed slot again once dispatch has had the interval to fill it.
+  const settleDueAt = slots && !slots.atCapacity && slots.freed && aged.some(run => !ownerChatRunIds?.has(run.runId))
+    ? new Date(now.getTime() + settleMs) : null;
   state.queuedRunCursor = next;
   const carried = state.queuedRunDueAt;
   const violations: InvariantViolation[] = [];
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
-      if (atCapacity && !ownerChatRunIds?.has(run.runId)) continue;
+      if (waiting && !ownerChatRunIds?.has(run.runId)) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {
       nextDueAt ??= new Date(run.createdAt.getTime() + QUEUED_RUN_DISPATCH_GRACE_MS);
     }
   }
-  if (carried && (!nextDueAt || carried < nextDueAt)) nextDueAt = carried;
+  for (const due of [carried, settleDueAt]) if (due && (!nextDueAt || due < nextDueAt)) nextDueAt = due;
   state.queuedRunDueAt = next ? nextDueAt : null;
   return { violations, nextDueAt };
 }
