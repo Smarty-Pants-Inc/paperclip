@@ -1,6 +1,7 @@
 import { agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 
@@ -25,10 +26,48 @@ export async function readNativePreservedMonitorWait(
   return source?.hasReceipt ? { agentId: binding.agentId, nextCheckAt, resultId: source.resultId } : null;
 }
 
-type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
+/** Pre-dispatch runs have a task binding, but not necessarily a native identity yet. */
+type RecoverySource = Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "agentId" | "nativeIssueId" | "id" | "responsibleUserId">;
+const successor = alias(heartbeatRuns, "monitor_recovery_successor");
+const primaryWake = alias(agentWakeupRequests, "monitor_recovery_primary_wake");
 
-export async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding) {
-  const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (
+export function queuedMonitorRecoveryHandoffs(db: Db, run?: RecoverySource, allowCoalesced = false, lock = false) {
+  const companyId = run?.companyId ?? heartbeatRuns.companyId;
+  const agentId = run?.agentId ?? heartbeatRuns.agentId;
+  const issueId = run?.nativeIssueId ?? heartbeatRuns.nativeIssueId;
+  const runId = run?.id ?? heartbeatRuns.id;
+  const responsibleUserId = run?.responsibleUserId ?? heartbeatRuns.responsibleUserId;
+  const query = db.select({ successorRunId: successor.id, wakeId: primaryWake.id, context: successor.contextSnapshot, payload: primaryWake.payload }).from(successor)
+    .innerJoin(primaryWake, and(eq(primaryWake.id, successor.wakeupRequestId),
+      eq(primaryWake.runId, successor.id), eq(primaryWake.companyId, successor.companyId),
+      eq(primaryWake.agentId, successor.agentId)))
+    .where(and(eq(successor.retryOfRunId, runId), eq(successor.companyId, companyId),
+      eq(successor.agentId, agentId), eq(successor.responsibleUserId, responsibleUserId),
+      eq(successor.scopeKind, "issue"), eq(successor.issueId, issueId),
+      or(isNull(successor.nativeIssueId), eq(successor.nativeIssueId, issueId)),
+      eq(successor.status, "queued"), isNull(successor.startedAt), isNull(successor.finishedAt),
+      isNull(successor.processPid), isNull(successor.processGroupId), isNull(successor.resultJson),
+      eq(successor.invocationSource, "automation"), eq(successor.triggerDetail, "system"),
+      sql`${successor.contextSnapshot}->>'issueId' = ${issueId}::text
+        and coalesce(${successor.contextSnapshot}->>'taskId', ${issueId}::text) = ${issueId}::text`,
+      allowCoalesced ? undefined : sql`${successor.contextSnapshot}->>'source' = 'issue.productive_terminal_continuation_recovery'`,
+      sql`${successor.contextSnapshot}->>'retryOfRunId' = ${runId}::text`,
+      allowCoalesced ? sql`${primaryWake.payload}#>>'{_paperclipWakeContext,source}' = 'issue.productive_terminal_continuation_recovery'`
+        : sql`${successor.contextSnapshot}->>'wakeReason' = 'issue_continuation_needed'`,
+      eq(primaryWake.source, "automation"), eq(primaryWake.triggerDetail, "system"),
+      eq(primaryWake.requestedByActorType, "system"), isNull(primaryWake.requestedByActorId),
+      eq(primaryWake.reason, "issue_continuation_needed"), eq(primaryWake.status, "queued"),
+      isNull(primaryWake.claimedAt), isNull(primaryWake.finishedAt),
+      sql`${primaryWake.payload}->>'issueId' = ${issueId}::text`,
+      sql`${primaryWake.payload}->>'retryOfRunId' = ${runId}::text`));
+  return lock ? query.for("share", { of: [successor, primaryWake], noWait: true }) : query;
+}
+
+export type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
+
+export async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, lockResult = false) {
+  const query = db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt,
+    responsibleUserId: heartbeatRuns.responsibleUserId, resultJson: nativeRunResults.resultJson, hasReceipt: sql<boolean>`exists (
     select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
       then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt
     where receipt.value->>'operationId' = 'set_task_monitor'
@@ -48,7 +87,24 @@ export async function readCompletedNativeMonitorResult(db: Db, binding: MonitorB
     ...["cancellation", "nativeCancellation", "executionCancellation", "startupCancellation"].map(key =>
       sql`coalesce(${heartbeatRuns.resultJson}->${key}, 'null'::jsonb) = 'null'::jsonb`),
   )).limit(1);
+  const [source] = await (lockResult ? query.for("share", { of: nativeRunResults, noWait: true }) : query);
   return source?.hasReceipt ? source : null;
+}
+
+function newerPersonComment(binding: MonitorBinding, finishedAt: Date) {
+  return and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+    eq(issueComments.authorType, "user"), isNotNull(issueComments.authorUserId),
+    isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId),
+    isNull(issueComments.deletedAt), isNull(issueComments.sourceTrust), gt(issueComments.createdAt, finishedAt),
+    sql`length(trim(${issueComments.body})) > 0`);
+}
+
+// A committed comment can invalidate a machine decision before its wake has
+// been admitted. Only the receipt-backed reader below grants person authority.
+export async function hasNewerMonitorPersonComment(db: Db, binding: MonitorBinding, finishedAt: Date) {
+  const [comment] = await db.select({ id: issueComments.id }).from(issueComments)
+    .where(newerPersonComment(binding, finishedAt)).limit(1);
+  return Boolean(comment);
 }
 
 export type NativeSupersededMonitorWait = {
@@ -62,14 +118,21 @@ export async function readNativeSupersededMonitorWait(db: Db, binding: MonitorBi
       scheduledIssueMonitorWait(issue, binding.agentId) !== null) return null;
   const source = await readCompletedNativeMonitorResult(db, binding);
   if (!source?.finishedAt) return null;
+  const carriers = issue.assigneeAgentId === binding.agentId && issue.checkoutRunId === null && issue.executionRunId
+    ? await queuedMonitorRecoveryHandoffs(db, { ...binding, id: binding.runId, nativeIssueId: binding.issueId,
+        responsibleUserId: source.responsibleUserId }, true, lockProof).limit(2)
+    : [];
+  const [candidate] = carriers;
+  const carrier = carriers.length === 1 && candidate?.successorRunId === issue.executionRunId ? candidate : null;
+  const carriedIds = carrier ? queuedCommentIdsFromRunContext(carrier.context) : [];
+  const batch = carrier ? queuedCommentIdsFromWakePayload(carrier.payload) : [];
+  const coalescedIds = batch.length ? carriedIds.filter(id => batch.includes(id)) : carriedIds;
   const successor = alias(heartbeatRuns, "monitor_superseding_run");
   const query = db.select({ wakeId: agentWakeupRequests.id, commentId: issueComments.id,
-    successorRunId: successor.id }).from(agentWakeupRequests).innerJoin(issueComments, and(
-      eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
-      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId),
-      isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId),
-      isNull(issueComments.deletedAt), isNull(issueComments.sourceTrust),
-      gt(issueComments.createdAt, source.finishedAt),
+    successorRunId: carrier ? sql<string | null>`case when ${agentWakeupRequests.reason} in ('issue_execution_same_name', 'issue_execution_deferred')
+      then ${carrier.successorRunId}::uuid else ${successor.id} end` : successor.id,
+  }).from(agentWakeupRequests).innerJoin(issueComments, and(
+      newerPersonComment(binding, source.finishedAt), eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId),
       sql`${issueComments.updatedAt} = ${issueComments.createdAt}`,
       sql`length(trim(${issueComments.body})) > 0`,
       sql`${agentWakeupRequests.payload}->>'commentId' = ${issueComments.id}::text`,
@@ -87,12 +150,17 @@ export async function readNativeSupersededMonitorWait(db: Db, binding: MonitorBi
     )).where(and(eq(agentWakeupRequests.companyId, binding.companyId),
       eq(agentWakeupRequests.agentId, binding.agentId), gt(agentWakeupRequests.requestedAt, source.finishedAt),
       inArray(agentWakeupRequests.source, ["automation", "on_demand"]),
-      inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
       eq(agentWakeupRequests.requestedByActorType, "user"),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${binding.issueId}`,
       notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
-      or(and(isNull(agentWakeupRequests.runId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])),
-        isNotNull(successor.id)),
+      or(and(inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
+        or(and(isNull(agentWakeupRequests.runId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])),
+          isNotNull(successor.id))),
+        carrier && coalescedIds.length ? and(eq(agentWakeupRequests.status, "coalesced"),
+          eq(agentWakeupRequests.reason, "issue_execution_same_name"), eq(agentWakeupRequests.runId, carrier.successorRunId),
+          inArray(sql<string>`${issueComments.id}::text`, coalescedIds)) : undefined,
+        carrier ? and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          eq(agentWakeupRequests.reason, "issue_execution_deferred"), isNull(agentWakeupRequests.runId)) : undefined),
     )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
   const [request] = await (lockProof ? query.for("share", { of: [agentWakeupRequests, issueComments], noWait: true }) : query);
   return request ? { ...request, agentId: binding.agentId, resultId: source.resultId } : null;

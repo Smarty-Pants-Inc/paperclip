@@ -1128,6 +1128,13 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
 
 export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, admittedCompanyId: string): WakeAdmissionWriter {
   const tx = rawTx as unknown as Db;
+  async function notifyAdmittedPersonComment(input: { companyId: string; requestedByActorType?: string | null;
+    requestedByActorId?: string | null; payload?: Record<string, unknown> | null }) {
+    const issueId = input.payload?.issueId;
+    if (input.requestedByActorType === "user" && input.requestedByActorId && typeof issueId === "string" &&
+        typeof input.payload?.commentId === "string") await notifyNativeStatusReassessment(tx, { companyId: input.companyId, issueId });
+  }
+
   return {
     async coalesceIntoActiveExecutionRun(input) {
       assertAdmissionCompany(admittedCompanyId, input.companyId);
@@ -1160,6 +1167,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
             || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
       await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
+      await notifyAdmittedPersonComment(input);
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
       }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
@@ -1287,6 +1295,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
 
     async insertNewDeferredWake(input) {
       assertAdmissionCompany(admittedCompanyId, input.companyId);
+      await notifyAdmittedPersonComment(input);
       await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
       await tx.insert(agentWakeupRequests).values({
         ...input.durableReceipt,

@@ -159,6 +159,7 @@ export async function lockCurrentNativeWorkAssessmentEvidence(db: Db, input: {
   resultId: string;
   assessmentId: string;
   monitorRecoveryHandoff?: NativeMonitorRecoveryHandoff | null;
+  supersededMonitorWait?: NativeSupersededMonitorWait;
 }): Promise<boolean> {
   const [row] = await db.select({
     assessment: workAssessments.assessmentJson,
@@ -178,6 +179,10 @@ export async function lockCurrentNativeWorkAssessmentEvidence(db: Db, input: {
   const current = await classifyNativeEvidence({ db, companyId: input.companyId,
     issueId: input.issueId, runId: input.runId, contract: row.contract,
     result: row.envelope.result as Record<string, unknown>, lockSources: true });
-  const expected = input.monitorRecoveryHandoff ? { ...current, monitorRecoveryHandoff: input.monitorRecoveryHandoff } : current;
+  const expected = {
+    ...current,
+    ...(input.monitorRecoveryHandoff ? { monitorRecoveryHandoff: input.monitorRecoveryHandoff } : {}),
+    ...(input.supersededMonitorWait ? { supersededMonitorWait: input.supersededMonitorWait } : {}),
+  };
   return nativeSha256(expected) === nativeSha256(row.assessment);
 }

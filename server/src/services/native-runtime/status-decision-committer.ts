@@ -29,7 +29,7 @@ import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
-import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { hasNewerMonitorPersonComment, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { LOST_MONITOR_WAIT, readNativeMonitorRecoveryHandoff, type NativeMonitorRecoveryHandoff } from "./native-monitor-recovery-handoff.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
@@ -1953,14 +1953,17 @@ export async function commitNativeStatusDecision(input: {
         if (monitorRecoveryHandoff && (
           reasonCode !== (isConversation(issue) ? "conversation_turn_finished" : "scheduled_monitor_superseded") ||
           input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
-          input.decision.effects.length !== 0 || input.requireSupersededMonitorWait ||
+          input.decision.effects.length !== 0 || input.requireSupersededMonitorWait || !run.finishedAt ||
+          await hasNewerMonitorPersonComment(tx as unknown as Db, { ...input, agentId: expected.agentId }, run.finishedAt) ||
+          await readNativeSupersededMonitorWait(tx as unknown as Db, { ...input, agentId: expected.agentId }, issue, true) ||
           !await readNativeMonitorRecoveryHandoff(tx as unknown as Db, { ...input, agentId: expected.agentId,
             resultId: expected.resultId, sourceAssessmentId: expected.assessmentId,
-            sourceDecisionId: monitorRecoveryHandoff.sourceDecisionId }, issue, monitorRecoveryHandoff)
+            sourceDecisionId: monitorRecoveryHandoff.sourceDecisionId }, issue, monitorRecoveryHandoff, run)
         )) throw new NativeStatusRaceError();
         if (!await lockCurrentNativeWorkAssessmentEvidence(tx as unknown as Db, {
           companyId: input.companyId, issueId: input.issueId, runId: input.runId,
           resultId: expected.resultId, assessmentId: input.assessmentId, monitorRecoveryHandoff,
+          supersededMonitorWait: input.requireSupersededMonitorWait,
         })) throw new NativeStatusRaceError();
       } catch (error) {
         if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
@@ -2114,7 +2117,7 @@ export async function commitNativeStatusDecision(input: {
         issue.checkoutRunId !== input.runId && await readNativeMonitorDelivery(tx as unknown as Db, input)) {
       throw new NativeStatusRaceError();
     }
-    if (reasonCode === "scheduled_monitor_superseded" && !monitorRecoveryHandoff) {
+    if (input.requireSupersededMonitorWait || (reasonCode === "scheduled_monitor_superseded" && !monitorRecoveryHandoff)) {
       const expected = input.requireSupersededMonitorWait;
       let actual: Awaited<ReturnType<typeof readNativeSupersededMonitorWait>> = null;
       try {
@@ -2335,18 +2338,21 @@ export async function commitNativeStatusDecision(input: {
       }
     }
     const recordCoordinatorDecision = async (decisionId: string) => {
-      if (monitorRecoveryHandoff) {
+      const lostMonitorDecisionId = monitorRecoveryHandoff?.sourceDecisionId ??
+        (input.requireSupersededMonitorWait ? coordinator.decisionId : null);
+      if (lostMonitorDecisionId) {
         // Retire only the watchdog materialized by the superseded error, not
         // an independent recovery/cleanup hold on the task or run.
         const now = new Date();
         await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
-          resolutionNote: "The queued recovery continuation superseded the lost monitor wait.", resolvedAt: now, updatedAt: now,
+          resolutionNote: input.requireSupersededMonitorWait ? "A person's admitted comment superseded the lost monitor wait."
+            : "The queued recovery continuation superseded the lost monitor wait.", resolvedAt: now, updatedAt: now,
         }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
           eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, LOST_MONITOR_WAIT),
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
-          sql`${issueRecoveryActions.evidence}->>'decisionId' = ${monitorRecoveryHandoff.sourceDecisionId}`,
-          sql`exists (select 1 from ${statusDecisionEffects} where ${statusDecisionEffects.decisionId} = ${monitorRecoveryHandoff.sourceDecisionId}
+          sql`${issueRecoveryActions.evidence}->>'decisionId' = ${lostMonitorDecisionId}`,
+          sql`exists (select 1 from ${statusDecisionEffects} where ${statusDecisionEffects.decisionId} = ${lostMonitorDecisionId}
             and ${statusDecisionEffects.effectKind} = 'record_finalization_error'
             and ${statusDecisionEffects.deliveryState} = 'delivered' and ${statusDecisionEffects.targetType} = 'issue_recovery_action'
             and ${statusDecisionEffects.targetId} = ${issueRecoveryActions.id}::text)`));
@@ -2404,6 +2410,7 @@ export async function commitNativeStatusDecision(input: {
       ...(planWait ? { planWait: planWait.source, planWaitResult } : {}),
       ...(reasonCode === "scheduled_monitor_dispatched" ? { monitorDelivery: input.requireMonitorDelivery } : {}),
       ...(monitorRecoveryHandoff ? { monitorRecoveryHandoff } : {}),
+      ...(input.requireSupersededMonitorWait ? { supersededMonitorWait: input.requireSupersededMonitorWait } : {}),
       priorStatusVersion: input.priorStatusVersion,
       projectedStatusVersion:
         input.decision.statusAction === "preserve"

@@ -1,7 +1,6 @@
 import { agentWakeupRequests, agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
-  nativeRunFinalizations, nativeRunResults, statusDecisionEffects, statusDecisions, workAssessments, workspaceOperations, type Db } from "@paperclipai/db";
+  nativeRunFinalizations, statusDecisionEffects, statusDecisions, workAssessments, workspaceOperations, type Db } from "@paperclipai/db";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
 import { readProviderFailure } from "@paperclipai/shared";
 import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -10,13 +9,11 @@ import { readChatControlRecoveryStop } from "../chat-control-recovery-stop.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../recovery/pause-hold-guard.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
-import { readCompletedNativeMonitorResult } from "./native-monitor-delivery.js";
+import { queuedMonitorRecoveryHandoffs, readCompletedNativeMonitorResult } from "./native-monitor-delivery.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
 
 export const LOST_MONITOR_WAIT = "monitor_wait_authority_lost";
-const CONTINUATION_REASON = "issue_continuation_needed";
-const successor = alias(heartbeatRuns, "monitor_recovery_successor");
 
 export type NativeMonitorRecoveryHandoff = { successorRunId: string; wakeId: string; sourceDecisionId: string };
 type Binding = { companyId: string; issueId: string; runId: string; agentId: string;
@@ -35,45 +32,15 @@ export function recordedLostMonitorWaitCondition() {
     eq(workAssessments.priorIssueStatus, issues.status), eq(workAssessments.priorStatusVersion, issues.statusVersion),
     sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
     eq(issues.status, "in_progress"), eq(issues.workMode, "standard"), eq(issues.assigneeAgentId, heartbeatRuns.agentId),
-    isNull(issues.assigneeUserId), isNull(issues.hiddenAt), isNull(issues.executionRunId), isNull(issues.checkoutRunId),
+    isNull(issues.assigneeUserId), isNull(issues.hiddenAt), isNull(issues.checkoutRunId),
     isNull(issues.monitorNextCheckAt), eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt));
-}
-
-/** Pre-dispatch runs have a task binding, but not necessarily a native identity yet. */
-export function queuedMonitorRecoveryHandoffs(db: Db, run?: typeof heartbeatRuns.$inferSelect) {
-  const companyId = run?.companyId ?? heartbeatRuns.companyId;
-  const agentId = run?.agentId ?? heartbeatRuns.agentId;
-  const issueId = run?.nativeIssueId ?? heartbeatRuns.nativeIssueId;
-  const runId = run?.id ?? heartbeatRuns.id;
-  const responsibleUserId = run?.responsibleUserId ?? heartbeatRuns.responsibleUserId;
-  return db.select({ successorRunId: successor.id, wakeId: agentWakeupRequests.id }).from(successor)
-    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, successor.wakeupRequestId),
-      eq(agentWakeupRequests.runId, successor.id), eq(agentWakeupRequests.companyId, successor.companyId),
-      eq(agentWakeupRequests.agentId, successor.agentId)))
-    .where(and(eq(successor.retryOfRunId, runId), eq(successor.companyId, companyId),
-      eq(successor.agentId, agentId), eq(successor.responsibleUserId, responsibleUserId),
-      eq(successor.scopeKind, "issue"), eq(successor.issueId, issueId),
-      or(isNull(successor.nativeIssueId), eq(successor.nativeIssueId, issueId)),
-      eq(successor.status, "queued"), isNull(successor.startedAt), isNull(successor.finishedAt),
-      isNull(successor.processPid), isNull(successor.processGroupId), isNull(successor.resultJson),
-      eq(successor.invocationSource, "automation"), eq(successor.triggerDetail, "system"),
-      sql`${successor.contextSnapshot}->>'issueId' = ${issueId}::text
-        and coalesce(${successor.contextSnapshot}->>'taskId', ${issueId}::text) = ${issueId}::text`,
-      sql`${successor.contextSnapshot}->>'source' = 'issue.productive_terminal_continuation_recovery'`,
-      sql`${successor.contextSnapshot}->>'retryOfRunId' = ${runId}::text`,
-      sql`${successor.contextSnapshot}->>'wakeReason' = ${CONTINUATION_REASON}`,
-      eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.triggerDetail, "system"),
-      eq(agentWakeupRequests.requestedByActorType, "system"), isNull(agentWakeupRequests.requestedByActorId),
-      eq(agentWakeupRequests.reason, CONTINUATION_REASON), eq(agentWakeupRequests.status, "queued"),
-      isNull(agentWakeupRequests.claimedAt), isNull(agentWakeupRequests.finishedAt),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}::text`,
-      sql`${agentWakeupRequests.payload}->>'retryOfRunId' = ${runId}::text`));
 }
 
 /** The committer calls this again with the issue, source run and coordinator locked. */
 export async function readNativeMonitorRecoveryHandoff(db: Db, binding: Binding, issue: typeof issues.$inferSelect,
-  expected?: NativeMonitorRecoveryHandoff): Promise<NativeMonitorRecoveryHandoff | null> {
+  expected?: NativeMonitorRecoveryHandoff, lockedRun?: typeof heartbeatRuns.$inferSelect): Promise<NativeMonitorRecoveryHandoff | null> {
   const { companyId, issueId, runId, agentId, resultId, sourceAssessmentId, sourceDecisionId } = binding;
+  if (issue.executionRunId !== null) return null;
   const lock = { noWait: true } as const;
   const sourceQuery = db.select({ run: heartbeatRuns }).from(heartbeatRuns)
     .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
@@ -94,26 +61,20 @@ export async function readNativeMonitorRecoveryHandoff(db: Db, binding: Binding,
       eq(statusDecisions.id, sourceDecisionId), recordedLostMonitorWaitCondition())).limit(1);
   const [source] = await (expected ? sourceQuery.for("share", { ...lock, of: [statusDecisionEffects] }) : sourceQuery);
   if (!source || (expected && expected.sourceDecisionId !== sourceDecisionId)) return null;
-  const { run } = source;
+  const run = lockedRun ?? source.run;
   if (!run.responsibleUserId || hasNativeWorkspaceFinalizationOwner(run.runnerProfileJson) ||
       (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > Date.now()) ||
       nativeRunHasStopRequest(run.resultJson) || run.resultJson?.personStop || run.resultJson?.pauseTurnStop ||
       readProviderFailure(run.resultJson?.providerFailure)?.category === "quota_exhausted" ||
       (issue.responsibleUserId !== null && issue.responsibleUserId !== run.responsibleUserId)) return null;
-  const saved = await readCompletedNativeMonitorResult(db, binding);
-  if (saved?.resultId !== resultId) return null;
-  const result = db.select().from(nativeRunResults).where(and(eq(nativeRunResults.id, resultId),
-    eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId), eq(nativeRunResults.runId, runId),
-    eq(nativeRunResults.schemaStatus, "accepted"))).limit(1);
-  const [envelope] = await (expected ? result.for("share", lock) : result);
-  if (!envelope) return null;
+  const envelope = await readCompletedNativeMonitorResult(db, binding, Boolean(expected));
+  if (envelope?.resultId !== resultId) return null;
   const payload = envelope.resultJson.result as { reportedWorkDisposition?: string; continuation?: { kind?: string } } | null;
   const terminal = nativeEffectiveTerminal(envelope.resultJson, (envelope.resultJson.terminal ?? {}) as Record<string, unknown>);
   if (payload?.reportedWorkDisposition !== "yielded" || payload.continuation?.kind !== "monitor" ||
       terminal.runTerminalState !== "succeeded" || terminal.turnTerminalState !== "completed") return null;
 
-  const handoffs = queuedMonitorRecoveryHandoffs(db, run).limit(2);
-  const [match, duplicate] = await (expected ? handoffs.for("share", { ...lock, of: [successor, agentWakeupRequests] }) : handoffs);
+  const [match, duplicate] = await queuedMonitorRecoveryHandoffs(db, run, false, Boolean(expected)).limit(2);
   if (!match || duplicate || (expected && (match.successorRunId !== expected.successorRunId || match.wakeId !== expected.wakeId))) return null;
   // Do not clear this wait in favor of work that another admission has already superseded.
   const [laterRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -171,5 +132,5 @@ export async function readNativeMonitorRecoveryHandoff(db: Db, binding: Binding,
       sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,text}' ~ '[^[:space:]]'`)).limit(1);
     if (reply || finalOutput) return null;
   }
-  return { ...match, sourceDecisionId };
+  return { successorRunId: match.successorRunId, wakeId: match.wakeId, sourceDecisionId };
 }

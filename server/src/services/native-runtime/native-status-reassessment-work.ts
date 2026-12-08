@@ -1,11 +1,12 @@
 import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, ne, not, notExists, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, issueThreadInteractions, issueWorkProducts, nativeRunFinalizations,
+import { agentWakeupRequests, heartbeatRuns, issues, issueThreadInteractions, issueWorkProducts, nativeRunFinalizations,
   statusDecisionEffects, statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeStatusReassessmentScope } from "../native-status-reassessment-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
-import { queuedMonitorRecoveryHandoffs, recordedLostMonitorWaitCondition } from "./native-monitor-recovery-handoff.js";
+import { queuedMonitorRecoveryHandoffs } from "./native-monitor-delivery.js";
+import { recordedLostMonitorWaitCondition } from "./native-monitor-recovery-handoff.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { answeredConversationStatusCondition, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 
@@ -40,7 +41,12 @@ export function nativeStatusReassessmentWork(db: Db) {
           jsonb_build_object('kind', 'interaction', 'id', ${issueThreadInteractions.id}::text))))`,
     )));
     const monitorRecoveryHandoff = sql<boolean>`coalesce(${and(recordedLostMonitorWaitCondition(),
-      exists(queuedMonitorRecoveryHandoffs(db)))}, false)`;
+      or(exists(queuedMonitorRecoveryHandoffs(db)), exists(db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, heartbeatRuns.companyId), eq(agentWakeupRequests.agentId, heartbeatRuns.agentId),
+        eq(agentWakeupRequests.requestedByActorType, "user"), gt(agentWakeupRequests.requestedAt, heartbeatRuns.finishedAt),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issues.id}::text`,
+        inArray(agentWakeupRequests.status, ["queued", "coalesced", "deferred_issue_execution", "claimed", "completed"]),
+      )))))}, false)`;
     return db.select({ answeredConversationStatus, monitorRecoveryHandoff, runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: issues.id, issueStatus: issues.status, issueStatusVersion: issues.statusVersion,
       issueDecisionId: issues.lastStatusDecisionId, coordinatorPhase: nativeRunFinalizations.phase,

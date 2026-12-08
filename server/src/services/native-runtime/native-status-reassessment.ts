@@ -10,10 +10,11 @@ import { conversationNativeDecision, isConversation } from "../agent-conversatio
 import { decisionHasRetiredAutomaticReview } from "./automatic-completion-reviews.js";
 import { classifyNativeEvidence } from "./evidence-classifier.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
+import { readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { readNativeMonitorRecoveryHandoff } from "./native-monitor-recovery-handoff.js";
 import { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
 import { pendingNativeGovernance, resolveNativeFinalizerStatus } from "./native-run-finalizer.js";
-import { gateDoneOnConfiguredReview, NATIVE_STATUS_ARBITER_POLICY_VERSION, supersedeStaleOwnerCompletion, type NativeAuthoritativeIssueStatus, type NativeStatusDecision } from "./status-arbiter.js";
+import { gateDoneOnConfiguredReview, NATIVE_STATUS_ARBITER_POLICY_VERSION, supersedeStaleOwnerCompletion, supersededMonitorWaitDecision, type NativeAuthoritativeIssueStatus, type NativeStatusDecision } from "./status-arbiter.js";
 import { commitNativeStatusDecision, NativeStatusRaceError } from "./status-decision-committer.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import { readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
@@ -168,13 +169,16 @@ export async function reassessNativeStatusFromSource(
   const readIssue = () => db.select().from(issues)
     .where(and(eq(issues.id, row.issueId), eq(issues.companyId, row.companyId))).then((entries) => entries[0]);
   const handoffIssue = options.onlyWhenDue && row.monitorRecoveryHandoff && !authoritativeStatusChanged ? await readIssue() : null;
-  const monitorRecoveryHandoff = handoffIssue && assessment && currentDecision
+  const personProof = handoffIssue && assessment && currentDecision
+    ? await readNativeSupersededMonitorWait(db, row, handoffIssue) : null;
+  const supersededMonitorWait = personProof && personProof.resultId === assessment?.resultId ? personProof : null;
+  const monitorRecoveryHandoff = !supersededMonitorWait && handoffIssue && assessment && currentDecision
     ? await readNativeMonitorRecoveryHandoff(db, { ...row, resultId: assessment.resultId,
         sourceAssessmentId: assessment.id, sourceDecisionId: currentDecision.id }, handoffIssue) : null;
   let reassessment = null;
   let resultRow = null;
   let contractRow = null;
-  if (assessment && (authoritativeStatusChanged || changedEvidence || retiredAutomaticReview || monitorRecoveryHandoff)) {
+  if (assessment && (authoritativeStatusChanged || changedEvidence || retiredAutomaticReview || monitorRecoveryHandoff || supersededMonitorWait)) {
     [resultRow, contractRow] = await Promise.all([
       db.select().from(nativeRunResults).where(and(
         eq(nativeRunResults.id, assessment.resultId),
@@ -208,7 +212,7 @@ export async function reassessNativeStatusFromSource(
     : newEvidenceSatisfiesContract
       ? { newEvidenceSatisfiesContract: true }
       : {};
-  if (Object.keys(facts).length > 0 || retiredAutomaticReview || monitorRecoveryHandoff) {
+  if (Object.keys(facts).length > 0 || retiredAutomaticReview || monitorRecoveryHandoff || supersededMonitorWait) {
     if (!assessment || !reassessment || !resultRow || !contractRow) {
       throw new Error("native_reconciliation_reassessment_missing");
     }
@@ -247,7 +251,7 @@ export async function reassessNativeStatusFromSource(
       priorDecisionId: row.issueDecisionId,
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       assessment: reassessment,
-      monitorRecoveryHandoff,
+      monitorRecoveryHandoff, supersededMonitorWait,
       supersedesAssessmentId: assessment.id,
     });
     const hasUnresolvedIssueBlockers = (readiness?.unresolvedBlockerCount ?? 0) > 0;
@@ -258,13 +262,12 @@ export async function reassessNativeStatusFromSource(
     // The configured review policy gates Done here exactly as in the finalizer.
     const reviewStage = currentIssue && !currentIssue.conversationAgentId
       ? completionReviewStageEntry(currentIssue, row.agentId) : { kind: "none" as const };
-    let decision = monitorRecoveryHandoff
+    let decision = supersededMonitorWait ? supersededMonitorWaitDecision(row.issueStatus as NativeAuthoritativeIssueStatus)
+      : monitorRecoveryHandoff
       ? conversationNativeDecision({ conversation: isConversation(currentIssue), terminalState: "succeeded",
           workspaceFinalizeStatus: "succeeded", hasGovernanceGate: false,
           priorStatus: row.issueStatus as NativeAuthoritativeIssueStatus,
-          decision: { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "preserve",
-            toStatus: row.issueStatus as NativeAuthoritativeIssueStatus, reasonCode: "scheduled_monitor_superseded",
-            unblockDescriptor: null, effects: [] } })
+          decision: supersededMonitorWaitDecision(row.issueStatus as NativeAuthoritativeIssueStatus) })
       : retiredAutomaticReview && currentIssue
       ? resolveNativeFinalizerStatus({
           hasPendingChildCompletion,
@@ -336,6 +339,7 @@ export async function reassessNativeStatusFromSource(
         priorStatusVersion: Number(row.issueStatusVersion),
         priorDecisionId: row.issueDecisionId,
         decision,
+        requireSupersededMonitorWait: supersededMonitorWait ?? undefined,
         requireReassessmentSource: options.onlyWhenDue ? {
           phase: row.coordinatorPhase, resultId: resultRow.id, assessmentId: assessment.id,
           decisionId: row.decisionId, agentId: row.agentId, monitorRecoveryHandoff,

@@ -778,11 +778,7 @@ export function arbitrateNativeStatus(input: {
         effects: [],
       };
     }
-    if (input.monitorWaitSuperseded) return {
-      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-      statusAction: "preserve", toStatus: input.priorIssueStatus,
-      reasonCode: "scheduled_monitor_superseded", unblockDescriptor: null, effects: [],
-    };
+    if (input.monitorWaitSuperseded) return supersededMonitorWaitDecision(input.priorIssueStatus);
     if (input.monitorWaitPreserved) {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -982,4 +978,9 @@ export function arbitrateNativeStatus(input: {
       },
     ],
   };
+}
+
+export function supersededMonitorWaitDecision(toStatus: NativeAuthoritativeIssueStatus): NativeStatusDecision {
+  return { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "preserve", toStatus,
+    reasonCode: "scheduled_monitor_superseded", unblockDescriptor: null, effects: [] };
 }
