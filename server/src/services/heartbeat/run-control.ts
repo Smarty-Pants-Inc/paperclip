@@ -1,5 +1,5 @@
 import { deferManualPauseForAcceptedResult } from "../pause-turn-before-cancel.js";
-import { requeueContinuousUnanswered } from "../native-runtime/native-continuous-unanswered.js";
+import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -1144,7 +1144,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
       ));
-      if (isUuidLike(source?.issueId)) await requeueContinuousUnanswered(db, run);
+      if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
       const sourceHandoff = await pendingCaseHandoffForRun(db, run.id, run.companyId);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,

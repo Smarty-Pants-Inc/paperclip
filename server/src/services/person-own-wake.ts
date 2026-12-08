@@ -5,7 +5,7 @@ type WakeSql = { id: SQL; companyId: SQL; requestedByActorType: SQL; payload: SQ
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 // Closed producer audit: these save a run's old input, not a new person's act.
-// continuous-unanswered: is the failed run's unanswered-input handback (native-continuous-unanswered.ts).
+// continuous-unanswered: is the failed run's pre-dispatch input handback (native-predispatch-input.ts).
 const rewrittenReceiptPrefixes = ["interaction-retained:", "person-stop-postpress:", "continuous-unanswered:"] as const;
 
 /** BUGS-41 v5 §7.1: (i) user, (ii) no system rewrite, (iii) not input-only.

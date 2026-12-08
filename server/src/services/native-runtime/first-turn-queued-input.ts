@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
@@ -8,9 +8,6 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
-import { reconcileContinuousSessionInput } from "./continuous-session-input.js";
-import { queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
-import { resolveSessionContinuity } from "./continued-session.js";
 import { commandTextBytes, FIRST_TURN_QUEUED_INPUT_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, nativePromptRefusalRemedies } from "./native-turn-budget.js";
 
 /**
@@ -158,27 +155,6 @@ export async function hasQueuedChatRequest(
 
 type QueuedMessage = { id: string; body: string; createdAt: Date; kind?: "interaction" };
 
-/** Same authority and fresh-session fences as ordinary queued person input. */
-async function readFirstTurnInteraction(tx: Db, binding: { companyId: string; issueId: string; agentId: string },
-  wake: typeof agentWakeupRequests.$inferSelect, responsibleUserId: string) {
-  const payload = record(wake.payload), context = record(payload[DEFERRED_WAKE_CONTEXT_KEY]);
-  const interactionId = queuedInteractionId(payload);
-  const requester = wake.requestedByActorType === "user" ? wake.requestedByActorId === responsibleUserId
-    : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
-  if (!interactionId || !requester || queuedCommentIdsFromWakePayload(payload).length > 0 ||
-      (Array.isArray(payload.interactionIds) && payload.interactionIds.some(id => id !== interactionId)) ||
-      payload.resumeIntent === true || context.resumeIntent === true || payload.forceFreshSession === true || context.forceFreshSession === true ||
-      payload.queuedCommentInterrupt || deferredWakeIsChatRequest(payload)) return null;
-  // Only the continuous Pi publication path settles sealed interaction input.
-  const [agent] = await tx.select({ config: agents.adapterConfig }).from(agents).where(and(
-    eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId))).limit(1);
-  if (agent?.config.provider !== "pi_rpc" || resolveSessionContinuity("pi_rpc", agent.config.sessionContinuity) !== "continuous") return null;
-  const response = await readQueuedInteractionResponse(tx, binding.companyId, binding.issueId, payload);
-  if (!response || response.toolActionOutcome || response.source.requiresFreshSession ||
-      response.comment.authorUserId !== responsibleUserId || response.comment.authorAgentId) return null;
-  return { id: response.comment.id, body: response.comment.body, createdAt: new Date(response.comment.createdAt), kind: "interaction" as const };
-}
-
 function ownsFirstTurnIssue(issue: { executionRunId: string | null; assigneeAgentId: string | null;
   conversationAgentId: string | null; conversationState: string | null; conversationSessionGeneration: number | null } | undefined,
   run: { id: string; agentId: string; contextSnapshot: unknown }) {
@@ -284,7 +260,6 @@ export async function claimFirstTurnQueuedInput(
   validateTurnInput?: ValidateFirstTurnInput,
   options: { finalGuardInstalled?: boolean } = {},
 ): Promise<string | null> {
-  await reconcileContinuousSessionInput(db, binding);
   return db.transaction(async (tx) => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
@@ -316,10 +291,6 @@ export async function claimFirstTurnQueuedInput(
     if (receipt) {
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
         commentIds: receipt.commentIds, excludeDelivered: false });
-      for (const wake of wakes.filter(wake => receipt.wakeupRequestIds.includes(wake.id))) {
-        const response = await readFirstTurnInteraction(tx as unknown as Db, binding, wake, run.responsibleUserId);
-        if (response && receipt.interactionIds?.includes(response.id)) messages.push(response);
-      }
       // Replay the whole receipt without a new pre-seal estimate. A receipt
       // seals IDs, not bounded bytes: bodies, cwd and skills are re-read. This
       // replay skips the validator WITHOUT checking finalGuardInstalled. That
@@ -344,11 +315,6 @@ export async function claimFirstTurnQueuedInput(
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
     ]);
-    const interactions: Array<QueuedMessage & { wakeId: string }> = [];
-    if (ownsIssue) for (const wake of wakes) {
-      const response = await readFirstTurnInteraction(tx as unknown as Db, binding, wake, run.responsibleUserId);
-      if (response) interactions.push({ ...response, wakeId: wake.id });
-    }
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
@@ -356,8 +322,7 @@ export async function claimFirstTurnQueuedInput(
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     if (handback) taken.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
-    const takenInteractions = interactions.filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
-    const candidates = await redact([...taken, ...takenInteractions]);
+    const candidates = await redact(taken);
     const validate: ValidateFirstTurnInput = text => {
       const result = validateTurnInput?.(text);
       // Only a positive signal from the backend that installed the final
@@ -375,16 +340,13 @@ export async function claimFirstTurnQueuedInput(
       if (handback) throw new NativeTurnPromptExceedsCommandBoundError({ kind: "unmeasured_composition", bytes: 0, remedies: nativePromptRefusalRemedies("unmeasured_composition") });
       return null;
     }
-    const selectedComments = selected.filter(message => message.kind !== "interaction");
-    const selectedInteractions = takenInteractions.filter(message => selected.some(candidate => candidate.id === message.id));
     // Seal even when nothing joined: later messages wait for the turn boundary.
     const sealed: FirstTurnQueuedInputReceipt = {
       schema: FIRST_TURN_QUEUED_INPUT_SCHEMA,
       runId: run.id,
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
-        .some(id => selectedComments.some(message => message.id === id))).map(wake => wake.id).concat(selectedInteractions.map(message => message.wakeId)),
-      commentIds: selectedComments.map(message => message.id),
-      interactionIds: [...new Set(selectedInteractions.map(message => message.id))],
+        .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
+      commentIds: selected.map(message => message.id),
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({

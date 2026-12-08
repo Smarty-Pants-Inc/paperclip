@@ -1,5 +1,4 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
-import { resolveSessionContinuity } from "./native-runtime/continued-session.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
@@ -2437,11 +2436,8 @@ export function heartbeatService(
           const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
             : await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
           if (changed || released || reconciledProjectWorkspace) {
-            if (!(agent.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "pi_rpc" &&
-              resolveSessionContinuity("pi_rpc", parseObject(agent.adapterConfig).sessionContinuity) === "continuous")) {
-              delete context.resumeSessionParams;
-              delete context.resumeSessionDisplayId;
-            }
+            delete context.resumeSessionParams;
+            delete context.resumeSessionDisplayId;
             context.workspaceSelectionChanged = true;
           }
         }
@@ -2919,8 +2915,7 @@ export function heartbeatService(
         delete context.paperclipContinuationSummary;
       }
       const taskSessionDecodedParams = normalizeSessionParams(
-        sessionCodec.deserialize(context.workspaceSelectionChanged && !(agent.adapterType === "paperclip_runner" &&
-          parseObject(agent.adapterConfig).provider === "pi_rpc" && resolveSessionContinuity("pi_rpc", parseObject(agent.adapterConfig).sessionContinuity) === "continuous") ? null : taskSession?.sessionParamsJson ?? null),
+        sessionCodec.deserialize(context.workspaceSelectionChanged ? null : taskSession?.sessionParamsJson ?? null),
       );
       const explicitResumeSessionParams = normalizeResumeParamsForAdapter(
         agent.adapterType,
@@ -3250,9 +3245,6 @@ export function heartbeatService(
           expectedStatus: "running",
           reservationId: reservation.id,
           enforceContinuationOwnership,
-          ...(agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc" &&
-            resolveSessionContinuity("pi_rpc", runtimeConfig.sessionContinuity) === "continuous"
-            ? { configurationFence: executionConfiguration.assertConfigurationCurrent } : {}),
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
           // The gate persists admission under the ownership lock, then invokes
           // this callback after commit so provider I/O holds no accounting lock.
@@ -3731,7 +3723,6 @@ export function heartbeatService(
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
             configFreshness: configFreshnessResultMetadata,
-            warmRecoveryRetainSessionId: preparedSession.resetTaskSession ? null : preparedSession.warmRecoveryRetainSessionId,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },
@@ -3813,7 +3804,6 @@ export function heartbeatService(
             getNativeFreshSessionHandoff,
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
-            workspaceContinuationSource: runtimeSelection.workspaceContinuationSource,
             getFreshSessionHandoff,
             runOptions,
           },

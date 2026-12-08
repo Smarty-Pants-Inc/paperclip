@@ -56,7 +56,6 @@ import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { answeredContinuousHeldRun, retainedChatSessionRecoveryBlocked } from "./native-runtime/continuous-session-input.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -552,30 +551,6 @@ export async function deliverReconciledExecutions(
           await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
           continue;
         }
-        // Older builds may already have restored this action. Close it without
-        // a wake when our retained Pi chat cannot resume or owes no answer. A
-        // later person's message keeps ordinary admission. No provider I/O here.
-        const settledHeld = await db.transaction(async tx => {
-          await tx.select({ id: issues.id }).from(issues).where(and(
-            eq(issues.companyId, action.companyId), eq(issues.id, task.id))).for("update");
-          const scope = { companyId: action.companyId, issueId: task.id, runId: decision.runId };
-          if (await retainedChatSessionRecoveryBlocked(tx as unknown as Db, scope)) {
-            await settleUnrecoverableExecutions(tx as unknown as Db, new Date(), {
-              restoredAction: { companyId: action.companyId, id: action.id },
-            });
-            return true;
-          }
-          if (!await answeredContinuousHeldRun(tx as unknown as Db, scope)) return false;
-          await tx.update(issueRecoveryActions).set({ outcome: "cancelled", wakePolicy: null, monitorPolicy: null,
-            resolutionNote: "continuous_held_input_already_answered",
-            evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
-          }).where(pendingDecision);
-          await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
-            companyId: action.companyId, primaryId: action.id, delivery: "invalidated",
-          });
-          return true;
-        });
-        if (settledHeld) continue;
         // A fresh continuation is the task's next run only while nothing else
         // started one: a person's Retry or saved input that ran since it was
         // recorded already continues the task, so it is never a second run.
@@ -808,15 +783,12 @@ export async function settleUnrecoverableExecutions(
   now = new Date(),
   options: {
     failpoint?: (phase: "persisted") => void;
-    /** Our retained-chat gate may discover an older, already-restored action.
-     * Reuse this disposition under the same locks instead of authorizing a wake. */
-    restoredAction?: { companyId: string; id: string };
   } = {},
 ) {
   // Fold obsolete conversation holds without waking historical work on upgrade.
   // Keep their evidence and record the policy change in the task's activity log.
   const obsoleteConversationHold = obsoleteExecutionConversationHold();
-  if (!options.restoredAction) await db.transaction(async tx => {
+  await db.transaction(async tx => {
     const foldable = await tx.select().from(issueRecoveryActions).where(obsoleteConversationHold)
       .limit(25).for("update", { skipLocked: true });
     for (const candidate of foldable) {
@@ -849,12 +821,9 @@ export async function settleUnrecoverableExecutions(
   });
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
-  const candidates = options.restoredAction
-    ? await db.select({ action: issueRecoveryActions }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, options.restoredAction.companyId), eq(issueRecoveryActions.id, options.restoredAction.id)))
-    : await unresolvedExecutionDispositions(db, 25);
+  const candidates = await unresolvedExecutionDispositions(db, 25);
   for (const { action: candidate } of candidates) {
-    const runId = options.restoredAction ? parseObject(candidate.evidence.executionReconciliation).runId : candidate.evidence.runId;
+    const runId = candidate.evidence.runId;
     if (typeof runId !== "string") continue;
     const goneControllerBootId = await provenGoneLegacyControllerBootId(db, candidate.companyId, runId).catch(() => null);
     try {
@@ -898,25 +867,19 @@ export async function settleUnrecoverableExecutions(
           .from(issueRecoveryActions)
           .where(eq(issueRecoveryActions.id, candidate.id))
           .for("update");
-        const retainedSessionBlocked = task && run && action && await retainedChatSessionRecoveryBlocked(tx as unknown as Db, {
-          companyId: candidate.companyId, issueId: task.id, runId: run.id,
-        });
-        const stoppedRestoration = options.restoredAction && retainedSessionBlocked && action?.status === "resolved" &&
-          action.outcome === "restored" && action.evidence.continuationDelivery === "pending";
-        if (options.restoredAction && !stoppedRestoration) return;
         if (
           !task ||
           !run ||
           !action ||
-          (options.restoredAction ? parseObject(action.evidence.executionReconciliation).runId : action.evidence.runId) !== runId ||
-          (!["active", "escalated"].includes(action.status) && !stoppedRestoration) ||
+          action.evidence.runId !== runId ||
+          !["active", "escalated"].includes(action.status) ||
           (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
           !["failed", "timed_out", "interrupted", "cancelled"].includes(
             run.status,
           )
         )
           return;
-        if (!stoppedRestoration && !EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number])) {
+        if (!EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number])) {
           const resumeHold = run.runtimeMode === "native" && run.nativePhase === "terminal_failure"
             && coordinator?.phase === "terminal_failure" && !coordinator.leaseOwner && !coordinator.resultId
             && !coordinator.nextAttemptAt && !coordinator.failureDetail?.successorRunId
@@ -978,16 +941,9 @@ export async function settleUnrecoverableExecutions(
         // waiting for a person.
         // A preparation that never started provider work keeps its own replay
         // lane, which takes over the settled hold; the held sweep follows it.
-        if (current && !retainedSessionBlocked && !isInterruptedNativePreparationCandidate(run)) {
+        if (current && !isInterruptedNativePreparationCandidate(run)) {
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
-          if (fresh.kind === "person_owned" && fresh.reason === "continuous_held_input_already_answered") {
-            await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "cancelled", resolvedAt: now, updatedAt: now,
-              wakePolicy: null, monitorPolicy: null, resolutionNote: fresh.reason,
-              evidence: { ...action.evidence, continuationDelivery: "invalidated" },
-            }).where(eq(issueRecoveryActions.id, action.id));
-            return;
-          }
           if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
           if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending") {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
@@ -1041,7 +997,6 @@ export async function settleUnrecoverableExecutions(
             monitorPolicy: null,
             evidence: {
               ...action.evidence,
-              ...(retainedSessionBlocked ? { runId: run.id, continuationDelivery: "invalidated" } : {}),
               ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
               ...(nativeBootstrapFailureBlock ? { nativeBootstrapFailureBlock } : {}),
               ...(legacyCancellationBlock ? { legacyCancellationBlock } : {}),
@@ -1089,21 +1044,6 @@ export async function settleUnrecoverableExecutions(
             replay: "blocked",
           },
         });
-        if (retainedSessionBlocked) {
-          // Withdraw only this undelivered automatic intent, never a person's
-          // saved Retry/message or an already-admitted run.
-          await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: now, updatedAt: now,
-            error: "retained_chat_session_cannot_resume" }).where(and(
-            eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-            eq(agentWakeupRequests.reason, "issue_recovery_action_restored"),
-            eq(agentWakeupRequests.requestedByActorType, "system"), eq(agentWakeupRequests.requestedByActorId, "execution-recovery"),
-            sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${action.id}`,
-            isNull(agentWakeupRequests.runId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-          ));
-          await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
-            companyId: action.companyId, primaryId: action.id, delivery: "invalidated",
-          });
-        }
         options.failpoint?.("persisted");
       });
     } catch (err) {
@@ -1116,5 +1056,5 @@ export async function settleUnrecoverableExecutions(
   }
   // Tasks already held by settled records (including those older releases
   // saved) continue from their saved work on this worker too.
-  if (!options.restoredAction) await continueHeldExecutions(db, now);
+  await continueHeldExecutions(db, now);
 }
