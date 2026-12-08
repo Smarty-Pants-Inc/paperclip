@@ -140,11 +140,9 @@ provider; restart recovery preserves files until retirement is proven.
 
 ## Run lifecycle
 
-1. Restore the canonical files under the agent lock, then copy them into a
-   private run directory without holding the lock. Reacquire the lock to check
-   that no managed write or restore invalidated the copy token. If the token
-   cannot confirm that, copy under the lock. Save a baseline of paths, kinds,
-   modes, and hashes. This is sync metadata, not a revision history.
+1. Under the agent lock, restore current files into a private run copy and save
+   a baseline of paths, kinds, modes, and hashes. This is sync metadata, not a
+   revision history.
 2. Stage the copy through the existing workspace transport. Point `AGENT_HOME`
    and instruction guidance at that registered root.
 3. For warm native Codex, capture a manifest and changed-file payload at each
