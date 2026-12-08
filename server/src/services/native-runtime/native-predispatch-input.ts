@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -6,12 +6,10 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQu
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
-import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 
-/** Settle only this module's passive, source-bound receipts at successful issue release.
- * An opening claim counts on success; a first-turn seal also needs provider acceptance.
- * Older successful turns may prove delivery of receipts left behind by an earlier release. */
+/** Settle passive receipts on delivery proof, independently of the run outcome. */
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
   issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
   const person = issue.conversationUserId ?? run.responsibleUserId;
@@ -36,9 +34,8 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   )).orderBy(asc(agentWakeupRequests.id)).for("update");
   const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
   if (!ids.length) return;
-  // Use the delivery reader's exact opening/revision and accepted-seal evidence,
-  // restricted here to successful runs of this person, issue and generation.
-  // History, chronology alone, or an unaccepted seal must not erase owed input.
+  // Requested opening IDs, an unaccepted seal, and an uncited history read
+  // do not prove delivery. The evidence can come from different runs.
   const delivered = await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
     .from(heartbeatRuns).innerJoin(issueComments, and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
@@ -47,15 +44,14 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
     )).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-      eq(heartbeatRuns.responsibleUserId, person), eq(heartbeatRuns.status, "succeeded"),
+      eq(heartbeatRuns.responsibleUserId, person), isNotNull(heartbeatRuns.finishedAt),
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
       sql`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}' is null`,
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
-      sql`((${heartbeatRuns.startedAt} > ${issueComments.createdAt} and ${heartbeatRuns.startedAt} >= ${issueComments.updatedAt}
-        and ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${issueComments.id}::text)
-        or (${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text)`,
+      sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
+        or ${readAndCitedCommentSql(heartbeatRuns)})`,
     )).orderBy(issueComments.id, heartbeatRuns.id);
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
   const now = new Date();
@@ -75,7 +71,7 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   }
 }
 
-/** Issue-release hook: hand back unconsumed Pi input on failure, settle it on success. */
+/** Issue-release hook: settle proved Pi input, or park input from a failed start. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
   const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
@@ -90,7 +86,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
       .for("update", { of: heartbeatRuns });
     if (!issue || !row || row.config.provider !== "pi_rpc") return;
-    if (row.run.status === "succeeded") return settlePassiveInput(tx, issue, row.run);
+    if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
     if (row.run.status !== "failed") return;
     const result = parseObject(row.run.resultJson);
     const contextSnapshot = parseObject(row.run.contextSnapshot);
