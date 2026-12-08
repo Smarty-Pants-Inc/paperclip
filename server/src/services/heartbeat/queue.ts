@@ -1,3 +1,7 @@
+import { loadFailedTurn, failedTurnSuccessor, failedTurnRecoveryOwner } from "../../modules/wake-queue/adapters/failed-turn-handoff.js";
+import { recordFailedTurnRefusal } from "../../modules/wake-queue/adapters/postgres.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { hasUnchangedNativeInputRefusal, latestTaskRunIsNativeInputSizeRefusal } from "../native-input-refusal.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringWake } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -207,7 +211,7 @@ import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, ownerChatRunSql, readOwnerChatRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
 import {
-  evaluateAgentInvokability,
+  evaluateAgentInvokability, evaluateAgentInvokabilityFromDb,
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
@@ -222,8 +226,8 @@ import type { HeartbeatRetryDependencies } from "./retries.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
-import type { issueTreeControlService } from "../issue-tree-control.js";
-import type { budgetService } from "../budgets.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
+import { budgetServiceInTransaction, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
@@ -265,7 +269,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   isSameTaskScope: (left: string | null, right: string | null) => boolean;
   runTaskKey: (run: HeartbeatRun) => string | null;
   filterZombieCoalesceTarget: <T extends { id: string; status: string }>(run: T | null, live: { has(id: string): boolean }) => T | null;
-  getSchedulingSuppression: () => Promise<{ suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | "task_drain" | null }>;
+  getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | "task_drain" | null }>;
   isRunAdmissionClosed?: () => boolean;
   isReattachPhaseActive?: () => boolean;
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
@@ -2926,7 +2930,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved(): void }) {
+    admission?: { saved(): void }, failedTurn?: FailedTurnKey) {
+    // Only a rejecting gate calls this. A returned null is not evidence of refusal.
+    const refuseRetry = async (reason: string, tx?: Db) => {
+      if (failedTurn) {
+        if (tx) await failedTurnReady(tx, failedTurn, reason);
+        else await db.transaction(t => failedTurnReady(t as unknown as Db, failedTurn, reason));
+      }
+      return { kind: "skipped" as const };
+    };
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -3033,7 +3045,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && await hasUnchangedNativeInputRefusal(db, { companyId: agent.companyId, issueId })) {
       // Keep wake-only child/routine/agent context, not just task comments.
       // The hold refuses admission, never consumes the saved work request.
-      if (!executionWaitRequestId) await db.insert(agentWakeupRequests).values({
+      if (failedTurn) await refuseRetry("input_size");
+      else if (!executionWaitRequestId) await db.insert(agentWakeupRequests).values({
         companyId: agent.companyId, agentId, source, triggerDetail, reason,
         payload: { ...payload, issueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot,
           nativeInputRefusalHold: true },
@@ -3047,11 +3060,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (issueId && await hasAutomaticInteractionDeliveryHold(db, {
       companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
       actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
-    })) return null;
+    })) { await refuseRetry("interaction_hold"); return null; }
     if (issueId) {
       const [pending] = await db.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, agent.companyId), eq(caseHandoffs.issueId, issueId),
         inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1);
-      if (pending && opts.durableCaseHandoffRequest?.handoffId !== pending.id) return null;
+      if (pending && opts.durableCaseHandoffRequest?.handoffId !== pending.id) { await refuseRetry("case_handoff"); return null; }
     }
     // Mentions only annotate comments. Ignore legacy callers before creating
     // a run or deferred request; assignment and review have their own wakes.
@@ -3069,7 +3082,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         hasIndependentConversationWakeCause: hasIndependentConversationWakeCause(),
         annotationQuestionReaction: isHumanAnnotationQuestionWake(),
       });
-      if (preflight.kind === "skipped") return null;
+      if (preflight.kind === "skipped") { await refuseRetry("conversation_policy"); return null; }
       if (preflight.onboardingCompletion) enrichedContextSnapshot.onboardingCompletion = true;
     }
     if (agent.adapterType === "paperclip_runner") {
@@ -3269,6 +3282,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // its one durable receipt ID on a skipped wake.
       if (caseRequest) return { created: false };
       opts.onSkip?.(skipReason);
+      if (failedTurn) { await refuseRetry(parseObject(patch.payload?.heartbeatSkip).reason === "worktree_instance" ? "worktree_instance" : skipReason); return { created: false }; }
       if (executionWaitRequestId) {
         const waitSaved = await writeDeferredExecutionWait(db, { companyId: agent.companyId, requestId: executionWaitRequestId }, {
           reason: skipReason, message: patch.error ?? (skipReason === "issue_tree_hold_active"
@@ -3364,7 +3378,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return new PersistedExecutionWaitRefusal(message, details);
     };
 
-    const schedulingSuppression = await getSchedulingSuppression();
+    const schedulingSuppression = await getSchedulingSuppression(Boolean(failedTurn));
     // A task drain holds ADMISSION, not the request. The drain is a
     // process-local pre-restart hold, so a wake that arrives while it is
     // active still names real work that must run once the process comes
@@ -3605,7 +3619,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const wait = await writeSkippedRequest("budget.blocked", { error: budgetBlock.reason }, {
         scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
       });
-      if (caseRequest) return null;
+      if (caseRequest || failedTurn) return null;
       const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId };
       throw wait.waitSaved ? new PersistedExecutionWaitRefusal(budgetBlock.reason, details)
         : conflict(budgetBlock.reason, details);
@@ -3627,6 +3641,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }, { status: agent.status, reason: invokability.reason });
         waitSaved = wait.waitSaved === true;
       }
+      if (failedTurn) return null;
       const details = { status: agent.status, reason: invokability.reason,
         invalidOrgChain: invokability.invalidOrgChain, ...invokability.details };
       throw waitSaved ? new PersistedExecutionWaitRefusal(invokability.message, details)
@@ -3739,9 +3754,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
 
-      return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
+      let admissionCommitted = false;
+      const admitted = await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
+          if (failedTurn && !await failedTurnReady(tx as unknown as Db, failedTurn)) return { kind: "skipped" as const };
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -3880,6 +3897,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     )
                   : { kind: "clear" as const };
             if (proof.kind !== "clear") {
+              if (failedTurn) return refuseRetry(proof.kind, tx as unknown as Db);
               await tx
                 .insert(agentWakeupRequests)
                 .values({
@@ -3991,6 +4009,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               )
               .limit(1);
             if (held) {
+              if (failedTurn) {
+                const [pending] = await tx.execute(sql`select c.id from chat_actions c where c.company_id = ${agent.companyId}
+                  and c.payload->>'issueId' = ${issueId} and c.kind = 'inbound_wakeup' and c.status in ('preparing','issued','processing')
+                  and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id and w.id = c.id and w.status <> 'skipped') limit 1`);
+                if (!pending) return refuseRetry("chat_inbound_wakeup_unadmitted", tx as unknown as Db);
+              }
               throw conflict(
                 "This task has external chat input that has not been admitted. Check the connection's Activity; let pending input finish, or restore access and send a new authorized message before starting the task.",
                 { code: "chat_inbound_wakeup_unadmitted", issueId },
@@ -4027,7 +4051,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             (isHumanAnnotationQuestionWake() && isConversation(issue) && issue.conversationUserId !== opts.requestedByActorId) ||
             (isWaitingConversation(issue) && !hasIndependentConversationWakeCause())
           ) {
-            return { kind: "skipped" as const };
+            return refuseRetry("conversation_policy", tx as unknown as Db);
           }
 
           if (taskRetryActorId) {
@@ -4263,6 +4287,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
+            if (failedTurn) return refuseRetry(executionBlocker.cause, tx as unknown as Db);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             return recovery.defer({
               existingRequestId: executionWaitRequestId,
@@ -4310,6 +4335,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A recorded fresh continuation that has no run yet is this task's
           // next run: another system wake is coalesced into it, never a second run.
           if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)) {
+            if (failedTurn) return refuseRetry("issue_continuation_pending", tx as unknown as Db);
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail,
               reason: "issue_continuation_pending", payload, status: "skipped",
@@ -4325,6 +4351,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
+            if (failedTurn) return deferBlockedExecution(continuationHold());
             // A hold left by an unfinished run never refuses an ordinary
             // continuation: unless its cause is the person's, the fallback
             // settles it in this transaction and this wake becomes the fresh
@@ -4347,6 +4374,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             worktreeExecutionCutoff &&
             issue.createdAt < worktreeExecutionCutoff
           ) {
+            if (failedTurn) return refuseRetry("heartbeat.worktree_execution_cutoff", tx as unknown as Db);
             if (caseRequest) waitForCaseAdmission("heartbeat.worktree_execution_cutoff", "Case handoff is waiting for workspace execution to be enabled");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
@@ -4725,6 +4753,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !blockedInteractionWake &&
             !monitorWakeVerified
           ) {
+            if (failedTurn) return refuseRetry(dependencyReadiness.unresolvedBlockerIssueIds.some(id => !dependencyReadiness.pendingFinalizeBlockerIssueIds.includes(id)) ? "dependency_change" : "issue_dependencies_blocked", tx as unknown as Db);
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
@@ -4968,6 +4997,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   companyId: issue.companyId, issueId: issue.id, contextSnapshot: enrichedContextSnapshot }),
               })
             ) {
+              if (failedTurn) return refuseRetry(WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE, tx as unknown as Db);
               if (caseRequest) waitForCaseAdmission(WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE, WORKSPACE_WORKTREE_REQUIRES_PROJECT_MESSAGE);
               const now = new Date();
               const issueLabel = formatIssueIdentifierLink(
@@ -5072,6 +5102,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           if (activeExecutionRun) {
+            if (failedTurn) return refuseRetry(`busy:${activeExecutionRun.id}`, tx as unknown as Db);
             // The case ledger owns retry. Do not place its exact receipt in a
             // generic deferred queue that cannot retain handoff authority.
             if (caseRequest) return { kind: "deferred" as const };
@@ -5342,13 +5373,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          const capAgent = failedTurn ? (await tx.select().from(agents).where(and(eq(agents.companyId, issue.companyId), eq(agents.id, agentId))))[0] : agent;
           const dailyCapBlock = await getHeartbeatDailyCapBlock(
-            agent,
-            policy,
+            capAgent,
+            failedTurn ? parseHeartbeatPolicy(capAgent) : policy,
             {},
             tx,
           );
           if (dailyCapBlock) {
+            if (failedTurn) return refuseRetry(dailyCapBlock.reason, tx as unknown as Db);
             if (caseRequest) waitForCaseAdmission(dailyCapBlock.reason, "Case handoff is waiting for the agent's daily limit to clear");
             if (executionWaitRequestId && executionBlocker) {
               continuationWait = { reason: dailyCapBlock.reason,
@@ -5444,6 +5477,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (retryQuestionCommentIds.length) Object.assign(enrichedContextSnapshot, withQueuedCommentIdsInRunContext(enrichedContextSnapshot,
             [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
               ...(typeof enrichedContextSnapshot.wakeCommentId === "string" ? [enrichedContextSnapshot.wakeCommentId] : []), ...retryQuestionCommentIds])]));
+          let retryOwner: string | undefined;
+          if (failedTurn) try { retryOwner = await resolveQueuedResponsibleUserId(issue, tx); } catch (error) {
+            if (!(error instanceof HttpError && parseObject(error.details).code === "responsible_user_unresolved")) throw error;
+            return refuseRetry("responsible_user_unresolved", tx as unknown as Db);
+          }
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5476,8 +5514,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuationAttempt,
             reconciledSourceRunId,
             reconciledRestoreRetryCount,
-            resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
+            resolveResponsibleUserId: () => retryOwner ? Promise.resolve(retryOwner) : resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
+              if (failedTurn) await tx.update(agentWakeupRequests).set({ status: "coalesced", runId, finishedAt: new Date(), updatedAt: new Date() })
+                .where(and(eq(agentWakeupRequests.id, failedTurn.intentId), eq(agentWakeupRequests.companyId, failedTurn.companyId)));
               if (ownsReconstructionContinuation) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
                   continuationDelivery: "delivered", continuationRunId: runId,
@@ -5504,6 +5544,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         {
           saved: () => admission?.saved(),
           publishIssueActivity() {
+            admissionCommitted = true;
             for (const publication of issueActivityPublications) publishActivity(publication);
           },
           async executeIssueActions() {
@@ -5564,7 +5605,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           attachSetupRequest: () => attachQueuedSetupRequest(agent),
           dispatch: () => startNextQueuedRunForAgent(agent.id),
         },
-      ));
+      );
+      // A contended admission rolls back and returns null without running post-commit effects.
+      if (failedTurn && !admissionCommitted) throw new Error("Native retry admission did not commit");
+      return recheckUsageWaitOnReply(admitted);
     }
 
     if (durableRequest) throw new Error("chat_inbound_wakeup_binding_denied");
@@ -5804,6 +5848,64 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * wake was inserted but before the intent was linked to it. Dispatch failure
    * only requeues the intent; it never changes the provider run outcome.
    */
+  type FailedTurnKey = { companyId: string; issueId: string; agentId: string; intentId: string };
+
+  // The caller holds the issue lock. A stale worker cannot admit or retire a settled intent.
+  async function lockPendingFailedTurn(tx: Db, key: FailedTurnKey) {
+    const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, key.companyId), eq(agentWakeupRequests.agentId, key.agentId), eq(agentWakeupRequests.id, key.intentId),
+      isNull(agentWakeupRequests.runId), inArray(agentWakeupRequests.status, ["queued", "claimed"]))).for("update");
+    return pending ? loadFailedTurn(tx, key) : null;
+  }
+
+  // A diagnostic wake is not delivery. Recheck the one intent under issue → I locks; only a present refusal gets stock's hold.
+  async function failedTurnReady(tx: Db, key: FailedTurnKey, refusal?: string) {
+    const { companyId, issueId, agentId } = key;
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    const turn = await lockPendingFailedTurn(tx, key);
+    if (!turn) return false;
+    const { run, intent } = turn;
+    const scope = { companyId, issueId, agentId, sourceRunId: run.id };
+    const successor = await failedTurnSuccessor(tx, turn), owner = await failedTurnRecoveryOwner(tx, turn);
+    const stop = await readChatControlRecoveryStop(tx, scope, true);
+    const [company] = refusal === "company.inactive" ? await tx.select({status: companies.status}).from(companies).where(eq(companies.id, companyId)) : [];
+    const final = !issue || (refusal === "company.inactive" && (!company || company.status === "archived")) || issue.assigneeAgentId !== agentId || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status)
+      || recordedUserStop(run) || hasRecordedUserStopRequest(run) || stop.kind === "stopped" || isGovernancePauseStop(run)
+      || (run.status === "cancelled" && (await issueTreeControlService(tx).findOwedPauseResume(companyId, issueId))?.interruptedRunId === run.id);
+    let hold = owner?.id;
+    if (!successor && !hold && !final) {
+      if (run.status !== "failed" || !run.finishedAt) return false;
+      const tree = await issueTreeControlService(tx).getActivePauseHoldGate(companyId, issueId);
+      const budget = !tree && await budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, { issueId, projectId: issue.projectId });
+      const budgetWait = budget && (budget.scopeType !== "project" || await isBoardOwnedBudgetBlock(tx, companyId, budget)) ? budget.scopeId : null;
+      const waitRef = tree?.holdId || budgetWait || (company?.status === "paused" && companyId)
+        || (refusal && (refusal.startsWith("busy:") || refusal === "dependency_change" || refusal === "worktree_instance") && refusal);
+      if (waitRef) {
+        if (intent.status !== "queued" || intent.payload?.failedTurnWait !== waitRef) await tx.update(agentWakeupRequests).set({ status: "queued",
+          claimedAt: null, finishedAt: null, error: null, updatedAt: new Date(), payload: { ...intent.payload, failedTurnWait: waitRef } }).where(eq(agentWakeupRequests.id, intent.id));
+        return false;
+      }
+      if (!refusal) return true; // Stock admission, not this precheck, decides permission to run.
+      // The gate may have lifted between preflight and this issue lock. Roll back and use existing dispatch backoff.
+      let lifted = refusal === "issue_tree_hold_active" || (refusal === "budget.blocked" && !budget) || (refusal === "company.inactive" && company?.status === "active");
+      if (refusal === "agent.not_invokable" || refusal === "heartbeat.wakeOnDemand.disabled") {
+        const [a] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+        lifted = !!a && (refusal === "heartbeat.wakeOnDemand.disabled" ? parseHeartbeatPolicy(a).wakeOnDemand :
+          (await evaluateAgentInvokabilityFromDb(tx, isAgentAwaitingSetup(a) ? { ...a, status: "idle" } : a)).invokable);
+      }
+      if (refusal === "case_handoff") lifted = !(await tx.select({id: caseHandoffs.id}).from(caseHandoffs).where(and(eq(caseHandoffs.companyId, companyId), eq(caseHandoffs.issueId, issueId), inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1)).length;
+      if (refusal === "conversation_policy") lifted = !isWaitingConversation(issue) && (!isConversation(issue) || issue.conversationAgentId === agentId);
+      if (refusal === "input_size") lifted = !await hasUnchangedNativeInputRefusal(tx, scope);
+      if (refusal === "interaction_hold") lifted = !await hasAutomaticInteractionDeliveryHold(tx, { ...scope, payload: intent.payload, context: intent.payload?._paperclipWakeContext, actorType: "system" });
+      if (lifted) throw new Error("Native retry admission gate lifted before handback");
+      hold = await recordFailedTurnRefusal(tx, run, issue, new Date()) ?? undefined;
+    }
+    await tx.update(agentWakeupRequests).set({ status: successor?.own ? "coalesced" : final ? "cancelled" : "skipped",
+      runId: successor?.own ? successor.id : null, finishedAt: new Date(), updatedAt: new Date(), payload: { ...intent.payload,
+        ...(hold ? { failedTurnRecoveryActionId: hold } : { failedTurnEndedBy: successor?.id ?? (stop.kind === "stopped" ? stop.publicationId : run.id) }) } }).where(eq(agentWakeupRequests.id, intent.id));
+    return false;
+  }
+
   type NativeStatusWakeDispatchInput = {
     companyId?: string;
     limit?: number;
@@ -5864,6 +5966,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         readNonEmptyString(payload.taskId) ??
         readNonEmptyString(wakeContext.issueId) ??
         null;
+      const key = issueId && payload.retryCause === "native_run_failed" && candidate.reason === "issue_status_changed"
+        ? { companyId: candidate.companyId, agentId: candidate.agentId, issueId, intentId: candidate.id } : undefined;
+      const turn = key && await loadFailedTurn(db, key), failedTurn = turn ? key : undefined;
       const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
       const existingDispatch = await db
         .select()
@@ -5886,7 +5991,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         continue;
       }
 
-      if (existingDispatch && throttledUntil === null) {
+      if (!failedTurn && existingDispatch && throttledUntil === null) {
         const recoveredStatus = existingDispatch.runId
           ? "coalesced"
           : existingDispatch.status === "deferred_issue_execution"
@@ -5927,6 +6032,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         continue;
       }
 
+      if (turn && ["queued", "running"].includes(turn.run.status)) {
+        deferred++; continue;
+      }
+      if (failedTurn) {
+        let ready = false;
+        try { ready = await db.transaction(tx => failedTurnReady(tx as unknown as Db, failedTurn)); }
+        catch (error) { input.onError?.(error); }
+        if (!ready) { deferred++; continue; }
+      }
       const claimed = await db
         .update(agentWakeupRequests)
         .set({
@@ -5947,7 +6061,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .returning({ id: agentWakeupRequests.id });
       if (claimed.length === 0) continue;
 
-      const scopeKey = issueId
+      const scopeKey = !failedTurn && issueId
         ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
         : null;
       const priorDelivery = scopeKey
@@ -5972,7 +6086,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
 
       let completedOnboardingGuard: WakeupOptions["issueStateGuard"];
-      if (issueId) {
+      if (issueId && !failedTurn) {
         const targetIssue = await db
           .select({
             status: issues.status,
@@ -6046,7 +6160,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             statusDecisionSource: "native_status_decision",
             nativeStatusWakeIntentId: candidate.id,
           },
-        }, undefined, candidate.payload?.interactionOrigin);
+        }, undefined, candidate.payload?.interactionOrigin, undefined, failedTurn);
 
         const delivered = await db
           .select()
@@ -6062,6 +6176,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           .limit(1)
           .then((rows) => rows[0] ?? null);
 
+        if (failedTurn) {
+          if (wakeRun) dispatched++;
+          else { const until = delivered && throttledDispatchUntil(delivered); if (until) input.onDeferredDeadline?.(until); deferred++; }
+          continue;
+        }
         const throttledDeliveryUntil = !wakeRun && delivered ? throttledDispatchUntil(delivered) : null;
         if (throttledDeliveryUntil !== null) {
           await db
