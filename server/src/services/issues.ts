@@ -3825,7 +3825,7 @@ function summarizeIssueRelationRow(
     title: row.title,
     status: row.status as IssueRelationIssueSummary["status"],
     displayStatus: row.displayStatus,
-    unblockDescriptor: row.unblockDescriptor ?? null,
+    ...(row.unblockDescriptor != null ? { unblockDescriptor: row.unblockDescriptor } : {}),
     priority: row.priority as IssueRelationIssueSummary["priority"],
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
