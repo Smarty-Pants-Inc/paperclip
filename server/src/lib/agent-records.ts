@@ -91,7 +91,7 @@ export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "li
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
 export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
-export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "permissions" | "metadata" | "status">;
+export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "defaultEnvironmentId" | "permissions" | "metadata" | "status">;
 
 export interface CreateAgentOptions {
   createdByAgentId?: string | null;
@@ -438,13 +438,11 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string) {
-    const row = await db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, id))
-      .then((rows) => rows[0] ?? null);
+  async function getById(id: string, lockForCompany?: string) {
+    const query = db.select().from(agents).where(eq(agents.id, id));
+    const [row] = await (lockForCompany ? query.for("no key update") : query);
     if (!row) return null;
+    if (lockForCompany && row.companyId !== lockForCompany) throw notFound("Agent not found");
     const [chainRows, hydrated] = await Promise.all([
       readAgentReportingChain(db, row),
       hydrateAgentSpend([row]).then((rows) => rows[0]!),
