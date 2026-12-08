@@ -2008,7 +2008,7 @@ export async function finalizeNativeRun(input: {
       workspaceFinalizeStatus: input.workspaceFinalizeStatus,
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
-      monitorWaitCleared: statusInput.monitorWaitCleared && decision.reasonCode === "scheduled_monitor_cleared",
+      monitorWaitCleared: statusInput.monitorWaitCleared && proposedDecision.reasonCode === "scheduled_monitor_cleared",
       preservedMonitorWait,
       supersededMonitorWait,
     });
