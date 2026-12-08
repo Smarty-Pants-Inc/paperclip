@@ -173,7 +173,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
           UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
         });
         if (native) await db.update(agents).set({ adapterConfig: {
-          ...parent.adapterConfig, provider: "pi_rpc", model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: "medium",
+          ...parent.adapterConfig, ...(road === "caller-native" ? { provider: "codex", model: "gpt-6.1-sol", modelReasoningEffort: "medium" }
+            : { provider: "pi_rpc", model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: "medium" }),
         } }).where(eq(agents.id, parent.id));
 
         const res = await hire(agentActor(companyId, parent.id), companyId, {
@@ -961,7 +962,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     // The other runtimes resolve modelReasoningEffort ?? reasoningEffort ?? effort. Create writes Grok's to reasoningEffort; PATCH can leave either.
     ...([["gpt-6.1-sol", { provider: "codex" }], ["claude-sonnet-5", { provider: "acpx", acpxAgent: "claude" }], ["grok-4.7", { provider: "acpx", acpxAgent: "grok" }]] as const)
       .flatMap(([callerModel, runtime]) => ["reasoningEffort", "effort"].map(key => ({ callerModel, saved: { ...runtime, [key]: "high" }, level: "high" }))),
-  ])("caller-runtime hire preserves settings or rejects an unchosen Pi model or level ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
+  ])("caller-runtime hire refuses Pi and preserves other native settings ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
     const companyId = await seedCompany();
     await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -971,23 +972,22 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
-    const autoLevel = (saved as Record<string, string>).piRpcThinkingLevel === "auto";
-    if (!callerModel?.trim() || autoLevel) {
-      if (autoLevel) expect(piRpcThinking(saved)).toBe(level);
+    const { provider, acpxAgent } = saved as Record<string, string | undefined>;
+    if (!provider) {
       expect(res.status, JSON.stringify(res.body)).toBe(422);
-      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: [autoLevel ? "piRpcThinkingLevel" : "model"] } });
+      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: ["model", "piRpcThinkingLevel"] } });
+      expect(res.body.error).toContain("hiring-models");
       expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
       return;
     }
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.agent.id));
-    const { provider, acpxAgent } = saved as Record<string, string | undefined>;
-    const expected = provider ? { ...saved, model: callerModel } : { piRpcThinkingLevel: level, model: callerModel };
+    const expected = { ...saved, model: callerModel };
     expect(child!.adapterConfig).toMatchObject(expected);
     expect(res.body.agent.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.adapterConfig).toMatchObject(expected);
     expect(res.body.approval.payload.requestedConfigurationSnapshot.adapterConfig).toMatchObject(expected);
-    if (provider) expect(resolvePaperclipRunnerNativeProviderInput({ backend: provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig }))
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: provider === "codex" ? "codex_app_server" : "acpx_runtime", adapterConfig: child!.adapterConfig }))
       .toMatchObject({ [acpxAgent ? `${acpxAgent}Effort` : "codexReasoningEffort"]: level });
   });
 

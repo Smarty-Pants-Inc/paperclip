@@ -1,3 +1,11 @@
+// The hire route validates both choices together and tells the caller where to find them.
+export const piHireChoices = {
+  model: { description: "Required for Pi. Choose a provider/model string using the company skill hiring-models." },
+  reasoningLevel: { description: "Required for Pi. Choose off, minimal, low, medium, high, xhigh, or max using the company skill hiring-models." },
+} as const;
+
+export const hireAgentDescription = "Create a persistent native Runner teammate who reports to you. For Pi, choose the teammate's model and reasoning level; other native hires inherit your runtime. Reuse a suitable teammate from list_agents when possible.";
+
 /** Canonical definition and documentation for `hire_agent`. */
 export const hireAgentAction = {
   id: "hire_agent",
@@ -19,13 +27,13 @@ export const hireAgentAction = {
   },
   documentation: {
     title: "Hire a native agent",
-    description: "Create a persistent native Runner teammate with an identity and persona. The teammate reports to the caller and inherits the caller's native runtime; provider, adapter, environment, and credential settings are selected by Paperclip and are never caller-supplied here.",
+    description: hireAgentDescription,
     note: "Use list_agents first when a suitable teammate may already exist.",
   },
   examples: {
     call: {
       operationId: "hire_agent",
-      input: { name: "Reviewer", role: "qa" },
+      input: { name: "Reviewer", role: "qa", model: "provider/model-id", reasoningLevel: "high" },
     },
     success: {
       ok: true,
@@ -40,7 +48,7 @@ export const hireAgentAction = {
       operationId: "hire_agent",
       version: 1,
       title: "Hire a native agent",
-      description: "Create a persistent native Runner teammate with an identity and persona. The teammate reports to the caller and inherits the caller's native runtime; provider, adapter, environment, and credential settings are selected by Paperclip and are never caller-supplied here. Reuse a suitable teammate from list_agents when possible.",
+      description: hireAgentDescription,
       exposure: "optional",
       requiredClaims: ["delegation:agents:create"],
       allowedModes: ["standard", "skill_test"],
@@ -48,6 +56,7 @@ export const hireAgentAction = {
         type: "object",
         properties: {
           name: { type: "string", minLength: 1, maxLength: 200 },
+          ...piHireChoices,
           role: { type: "string", enum: ["ceo", "cto", "cmo", "cfo", "security", "engineer", "designer", "pm", "qa", "devops", "researcher", "general"] },
           title: { type: ["string", "null"], maxLength: 300 },
           capabilities: { type: ["string", "null"], maxLength: 2000 },
