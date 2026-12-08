@@ -76,7 +76,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
     expect(await project()).toMatchObject({ state: "failed", canRetry: true });
     // A passive pre-dispatch receipt preserves input, not an automatic start.
-    await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", payload: {
+    await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(), payload: {
       issueId: issue.id, preDispatchInputOnly: true, _paperclipWakeContext: { wakeCommentIds: [message.id] },
     } }).where(eq(agentWakeupRequests.id, wake.id));
     expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
