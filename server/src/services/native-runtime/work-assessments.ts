@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { completionContracts, nativeRunResults, workAssessments } from "@paperclipai/db";
 import { classifyNativeEvidence, type NativeEvidenceAssessment } from "./evidence-classifier.js";
 import { nativeSha256 } from "./canonical.js";
+import type { NativeMonitorRecoveryHandoff } from "./native-monitor-recovery-handoff.js";
 import type { NativeMonitorDelivery, NativePreservedMonitorWait, NativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 
 export async function recordNativeWorkAssessment(input: {
@@ -28,6 +29,7 @@ export async function recordNativeWorkAssessment(input: {
   monitorWaitAt?: string | null;
   preservedMonitorWait?: NativePreservedMonitorWait | null;
   supersededMonitorWait?: NativeSupersededMonitorWait | null;
+  monitorRecoveryHandoff?: NativeMonitorRecoveryHandoff | null;
   supersedesAssessmentId?: string | null;
 }) {
   const assessmentJson = {
@@ -36,6 +38,7 @@ export async function recordNativeWorkAssessment(input: {
     ...(input.monitorWaitAt ? { monitorWaitAt: input.monitorWaitAt } : {}),
     ...(input.preservedMonitorWait ? { preservedMonitorWait: input.preservedMonitorWait } : {}),
     ...(input.supersededMonitorWait ? { supersededMonitorWait: input.supersededMonitorWait } : {}),
+    ...(input.monitorRecoveryHandoff ? { monitorRecoveryHandoff: input.monitorRecoveryHandoff } : {}),
   } as unknown as Record<string, unknown>;
   const inputDigest = nativeSha256({
     contractId: input.contractId,
@@ -155,6 +158,7 @@ export async function lockCurrentNativeWorkAssessmentEvidence(db: Db, input: {
   runId: string;
   resultId: string;
   assessmentId: string;
+  monitorRecoveryHandoff?: NativeMonitorRecoveryHandoff | null;
 }): Promise<boolean> {
   const [row] = await db.select({
     assessment: workAssessments.assessmentJson,
@@ -174,5 +178,6 @@ export async function lockCurrentNativeWorkAssessmentEvidence(db: Db, input: {
   const current = await classifyNativeEvidence({ db, companyId: input.companyId,
     issueId: input.issueId, runId: input.runId, contract: row.contract,
     result: row.envelope.result as Record<string, unknown>, lockSources: true });
-  return nativeSha256(current) === nativeSha256(row.assessment);
+  const expected = input.monitorRecoveryHandoff ? { ...current, monitorRecoveryHandoff: input.monitorRecoveryHandoff } : current;
+  return nativeSha256(expected) === nativeSha256(row.assessment);
 }
