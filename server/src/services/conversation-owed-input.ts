@@ -37,14 +37,13 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
   return row?.owned === true;
 }
 
-/** Read saved person input, not attempted delivery. New-session boundaries,
- * published answers and explicitly returned Stop inputs retire the obligation.
- * Ordinary person comments have a null generation; generated session context
- * has a generation and must not be mistaken for new input. Select the newest
- * eligible person comment before checking its receipts: settling that input
+/** Read saved person input, not attempted delivery. New-session boundaries, published answers and
+ * explicitly returned Stop inputs retire the obligation. Ordinary person comments have a null generation;
+ * generated session context has a generation and must not be mistaken for new input. Select the newest
+ * eligible person comment, or the one `only` names, before checking its receipts: settling that input
  * must not revive older unmapped comments. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
-  if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], only?: string) {
+  if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean; awaitingFirstWake: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
       'id', person.id, 'createdAt', person.created_at,
@@ -55,7 +54,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
         and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
         and person.deleted_at is null and person.conversation_session_generation is null
-        and btrim(person.body) <> '/new'
+        and btrim(person.body) <> '/new' ${only ? sql`and person.id::text = ${only}` : sql``}
         and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
           (select boundary.created_at, boundary.id from issue_comments boundary
             where boundary.company_id = issues.company_id and boundary.id = issues.conversation_boundary_comment_id))
@@ -86,6 +85,6 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     eq(issues.companyId, companyId), inArray(issues.id, issueIds),
     sql`${issues.conversationAgentId} is not null`, sql`${issues.status} not in ('done', 'cancelled')`,
   ));
-  return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id,
-    createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
+  return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id, createdAt: new Date(row.input.createdAt),
+    deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake, awaitingFirstWake: row.input.awaitingFirstWake }]] : []));
 }
