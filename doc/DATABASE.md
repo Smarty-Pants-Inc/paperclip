@@ -447,6 +447,13 @@ items of at most 7,000 JSON-encoded UTF-8 bytes. A batch exceeding either bound
 sends one unscoped wake instead. A listener reconnect or an unscoped wake
 requires consumers to rediscover work from durable state.
 
+With cross-process work enabled, queued-run wakes can name an agent or run.
+Startup, reconnect, and company-wide policy changes still reconcile broadly.
+Agent timer discovery runs on the ready controller with the lowest lease
+creation epoch (boot ID breaks ties). A readiness change triggers fresh
+schedule discovery; the existing database claim still protects each due slot.
+Issue monitors and routine schedules are not part of this election.
+
 ## Plugin database namespaces
 
 The plugin runtime tracks plugin-owned database namespaces and migrations in `plugin_database_namespaces` and `plugin_migrations`. Hosted deployments that separate runtime and migration connections should set `DATABASE_MIGRATION_URL`; plugin namespace migration work uses the migration connection when present.
