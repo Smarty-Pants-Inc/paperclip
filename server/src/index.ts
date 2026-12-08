@@ -75,6 +75,7 @@ import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coo
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
+import { crossProcessWorkEnabled, startCrossProcessWork } from "./services/cross-process-work.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
@@ -763,7 +764,9 @@ async function startServerWithDatabaseTeardown(
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
+  let stopCrossProcessWork: (() => Promise<void>) | undefined;
   const closeDatabaseClients = async () => {
+    await stopCrossProcessWork?.();
     setSentryRunLinkResolver(null);
     stopRunIntakeStallWatch();
     const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
@@ -1084,6 +1087,10 @@ async function startServerWithDatabaseTeardown(
   process.env.PAPERCLIP_API_URL = configuredApiUrl;
 
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
+  if (crossProcessWorkEnabled()) {
+    stopCrossProcessWork = await startCrossProcessWork(db as any,
+      process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString);
+  }
   const deploymentHints = deploymentListenUrl !== null
     ? deploymentNotifications(db as any, deliveryWork, {
       directDatabaseUrl: deploymentListenUrl, isWarmStandby,
