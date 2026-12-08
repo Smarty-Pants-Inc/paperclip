@@ -16,7 +16,7 @@ import { captureException } from "../../sentry.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { publishLiveEvent } from "../live-events.js";
 import { createHeartbeatRunState } from "./run-state.js";
-import { createHeartbeatRunControl, savedPerTurnLifecycle, shouldOfferPerTurnKeepUp } from "./run-control.js";
+import { createHeartbeatRunControl } from "./run-control.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import { preserveCancelledNativeWorkspaces } from "../native-runtime/native-failed-workspace-recovery.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
@@ -32,8 +32,6 @@ import { nativeSha256 } from "../native-runtime/canonical.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 import { LEASE_RELEASE_FAST_ATTEMPTS, LEASE_RELEASE_SLOW_RETRY_MS } from "../environment-lease-release-deferral.js";
 import { agentExecutionStopBlocker } from "../agent-execution-stop.js";
-import { logger } from "../../middleware/logger.js";
-import { perTurnKeepUpReleaseRefusal } from "../environment-runtime.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../acknowledged-native-stop.js", async (importOriginal) => {
@@ -110,132 +108,10 @@ describe("heartbeat run-control module boundary", () => {
     expect(deps.enqueueWakeup).not.toHaveBeenCalled();
   });
 
-  it("offers per-turn keep-up only to the ordinary end of a per-turn run that committed", async () => {
-    const perTurn = { lifecycleMode: "per_turn" as const, sandboxResource: "stop_and_reuse" };
-    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain", nativeLifecycleTelemetry: perTurn })).toBe(true);
-    for (const status of ["failed", "timed_out", "cancelled", "interrupted", "running", null]) {
-      expect(shouldOfferPerTurnKeepUp({ status, providerResourceDisposition: "stop_and_retain", nativeLifecycleTelemetry: perTurn })).toBe(false);
-    }
-    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "keep_running",
-      nativeLifecycleTelemetry: { lifecycleMode: "warm", sandboxResource: "keep_running" } })).toBe(false);
-    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "destroy",
-      nativeLifecycleTelemetry: { lifecycleMode: "per_turn", sandboxResource: "destroy_after_turn" } })).toBe(false);
-    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain" })).toBe(false);
-    // The release road does not decide: the native environment settlement work
-    // (cleanup deadlines respected) can reach a run's active lease first.
-    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain",
-      nativeLifecycleTelemetry: perTurn, respectCleanupDeadlines: true })).toBe(true);
-    expect(savedPerTurnLifecycle({ nativeLifecycleMode: "per_turn", nativeResourceDisposition: "stop_and_retain" })).toEqual(perTurn);
-    for (const saved of [null, {}, { nativeLifecycleMode: "warm", nativeResourceDisposition: "stop_and_retain" },
-      { nativeLifecycleMode: "per_turn", nativeResourceDisposition: "destroy" },
-      { nativeLifecycleMode: "per_turn", nativeResourceDisposition: "keep_running" },
-      { nativeLifecycleMode: "per_turn", nativeResourceDisposition: null }]) expect(savedPerTurnLifecycle(saved)).toBeUndefined();
-    expect(shouldOfferPerTurnKeepUp({ status: "succeeded", providerResourceDisposition: "stop_and_retain",
-      nativeLifecycleTelemetry: perTurn, cancelled: true })).toBe(false);
-
-    const database = guardedDatabase();
-    const deps = callbacks(database.db);
-    deps.getRunCleanupState.mockResolvedValue({ runtimeMode: "legacy", status: "succeeded" } as never);
-    const control = createHeartbeatRunControl(database.db, deps);
-    await control.releaseEnvironmentLeasesForRun({ runId: "per-turn", companyId: "company", agentId: "agent", status: "succeeded",
-      providerResourceDisposition: "stop_and_retain",
-      nativeLifecycleTelemetry: { provider: "codex", harness: "codex", lifecycleMode: "per_turn", sandboxResource: "stop_and_reuse" } }).catch(() => undefined);
-    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({ perTurnKeepUp: true, providerResourceDisposition: "stop_and_retain" }));
-    vi.mocked(deps.envOrchestrator.releaseForRun).mockClear();
-    deps.getRunCleanupState.mockResolvedValue({ runtimeMode: "legacy", status: "failed" } as never);
-    await control.releaseEnvironmentLeasesForRun({ runId: "per-turn-failed", companyId: "company", agentId: "agent", status: "failed",
-      providerResourceDisposition: "stop_and_retain",
-      nativeLifecycleTelemetry: { provider: "codex", harness: "codex", lifecycleMode: "per_turn", sandboxResource: "stop_and_reuse" } }).catch(() => undefined);
-    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.not.objectContaining({ perTurnKeepUp: true }));
-  });
-
-  it("offers per-turn keep-up when the native environment settlement work reaches the lease before the run's own teardown", async () => {
-    // What recovery.ts settleRecoveredNativeEnvironment(input, true) passes: the
-    // saved disposition, cleanup deadlines respected and no lifecycle.
-    const settlement = { companyId: "company", agentId: "agent", status: "succeeded",
-      providerResourceDisposition: "stop_and_retain" as const, respectCleanupDeadlines: true };
-    const saved = { runtimeMode: "legacy", status: "succeeded", nativeLifecycleMode: "per_turn", nativeResourceDisposition: "stop_and_retain" };
-    const release = async (runId: string, state: Record<string, unknown>, input: Record<string, unknown> = settlement) => {
-      const database = guardedDatabase();
-      const deps = callbacks(database.db);
-      deps.getRunCleanupState.mockResolvedValue(state as never);
-      await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ ...settlement, ...input, runId } as never)
-        .catch(() => undefined);
-      return vi.mocked(deps.envOrchestrator.releaseForRun);
-    };
-    expect(await release("his-run", saved)).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      heartbeatRunId: "his-run", perTurnKeepUp: true, respectCleanupDeadlines: true, providerResourceDisposition: "stop_and_retain" }));
-    // The deferred retry of the ordinary release reads the same saved lifecycle.
-    expect(await release("retried", saved, { respectCleanupDeadlines: undefined })).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ perTurnKeepUp: true }));
-    // Everything that is not a per-turn run that ended well still stops now.
-    for (const [runId, state, input] of [
-      ["warm", { ...saved, nativeLifecycleMode: "warm" }, {}],
-      ["destroy-after-turn", { ...saved, nativeResourceDisposition: "destroy" }, {}],
-      ["no-saved-lifecycle", { runtimeMode: "legacy", status: "succeeded" }, {}],
-      ["failed", { ...saved, status: "failed" }, { status: "failed" }],
-      ["shutdown-drain", saved, { providerResourceDisposition: undefined, respectCleanupDeadlines: undefined }],
-      ["destroy-road", saved, { providerResourceDisposition: "destroy" }],
-    ] as const) {
-      const called = await release(runId, state, input);
-      if (called.mock.calls.length) expect(called, runId).toHaveBeenCalledWith(expect.not.objectContaining({ perTurnKeepUp: true }));
-    }
-  });
-
-  it("names a succeeded stop_and_retain run that is not offered per-turn keep-up at WARN, with the failing input", async () => {
-    const warn = vi.spyOn(logger, "warn");
-    try {
-      for (const [runId, state, reason] of [
-        ["unknown-lifecycle", { runtimeMode: "native", status: "succeeded" }, "lifecycle_unknown"],
-        ["destroy-saved", { runtimeMode: "native", status: "succeeded", nativeLifecycleMode: "per_turn", nativeResourceDisposition: "destroy" }, "saved_disposition_not_stop_and_retain"],
-      ] as const) {
-        const database = guardedDatabase();
-        const deps = callbacks(database.db);
-        deps.getRunCleanupState.mockResolvedValue(state as never);
-        await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId, companyId: "company", agentId: "agent",
-          status: "succeeded", providerResourceDisposition: "stop_and_retain" }).catch(() => undefined);
-        expect(warn, runId).toHaveBeenCalledWith(expect.objectContaining({ runId, reason }),
-          "per-turn keep-up not offered to a succeeded run");
-      }
-      // An offered run, a warm run and a failed run are not named.
-      warn.mockClear();
-      for (const [runId, state, status] of [
-        ["offered", { runtimeMode: "native", status: "succeeded", nativeLifecycleMode: "per_turn", nativeResourceDisposition: "stop_and_retain" }, "succeeded"],
-        ["warm-saved", { runtimeMode: "native", status: "succeeded", nativeLifecycleMode: "warm", nativeResourceDisposition: "stop_and_retain" }, "succeeded"],
-        ["failed", { runtimeMode: "native", status: "failed" }, "failed"],
-      ] as const) {
-        const database = guardedDatabase();
-        const deps = callbacks(database.db);
-        deps.getRunCleanupState.mockResolvedValue(state as never);
-        await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId, companyId: "company", agentId: "agent",
-          status, providerResourceDisposition: "stop_and_retain" }).catch(() => undefined);
-      }
-      expect(warn).not.toHaveBeenCalledWith(expect.anything(), "per-turn keep-up not offered to a succeeded run");
-    } finally { warn.mockRestore(); }
-  });
-
-  it("names why a stop_and_retain release of a run that ended well on a keep-up environment does not reach the deferral", () => {
-    const listed = (id: string | null | undefined) => id === "listed" ? 10 : 0;
-    const base = { leaseRow: { environmentId: "listed" }, environment: { driver: "sandbox" as const },
-      leaseSnapshot: { metadata: { driver: "sandbox" } }, offered: true, requestedDisposition: "stop_and_retain" as const,
-      providerResourceDisposition: "stop_and_retain" as const, borrowed: false, status: "released", cancelActiveWork: undefined };
-    const refusal = (over: Record<string, unknown>) => perTurnKeepUpReleaseRefusal({ ...base, ...over } as never, listed);
-    expect(refusal({})).toBeNull();
-    expect(refusal({ offered: false })).toBe("not_offered_by_release_road");
-    expect(refusal({ borrowed: true })).toBe("borrowed_lease");
-    expect(refusal({ cancelActiveWork: true })).toBe("cancel_active_work");
-    expect(refusal({ environment: null })).toBe("environment_missing");
-    expect(refusal({ environment: { driver: "ssh" }, leaseSnapshot: { metadata: { driver: "ssh" } } })).toBe("not_sandbox_driver");
-    // Not named: an unlisted environment, a run that did not end well, another disposition.
-    expect(refusal({ offered: false, leaseRow: { environmentId: "other" } })).toBeNull();
-    expect(refusal({ offered: false, status: "failed" })).toBeNull();
-    expect(refusal({ offered: false, providerResourceDisposition: "destroy", requestedDisposition: "destroy" })).toBeNull();
-  });
-
   it("retains leases while native execution ownership is unverified", async () => {
     const database = guardedDatabase();
     const deps = callbacks(database.db);
-    deps.getRunCleanupState.mockResolvedValue({ runtimeMode: "native", status: "running", nativePhase: "terminal_failure", errorCode: "native_execution_ownership_unverified" } as never);
+    deps.getRunCleanupState.mockResolvedValue({ runtimeMode: "native", status: "running", nativePhase: "terminal_failure", errorCode: "native_execution_ownership_unverified" } as Run);
     await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId: "held", companyId: "company", agentId: "agent", status: "failed", providerResourceDisposition: "destroy" });
     expect(database.access).not.toHaveBeenCalled();
     expect(deps.options.closeWarmNativeSessionsForRun).not.toHaveBeenCalled();
@@ -245,7 +121,7 @@ describe("heartbeat run-control module boundary", () => {
   it("uses the persisted terminal outcome when choosing warm resource retention", async () => {
     const database = guardedDatabase();
     const deps = callbacks(database.db);
-    deps.getRunCleanupState.mockResolvedValue({ status: "failed", runtimeMode: "legacy" } as never);
+    deps.getRunCleanupState.mockResolvedValue({ status: "failed", runtimeMode: "legacy" } as Run);
     await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId: "failed", companyId: "company", agentId: "agent", status: "succeeded", providerResourceDisposition: "keep_running" });
     expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({ heartbeatRunId: "failed", status: "failed", providerResourceDisposition: "stop_and_retain" }));
     expect(database.access).not.toHaveBeenCalled();
@@ -254,7 +130,7 @@ describe("heartbeat run-control module boundary", () => {
   it("defers destruction and records a retry when a warm session remains busy", async () => {
     const database = guardedDatabase();
     const deps = callbacks(database.db);
-    deps.getRunCleanupState.mockResolvedValue({ status: "failed", runtimeMode: "legacy" } as never);
+    deps.getRunCleanupState.mockResolvedValue({ status: "failed", runtimeMode: "legacy" } as Run);
     deps.options.closeWarmNativeSessionsForRun.mockResolvedValue({ closed: 0, busy: 1, failed: 0 });
     await createHeartbeatRunControl(database.db, deps).releaseEnvironmentLeasesForRun({ runId: "busy", companyId: "company", agentId: "agent", status: "failed", providerResourceDisposition: "destroy" });
     expect(deps.options.closeWarmNativeSessionsForRun).toHaveBeenCalledWith({ runId: "busy", reason: "terminal heartbeat run destroyed its environment lease" });

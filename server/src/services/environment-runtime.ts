@@ -289,9 +289,6 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { owedKeptUpRowSql, PER_TURN_KEEPUP_KEY, PER_TURN_KEEPUP_RESUMED_KEY, perTurnKeepUpMinutesFor, perTurnKeepUpRecord,
-  readPerTurnKeepUp, runCommittedForKeepUp, takeKeptUpLease, waitForKeptUpStopToSettle,
-  withoutPerTurnKeepUpKeys } from "./per-turn-keepup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -822,32 +819,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Why the stop_and_retain release of a run that ended well (lease status
- * `released`) on a keep-up environment does not reach the per-turn deferral,
- * or null when it does, or when the release is none of those. Logged at WARN
- * by the release, once, on the lease it is about to stop. */
-export function perTurnKeepUpReleaseRefusal(input: {
-  leaseRow: Pick<typeof environmentLeases.$inferSelect, "environmentId">;
-  environment: Pick<Environment, "driver"> | null;
-  leaseSnapshot: Pick<EnvironmentLease, "metadata">;
-  offered: boolean;
-  requestedDisposition: ProviderResourceDisposition | undefined;
-  providerResourceDisposition: ProviderResourceDisposition | undefined;
-  borrowed: boolean;
-  status: string;
-  cancelActiveWork: boolean | undefined;
-}, minutesFor: (environmentId: string | null | undefined) => number = perTurnKeepUpMinutesFor): string | null {
-  if (input.providerResourceDisposition !== "stop_and_retain" || input.status !== "released"
-    || minutesFor(input.leaseRow.environmentId) <= 0) return null;
-  if (input.borrowed) return "borrowed_lease";
-  if (input.requestedDisposition !== "stop_and_retain") return "disposition_not_requested";
-  if (input.cancelActiveWork === true) return "cancel_active_work";
-  if (!input.environment) return "environment_missing";
-  if (getLeaseDriverKey(input.leaseSnapshot, input.environment) !== "sandbox") return "not_sandbox_driver";
-  if (!input.offered) return "not_offered_by_release_road";
-  return null;
-}
-
 function getLeaseDriverKey(
   lease: Pick<EnvironmentLease, "metadata">,
   environment: Pick<Environment, "driver"> | null,
@@ -1162,10 +1133,7 @@ async function waitForSettlingReusableLease(db: Db, input: {
           : and(sql`${environmentLeases.executionWorkspaceId} is null`, eq(environmentLeases.issueId, input.issueId!)),
         sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
         inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
-        or(sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
-          // A per-turn keep-up's owed stop runs long after its run finished.
-          and(eq(environmentLeases.status, "pending_cleanup"),
-            sql`${environmentLeases.metadata}->${SANDBOX_STOP_AND_RETAIN_KEY}->>'perTurnKeepUpDue' = 'true'`)),
+        sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
       )).limit(1);
     if (!settling || Date.now() >= deadline) return;
     await new Promise(resolve => setTimeout(resolve, 250));
@@ -2045,7 +2013,6 @@ function createSandboxEnvironmentDriver(
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
-        let perTurnKeepUpRoad: "taken" | "missed" | null = null;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let replacementReason:
           | "not_found"
@@ -2082,31 +2049,6 @@ function createSandboxEnvironmentDriver(
               cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
             }) === "retire";
           let idleStartWaitSpent = false;
-          let resumeLeaseStatus: string = reusableLease.status;
-          // Per-turn keep-up: take the kept-up box (cancel its owed stop) in
-          // one compare-and-swap before resuming it. A miss means a stop of the
-          // box was claimed first: never resume a box whose stop is in flight.
-          // Wait (bounded) for that stop to settle and resume the stopped box
-          // (today's archived road); a stop still in flight at the bound is a
-          // resume failure, which the bounded retry resumes on the same lease.
-          if (!replacingUnretiredOwner && input.heartbeatRunId && reusableLease.status === "retained"
-            && readPerTurnKeepUp(reusableLease.metadata)) {
-            const take = await takeKeptUpLease(db, reusableLease, { runId: input.heartbeatRunId });
-            perTurnKeepUpRoad = take.taken ? "taken" : "missed";
-            if (!take.taken) {
-              const settled = await waitForKeptUpStopToSettle(db, { leaseId: reusableLease.id, companyId: input.companyId });
-              logger.info({ leaseId: reusableLease.id, runId: input.heartbeatRunId, status: settled.status,
-                stopping: settled.stopping }, settled.stopping
-                ? "deferred stop still running; the run retries the resume"
-                : "deferred stop already running; next run resumes the stopped box");
-              if (settled.stopping) {
-                throw new ReusableSandboxResumeError({ provider: parsed.config.provider,
-                  providerLeaseId: reusableLease.providerLeaseId,
-                  cause: new Error("per_turn_keepup_stop_in_flight") });
-              }
-              if (settled.status) resumeLeaseStatus = settled.status;
-            }
-          }
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
             replacementPlan = "retire";
@@ -2142,8 +2084,8 @@ function createSandboxEnvironmentDriver(
                     runId: input.heartbeatRunId ?? undefined,
                     config: workerConfig,
                     providerLeaseId: reusableLease.providerLeaseId,
-                    leaseMetadata: withoutPerTurnKeepUpKeys(reusableLease.metadata) ?? undefined,
-                    leaseStatus: resumeLeaseStatus as typeof reusableLease.status,
+                    leaseMetadata: reusableLease.metadata ?? undefined,
+                    leaseStatus: reusableLease.status,
                     lastRun,
                   },
                   Math.min(
@@ -2305,7 +2247,7 @@ function createSandboxEnvironmentDriver(
           ? "reuse_by_environment"
           : "ephemeral";
         const sanitizedProviderMetadata = stripSecretRefValuesFromPluginLeaseMetadata({
-          metadata: withoutPerTurnKeepUpKeys(acquiredLease.metadata),
+          metadata: acquiredLease.metadata,
           schema: pluginProvider.resolved.driver.configSchema as Record<string, unknown> | null | undefined,
         });
         const reusableScope = resolvedLeasePolicy === "reuse_by_environment"
@@ -2336,8 +2278,6 @@ function createSandboxEnvironmentDriver(
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
             ? { handledProcessRestartKey: reusableLease.metadata.handledProcessRestartKey } : {}),
-          ...(providerLease && perTurnKeepUpRoad && input.heartbeatRunId
-            ? { [PER_TURN_KEEPUP_RESUMED_KEY]: { runId: input.heartbeatRunId, road: perTurnKeepUpRoad } } : {}),
           sandboxLeaseAcquisition: providerLease
             ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
             : reusableLease?.providerLeaseId
@@ -2726,9 +2666,6 @@ function createSandboxEnvironmentDriver(
         const [otherOwner] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
           ne(environmentLeases.id, input.lease.id), eq(environmentLeases.provider, input.lease.provider!),
           eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId!), inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]),
-          // A row that only still owes its per-turn keep-up stop does not hold
-          // the box: this stop settles it too (settleStopOnlyCleanup).
-          sql`not ${owedKeptUpRowSql({ status: environmentLeases.status, metadata: environmentLeases.metadata })}`,
         )).limit(1);
         if (!current || current.status !== "pending_cleanup" || current.companyId !== input.lease.companyId
           || current.metadata?.pendingCleanupAttemptId !== input.lease.metadata?.pendingCleanupAttemptId
@@ -4169,40 +4106,6 @@ export function environmentRuntimeService(
 ) {
   const environmentsSvc = environmentService(db);
   let orphanRecoveryFlush: Promise<{ recovered: number; pending: number }> | null = null;
-
-  /** Per-turn keep-up: release an ended-well per-turn lease `retained` with
-   * its stop owed on the row, or return null so the caller stops it now. */
-  async function deferPerTurnStop(leaseRow: typeof environmentLeases.$inferSelect, heartbeatRunId: string) {
-    const minutes = perTurnKeepUpMinutesFor(leaseRow.environmentId);
-    const metadata = leaseRow.metadata ?? {};
-    // Not a listed environment, or a lease whose stop an earlier release already
-    // prepared or owes: nothing is decided here, so nothing is named.
-    if (minutes <= 0 || leaseRow.status !== "active" || hasStopOnlyCleanup(leaseRow)
-      || metadata.pendingCleanupInFlight === true || readPerTurnKeepUp(metadata)) return null;
-    // Every other refusal of an offered run names its failing check, with the
-    // lease, at WARN (the production journal does not carry info lines).
-    const refuse = (reason: string) => {
-      logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, environmentId: leaseRow.environmentId, reason },
-        "per-turn stop not deferred");
-      return null;
-    };
-    if (leaseRow.leasePolicy !== "reuse_by_environment") return refuse("lease_policy_not_reuse_by_environment");
-    if (leaseRow.heartbeatRunId !== heartbeatRunId) return refuse("lease_of_another_run");
-    if (!leaseRow.provider || leaseRow.provider === "local" || !leaseRow.providerLeaseId
-      || metadata.sandboxProviderPlugin !== true || metadata.driver === "plugin") return refuse("not_plugin_sandbox_box");
-    if (metadata.legacyShutdownWorkspaceSettlement) return refuse("legacy_shutdown_workspace_settlement");
-    if (abandonedWorkspaceFilesParked(leaseRow)) return refuse("abandoned_workspace_files_parked");
-    if (await nativeWorkspaceExportPendingForLease(db, leaseRow)) return refuse("workspace_export_pending");
-    if (!await runCommittedForKeepUp(db, { companyId: leaseRow.companyId, runId: heartbeatRunId })) return refuse("run_status_not_succeeded");
-    const keepUp = perTurnKeepUpRecord({ runId: heartbeatRunId, minutes });
-    const lease = await environmentsSvc.releaseLease(leaseRow.id, "retained", {
-      cleanupStatus: "success", expectedStatus: "active", mergeMetadata: { [PER_TURN_KEEPUP_KEY]: keepUp },
-    });
-    if (!lease) return refuse("lease_no_longer_active_at_release");
-    logger.info({ leaseId: lease.id, runId: heartbeatRunId, dueAt: keepUp.dueAt, keepUpMinutes: minutes },
-      "per-turn stop deferred");
-    return lease;
-  }
   const drivers = new Map<string, EnvironmentRuntimeDriver>();
 
   const defaultDrivers = [
@@ -4507,7 +4410,7 @@ export function environmentRuntimeService(
       onLeaseReleaseError?: (leaseId: string, error: unknown) => void,
       providerResourceDisposition?: ProviderResourceDisposition,
       cancelActiveWork?: boolean,
-      releaseOptions?: { respectCleanupDeadlines?: boolean; perTurnKeepUp?: boolean },
+      releaseOptions?: { respectCleanupDeadlines?: boolean },
     ): Promise<EnvironmentRuntimeLeaseRecord[]> {
       const leaseRows = await db
         .select()
@@ -4555,35 +4458,6 @@ export function environmentRuntimeService(
             ? await environmentsSvc.getById(leaseRow.environmentId)
             : null;
           let leaseSnapshot = toEnvironmentLeaseSnapshot(leaseRow);
-          // Per-turn keep-up: a per-turn run that ended well on a listed
-          // environment defers this same stop by N minutes. The lease is
-          // released `retained` with the stop owed on the row; the warm
-          // sandbox expiry runs the stop at its due time. Anything else, or
-          // any failed check, stops now exactly as before.
-          // A release that is about to stop a still-active lease of a run that
-          // ended well on a listed environment, without reaching the deferral,
-          // names why, with the lease, at WARN. Once: a lease whose stop is
-          // already prepared was named by the release that prepared it.
-          const keepUpRefusal = leaseRow.status === "active" && !hasStopOnlyCleanup(leaseRow)
-            ? perTurnKeepUpReleaseRefusal({ leaseRow, environment, leaseSnapshot,
-              offered: releaseOptions?.perTurnKeepUp === true, requestedDisposition, providerResourceDisposition,
-              borrowed: borrowed || failedPreparationBorrow, status, cancelActiveWork }) : null;
-          if (keepUpRefusal) {
-            logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, environmentId: leaseRow.environmentId,
-              reason: keepUpRefusal }, "per-turn stop not deferred");
-          }
-          if (releaseOptions?.perTurnKeepUp === true && requestedDisposition === "stop_and_retain"
-            && providerResourceDisposition === "stop_and_retain" && !borrowed && !failedPreparationBorrow
-            && status === "released" && cancelActiveWork !== true && environment
-            && getLeaseDriverKey(leaseSnapshot, environment) === "sandbox") {
-            const kept = await deferPerTurnStop(leaseRow, heartbeatRunId);
-            if (kept) {
-              released.push({ environment, lease: kept, providerResourceDisposition: "keep_running",
-                leaseContext: { executionWorkspaceId: kept.executionWorkspaceId,
-                  executionWorkspaceMode: (kept.metadata?.executionWorkspaceMode as ExecutionWorkspace["mode"] | null | undefined) ?? null } });
-              continue;
-            }
-          }
           let preparedStopAttemptId: unknown;
           if (hasNativeWorkspaceExportResume(leaseSnapshot) && providerResourceDisposition === "destroy") {
             const completed = await releaseCompletedNativeWorkspaceExportRetention(db, leaseSnapshot);

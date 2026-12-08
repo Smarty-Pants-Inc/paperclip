@@ -1753,19 +1753,12 @@ export function environmentService(db: Db) {
         failureReason?: string;
         cleanupStatus?: EnvironmentLeaseCleanupStatus;
         remoteExecutionTermination?: Record<string, unknown>;
-        /** Release only a row still in this status (compare-and-swap). */
-        expectedStatus?: EnvironmentLeaseStatus;
-        /** Merged into the lease metadata in the same write. */
-        mergeMetadata?: Record<string, unknown>;
       },
     ) => {
       const now = new Date();
-      const baseReleaseMetadata = options?.remoteExecutionTermination
+      const releaseMetadata = options?.remoteExecutionTermination
         ? sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: options.remoteExecutionTermination })}::jsonb`
         : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
-      const releaseMetadata = options?.mergeMetadata
-        ? sql`coalesce(${baseReleaseMetadata}, '{}'::jsonb) || ${JSON.stringify(options.mergeMetadata)}::jsonb`
-        : baseReleaseMetadata;
       const cleanupSettled = options?.expectedPendingCleanupAttemptId && options.cleanupStatus === "success"
         && status !== "pending_cleanup";
       const row = await db.transaction(async tx => {
@@ -1782,8 +1775,7 @@ export function environmentService(db: Db) {
         const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
-          : undefined,
-          options?.expectedStatus ? eq(environmentLeases.status, options.expectedStatus) : undefined);
+          : undefined);
         const [previous] = await tx.select({ companyId: environmentLeases.companyId, issueId: environmentLeases.issueId,
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
           cleanupStatus: environmentLeases.cleanupStatus, releasedAt: environmentLeases.releasedAt,
