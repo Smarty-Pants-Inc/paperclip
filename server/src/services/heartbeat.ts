@@ -21,6 +21,7 @@ import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
+import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
@@ -904,6 +905,7 @@ export function heartbeatService(
   db: Db,
   options: HeartbeatServiceOptions = {},
 ) {
+  const localDispatch = processRunDispatch(db);
   const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
   const {
     getAgent,
@@ -1992,15 +1994,19 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
     } = {},
   ) {
-    return withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
-      activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-      try { await executeRunAttempt(runId, runOptions); }
-      finally {
-        const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
-        if (remaining) activeRunEntryScopes.set(runId, remaining);
-        else activeRunEntryScopes.delete(runId);
-      }
-    }));
+    try {
+      await withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
+        activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
+        try { await executeRunAttempt(runId, runOptions); }
+        finally {
+          const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
+          if (remaining) activeRunEntryScopes.set(runId, remaining);
+          else activeRunEntryScopes.delete(runId);
+        }
+      }));
+    } finally {
+      localDispatch.settled();
+    }
   }
 
   const { deferRunForProviderLimit } = createProviderLimitWait(db, {
@@ -5006,6 +5012,7 @@ export function heartbeatService(
         promoteDueScheduledRetries: promoteConfigurationAwareScheduledRetries,
         nextScheduledRetryAt,
         resumeQueuedRunsAfterDrain,
+        localDispatch,
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
