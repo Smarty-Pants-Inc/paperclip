@@ -1289,6 +1289,11 @@ describe("native serialized-command budget", () => {
     expect(receipts[1]!.result).toMatchObject({ resultOmittedForSize: true,
       note: "Result omitted for size; the write succeeded. Re-read the target by its id if needed." });
   });
+  const artifactBody = JSON.stringify({ body: "a".repeat(25_000) });
+  const artifactId = "80000000-0000-4000-8000-000000000008";
+  const savedArtifact = { artifactId, url: `/api/assets/${artifactId}/content`, contentType: "application/json",
+    byteSize: Buffer.byteLength(artifactBody), sha256: createHash("sha256").update(artifactBody).digest("hex") };
+  const artifactGuidance = "Read the saved artifact with GET /api/assets/{assetId}/content and responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null. Do not repeat a mutation to read its response.";
   it.each([
     ["top-level id", { ok: true, status: 200, id: "saved" }, { id: "saved" }],
     ["2xx upper edge", { ok: true, status: 299, data: { key: "saved" } }, { data: { key: "saved" } }],
@@ -1299,9 +1304,24 @@ describe("native serialized-command budget", () => {
       { data: Array.from({ length: 20 }, (_, i) => ({ id: `saved-${i}` })) }],
     ["document revision", { ok: true, status: 200, data: { id: "document", issueId: "issue", key: "plan", latestRevisionId: "revision", latestRevisionNumber: 3 } },
       { data: { id: "document", issueId: "issue", key: "plan", latestRevisionId: "revision", latestRevisionNumber: 3 } }],
-    ["artifact", { ok: true, status: 201, artifact: { artifactId: "asset", url: "/api/assets/asset/content", byteSize: 400000, sha256: "a".repeat(64) } },
-      { artifact: { artifactId: "asset", url: "/api/assets/asset/content", byteSize: 400000, sha256: "a".repeat(64) } }],
+    ["artifact", { ok: true, contentType: savedArtifact.contentType, retryAfter: null, artifact: savedArtifact,
+      byteSize: savedArtifact.byteSize, preview: artifactBody.slice(0, 2000), guidance: artifactGuidance }, { artifact: savedArtifact }],
   ])("shortens a successful %s write while keeping its target and recovery note", async (_name, candidate, identity) => {
+    if (_name === "artifact") {
+      for (const operationId of ["PATCH /api/issues/{id}", "PUT /api/issues/{id}/documents/{key}", "POST /api/issues/{id}/comments"]) {
+        const status = operationId === "POST /api/issues/{id}/comments" ? 201 : 200;
+        const { original, receipts, result } = await receiptBudgetRow({ ...candidate, status, operationId }, operationId);
+        expect.soft(receipts[0]!.operationId, operationId).toBe(operationId);
+        expect.soft(result, operationId).toMatchObject({ ok: true, status, operationId, guidance: artifactGuidance,
+          resultOmittedForSize: true, note: expect.stringContaining("Result omitted for size; the write succeeded."),
+          resultSha256: `sha256:${createHash("sha256").update(JSON.stringify(original[0]!.result)).digest("hex")}` });
+        expect.soft({ artifact: result.artifact }, operationId).toEqual(identity);
+        expect.soft(result, operationId).not.toHaveProperty("preview");
+        expect.soft(result, operationId).not.toHaveProperty("padding");
+        expect.soft(receipts[1]!.result, operationId).toEqual(original[1]!.result);
+      }
+      return;
+    }
     const document = _name === "document revision";
     const { original, receipts, result } = await receiptBudgetRow(candidate as Record<string, unknown>, document ? "PUT /api/issues/{id}/documents/{key}" : undefined);
     expect(result).toMatchObject({ ...identity, resultOmittedForSize: true,
