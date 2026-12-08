@@ -1794,6 +1794,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ![...runChainIdsById.values()].some((ids) => ids.at(-1) !== r.runId && ids.includes(r.runId)));
     return recovering ? { ...recovering, id: recovering.runId, agentName: recovering.agentName ?? "", adapterType: recovering.adapterType ?? "", currentStatusMessage: null } : null;
   }, [activeRun, issueStatus, liveRuns, linkedRuns, linkedRunMetaById, runChainIdsById, statusRelevance, terminalStatuses]);
+  // The recovery notice owns Retry, but a generic interruption does not explain these repairs.
+  const observedFailure = linkedRunMetaById.get(props.interruption?.observedRunId ?? "");
+  const repairRunId = observedFailure?.status === "failed" && isNativePaperclipRunnerRun(observedFailure) &&
+    props.interruption?.state === "failed" && isConversationRecovery(props.interruption, observedFailure.status) &&
+    !props.interruption.providerFailure && !props.interruption.retryWait && !failureNoticeIds.has(observedFailure.runId) &&
+    ["sandbox_disk_full", "native_provider_usage_limit", "native_provider_runtime_missing"].includes(observedFailure.errorCode ?? "")
+    ? observedFailure.runId : undefined;
   // Recovery owns status, never a predecessor's saved activity or reply.
   const coveredAttemptIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
@@ -2845,7 +2852,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
     for (const source of runs) {
-      if (coveredAttemptIds.has(source.id)) {
+      if (coveredAttemptIds.has(source.id) && source.id !== repairRunId) {
         settledRunIds.add(source.id);
         continue;
       }
@@ -3119,8 +3126,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : undefined;
         const finishedAt =
           meta?.finishedAt ?? meta?.startedAt ?? meta?.createdAt;
-        const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
-        if (source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        const detailBesideInterruption = source.id === repairRunId || (Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed");
+        if (source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || detailBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -3134,7 +3141,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             tone: source.status === "cancelled" ? "neutral" : "error",
             label,
             detail,
-            retryable: !retryRefusedRunIds.has(source.id) && code !== "native_session_cleanup_quarantined" && !diskFullBesideInterruption &&
+            retryable: !retryRefusedRunIds.has(source.id) && code !== "native_session_cleanup_quarantined" && !detailBesideInterruption &&
               !hasRetrySuccessor && !isConversationRecovery(props.interruption, source.status) &&
               !(code === "antigravity_swarm_unavailable" && swarmFailureNeedsAction(meta?.resultJson)),
             ...(credentialAccess ? { credentialAccess, retryable: false } : {}),
@@ -3151,6 +3158,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           },
         });
       }
+      // A covered empty run contributes its repair detail, not a second turn or action.
+      if (coveredAttemptIds.has(source.id)) continue;
       // A failed run still needs its own retry target when it produced output
       // or a final comment. Otherwise the thread keeps retrying an older run.
       const sourceHasLegacyStop = !sourceIsPaperclipRunner && (
@@ -3796,6 +3805,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     orderedEntries,
     taskHandoffItems,
     coveredAttemptIds,
+    repairRunId,
     failureNoticeIds,
     isUserStop,
     coordinatorEnabled,
@@ -4785,7 +4795,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A person-stopped older run must not hide Retry for a later ordinary message.
   const blockedCapabilityIsCurrent = latestRun && props.interruption?.observedRunId === latestRun.id &&
     (!latestUserComment || toMs(latestUserComment.createdAt) <= toMs(blockedNoticeRun?.finishedAt ?? latestRun.createdAt));
-  const blockedChatNotice = blockedChat ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
+  const blockedChatNotice = blockedChat && !(repairRunId && blockedCapabilityIsCurrent && owedMessage) ? <ExecutionBlockerNotice savedMessageBlocked conversationMode
     presentation={!retryAllowed || blockedCapabilityIsCurrent ? props.interruption : null}
     observedErrorCode={!retryAllowed ? blockedNoticeRun?.errorCode : undefined} observedResultJson={!retryAllowed ? blockedNoticeRun?.resultJson : undefined}
     issueId={issueId ?? undefined}
