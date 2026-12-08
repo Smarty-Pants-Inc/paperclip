@@ -8,16 +8,16 @@ const object = (value: unknown): Record<string, unknown> => value !== null && ty
 export function isNativeInputSizeRefusal(code: string | null | undefined): boolean {
   return code === "native_turn_prompt_exceeds_command_bound" || code === "command_payload_too_large";
 }
-export async function currentInputRevision(db: Db, scope: Scope) {
-  const [issue] = await db.select({ title: issues.title, description: issues.description }).from(issues)
-    .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
-  if (!issue) return null;
+export async function currentInputRevision(db: Db, scope: Scope, attemptedBrief?: Parameters<typeof nativeInputRevision>[0]) {
+  const brief = attemptedBrief ?? (await db.select({ title: issues.title, description: issues.description }).from(issues)
+    .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))))[0];
+  if (!brief) return null;
   const messages = await db.select({ id: issueComments.id, authorType: issueComments.authorType,
     authorUserId: issueComments.authorUserId, createdByRunId: issueComments.createdByRunId,
     updatedAt: issueComments.updatedAt, deletedAt: issueComments.deletedAt }).from(issueComments)
     .where(and(eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId)))
     .orderBy(asc(issueComments.id));
-  return nativeInputRevision(issue, messages.map(message => ({ ...message,
+  return nativeInputRevision(brief, messages.map(message => ({ ...message,
     authorType: message.authorType ?? (message.authorUserId ? "user" : "system"),
     updatedAt: message.updatedAt.toISOString(), deleted: message.deletedAt !== null })));
 }

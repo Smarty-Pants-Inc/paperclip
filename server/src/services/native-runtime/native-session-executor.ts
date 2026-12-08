@@ -13712,15 +13712,18 @@ async function executePaperclipNativeSessionAttempt(
           let turnBudgetBackend: NativeSessionBackend | undefined;
           let turnAttachmentPrompt = "", turnHandoff = "", freshReplacement = false;
           let turnQueuedInput: string | null | undefined;
+          let liveWarmReadTarget: { nativeSessionId: string; providerSessionId: string | null } | null = null;
           let turnExecution = runnerExecution;
           const resumesTurn = () => !turnHandoff && !freshReplacement && Boolean(persistedWarmSession || existingWarmSession);
           const fitTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, queuedInput: string | null, dryRun = false) => {
             const resumed = resumesTurn();
+            const readTarget = existingWarmSession ? liveWarmReadTarget : persistedWarmSession ? {
+              nativeSessionId: turnExecution.session.normalizedSessionId, providerSessionId: persistedWarmSession.providerSessionId ?? null,
+            } : null;
             return fitComposedNativeTurn(payload, measure, {
               execution: turnExecution, wakePayload: input.turnHistory?.wake, caseContext: input.turnHistory?.caseContext,
-              readState: nativeContinuationReadState(input.turnHistory?.readState, resumed && !existingWarmSession && persistedWarmSession ? {
-                nativeSessionId: turnExecution.session.normalizedSessionId, providerSessionId: persistedWarmSession.providerSessionId ?? null,
-              } : null), handoff: turnHandoff, attachmentPrompt: turnAttachmentPrompt, queuedInput, resumed, dryRun,
+              readState: nativeContinuationReadState(input.turnHistory?.readState, resumed ? readTarget : null),
+              handoff: turnHandoff, attachmentPrompt: turnAttachmentPrompt, queuedInput, resumed, dryRun,
             });
           };
           return withComposedNativeTurnBudget(input.execution.binding.runId, () => turnQueuedInput !== undefined,
@@ -13945,6 +13948,10 @@ async function executePaperclipNativeSessionAttempt(
             requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
             onSessionClosed: input.instructionWorkingCopy?.collectStopped,
             onCheckpoint: async (snapshot) => {
+              // Runner checkpoints the attached session before sealing the first turn.
+              if (existingWarmSession) liveWarmReadTarget = {
+                nativeSessionId: snapshot.identity.sessionId, providerSessionId: snapshot.providerSessionId ?? null,
+              };
               // The runtime invokes this only after its existing database
               // snapshot transaction commits. Retirement coalesces into the
               // next PRP command; this notification performs no persistence.
@@ -14989,6 +14996,7 @@ async function executePaperclipNativeSessionAttempt(
           },
           nativeTurnPromptRefusalInput: runBeforeWrite?.nativeInputRevision ?? undefined,
           nativeTurnPromptRefusalMeasure: promptMeasure && {
+            measure: promptMeasure.measure,
             totalBytes: promptMeasure.totalBytes,
             limitBytes: promptMeasure.limitBytes,
             parts: promptMeasure.parts.map(({ kind, bytes, encodedBytes, copies }) => ({ kind: redactOutputText(kind), bytes, encodedBytes, copies })),

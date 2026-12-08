@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { nativeInputRevision } from "../native-runtime/native-turn-budget.js";
+import { nativeInputRevision, type NativeContinuationReadState } from "../native-runtime/native-turn-budget.js";
 import { currentInputRevision } from "../native-input-refusal.js";
 import { and, eq, isNull } from "drizzle-orm";
 import { companies, issueThreadInteractions } from "@paperclipai/db";
@@ -78,33 +78,19 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
+  const nativeIssue = agent.adapterType === "paperclip_runner" ? issueRef : null;
+  const wakeIssueId = readNonEmptyString(context.issueId);
+  const readWakeComments = (connection: Db) => readHeartbeatWakeComments(connection, agent.companyId, wakeIssueId, commentIds);
   const [summary, ancestors, pinnedSkillTestRead, wakeComments] = await Promise.allSettled([
     issueRef && !isConversation(issueContext) ? getIssueContinuationSummaryDocument(db, issueRef.id) : Promise.resolve(null),
     issueRef ? issuesSvc.getAncestors(issueRef.id) : Promise.resolve([]),
     isSkillTest && issueRef ? getPinnedSkillTestContext(agent.companyId, issueRef.id) : Promise.resolve(null),
-    readHeartbeatWakeComments(db, agent.companyId, readNonEmptyString(context.issueId), commentIds),
+    nativeIssue ? [] : readWakeComments(db),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
   if (pinnedSkillTestRead.status === "rejected") throw pinnedSkillTestRead.reason;
   if (wakeComments.status === "rejected") throw wakeComments.reason;
-  const wakeCommentRows = wakeComments.value;
-  const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
-  const wakeCommentContext = selectedWakeComment ? {
-    id: selectedWakeComment.id,
-    body: selectedWakeComment.deletedAt ? "" : selectedWakeComment.body,
-    authorType: selectedWakeComment.authorType,
-    authorAgentId: selectedWakeComment.authorAgentId,
-    authorUserId: selectedWakeComment.authorUserId,
-    presentation: selectedWakeComment.deletedAt ? null : selectedWakeComment.presentation,
-    metadata: selectedWakeComment.deletedAt ? null : selectedWakeComment.metadata,
-    deletedAt: selectedWakeComment.deletedAt,
-    deletedByType: selectedWakeComment.deletedByType,
-    deletedByAgentId: selectedWakeComment.deletedByAgentId,
-    deletedByUserId: selectedWakeComment.deletedByUserId,
-    deletedByRunId: selectedWakeComment.deletedByRunId,
-    sourceTrust: selectedWakeComment.sourceTrust,
-  } : null;
   const continuationSummary = summary.value;
   const issueAncestors = ancestors.value;
   const pinnedSkillTestContext = pinnedSkillTestRead.value;
@@ -113,10 +99,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     continuationSummary && !exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
-  const safeWakeCommentContext =
-    wakeCommentContext && !exposeLowTrustRaw
-      ? sanitizeQuarantinedCommentForHigherTrust(wakeCommentContext)
-      : wakeCommentContext;
   if (continuationSummary) {
     context.paperclipContinuationSummary = {
       key: safeContinuationSummary!.key,
@@ -143,10 +125,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     delete context.paperclipSkillTest;
   }
   delete context.nativeContinuationReadState;
-  const executionContinuation =
+  const readExecutionContinuation = (connection: Db, onNativeReadState?: (state: NativeContinuationReadState) => void) =>
     issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-      ? await buildExecutionContinuation({
-          db,
+      ? buildExecutionContinuation({
+          db: connection,
           companyId: agent.companyId,
           issueId: issueRef.id,
           agentId: agent.id,
@@ -157,16 +139,52 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           nativeProviderSessionId: agent.adapterType === "paperclip_runner" ? taskSession?.sessionDisplayId : null,
           summary: safeContinuationSummary?.body ?? null,
           exposeLowTrustRaw,
-          ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
+          ...(onNativeReadState ? { onNativeReadState } : {}),
         })
       : null;
+  // Keep native wake bodies and canonical comment revisions on the same snapshot.
+  // The attempted brief is the already-chosen assignment, not a new issue read.
+  const nativeInput = nativeIssue
+    ? await db.transaction(async (tx) => {
+        const snapshot = tx as unknown as Db;
+        const wakeCommentRows = await readWakeComments(snapshot);
+        let readState: NativeContinuationReadState | undefined;
+        const executionContinuation = await readExecutionContinuation(snapshot, state => { readState = state; });
+        const revision = executionContinuation
+          ? nativeInputRevision(nativeIssue, executionContinuation.messages)
+          : await currentInputRevision(snapshot, { companyId: agent.companyId, issueId: nativeIssue.id }, {
+              title: nativeIssue.title,
+              description: nativeIssue.description,
+            });
+        return { wakeCommentRows, executionContinuation, revision, readState };
+      }, { isolationLevel: "repeatable read", accessMode: "read only" })
+    : null;
+  const executionContinuation = nativeInput ? nativeInput.executionContinuation : await readExecutionContinuation(db);
+  if (nativeInput?.readState) context.nativeContinuationReadState = nativeInput.readState;
   context.executionContinuation = executionContinuation;
-  // Server-owned canonical revisions, before provider/review projections.
   // Always replace caller context; no message body goes into the fingerprint.
-  context.nativeInputRevision = agent.adapterType === "paperclip_runner" && issueRef
-    ? executionContinuation ? nativeInputRevision(issueRef, executionContinuation.messages)
-      : await currentInputRevision(db, { companyId: agent.companyId, issueId: issueRef.id })
-    : undefined;
+  context.nativeInputRevision = nativeInput?.revision;
+  const wakeCommentRows = nativeInput?.wakeCommentRows ?? wakeComments.value;
+  const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
+  const wakeCommentContext = selectedWakeComment ? {
+    id: selectedWakeComment.id,
+    body: selectedWakeComment.deletedAt ? "" : selectedWakeComment.body,
+    authorType: selectedWakeComment.authorType,
+    authorAgentId: selectedWakeComment.authorAgentId,
+    authorUserId: selectedWakeComment.authorUserId,
+    presentation: selectedWakeComment.deletedAt ? null : selectedWakeComment.presentation,
+    metadata: selectedWakeComment.deletedAt ? null : selectedWakeComment.metadata,
+    deletedAt: selectedWakeComment.deletedAt,
+    deletedByType: selectedWakeComment.deletedByType,
+    deletedByAgentId: selectedWakeComment.deletedByAgentId,
+    deletedByUserId: selectedWakeComment.deletedByUserId,
+    deletedByRunId: selectedWakeComment.deletedByRunId,
+    sourceTrust: selectedWakeComment.sourceTrust,
+  } : null;
+  const safeWakeCommentContext =
+    wakeCommentContext && !exposeLowTrustRaw
+      ? sanitizeQuarantinedCommentForHigherTrust(wakeCommentContext)
+      : wakeCommentContext;
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
     companyId: agent.companyId,

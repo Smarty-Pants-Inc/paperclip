@@ -905,7 +905,7 @@ describe("native serialized-command budget", () => {
       remedies: kind === "task_description" ? ["edit_task_description", "new_followup_task"] : messageRemedies,
     }, asciiPart(kind, bytes), { resumed: true, readState: readHistory(c) });
     if (kind === "task_description") {
-      for (const size of [72_853, 100_000]) longBriefGoesOnce(size);
+      for (const size of [73_000, 100_000]) longBriefGoesOnce(size);
 
       // An older bootstrap has only the assignment; none of its saved wake can be located in the prompt.
       const assignment = "Required task instructions: Verify this reference payload: ".padEnd(600_000, "a");
@@ -917,7 +917,7 @@ describe("native serialized-command budget", () => {
     }
   });
   function longBriefGoesOnce(size: number) {
-    // SMA-5632 (72,853 B) and 100 KB: a first turn with no person message. The
+    // On a first turn with no user message, the
     // wake's own copy of a brief is cut at 12,000 chars, so the objective went
     // out as a SECOND whole copy, escaped one level deeper. The brief here is a
     // pasted session export (JSON inside JSON strings). It must go once, complete.

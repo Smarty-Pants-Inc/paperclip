@@ -198,8 +198,11 @@ function selectFirstTurnQueuedInput(messages: readonly QueuedMessage[], validate
     } catch (error) {
       // A large later message must not stall earlier whole messages. Only a
       // first message that cannot fit refuses; every unselected ID stays owed.
-      if (count === 0 && error instanceof NativeTurnPromptExceedsCommandBoundError && error.promptCause?.kind === "queued_input" && messages[0]?.kind === "interaction")
-        throw new NativeTurnPromptExceedsCommandBoundError({ kind: "human_response", bytes: Buffer.byteLength(messages[0].body), remedies: nativePromptRefusalRemedies("human_response") });
+      if (count === 0 && error instanceof NativeTurnPromptExceedsCommandBoundError && error.promptCause?.kind === "queued_input" && messages[0]?.kind === "interaction") {
+        const refusal = new NativeTurnPromptExceedsCommandBoundError({ kind: "human_response", bytes: Buffer.byteLength(messages[0].body), remedies: nativePromptRefusalRemedies("human_response") });
+        if (error.promptMeasure) refusal.promptMeasure = error.promptMeasure;
+        throw refusal;
+      }
       if (count === 0 || !(error instanceof NativeTurnPromptExceedsCommandBoundError)) throw error;
       break;
     }

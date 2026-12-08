@@ -28,7 +28,7 @@ export const NATIVE_TURN_KNOWN_MAX_BYTES = NATIVE_TURN_COMMAND_MAX_BYTES
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
-export const NATIVE_TURN_BUILD_REVISION = "measure-composed-command-3";
+export const NATIVE_TURN_BUILD_REVISION = "measure-composed-command-4";
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND_MESSAGE = "The task input could not be sent, but this run has no readable explanation. Give your instance admin this run and the task title to check the agent's runtime and Paperclip versions; if you are the instance admin, check those versions directly. After the cause is fixed, send a message to continue. Saved messages and answers are kept.";
 const nativePromptMeasures = ["command", "command_upper_bound", "prompt", "envelope", "handoff_note"] as const;
 const nativePromptRemedies = ["edit_task_description", "edit_message", "delete_own_message", "new_followup_task", "report_defect", "check_versions"] as const;
@@ -164,6 +164,8 @@ export function nativeInputRevision(issue: { title: string; description: string 
  * command-encoded bytes (all located copies of that part); bytes is the part's
  * raw UTF-8 size. At most the eight largest located parts are kept. */
 export type NativePromptRefusalMeasure = {
+  /** When set, totalBytes includes pre-seal reserves, not an actual serialized command size. */
+  measure?: "command_upper_bound";
   totalBytes: number; limitBytes: number;
   parts: Array<{ kind: string; bytes: number; encodedBytes: number; copies: number }>;
 };
@@ -336,9 +338,9 @@ export function boundNativeExecutionContinuation(
   throw new NativeTurnPromptExceedsCommandBoundError();
 }
 
-// Match the stock handoff's optional-final policy on command overflow. The packet
-// has at most four final replies, newest first; omission affects only the prompt,
-// not the stored run events, and does not imply task-history readback.
+// Fit optional handoff history on command overflow. Keep document keys for
+// current readback; omit earlier replies only if needed, without touching the
+// stored run events or implying task-history readback.
 export function shortenNativeHandoffReplies(handoff: string, issueId: string, fits: (packet: string) => boolean): string {
   if (!handoff.startsWith("## Fresh session handoff\n")) return handoff;
   const end = handoff.lastIndexOf("\n") + 1;
@@ -347,12 +349,39 @@ export function shortenNativeHandoffReplies(handoff: string, issueId: string, fi
   const { entries, omittedEntriesAtLeast: omitted } = packet;
   if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(entries)
     || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0) return handoff;
+  const prefix = handoff.slice(0, end);
   const remaining = [...entries];
-  let shortest = handoff, shortestBytes = commandTextBytes(handoff), removed = 0;
+  let shortest = handoff, shortestBytes = commandTextBytes(handoff);
+  const quarantined = (row: Record<string, unknown>) => record(row.sourceTrust).disposition === "quarantined";
+  // Prefer recoverable excerpts to replies, whose omissions have no readback
+  // guarantee. Keep the stock plan excerpt until last among documents.
+  const documents = remaining.flatMap((entry, index) => {
+    const row = record(entry);
+    const { key, id, body, truncated } = row;
+    if (row.kind !== "document" || quarantined(row) || typeof key !== "string" || key === "workflow"
+      || key !== key.trim() || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(key)
+      || typeof id !== "string" || !id.trim() || typeof body !== "string"
+      || (truncated !== undefined && typeof truncated !== "boolean")) return [];
+    return [{ row, key, index, priority: key === "plan" ? 2 : truncated === true ? 1 : 0 }];
+  }).sort((a, b) => a.priority - b.priority || b.index - a.index);
+  for (const { row, key, index } of documents) {
+    remaining[index] = { ...row, body: `Excerpt omitted for size. For the current revision, use read_document with key "${key}".`, truncated: true };
+    const next = `${prefix}${JSON.stringify({ ...packet, truncated: true, entries: remaining })}`;
+    const bytes = commandTextBytes(next);
+    if (bytes >= shortestBytes) {
+      remaining[index] = row;
+      continue;
+    }
+    if (fits(next)) return next;
+    shortest = next;
+    shortestBytes = bytes;
+  }
+
+  let removed = 0;
   for (let i = remaining.length - 1; i >= 0; i--) {
     if (record(remaining[i]).kind !== "agent_reply") continue;
     remaining.splice(i, 1);
-    const next = `${handoff.slice(0, end)}Earlier agent replies were omitted to fit this turn.\n${JSON.stringify({
+    const next = `${prefix}Earlier agent replies were omitted to fit this turn.\n${JSON.stringify({
       ...packet, truncated: true, omittedEntriesAtLeast: omitted + ++removed, entries: remaining,
     })}`;
     const bytes = commandTextBytes(next);
@@ -520,9 +549,11 @@ export function assertNativeQueuedTurnBound(_runId: string, envelope: object, qu
   };
   if (fits(queuedBytes)) return;
   const queuedAlone = queuedInput && (measured.measure(0) <= NATIVE_TURN_COMMAND_MAX_BYTES || fits(0));
-  throw new NativeTurnPromptExceedsCommandBoundError(queuedAlone
+  const error = new NativeTurnPromptExceedsCommandBoundError(queuedAlone
     ? { kind: "queued_input", bytes: commandTextBytes(queuedInput), remedies: nativePromptRefusalRemedies("queued_input") }
     : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });
+  error.promptMeasure = { measure: "command_upper_bound", totalBytes: bytes, limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, parts: [] };
+  throw error;
 }
 type FitComposedTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number) => Record<string, unknown> | undefined;
 const composedTurn = new AsyncLocalStorage<{ runId: string; ready: () => boolean; fit?: FitComposedTurn }>();

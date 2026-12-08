@@ -45,7 +45,10 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   };
   let error: unknown;
   try { await submit(run.id, message.body); } catch (caught) { error = caught; }
-  expect(error).toMatchObject({ code: "native_turn_prompt_exceeds_command_bound", promptCause: { kind: "command", measure: "command" } });
+  expect(error).toMatchObject({
+    code: "native_turn_prompt_exceeds_command_bound",
+    promptCause: { kind: "protected_input", remedies: ["new_followup_task"] },
+  });
   expect(sent).toHaveLength(0);
   await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", finishedAt: new Date(), resultJson: await nativeInputRefusalEvidence(db, run, error, "native_turn_prompt_exceeds_command_bound") }).where(eq(heartbeatRuns.id, run.id));
   const deps = createHeartbeatQueueTestDependencies(db);
