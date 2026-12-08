@@ -156,9 +156,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
-    // Delivery to a failed attempt is not an answer. Preserve the Retry's
-    // independently validated owed-question attribution after legacy filtering.
-    commentIds = [...new Set([...(input.retryQuestionCommentIds ?? []), ...commentIds])];
+    // Delivery to a failed attempt is not an answer: the Retry's validated owed questions survive the legacy filter. One that an
+    // adopted receipt also holds keeps that receipt's place; the others were handed to the source before those receipts existed.
+    const carried = input.retryQuestionCommentIds ?? [], held = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    commentIds = [...new Set([...carried.filter((id) => !held.includes(id)), ...held.filter((id) => carried.includes(id) || commentIds.includes(id)), ...commentIds])];
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();
