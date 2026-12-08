@@ -24,6 +24,7 @@ export function embedTaskHandoffsAtCreateBoundaries(
       creation: !!name?.replaceAll("-", "_").toLowerCase().match(/(^|[_.])create_task$/),
       result: item.kind === "tool" ? item.detail ?? "" : activity?.output ?? "" };
   }));
+  const firstDated = positions.find(position => position.start != null);
   const calls = positions.filter(position => position.tool);
   const creations = calls.filter(call => call.creation);
   const keyFor = (card: HandoffItem) => `${card.handoff.sourceRunId}:${card.handoff.issueId}`;
@@ -44,10 +45,14 @@ export function embedTaskHandoffsAtCreateBoundaries(
       call = available.includes(creations[ordinal]) ? creations[ordinal] : available[0];
       if (call) used.add(call);
     }
+    const placementAt = retained?.atMs ?? at;
     const anchor = call ?? (!retained ? calls.find(candidate => candidate.start != null && candidate.start <= at && (candidate.end == null || candidate.end >= at)) : undefined)
-      ?? positions.findLast(position => position.start != null && position.start <= (retained?.atMs ?? at));
-    const segment = anchor?.segment ?? Math.max(0, clean.length - 1);
-    const index = anchor?.index ?? (clean[segment]?.length ?? 0) - 1;
+      ?? positions.findLast(position => position.start != null && position.start <= placementAt);
+    // A bounded log can start after earlier creations. Their cards belong
+    // before the first surviving dated row, not after later creation cards.
+    const before = !anchor && firstDated?.start != null && placementAt < firstDated.start ? firstDated : undefined;
+    const segment = anchor?.segment ?? before?.segment ?? Math.max(0, clean.length - 1);
+    const index = anchor?.index ?? (before?.index ?? clean[segment]?.length ?? 0) - 1;
     const key = `${segment}:${index}`;
     // Keep the card on the same heard-input side as its whole creating call,
     // even when the result arrives after another input acknowledgement.
