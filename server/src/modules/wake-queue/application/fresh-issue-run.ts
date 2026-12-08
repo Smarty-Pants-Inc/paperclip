@@ -144,10 +144,13 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
-    const primary = promotedPrimary ?? await store.saveReceipt({
-      kind: "insert",
-      seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
-    });
+    // Replaying the exact keyed request uses its receipt, not a second insert
+    // with the same idempotency key. Keep that key on the run's primary.
+    const replay = !durableReceipt && receipt.idempotencyKey && adopted.find(wake =>
+      wake.id === executionWaitRequestId && wake.idempotencyKey === receipt.idempotencyKey);
+    const primary = promotedPrimary ?? await store.saveReceipt(replay
+      ? { kind: "promote", wakeId: replay.id, agentId, payload }
+      : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
     let commentIds = [...new Set([
       ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
@@ -187,7 +190,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
       adopted: adopted.length ? {
-        wakeIds: adoptedWakeIds,
+        wakeIds: adoptedWakeIds.filter(id => id !== primary.id),
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,
     });
