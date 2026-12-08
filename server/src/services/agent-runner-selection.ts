@@ -4,6 +4,7 @@ import { agentHarnessName, agentHarnessType, paperclipRunnerProfileForHarness, i
 import { normalizeLegacyRunnerProvider, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { resolveClaudeModel } from "@paperclipai/adapter-claude-local";
 import { DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
+import { findServerAdapter, listServerAdapters as listSelectableAdapters } from "../adapters/index.js";
 import { findActiveServerAdapter, hasActiveAdapterOverride, waitForExternalAdapters } from "../adapters/registry.js";
 import { getDisabledAdapterTypes } from "./adapter-plugin-store.js";
 import { adapterSettingsService, effectiveDisabledAdapterTypes } from "./adapter-settings.js";
@@ -452,16 +453,40 @@ export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, company
   }
 }
 
-export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & {
+export function assertKnownAdapterType(type: string | null | undefined): string {
+  const adapterType = typeof type === "string" ? type.trim() : "";
+  if (!adapterType) throw unprocessable("Adapter type is required");
+  if (!findServerAdapter(adapterType)) throw unprocessable(`Unknown adapter type: ${adapterType}`);
+  return adapterType;
+}
+
+export async function assertEnabledHireAdapter(db: Db, adapterType: string) {
+  const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
+  if (!disabled.has(adapterType)) return adapterType;
+  const available = listSelectableAdapters().map(a => a.type).filter(t => !disabled.has(t)).sort();
+  throw unprocessable(`Adapter "${adapterType}" is not available on this instance. `
+    + `Available adapters: ${available.length > 0 ? available.join(", ") : "(none configured)"}`);
+}
+
+type CompanyRunnerSelection = AgentRunnerSelection & {
   defaultEnvironmentId?: string | null;
   pluginWorkers?: PluginRunnerTaskWorkers;
-}) {
+};
+
+export function isNativePi(input: AgentRunnerSelection) {
+  return input.adapterType === "paperclip_runner" && input.adapterConfig?.provider === "pi_rpc";
+}
+
+export function isPiRunnerInput(input: AgentRunnerSelection) {
+  return input.adapterType === "pi_local" || isNativePi(input);
+}
+
+export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: CompanyRunnerSelection) {
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
-  const piCard = input.adapterType === "pi_local" && input.runner !== "legacy";
-  const nativePi = input.adapterConfig?.provider === "pi_rpc" && input.runner !== "legacy"
-    && (input.adapterType === "pi_local" || input.adapterType === "paperclip_runner");
-  if (piCard || nativePi) {
+  if (input.runner !== "legacy" && isPiRunnerInput(input)) {
+    const piCard = input.adapterType === "pi_local";
+    const nativePi = input.adapterConfig?.provider === "pi_rpc";
     const unavailable = () => unprocessable(
       "The native Pi driver is unavailable. Restore the installed provider pack and retry; no ACPX Pi fallback was used.",
       { code: "pi_rpc_driver_unavailable" },
