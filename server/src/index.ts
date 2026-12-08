@@ -1097,7 +1097,7 @@ async function startServerWithDatabaseTeardown(
   if (crossProcessWork) {
     const unregisterNativeTopics = registerNativeCommandTopics(db as any);
     const unregisterQueuedRunDispatch = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.queuedRunDispatch, {
-      roles: ["controller"], payload: "batch",
+      roles: ["controller"],
     });
     const stop = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
