@@ -1,0 +1,56 @@
+# Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
+# A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
+queue_rules:
+  - name: fix-line-solo
+    max_checks_retries: 1
+    batch_size: 1
+    merge_method: merge
+    queue_conditions:
+      - base = fix-line
+      - -draft
+      - -label = hold
+      - label = solo
+      - check-success = boat-image
+      - check-success = size
+      - check-success = boat-real-run
+      - check-success = review
+    merge_conditions:
+      - check-success = boat-image
+      - check-success = boat-real-run
+  - name: fix-line
+    max_checks_retries: 1
+    batch_size: 5
+    batch_max_failure_resolution_attempts: null
+    batch_max_wait_time: 30 seconds
+    merge_method: merge
+    queue_conditions:
+      - base = fix-line
+      - -draft
+      - -label = hold
+      - check-success = boat-image
+      - check-success = size
+      - check-success = boat-real-run
+      - check-success = review
+    merge_conditions:
+      - check-success = boat-image
+      - check-success = boat-real-run
+priority_rules:
+  - name: p0
+    conditions:
+      - label = p0
+    priority: high
+    allow_checks_interruption: false
+merge_protections_settings:
+  auto_merge_conditions: true
+# Our write Apps queue and dequeue by command; their bots have no collaborator permission.
+commands_restrictions:
+  queue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
+  dequeue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$

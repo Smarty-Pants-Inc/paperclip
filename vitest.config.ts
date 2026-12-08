@@ -1,4 +1,4 @@
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "./scripts/ci/vitest-unit-gate.ts";
 import { retryReporterEnabled } from "./scripts/ci/vitest-retry.mjs";
 
 export default defineConfig({
