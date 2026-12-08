@@ -140,7 +140,7 @@ function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?
   // An explicit, conflicting choice is an error, never a silent downgrade.
   const levels = ["piThinkingLevel", "piRpcThinkingLevel", "thinking"].flatMap(key => {
     const value = config[key];
-    if (value == null || (typeof value === "string" && !value.trim())) return [];
+    if (value == null || (typeof value === "string" && (!value.trim() || (setupOnly && value.trim() === "auto")))) return [];
     return [{ key, value: typeof value === "string" ? value.trim() : value }];
   });
   if (new Set(levels.map(level => level.value)).size > 1) unsupported.push(...levels.map(level => level.key));
@@ -152,9 +152,20 @@ function resolveNativePiRunnerConfig(config: Record<string, unknown>, setupOnly?
     "Pi requires an explicit provider/model. Select a model before testing or hiring.",
     { code: "agent_runner_config_incompatible", fields: ["model"] },
   );
-  const nativeConfig = { ...translated, ...paperclipRunnerProfileForHarness("pi_rpc"), model,
+  const nativeConfig: Record<string, unknown> = { ...translated, ...paperclipRunnerProfileForHarness("pi_rpc"), model,
     piRpcThinkingLevel: levels[0]?.value, lifecycleMode: config.lifecycleMode ?? "per_turn" };
-  try { const input = resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: nativeConfig }); if (input.provider === "pi_rpc" && input.piRpcThinkingLevel) nativeConfig.piRpcThinkingLevel = input.piRpcThinkingLevel; }
+  const effortKeys = ["modelReasoningEffort", "reasoningEffort", "effort"];
+  // Keep explicit alias clears through the PATCH merge without persisting a null.
+  if (setupOnly) for (const key of ["thinking", "piThinkingLevel", ...effortKeys]) {
+    const value = nativeConfig[key];
+    if (config[key] === null || (typeof value === "string" && (!value.trim() || value.trim() === "auto"))) nativeConfig[key] = undefined;
+  }
+  try {
+    const input = resolvePaperclipRunnerNativeProviderInput({ backend: "pi_rpc", adapterConfig: nativeConfig });
+    if (input.provider === "pi_rpc" && (!setupOnly || levels.length || effortKeys.some(key => nativeConfig[key] != null))) {
+      nativeConfig.piRpcThinkingLevel = input.piRpcThinkingLevel;
+    }
+  }
   catch (error) {
     if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
     throw error;
