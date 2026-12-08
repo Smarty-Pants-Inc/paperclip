@@ -11,6 +11,8 @@ All environment variables that Paperclip uses for server configuration.
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
 | `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
+| `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes announce readiness and can claim queued runs without yielding to the newest process. For a persistent instance directory, this also enables PostgreSQL work notifications. |
+| `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -73,6 +75,12 @@ steer report success only after the owner records its acknowledgement. If the
 wait expires, the API reports that the command is pending. The command remains
 on the run for the owner or its replacement. This does not enable the
 volume-free deployment handoff.
+
+When cross-process work is enabled, a controller renews its 20-second dispatch
+readiness lease every five seconds, even if it is the only controller. Draining
+clears readiness without ending ownership of active runs. Queued follow-ups for
+warm native sessions prefer the previous owner briefly. After this window,
+another controller with capacity can claim the run.
 
 Size PostgreSQL for the sum of the process budgets, migrations, and other
 clients. For this configuration, budget the following connections per process:
