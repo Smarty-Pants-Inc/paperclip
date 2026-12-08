@@ -276,6 +276,8 @@ export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
+  /** Receives only spans explicitly marked deferRunLog, in completion order. */
+  onDeferredSpanEvents?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
   traceContext?: StartupTraceContextHandle;
   /** Called once when the trace finishes. */
   onFinish?: () => void;
@@ -418,36 +420,38 @@ export function createNativeRunTrace(input: {
     }
   };
 
-  const emitCompletedSpanEvent = async (
-    span: NativeRunHistoricalSpan,
-  ): Promise<void> => {
+  const completedSpanEvent = (span: NativeRunHistoricalSpan): AdapterRuntimeEvent => {
     const startedAtMs = finiteMs(span.startedAtMs);
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
     const outcome = span.outcome ?? "ok";
     const attributes = safeAttributes(span.attributes);
+    return {
+      eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
+      stream: "system",
+      level: outcome === "failed" ? "warn" : "info",
+      message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
+      payload: {
+        // Keep the persisted schema identifier stable; traceSchemaVersion
+        // describes the OTel hierarchy independently of the run-log shape.
+        schema: "paperclip.run-performance-span.v1",
+        traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
+        span: span.name,
+        parentSpan: span.parentName ?? "task.provider_session",
+        startOffsetMs: startedAtMs - traceStartedAtMs,
+        durationMs,
+        outcome,
+        ...attributes,
+        // The span's own start time. The row can be written late (deferred
+        // diagnostics), so readers must not infer the start from its write time.
+        wallStartedAtMs: startedAtMs,
+      },
+    };
+  };
+
+  const emitCompletedSpanEvent = async (span: NativeRunHistoricalSpan): Promise<void> => {
     try {
-      await input.onEvent?.({
-        eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
-        stream: "system",
-        level: outcome === "failed" ? "warn" : "info",
-        message: `runner span: ${span.name} (${durationMs.toFixed(1)}ms)`,
-        payload: {
-          // Keep the persisted schema identifier stable; traceSchemaVersion
-          // describes the OTel hierarchy independently of the run-log shape.
-          schema: "paperclip.run-performance-span.v1",
-          traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
-          span: span.name,
-          parentSpan: span.parentName ?? "task.provider_session",
-          startOffsetMs: startedAtMs - traceStartedAtMs,
-          durationMs,
-          outcome,
-          ...attributes,
-          // The span's own start time. The row can be written late (deferred
-          // diagnostics), so readers must not infer the start from its write time.
-          wallStartedAtMs: startedAtMs,
-        },
-      });
+      await input.onEvent?.(completedSpanEvent(span));
     } catch {
       // A diagnostic sink failure must not fail the task.
     }
@@ -665,11 +669,38 @@ export function createNativeRunTrace(input: {
     pendingDiagnostics.add(pending);
   };
 
-  // Deferred run-log rows are written one at a time, in the order their spans
-  // ended, so the sink sees the same sequence as the awaited path.
+  const onDeferredSpanEvents = input.onDeferredSpanEvents;
+  let deferredSpans: NativeRunHistoricalSpan[] = [];
+  let deferredSpanDrainScheduled = false;
   let runLogRows: Promise<void> = Promise.resolve();
   const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
     if (ended) return;
+    if (onDeferredSpanEvents) {
+      deferredSpans.push(span);
+      if (!deferredSpanDrainScheduled) {
+        deferredSpanDrainScheduled = true;
+        // Register the whole drain with finish. The first snapshot is taken
+        // in defer's microtask; later snapshots include rows queued during
+        // an in-flight append, including reentrant defers from the sink.
+        defer(async () => {
+          try {
+            while (deferredSpans.length > 0) {
+              const batch = deferredSpans;
+              deferredSpans = [];
+              try {
+                await onDeferredSpanEvents(batch.map(completedSpanEvent));
+              } catch {
+                // Do not retry a possibly committed batch or skip later rows.
+              }
+            }
+          } finally {
+            deferredSpanDrainScheduled = false;
+          }
+        });
+      }
+      return;
+    }
+    // Without a batch sink, keep the original one-at-a-time emission order.
     const written = runLogRows.then(() => emitCompletedSpanEvent(span));
     runLogRows = written;
     defer(() => written);
