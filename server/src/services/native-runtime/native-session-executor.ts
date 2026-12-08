@@ -8362,8 +8362,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
       retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
     } catch (error) {
       // With a left receipt a refused binding keeps its earlier answer: the
-      // fence holds the conversation. The binding refusal as this run's error
-      // would call the session lost (continued-session.ts sessionCannotContinue).
+      // fence holds the conversation.
       if (leftReceipt && error instanceof Error
         && error.message === "native_controller_recovery_missing_evidence:retained_sandbox_binding") return;
       throw error;
