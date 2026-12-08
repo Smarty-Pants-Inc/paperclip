@@ -152,6 +152,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ? { kind: "promote", wakeId: replay.id, agentId, payload }
       : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
+    // A replayed primary is this run's own receipt, never one of its coalesced sources.
+    const sourceWakeIds = adoptedWakeIds.filter(id => id !== primary.id);
     let commentIds = [...new Set([
       ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
       ...queuedCommentIdsFromRunContext(contextSnapshot),
@@ -176,7 +178,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       responsibleUserId,
       wakeupRequestId: primary.id,
       retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
-      contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
+      contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, sourceWakeIds) : contextSnapshot,
       sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
       continuationAttempt: input.continuationAttempt,
       ...(input.reconciledRestoreRetryCount !== null ? {
@@ -190,7 +192,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
       adopted: adopted.length ? {
-        wakeIds: adoptedWakeIds.filter(id => id !== primary.id),
+        wakeIds: sourceWakeIds,
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,
     });
