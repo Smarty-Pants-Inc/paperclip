@@ -1,4 +1,3 @@
-import { recoverContinuousNativeReplies } from "./native-continuous-reply.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -49,7 +48,6 @@ import { conversationNativeDecision, isConversation, settleConversationTurnForRu
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
-import { answeredContinuousHeldRun } from "./continuous-session-input.js";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
@@ -1046,7 +1044,6 @@ async function recoverCommittedNativeChatResponseInScope(
   db: Db,
   input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean },
 ): Promise<boolean> {
-  await recoverContinuousNativeReplies(db, { id: input.runId, companyId: input.companyId });
   let agentId: string | null = null;
   let materialized = false;
   let conversationReply = false;
@@ -1516,7 +1513,6 @@ export async function finalizeNativeRun(input: {
     .then((rows) => rows[0] ?? null);
   if (!admittedRun || admittedRun.runtimeMode !== "native")
     throw new Error("native_finalization_run_missing");
-  await recoverContinuousNativeReplies(input.db, admittedRun);
   const claim = await claimCoordinator({
     db: input.db,
     runId: input.runId,
@@ -1860,8 +1856,6 @@ export async function finalizeNativeRun(input: {
       failureRetryCount: executionFailureRetryCount(run),
       // Only the task's current owner may turn its own failed continuation
       // into a blocker; the committer rechecks that under the issue lock.
-      continuousHeldInputAnswered: terminalState === "failed" && ownsProviderFailureDecision && !reviewContext &&
-        await answeredContinuousHeldRun(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id }),
       failedTurnContinuationUsed: terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
         && await isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id),
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"

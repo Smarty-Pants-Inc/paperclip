@@ -5,7 +5,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
-import { decideNativeContinuation, resolveSessionContinuity } from "./continued-session.js";
+import { decideNativeContinuation } from "./continued-session.js";
 import {
   caseExecutionMarkdown,
   caseProjectionBootstrapPrefix,
@@ -88,7 +88,6 @@ export interface BuildNativeExecutionInput {
   /** Skill keys selected from the admitted, manager-authored GitHub configuration. */
   githubInstructionSkillKeys?: readonly string[];
   resumedSession?: boolean;
-  sessionContinuity?: unknown;
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
@@ -300,11 +299,9 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       ? readCaseProjectionMarker(previousExecution) : null;
   const workflowCase = input.caseContext && previousCaseProjection
     ? projectCaseContinuation(input.caseContext, previousCaseProjection) : null;
-  const continuity = resolveSessionContinuity(input.provider, input.sessionContinuity);
   const piConversation = input.provider === "pi_rpc" && input.conversationMode === true && input.issue.conversationAgentId === input.agentId;
-  const continuationDecision = decideNativeContinuation({ ...input, hasSession: input.resumedSession === true && !!input.previousTurn,
-    taskChanged: !!input.previousTurn && (input.issue.title !== input.previousTurn.task.title || input.issue.description !== input.previousTurn.task.description),
-    wakeReset: input.conversationMode === true, previousRunId: input.previousTurn?.runId });
+  const continuationDecision = decideNativeContinuation({ hasSession: input.resumedSession === true && !!input.previousTurn,
+    wakeReset: input.conversationMode === true });
   const runtimeContext = piConversation ? structuredClone(input.runtimeContext) : input.runtimeContext;
   if (piConversation) {
     runtimeContext.prompt.text = runtimeContext.prompt.text.replace(PAPERCLIP_EXECUTION_FINISH_INSTRUCTION, PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION);
@@ -312,7 +309,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
     runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
   }
   const composeContinuationPrompt = (wakePayload: unknown) => continuationDecision.continue && input.previousTurn ? buildNativeContinuationPrompt({
-    wakePayload, promptOnly: continuationDecision.promptOnly, previousRunId: input.previousTurn.runId,
+    wakePayload, previousRunId: input.previousTurn.runId,
     previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
     allowExternalChat: true, issue: input.issue, caseContext: input.caseContext, workflowCase,
   }) : null;
@@ -413,7 +410,7 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
         }
       : input.provider === "pi_rpc"
         ? { kind: "pi_rpc", model: input.model, ...(piConversation ? { conversationMode: true } : {}),
-            sessionContinuity: continuity,
+            sessionContinuity: "paperclip",
             ...(input.piRpcThinkingLevel === undefined ? {} : { piRpcThinkingLevel: input.piRpcThinkingLevel }) }
       : input.provider === "opencode"
         ? {
@@ -467,18 +464,12 @@ function buildNativeExecutionInputUnchecked(input: BuildNativeExecutionInput): N
       if (usesDelta) {
         assignment = "";
         responses = [];
-        if (continuationDecision.promptOnly) {
-          description = "";
-          const ids = new Set(Array.isArray(wake?.commentIds) ? wake.commentIds : []);
-          if (continuation) selectedContinuation = { ...continuation, messages: continuation.messages.filter(message => ids.has(message.id)), humanResponses: [] };
-        } else {
-          const events = JSON.parse(execution.continuationPrompt!) as {
-            messages?: ExecutionContinuationEnvelope["messages"]; humanResponses?: ExecutionContinuationEnvelope["humanResponses"];
-            taskChanges?: { description?: string | null };
-          };
-          description = events.taskChanges?.description ?? "";
-          if (continuation) selectedContinuation = { ...continuation, messages: events.messages ?? [], humanResponses: events.humanResponses ?? [] };
-        }
+        const events = JSON.parse(execution.continuationPrompt!) as {
+          messages?: ExecutionContinuationEnvelope["messages"]; humanResponses?: ExecutionContinuationEnvelope["humanResponses"];
+          taskChanges?: { description?: string | null };
+        };
+        description = events.taskChanges?.description ?? "";
+        if (continuation) selectedContinuation = { ...continuation, messages: events.messages ?? [], humanResponses: events.humanResponses ?? [] };
       }
       return protectedNativePromptCause(description, assignment, selectedContinuation, readState,
         responses, selectedBytes(), JSON.stringify(input.resumedSession ? buildNativeModelEnvelope(execution, { resumedSession: true }) : buildNativeModelEnvelope(execution)));
