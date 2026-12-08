@@ -16,7 +16,7 @@ export function sessionCannotContinue(run: { error?: string | null; errorCode?: 
 }
 
 /** The page-only marker a fresh native session writes (paperclip-control-plane-port.ts). */
-export const NATIVE_FRESH_SESSION_MARKER = "New session · Earlier messages and files are still available.";
+export const NATIVE_FRESH_SESSION_MARKER = "New session · Earlier messages are still available.";
 
 export function decideNativeContinuation(input: {
   hasSession: boolean; resetRequired?: boolean; wakeReset?: boolean;
