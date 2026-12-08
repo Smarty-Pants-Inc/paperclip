@@ -4,7 +4,7 @@ import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifySkillVersionRetention, notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
-import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
+import { agentAppearanceSchema, randomAgentAppearance, supportedEnvironmentDriversForAdapter } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { agents, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
@@ -18,9 +18,31 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
-import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
+import { environmentService } from "./environments.js";
+import { normalizePiHireConfig } from "../adapters/pi-model-selection.js";
+import { assertEnabledHireAdapter, resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+
+export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Record<string, unknown>, pending?: AgentHireRecord | null) {
+  const proposal = { ...pending, ...configPatchFromApprovalPayload(payload) };
+  if (pending === undefined) proposal.adapterType = String(payload.adapterType ?? "process");
+  // A removed linked agent can leave only its provider on the proposal.
+  if (proposal.adapterConfig?.provider !== "pi_rpc" || (proposal.adapterType ?? "paperclip_runner") !== "paperclip_runner") return;
+  if (pending !== undefined && (!pending || pending.companyId !== companyId || pending.status !== "pending_approval")) {
+    throw unprocessable("The proposed hire no longer has a pending agent in this company.");
+  }
+  const selection = await resolveNewAgentRunnerForCompany(db, companyId, {
+    adapterType: proposal.adapterType, defaultEnvironmentId: proposal.defaultEnvironmentId,
+    adapterConfig: normalizePiHireConfig(proposal.adapterConfig),
+  });
+  await assertEnabledHireAdapter(db, selection.adapterType);
+  await assertEnvironmentSelectionForCompany(environmentService(db), companyId, proposal.defaultEnvironmentId, {
+    allowedDrivers: supportedEnvironmentDriversForAdapter(selection.adapterType),
+  });
+  return { ...selection, defaultEnvironmentId: proposal.defaultEnvironmentId };
+}
 
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   assertNoInitialAgentInteractionPermissions(input.permissions);
