@@ -1467,6 +1467,7 @@ export function createPostgresRunDispatchAdapter(
         );
       },
       cancelLockedRun,
+      "read committed",
     );
   }
 
