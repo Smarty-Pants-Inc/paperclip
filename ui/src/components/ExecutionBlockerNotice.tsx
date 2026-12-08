@@ -194,12 +194,6 @@ function statusCopy(text: string, content: ReactNode) {
 
 export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus">) {
   const { heldVisible } = useTaskChatStatus();
-  const errorState = useRef<{ error: Error; presentation: string; active: boolean } | null>(null);
-  const identity = JSON.stringify([props.presentation, props.blocker]);
-  if (!props.error) errorState.current = null;
-  else if (errorState.current?.error !== props.error) errorState.current = { error: props.error, presentation: identity, active: true };
-  else if (errorState.current.presentation !== identity) errorState.current.active = false;
-  const error = errorState.current?.active ? props.error : null;
   const repair = props.blocker?.workspaceRepairRequired || props.queuedMessageWait?.reason === "workspace_repair_required"
     || props.presentation?.retryWait?.reason === "workspace_repair_required";
   const stopped = isPersonStoppedRun({ resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
@@ -209,7 +203,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
   const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
-  return <><ExecutionBlockerNoticeContent {...props} error={error} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
+  return <><ExecutionBlockerNoticeContent {...props} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
     {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
       <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
       {retainSlowRetry ? <Button variant="outline" size="sm" onClick={props.onRetry} data-testid="task-execution-retry">Retry</Button> : null}
@@ -356,7 +350,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const personActionRequired = !recovering;
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
     const calmText = retryTime ? `Trying again at ${retryTime}` : "Preparing your reply…";
-    if (recovering && !decisive && heldVisible && !retryTime) return null;
+    const retryError = error && !optimistic && !takingLonger ? describeError(error).body : null;
+    if (recovering && !decisive && heldVisible && !retryTime && !retryError) return null;
     const retryEnabled = retryRequired && !(optimistic && !takingLonger);
     const failureText = retryInstructionText(typeof recoveryFailure === "string" ? recoveryFailure
       : `This conversation paused after a problem on our side.${savedPersonInput}${newSession ? " Send /new to start a fresh session, then send your message again." : ""}`, retryEnabled);
@@ -376,7 +371,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
           ? "Or wait for recovery to finish." : "";
     const primaryContent = recovering && !decisive ? calmText
       : recovering || failureCopy !== (typeof recoveryFailure === "string" ? recoveryFailure : failureText) ? failureCopy : recoveryFailure;
-    return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
+    return statusCopy([shownCopy, addedReason, countdown, alternative, retryError].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
       <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", !recovering ? "text-destructive" : "text-muted-foreground") : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
@@ -387,6 +382,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
           {addedReason && (!recovering || decisive) ? <span className="block">{addedReason}</span> : null}
           {countdown ? <span className="block">{countdown}</span> : null}
           {alternative ? <span className="block">{alternative}</span> : null}
+          {retryError && <span role="alert" className="mt-1 block text-destructive">{retryError}</span>}
         </span>
         {retryRequired &&
           <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={optimistic && !takingLonger} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
