@@ -54,8 +54,11 @@ export function trackStoppedDraftEdit(draftKey: string, before: string, after: s
     ? start + after.slice(start, newEnd).split("\n", 1)[0].length : start;
   const move = (point: number) => point < start ? point : point === start ? edge
     : point >= oldEnd ? point + newEnd - oldEnd : newEnd;
+  // If the edit consumes a whole return, the replacement is typed text.
+  // Keep the ID so the durable copy does not reappear on reload.
   includedComments.set(draftKey, included.map(({ id, range }) => ({ id,
-    range: range && [move(range[0]), move(range[1])],
+    range: range && !(start < oldEnd && start <= range[0] && oldEnd >= range[1])
+      ? [move(range[0]), move(range[1])] : null,
   })));
 }
 
