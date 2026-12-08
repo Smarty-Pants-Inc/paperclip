@@ -74,6 +74,7 @@ import { cn } from "@/lib/utils";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { QuestionForm } from "./QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { useAttachmentReceiptHref } from "@/hooks/useAttachmentReceiptHref";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { CoordinatorInteractionReceipt } from "@/components/coordinator/CoordinatorInteractionReceipt";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -335,7 +336,10 @@ function CompactTarget({
 }) {
   const target = interaction.payload.target;
   const label = targetLabel(interaction);
+  const previewHref = useAttachmentReceiptHref(interaction, target);
   if (!target || !label) return null;
+  const linkClassName = "inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground hover:bg-muted/60";
+  if (previewHref) return <Link to={previewHref} className={linkClassName}>{label}</Link>;
   const href = target.type === "issue_attachment"
     ? `/api/attachments/${encodeURIComponent(target.attachmentId)}/content`
     : target.href ? normalizeRequestConfirmationTargetHref(target.href)
@@ -351,7 +355,7 @@ function CompactTarget({
         href={href}
         target={target.type === "issue_attachment" ? "_blank" : undefined}
         rel={target.type === "issue_attachment" ? "noreferrer" : undefined}
-        className="inline-flex rounded-sm border border-border px-2 py-0.5 font-mono text-xs text-foreground hover:bg-muted/60"
+        className={linkClassName}
       >
         {label}
       </a>
