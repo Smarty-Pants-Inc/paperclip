@@ -1383,7 +1383,7 @@
       "standard",
       "skill_test"
     ],
-    "description": "Create one native Paperclip Runner teammate for the current company and task. The new agent reports to you, inherits your native runtime, and receives no provider, adapter, environment, or credential configuration from the tool. Reuse an existing teammate when appropriate and follow any approval returned by the API.",
+    "description": "Create a persistent native Runner teammate who reports to you. For Pi, choose the teammate's model and reasoning level; other native hires inherit your runtime. Reuse a suitable teammate from list_agents when possible.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -1404,11 +1404,17 @@
             "null"
           ]
         },
+        "model": {
+          "description": "Required for Pi. Choose a provider/model string using the company skill hiring-models."
+        },
         "name": {
           "description": "Name for the new teammate.",
           "maxLength": 200,
           "minLength": 1,
           "type": "string"
+        },
+        "reasoningLevel": {
+          "description": "Required for Pi. Choose off, minimal, low, medium, high, xhigh, or max using the company skill hiring-models."
         },
         "role": {
           "default": "general",

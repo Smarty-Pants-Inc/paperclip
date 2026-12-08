@@ -211,7 +211,7 @@ controls, confinement and turn limits. Native Claude uses existing API-key and
 subscription connections. Its configured effort requires provider acknowledgment. Setup and authentication errors never silently change runners.
 Existing agents keep their saved execution after unrelated edits. An approved
 hire uses the configuration reviewed by the board. `inheritRuntimeFrom: caller`
-keeps its existing runtime inheritance and credential restrictions.
+is not available for Pi. Use `hire_agent` with `model` and `reasoningLevel`.
 
 CLI equivalents: `paperclipai agent create --runner legacy --payload-json ...`
 and `paperclipai agent hire --runner legacy --payload-json ...`.
