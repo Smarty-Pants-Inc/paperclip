@@ -20586,8 +20586,14 @@ export function issueRoutes(
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
-        await issueReferencesSvc.syncComment(comment.id);
-        await deliverConversationComments(db, issue, heartbeat.wakeup);
+        // Delivery reads the saved comment, not the reference index. Wait for
+        // both effects before replying, but don't hold the wake on indexing.
+        const [references, delivery] = await Promise.allSettled([
+          issueReferencesSvc.syncComment(comment.id),
+          deliverConversationComments(db, issue, heartbeat.wakeup),
+        ]);
+        if (references.status === "rejected") throw references.reason;
+        if (delivery.status === "rejected") throw delivery.reason;
         res.status(201).json(comment);
         return;
       }
