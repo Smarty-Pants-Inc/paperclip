@@ -251,7 +251,7 @@ function mayFenceBoot(epoch: number, crossProcess: boolean) {
   const self = crossProcess ? readRunControllerReadiness().self : null;
   if (!self || self.epoch !== epoch) return older;
   return sql`(${older} or (${controllerInstances.bootId} <> ${self.bootId}
-    and ${controllerInstances.dispatchingAt} is not null and ${controllerInstances.dispatchLeaseExpiresAt} is not null
+    and ${controllerInstances.dispatchingAt} is not null
     and exists (select 1 from controller_instances prover where prover.boot_id = ${self.bootId}
       and prover.dispatching_at is not null and prover.dispatch_lease_expires_at > now()
       and prover.fenced_at is null and prover.stopped_at is null)))`;
