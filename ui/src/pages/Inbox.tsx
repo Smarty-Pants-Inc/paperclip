@@ -20,7 +20,7 @@ import { ApiError } from "../api/client";
 import { dashboardApi } from "../api/dashboard";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
-import { ordinaryTaskRetryRunId, taskRetryNotStartedReason } from "../hooks/useTaskRetry";
+import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -397,7 +397,7 @@ export function FailedRunInboxRow({
   agentName: string | null;
   issueLinkState: unknown;
   onDismiss: () => void;
-  onRetry: (observedRunId: string) => void;
+  onRetry: () => void;
   isRetrying: boolean;
   unreadState?: NonIssueUnreadState;
   onMarkRead?: () => void;
@@ -422,7 +422,7 @@ export function FailedRunInboxRow({
           confirm_run_stopped: "Confirm the previous run stopped",
           unblock: "The agent needs your help",
         }[interruption.userAction ?? "resume"]) : runFailureMessage(run);
-  const retryRunId = issueId ? ordinaryTaskRetryRunId(interruption) : run.id;
+  const retryAvailable = !interruption || (interruption.canRetry && interruption.retryAction !== "move_forward");
   const showUnreadSlot = unreadState !== null;
   const showUnreadDot = unreadState === "visible" || unreadState === "fading";
 
@@ -492,12 +492,12 @@ export function FailedRunInboxRow({
           {onArchive ? (
             <InboxArchiveButton onArchive={onArchive} disabled={archiveDisabled} />
           ) : null}
-          {retryRunId && <Button
+          {retryAvailable && <Button
             type="button"
             variant="outline"
             size="sm"
             className="h-8 shrink-0 px-2.5"
-            onClick={() => onRetry(retryRunId)}
+            onClick={onRetry}
             disabled={isRetrying}
           >
             <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
@@ -516,12 +516,12 @@ export function FailedRunInboxRow({
         </div>
       </div>
       <div className="mt-3 flex gap-2 sm:hidden">
-        {retryRunId && <Button
+        {retryAvailable && <Button
           type="button"
           variant="outline"
           size="sm"
           className="h-8 shrink-0 px-2.5"
-          onClick={() => onRetry(retryRunId)}
+          onClick={onRetry}
           disabled={isRetrying}
         >
           <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
@@ -2014,24 +2014,24 @@ function StreamlinedInbox({
   const retryRequestKeys = useRef(new Map<string, string>());
 
   const retryRunMutation = useMutation({
-    mutationFn: async ({ run, observedRunId }: { run: HeartbeatRun; observedRunId: string }) => {
+    mutationFn: async (run: HeartbeatRun) => {
       const issueId = readIssueIdFromRun(run);
       if (issueId) {
-        let idempotencyKey = retryRequestKeys.current.get(observedRunId);
+        let idempotencyKey = retryRequestKeys.current.get(run.id);
         if (!idempotencyKey) {
           idempotencyKey = crypto.randomUUID();
-          retryRequestKeys.current.set(observedRunId, idempotencyKey);
+          retryRequestKeys.current.set(run.id, idempotencyKey);
         }
-        const result = await issuesApi.retryTask(issueId, { idempotencyKey, observedRunId }).catch(error => {
+        const result = await issuesApi.retryTask(issueId, { idempotencyKey, observedRunId: run.id }).catch(error => {
           if (error instanceof ApiError && error.status >= 400 && error.status < 500)
-            retryRequestKeys.current.delete(observedRunId);
+            retryRequestKeys.current.delete(run.id);
           throw error;
         });
         queryClient.setQueryData<Issue>(queryKeys.issues.detail(issueId), current =>
           current ? { ...current, interruption: result.presentation } : current);
         const notStarted = taskRetryNotStartedReason(result);
         if (notStarted) {
-          retryRequestKeys.current.delete(observedRunId);
+          retryRequestKeys.current.delete(run.id);
           await Promise.all([queryKeys.issues.listMineByMe(run.companyId), queryKeys.heartbeats(run.companyId),
             queryKeys.heartbeats(run.companyId, run.agentId)].map(queryKey => queryClient.invalidateQueries({ queryKey })));
           throw new Error(notStarted);
@@ -2045,11 +2045,11 @@ function StreamlinedInbox({
       );
       return { newRun: result, originalRun: run };
     },
-    onMutate: ({ run }) => {
+    onMutate: (run) => {
       setRetryingRunIds((prev) => new Set(prev).add(run.id));
     },
-    onSuccess: ({ newRun, originalRun }, { observedRunId }) => {
-      retryRequestKeys.current.delete(observedRunId);
+    onSuccess: ({ newRun, originalRun }) => {
+      retryRequestKeys.current.delete(originalRun.id);
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId, originalRun.agentId) });
@@ -2064,7 +2064,8 @@ function StreamlinedInbox({
         tone: "error",
       });
     },
-    onSettled: (_data, _error, { run }) => {
+    onSettled: (_data, _error, run) => {
+      if (!run) return;
       setRetryingRunIds((prev) => {
         const next = new Set(prev);
         next.delete(run.id);
@@ -3480,7 +3481,7 @@ function StreamlinedInbox({
                           agentName={agentName(item.run.agentId)}
                           issueLinkState={issueLinkState}
                           onDismiss={() => dismissInboxItem(runKey)}
-                          onRetry={(observedRunId) => retryRunMutation.mutate({ run: item.run, observedRunId })}
+                          onRetry={() => retryRunMutation.mutate(item.run)}
                           isRetrying={retryingRunIds.has(item.run.id)}
                           unreadState={nonIssueUnreadState(runKey)}
                           onMarkRead={() => handleMarkNonIssueRead(runKey)}

@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ExternalLink, Loader2, RotateCcw, TriangleAlert } from "lucide-react";
 import type { AttentionItem } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -7,7 +7,7 @@ import { budgetsApi } from "../api/budgets";
 import { issuesApi } from "../api/issues";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { invalidateAttentionRecordViews } from "../lib/attention-record-views";
-import { ordinaryTaskRetryRunId, taskRetryNotStartedReason } from "../hooks/useTaskRetry";
+import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, formatCents } from "../lib/utils";
 import { DecisionCardFooter } from "./DecisionCardFooter";
@@ -72,20 +72,13 @@ export function FailedRunActions({
   const queryClient = useQueryClient();
   const toasts = useOptionalToastActions();
   const issueId = metadataString(item, "issueId") ?? item.relatedIssue?.id ?? null;
-  const { data: issue } = useQuery({
-    queryKey: queryKeys.issues.detail(issueId ?? ""),
-    queryFn: ({ signal }) => issuesApi.get(issueId!, { signal }),
-    enabled: !!issueId,
-  });
-  const retryRunId = issueId ? ordinaryTaskRetryRunId(issue?.interruption) : null;
-  const request = useRef<{ observedRunId: string; idempotencyKey: string } | null>(null);
+  // One idempotency key per card, so a double click or a lost response asks once.
+  const idempotencyKey = useRef<string | null>(null);
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
   const retry = useMutation({
-    mutationFn: (observedRunId: string) => {
-      if (request.current?.observedRunId !== observedRunId) {
-        request.current = { observedRunId, idempotencyKey: crypto.randomUUID() };
-      }
-      return issuesApi.retryTask(issueId!, request.current);
+    mutationFn: () => {
+      idempotencyKey.current ??= crypto.randomUUID();
+      return issuesApi.retryTask(issueId!, { idempotencyKey: idempotencyKey.current, observedRunId: item.subject.id });
     },
     onMutate: () => setRetryNotice(null),
     onSuccess: (result) => {
@@ -101,15 +94,15 @@ export function FailedRunActions({
       if (!notStarted) onResolved?.();
     },
     onError: (error) => {
-      request.current = null;
-      toasts?.pushToast({ title: "Could not retry this task", body: error instanceof Error ? error.message : undefined, tone: "error" });
+      idempotencyKey.current = null;
+      toasts?.pushToast({ title: "Could not retry this run", body: error instanceof Error ? error.message : undefined, tone: "error" });
     },
   });
 
   if (presentation === "card") {
     const error = failedRunError(item);
     const reason = metadataString(item, "retryExhaustedReason");
-    const note = [reason && reason !== error ? reason : null, retryRunId ? "Retry continues the task." : null].filter(Boolean).join(" ");
+    const note = [reason && reason !== error ? reason : null, issueId ? "Retry starts a new run." : null].filter(Boolean).join(" ");
     return <>
       <NeedsYouPanel>
         <NeedsYouPanelRow icon={<TriangleAlert className="text-destructive" />} title={error} />
@@ -119,14 +112,14 @@ export function FailedRunActions({
       {retryNotice ? <p role="status" className="text-sm text-muted-foreground">{retryNotice}</p> : null}
       <DecisionCardFooter leading={leading}>
         {item.subject.href && (
-          <Button asChild variant={retryRunId ? "outline" : "default"} size="sm">
+          <Button asChild variant={issueId ? "outline" : "default"} size="sm">
             <Link to={item.subject.href}>View run</Link>
           </Button>
         )}
-        {retryRunId && (
-          <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate(retryRunId)}>
+        {issueId && (
+          <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate()}>
             {retry.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Retry task
+            Retry run
           </Button>
         )}
       </DecisionCardFooter>
@@ -145,8 +138,8 @@ export function FailedRunActions({
           </Link>
         </Button>
       )}
-      {retryRunId && (
-        <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate(retryRunId)}>
+      {issueId && (
+        <Button type="button" size="sm" disabled={retry.isPending} onClick={() => retry.mutate()}>
           {retry.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
           Retry
         </Button>

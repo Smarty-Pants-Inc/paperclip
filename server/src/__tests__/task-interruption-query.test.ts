@@ -189,16 +189,22 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     await db.update(heartbeatRuns).set({ errorCode: "unmapped_error" }).where(eq(heartbeatRuns.id, runId));
     expect((await taskInterruptionPresentation(db, issue))?.failure).toEqual({ code: "unmapped_error",
       title: "The agent's run failed", detail: "This attempt did not finish. Your message is saved." });
-    const controlRun = (seconds: number, context: Record<string, unknown>) => ({
-      companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue" as const, runtimeMode: "native", status: "succeeded", finishedAt: new Date(),
+    const laterRun = (seconds: number, status: "succeeded" | "failed", context: Record<string, unknown>) => ({
+      companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue" as const, runtimeMode: "native", status, finishedAt: new Date(),
       createdAt: new Date(message.createdAt.getTime() + seconds * 1000),
-      contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 4, skipIssueComment: true, ...context },
+      contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 4, ...context },
     });
+    const compact = () => ({ contextCompactionRequestId: randomUUID(), skipIssueComment: true });
     // Compaction, an offline goal action and a goal heartbeat did not answer the failed turn.
-    await db.insert(heartbeatRuns).values([controlRun(2, { contextCompactionRequestId: randomUUID() }),
-      controlRun(3, { goalControlRequestId: randomUUID() }), controlRun(4, { resumeSessionGoalHeartbeat: true })]);
+    await db.insert(heartbeatRuns).values([laterRun(2, "succeeded", compact()),
+      laterRun(3, "succeeded", { goalControlRequestId: randomUUID(), skipIssueComment: true }),
+      laterRun(4, "succeeded", { resumeSessionGoalHeartbeat: true, skipIssueComment: true })]);
     expect(await taskInterruptionPresentation(db, issue)).toMatchObject({ state: "failed", canRetry: true,
       observedRunId: runId, failure: { code: "unmapped_error" } });
+    // An ordinary success still wins without a published reply. A later compact cannot revive another compact's failure.
+    await db.insert(heartbeatRuns).values([laterRun(5, "succeeded", { wakeCommentId: message.id, skipIssueComment: true }),
+      laterRun(6, "failed", compact()), laterRun(7, "succeeded", compact())]);
+    expect(await taskInterruptionPresentation(db, issue)).toBeNull();
     // Newer failures from another session or predating this input do not explain this message.
     await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue", status: "failed",
       runtimeMode: "native", errorCode: "provider_quota", createdAt: new Date(), finishedAt: new Date(),
