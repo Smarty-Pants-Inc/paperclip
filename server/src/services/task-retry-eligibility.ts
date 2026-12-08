@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, not, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isContextCompactionRunSql } from "./context-compaction.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -30,12 +30,9 @@ export function nonSupersededAttemptCondition(run = heartbeatRuns) {
 }
 
 export function taskAttemptCondition() {
-  // Match heartbeat's session controls, not skipIssueComment: an ordinary task can suppress its reply too.
-  const context = heartbeatRuns.contextSnapshot;
-  return and(nonSupersededAttemptCondition(), not(isContextCompactionRunSql(context)),
-    sql`not coalesce(jsonb_typeof(${context}->'goalControlRequestId') = 'string'
-      and ${context}->>'goalControlRequestId' ~ '[^[:space:]]', false)`,
-    sql`${context}->'resumeSessionGoalHeartbeat' is distinct from 'true'::jsonb`);
+  // The task read and the Retry click must observe the same turn. Compacting the session did not answer it.
+  return and(nonSupersededAttemptCondition(),
+    or(ne(heartbeatRuns.status, "succeeded"), not(isContextCompactionRunSql(heartbeatRuns.contextSnapshot))));
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
