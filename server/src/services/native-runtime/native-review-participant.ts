@@ -227,6 +227,8 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
   contextSnapshot: unknown;
   agentNameKey: string | null;
   claimedAt: Date;
+  /** Runs after the checks and before the issue write, like the admission check of an ordinary claim. */
+  beforeIssueWrite?: (tx: Db) => Promise<void>;
 }): Promise<boolean> {
   return db.transaction(async (tx) => {
     const issue = await tx.select({ id: issues.id }).from(issues).where(and(
@@ -242,6 +244,7 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
     if (!run || !["queued", "running"].includes(run.status) || !admitted || !expected
       || admitted.nativeReviewInteractionId !== expected.nativeReviewInteractionId
       || admitted.nativeReviewDecisionId !== expected.nativeReviewDecisionId) return false;
+    await input.beforeIssueWrite?.(tx as unknown as Db);
     await notifyStatusCardIssueChange(tx, input.companyId);
     await notifyIssueAttentionRetentionWork(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
     const claimed = await tx.update(issues).set({

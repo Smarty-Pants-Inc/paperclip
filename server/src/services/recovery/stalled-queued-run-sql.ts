@@ -1,6 +1,7 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { OLDEST_DISPATCH_SHARE, QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
 import { personOriginRunSql } from "../heartbeat/queued-run-line.js";
+import { stalledRunServerLimitClause } from "../heartbeat/stalled-queued-run.js";
 
 /**
  * The assigned-work sweep's test for a queued run the dispatcher keeps passing
@@ -27,7 +28,7 @@ function personWaitingRunSql(alias: string) {
 
 export function queuedRunStalledSql(run: StalledRunColumns, at: Date) {
   const agedBefore = new Date(at.getTime() - QUEUED_RUN_AGING_MS).toISOString();
-  return sql<boolean>`(${run.status} = 'queued' and ${run.createdAt} <= ${agedBefore}::timestamptz
+  return sql<boolean>`(${run.status} = 'queued' and ${run.createdAt} <= ${agedBefore}::timestamptz${stalledRunServerLimitClause(run.id)}
     and not exists (select 1 from heartbeat_runs older where older.company_id = ${run.companyId}
       and older.agent_id = ${run.agentId} and older.status = 'queued' and older.created_at < ${run.createdAt})
     and (select count(*) from (select 1 from heartbeat_runs started where started.company_id = ${run.companyId}
