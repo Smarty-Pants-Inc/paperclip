@@ -124,7 +124,7 @@ import { nativeProviderLifecycle } from "./provider-lifecycle.js";
 import { NativePermissionDeclinedError, readCompletedNativePermissionDecline } from "./native-permission-decline.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { resolveAcpxQualification, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "./acpx-qualification.js";
-import { nativeRunnerHireProvider } from "./native-agent-runtime-inheritance.js";
+import { nativePiHireProvider } from "./native-agent-runtime-inheritance.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { prepareGrokRunnerCredentials } from "./grok-runner-credentials.js";
 import { AntigravityConnectionConfigurationError, antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
@@ -18420,7 +18420,7 @@ async function createRunnerdBackendWithinSessionClaim(
   input.executionContext?.signal.throwIfAborted();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     // Hiring follows the saved configuration, not a pool's runtime override.
-    hireProvider: nativeRunnerHireProvider(savedCaller?.config),
+    hireProvider: nativePiHireProvider(savedCaller?.config),
     apiUrl: resolveLocalRuntimeApiUrl(),
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
     casesEnabled: input.casesEnabled === true,

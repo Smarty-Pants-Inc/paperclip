@@ -257,7 +257,7 @@ type Binding = {
   agentId: string;
   normalizedSessionId?: string;
   pinnedMcpDigest?: string;
-  hireProvider?: string;
+  hireProvider?: "pi_rpc" | "acpx";
   /** Server-owned API origin and storage; never obtained from tool input. */
   apiUrl?: string;
   storage?: StorageService;
@@ -373,10 +373,11 @@ export function taskBridgeApiRequest(tool: string, input: Record<string, any>): 
 function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Binding, "companyId" | "agentId" | "issueId" | "hireProvider">): RunnerApiCall {
   const body: Record<string, unknown> = {
     name: requiredString(input.name), adapterType: "paperclip_runner",
-    ...(binding.hireProvider === "pi_rpc" ? { adapterConfig: {
-      provider: "pi_rpc", model: input.model ?? null,
+    ...(binding.hireProvider ? { adapterConfig: {
+      provider: binding.hireProvider, model: input.model ?? null,
+      ...(binding.hireProvider === "acpx" ? { acpxAgent: "pi" } : {}),
       // The execution alias "none" is not an explicit hire choice.
-      piRpcThinkingLevel: input.reasoningLevel === "none" ? null : input.reasoningLevel ?? null,
+      [binding.hireProvider === "acpx" ? "piThinkingLevel" : "piRpcThinkingLevel"]: input.reasoningLevel === "none" ? null : input.reasoningLevel ?? null,
     } } : { inheritRuntimeFrom: "caller" }),
     reportsTo: binding.agentId, sourceIssueId: binding.issueId,
   };
@@ -497,7 +498,7 @@ export class PaperclipRunnerToolAuthority {
             : descriptor.inputSchema,
       }));
     const hire = definitions.find(tool => tool.name === "hire_agent");
-    if (hire && this.binding.hireProvider !== "pi_rpc") {
+    if (hire && !this.binding.hireProvider) {
       hire.description = "Create a persistent native Runner teammate with an identity and persona. The teammate reports to the caller and inherits the caller's native runtime; provider, adapter, environment, and credential settings are selected by Paperclip and are never caller-supplied here. Reuse a suitable teammate from list_agents when possible.";
       const schema = record(hire.inputSchema);
       const { model, reasoningLevel, ...properties } = record(schema.properties);

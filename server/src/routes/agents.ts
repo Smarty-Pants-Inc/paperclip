@@ -18,7 +18,9 @@ import { cancellationRequestId } from "../services/native-runtime/native-cancell
 import { claimedAdapterType } from "../services/conversation-continuation.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
 import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
-import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
+import { adapterSupportsInstructionsBundle, assertNoNewAgentLegacyPromptTemplate, resolveInstructionsPathKey } from "../adapters/instructions-capability.js";
+import { prepareHireRunnerSelection } from "../services/hire-runner-selection.js";
+import { assertKnownAdapterType, assertEnabledHireAdapter, assertRunnerTaskEnvironmentSupportsHarness, isPiRunnerInput, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
@@ -133,7 +135,7 @@ import {
 import { trackAgentCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { registerAgentProjectAccessRoutes } from "./agent-project-access.js";
-import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../services/native-runtime/native-agent-runtime-inheritance.js";
+import { inheritNativeRunnerAdapterConfig, nativePiHireProvider } from "../services/native-runtime/native-agent-runtime-inheritance.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
@@ -179,7 +181,6 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@paperclipai/shared";
-import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
@@ -193,8 +194,6 @@ import {
 import {
   detectAdapterModel,
   findActiveServerAdapter,
-  findServerAdapter,
-  listServerAdapters,
   listAdapterModels,
   refreshAdapterModels,
   requireServerAdapter,
@@ -334,13 +333,9 @@ import {
 import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerNativeProviderInput,
-  resolvePaperclipRunnerProviderProfile,
-  validatePaperclipRunnerDotConfig,
-  validatePaperclipRunnerGrokConfig,
 } from "../services/native-runtime/provider-profile.js";
-import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
-import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
-import { normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { assertFreshPaperclipRunnerProvider } from "../services/fresh-runner-provider.js";
+import { piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -596,35 +591,6 @@ export function agentRoutes(
     };
   } = {},
 ) {
-  // Legacy hardcoded maps — used as fallback when adapter module does not
-  // declare capability flags explicitly.
-  const DEFAULT_INSTRUCTIONS_PATH_KEYS: Record<string, string> = {
-    claude_local: "instructionsFilePath",
-    codex_local: "instructionsFilePath",
-    droid_local: "instructionsFilePath",
-    gemini_local: "instructionsFilePath",
-    kimi_local: "instructionsFilePath",
-    opencode_local: "instructionsFilePath",
-    cursor: "instructionsFilePath",
-    pi_local: "instructionsFilePath",
-  };
-  const DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES = new Set(Object.keys(DEFAULT_INSTRUCTIONS_PATH_KEYS));
-
-  /** Check if an adapter supports the managed instructions bundle. */
-  function adapterSupportsInstructionsBundle(adapterType: string): boolean {
-    const adapter = findActiveServerAdapter(adapterType);
-    if (adapter?.supportsInstructionsBundle !== undefined) return adapter.supportsInstructionsBundle;
-    return DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES.has(adapterType);
-  }
-
-  /** Resolve the adapter config key for the instructions file path. */
-  function resolveInstructionsPathKey(adapterType: string): string | null {
-    const adapter = findActiveServerAdapter(adapterType);
-    if (adapter?.instructionsPathKey) return adapter.instructionsPathKey;
-    if (adapter?.supportsInstructionsBundle === true) return "instructionsFilePath";
-    if (adapter?.supportsInstructionsBundle === false) return null;
-    return DEFAULT_INSTRUCTIONS_PATH_KEYS[adapterType] ?? null;
-  }
   const KNOWN_INSTRUCTIONS_PATH_KEYS = new Set(["instructionsFilePath", "agentsMdPath"]);
   const KNOWN_INSTRUCTIONS_BUNDLE_KEYS = [
     "instructionsBundleMode",
@@ -1948,17 +1914,6 @@ export function agentRoutes(
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
-  function assertKnownAdapterType(type: string | null | undefined): string {
-    const adapterType = typeof type === "string" ? type.trim() : "";
-    if (!adapterType) {
-      throw unprocessable("Adapter type is required");
-    }
-    if (!findServerAdapter(adapterType)) {
-      throw unprocessable(`Unknown adapter type: ${adapterType}`);
-    }
-    return adapterType;
-  }
-
   /**
    * Adapter validation for the paths that CHOOSE a harness for a new agent
    * (hire + create), as opposed to the paths that operate on an existing one.
@@ -2003,53 +1958,7 @@ export function agentRoutes(
         );
       }
     }
-    const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
-    if (!disabled.has(adapterType)) return adapterType;
-    const available = listServerAdapters()
-      .map((a) => a.type)
-      .filter((t) => !disabled.has(t))
-      .sort();
-    throw unprocessable(
-      `Adapter "${adapterType}" is not available on this instance. `
-      + `Available adapters: ${available.length > 0 ? available.join(", ") : "(none configured)"}`,
-    );
-  }
-
-  async function assertFreshPaperclipRunnerProvider(
-    companyId: string,
-    adapterType: string,
-    adapterConfig: Record<string, unknown>,
-  ): Promise<void> {
-    if (adapterType !== "paperclip_runner") return;
-    let profile;
-    try {
-      if (adapterConfig.provider === "grok_bot") {
-        validatePaperclipRunnerGrokConfig(adapterConfig, false);
-        return;
-      }
-      if (adapterConfig.provider === "openai_dot") {
-        validatePaperclipRunnerDotConfig(adapterConfig, false);
-        return;
-      }
-      profile = resolvePaperclipRunnerProviderProfile(adapterConfig, { companyId });
-    } catch (error) {
-      if (error instanceof PaperclipRunnerProviderProfileError) {
-        throw unprocessable(error.message, { code: error.code });
-      }
-      throw error;
-    }
-    if (profile.provider === "claude_managed") {
-      await managedAgentProfileService(db).requireQualified(
-        companyId,
-        profile.managedProfileId,
-      );
-    } else if (profile.provider === "aws_agentcore") {
-      await remoteAgentProfileService(db).requireQualified(
-        companyId,
-        profile.agentCoreProfileId,
-        "aws_bedrock_agentcore_harness",
-      );
-    }
+    return assertEnabledHireAdapter(db, adapterType);
   }
 
   function resolvePaperclipRunnerAdapterTransition(input: {
@@ -2550,12 +2459,8 @@ export function agentRoutes(
     adapterType: string | null | undefined,
     adapterConfig: Record<string, unknown> = {},
     requestedConfig: Record<string, unknown> = adapterConfig,
-    setupOnly = false,
   ): Record<string, unknown> {
     const native = adapterType === "paperclip_runner";
-    if (native && adapterConfig.provider === "pi_rpc") {
-      return normalizePiHireConfig(adapterConfig, requestedConfig, setupOnly);
-    }
     const codex = native ? adapterConfig.provider === "codex" : adapterType === "codex_local";
     const claude = native
       ? adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude"
@@ -2644,7 +2549,7 @@ export function agentRoutes(
     adapterConfig: Record<string, unknown>,
   ) {
     if (adapterType === "paperclip_runner") {
-      await assertFreshPaperclipRunnerProvider(companyId, adapterType, adapterConfig);
+      await assertFreshPaperclipRunnerProvider(db, companyId, adapterType, adapterConfig);
       return;
     }
     if (adapterType !== "opencode_local") return;
@@ -2745,18 +2650,6 @@ export function agentRoutes(
       agentName: params.agentName,
       organizationName: params.organizationName,
     });
-  }
-
-  function assertNoNewAgentLegacyPromptTemplate(adapterType: string, adapterConfig: Record<string, unknown>) {
-    if (!adapterSupportsInstructionsBundle(adapterType)) return;
-    if (
-      Object.prototype.hasOwnProperty.call(adapterConfig, "promptTemplate")
-      || Object.prototype.hasOwnProperty.call(adapterConfig, "bootstrapPromptTemplate")
-    ) {
-      throw unprocessable(
-        "New agents must use instructionsBundle/AGENTS.md instead of adapterConfig.promptTemplate or bootstrapPromptTemplate",
-      );
-    }
   }
 
   async function assertCanApplyProtectedAgentChange(
@@ -4657,7 +4550,7 @@ export function agentRoutes(
       rollbackAdapterType === "paperclip_runner"
     ) {
       await assertFreshPaperclipRunnerProvider(
-        existing.companyId,
+        db, existing.companyId,
         rollbackAdapterType,
         rollbackAdapterConfig,
       );
@@ -4820,7 +4713,7 @@ export function agentRoutes(
               agentId: setupAgent.id, requestedByAgentId: null,
               requestedConfigurationSnapshot: { adapterType: setupAgent.adapterType, adapterConfig, runtimeConfig, desiredSkills },
             }, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date(),
-          });
+          }, "stored");
         }
         res.status(200).json({ agent: redactAgentRowForResponse(setupAgent), approval, idempotent: true });
         return;
@@ -4832,6 +4725,7 @@ export function agentRoutes(
     }
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
+    const proposalRunner = hireRunner && isPiRunnerInput(hireInput) ? hireRunner : undefined;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
@@ -4852,7 +4746,7 @@ export function agentRoutes(
       if (caller.adapterType !== "paperclip_runner") {
         throw unprocessable("The caller must use the paperclip_runner adapter");
       }
-      if (nativeRunnerHireProvider(caller.adapterConfig) === "pi_rpc") throw piHireChoiceError(["model", "piRpcThinkingLevel"]);
+      if (nativePiHireProvider(caller.adapterConfig)) throw piHireChoiceError(["model", "piRpcThinkingLevel"]);
       if (Object.keys(requestedHireConfig).length || Object.keys(hireInput.runtimeConfig ?? {}).length || hireInput.defaultEnvironmentId !== undefined) {
         throw unprocessable("inheritRuntimeFrom=caller cannot be combined with adapterConfig, runtimeConfig, or defaultEnvironmentId");
       }
@@ -4863,21 +4757,20 @@ export function agentRoutes(
     }
     if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
     let configurationWarnings: AgentConfigurationWarning[] = [];
-    if (inheritRuntimeFrom !== "caller")
-    hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
-    if (hireInput.adapterType === "paperclip_runner" && hireInput.adapterConfig?.provider === "pi_rpc") {
-      if (inheritRuntimeFrom !== "caller")
+    if (inheritRuntimeFrom !== "caller") {
+      hireInput.adapterConfig = applyModelCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
+    }
+    const hireSelection = await prepareHireRunnerSelection(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
+      onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }, requestedHireConfig, { agentRequested: req.actor.type === "agent", inherited: inheritRuntimeFrom === "caller" });
+    Object.assign(hireInput, hireSelection.runner);
+    if (inheritRuntimeFrom !== "caller") {
       hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     }
-    Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner, pluginWorkers: options.pluginWorkerManager,
-      onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    if (inheritRuntimeFrom !== "caller")
-    hireInput.adapterConfig = applyReasoningCreateDefaults(hireInput.adapterType, hireInput.adapterConfig, requestedHireConfig);
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     await assertFreshPaperclipRunnerProvider(
-      companyId,
+      db, companyId,
       hireInput.adapterType,
       rawHireAdapterConfig,
     );
@@ -5079,6 +4972,7 @@ export function agentRoutes(
             appearance: agent.appearance,
             reportsTo: normalizedHireInput.reportsTo ?? null,
             capabilities: normalizedHireInput.capabilities ?? null,
+            ...(proposalRunner ? { runner: proposalRunner } : {}),
             adapterType: requestedAdapterType,
             adapterConfig: requestedAdapterConfig,
             runtimeConfig: requestedRuntimeConfig,
@@ -5237,18 +5131,16 @@ export function agentRoutes(
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
     let configurationWarnings: AgentConfigurationWarning[] = [];
     createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
-    if (createInput.adapterType === "paperclip_runner" && createInput.adapterConfig?.provider === "pi_rpc") {
-      createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId));
-    }
     await inheritCallerEnvironment(req, companyId, createInput);
-    Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
-      pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
-    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig, Boolean(setupId));
+    const createSelection = await prepareHireRunnerSelection(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
+      pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }, requestedCreateConfig, { agentRequested: req.actor.type === "agent" });
+    Object.assign(createInput, createSelection.runner);
+    createInput.adapterConfig = applyReasoningCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
     if (!setupId) await assertFreshPaperclipRunnerProvider(
-      companyId,
+      db, companyId,
       createInput.adapterType,
       rawCreateAdapterConfig,
     );
@@ -6102,7 +5994,7 @@ export function agentRoutes(
             rawEffectiveAdapterConfig.provider !== existingRunnerProvider))
       )) {
         await assertFreshPaperclipRunnerProvider(
-          existing.companyId,
+          db, existing.companyId,
           requestedAdapterType,
           rawEffectiveAdapterConfig,
         );
