@@ -1,19 +1,19 @@
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-export const notifyNativeCancellation = (tx: object) => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeCancellation);
+export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
 
 /** Called only when this process has neither an active handle nor a startup.
  * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
  * execution can still be alive while its next controller is attaching. */
 export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string): Promise<boolean> {
-  if (process.env.PAPERCLIP_EPHEMERAL_SERVER !== "true") return false;
+  if (!durableNativeResponsesEnabled()) return false;
   const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
@@ -26,36 +26,17 @@ export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string)
  * before reading so a commit between admission and subscription cannot be lost.
  * The existing intent remains recoverable after timeout or process replacement. */
 export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = 20_000) {
-  return new Promise<{ dispatched: true; decisionId: string | null; auditId: string }>((resolve, reject) => {
-    let settled = false, reading = false, dirty = false;
-    const finish = (error?: unknown, result?: { dispatched: true; decisionId: string | null; auditId: string }) => {
-      if (settled) return;
-      settled = true; clearTimeout(timeout); unsubscribe();
-      if (error) reject(error); else resolve(result!);
-    };
-    const check = async () => {
-      dirty = true;
-      if (reading || settled) return;
-      reading = true;
-      try {
-        do {
-          dirty = false;
-          const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-            .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
-          const intent = object(run?.result?.nativeCancellation);
-          if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
-          if (intent.dispatchState === "acknowledged" && intent.dispatched === true && typeof intent.acknowledgementAuditId === "string") {
-            finish(undefined, { dispatched: true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
-              auditId: intent.acknowledgementAuditId });
-          }
-        } while (dirty && !settled);
-      } catch (error) { finish(error); }
-      finally { reading = false; }
-    };
-    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeCancellation, event => { if (event === "settled") void check(); });
-    const timeout = setTimeout(() => finish(new Error("native_cancellation_pending_recovery")), timeoutMs);
-    void check();
-  });
+  return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs,
+    () => new Error("native_cancellation_pending_recovery"), async () => {
+      const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+      const intent = object(run?.result?.nativeCancellation);
+      if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
+      if (intent.dispatchState === "acknowledged" && intent.dispatched === true && typeof intent.acknowledgementAuditId === "string") {
+        return { dispatched: true as const, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
+          auditId: intent.acknowledgementAuditId };
+      }
+    });
 }
 
 /** Reconcile only this controller's live executions. Intent lives on the run;
@@ -89,5 +70,6 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
     hasPending: async () => false,
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); await worker.stop(); } };
+  const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);
+  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment(); await worker.stop(); } };
 }

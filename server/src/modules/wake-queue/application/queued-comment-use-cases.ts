@@ -14,6 +14,7 @@ import type {
   QueuedCommentQueueTransaction,
   QueuedCommentRunRow,
   QueuedCommentSteeringPort,
+  QueuedCommentSteeringTransaction,
   SteerQueuedCommentInput,
 } from "./queued-comment-ports.js";
 
@@ -61,8 +62,35 @@ export type SteerQueuedCommentResult = {
   duplicate: boolean;
 };
 
+export async function readSteeringTarget(
+  tx: Pick<QueuedCommentSteeringTransaction<never>, "readPendingQueue" | "assertDeliveryAllowed">,
+  input: SteerQueuedCommentInput,
+  matchesAdmittedMessage?: (message: string) => boolean,
+) {
+  const queue = await tx.readPendingQueue();
+  if (!matchesAdmittedMessage) requireQueuedCommentMutationTarget(queue, input.queueId, input.revision);
+  else if (queue.queueId !== input.queueId) {
+    throw new QueuedCommentMutationError("queued_comment_stale_queue", "The queued message targets a stale queue");
+  }
+  if (queue.protocol !== "paperclip_runner_v1") {
+    throw new QueuedCommentMutationError("steering_unsupported", "This runner does not support same-turn steering");
+  }
+  const entry = queue.entries.find((candidate) => candidate.comment.id === input.commentId);
+  if (!entry) throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
+  if (matchesAdmittedMessage && !matchesAdmittedMessage(entry.comment.body)) {
+    throw new QueuedCommentMutationError("queued_comment_revision_conflict", "The queued message changed after steering was recorded");
+  }
+  if (entry.source?.requiresFreshSession) {
+    throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
+      "This approval needs a fresh turn. Interrupt or wait for the current turn to finish.");
+  }
+  await tx.assertDeliveryAllowed();
+  return { queue, message: entry.comment.body };
+}
+
 export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeringPort<Identity>) {
-  return async function steerQueuedComment(input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> {
+  return async function steerQueuedComment(input: SteerQueuedCommentInput,
+    matchesAdmittedMessage?: (message: string) => boolean): Promise<SteerQueuedCommentResult> {
     const identity = await steering.reserveIdentity(input);
     let attempted = false;
     try {
@@ -73,22 +101,9 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
             turnId: typeof prior.turnId === "string" ? prior.turnId : null };
         }
 
-        const queue = await tx.readPendingQueue();
-        requireQueuedCommentMutationTarget(queue, input.queueId, input.revision);
-        if (queue.protocol !== "paperclip_runner_v1") {
-          throw new QueuedCommentMutationError("steering_unsupported", "This runner does not support same-turn steering");
-        }
-        const entry = queue.entries.find((candidate) => candidate.comment.id === input.commentId);
-        if (!entry) {
-          throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
-        }
-        if (entry.source?.requiresFreshSession) {
-          throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
-            "This approval needs a fresh turn. Interrupt or wait for the current turn to finish.");
-        }
-        await tx.assertDeliveryAllowed();
+        const { queue, message } = await readSteeringTarget(tx, input, matchesAdmittedMessage);
         attempted = true;
-        const { turnId } = await tx.deliver(entry.comment.body, identity);
+        const { turnId } = await tx.deliver(message, identity);
         const remainingIds = queue.entries.map(({ comment }) => comment.id).filter((id) => id !== input.commentId);
         const updatedQueue = await tx.acceptAcknowledgement({ identity, turnId, remainingIds });
         if (!updatedQueue) {

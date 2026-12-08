@@ -191,7 +191,7 @@ export type SteerQueuedCommentInput = {
   revision: string;
 };
 
-interface QueuedCommentSteeringTransaction<Identity> {
+export interface QueuedCommentSteeringTransaction<Identity> {
   previousAcknowledgement: { status?: unknown; queueId?: unknown; turnId?: unknown };
   readReplayQueue(): Promise<QueuedCommentQueueSnapshot>;
   readPendingQueue(): Promise<QueuedCommentQueueSnapshot>;
