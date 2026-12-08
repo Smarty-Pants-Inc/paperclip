@@ -24,6 +24,7 @@ import { logActivity } from "../../../services/activity-log.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { settledHeartbeat } from "../../../services/heartbeat/agent-status.js";
+import { activeRunOwnedBy } from "../../../services/heartbeat/recovery-run-ownership.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -32,7 +33,7 @@ import {
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { RECOVERY_ORIGIN_KINDS } from "../../../services/recovery/origins.js";
 import { isTerminalIssueStatus } from "../domain/policy.js";
-import type { FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
+import type { FindCandidateSilentRunsInput, FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
 import type {
   EvaluationIssueSnapshot,
   FoldOutcome,
@@ -101,12 +102,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
   const issuesSvc = issueService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
 
-  async function findCandidateSilentRuns(input: {
-    companyId?: string;
-    runId?: string;
-    suspicionBefore: Date;
-    issueCreatedAtGte?: Date | null;
-  }): Promise<RunSnapshot[]> {
+  async function findCandidateSilentRuns(input: FindCandidateSilentRunsInput): Promise<RunSnapshot[]> {
     const rows = await db
       .select()
       .from(heartbeatRuns)
@@ -114,6 +110,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
         and(
           input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
           input.runId ? eq(heartbeatRuns.id, input.runId) : undefined,
+          input.controllerBootId ? activeRunOwnedBy(input.controllerBootId) : undefined,
           eq(heartbeatRuns.status, "running"),
           sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.processStartedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${input.suspicionBefore.toISOString()}::timestamptz`,
         ),
@@ -144,11 +141,12 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     return candidates;
   }
 
-  async function findRunForCompany(companyId: string, runId: string): Promise<RunSnapshot | null> {
+  async function findRunForCompany(companyId: string, runId: string, controllerBootId?: string): Promise<RunSnapshot | null> {
     const [row] = await db
       .select()
       .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+        controllerBootId ? activeRunOwnedBy(controllerBootId) : undefined))
       .limit(1);
     return row ? toRunSnapshot(row) : null;
   }

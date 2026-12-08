@@ -8,6 +8,8 @@ import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notificati
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { activeRunNotHeldByLivePeer, nativeRunNotHeldByLivePeer } from "./recovery-run-ownership.js";
 
 function leaseDueAt(metadata: Record<string, unknown> | null) {
   const deferral = readLeaseReleaseDeferral(metadata);
@@ -33,6 +35,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
   agent(scope: CheckScope): Promise<unknown>;
   enabled(): Promise<boolean>;
 }, canRun: () => boolean) {
+  const scoped = crossProcessWorkEnabled();
   function register(queue: DeliveryQueue, kind: RunKind | "orphanLease" | "shutdown" | "agent") {
     const cursors = new Map<string, string>();
     const settledOutcomes = new Map<string, { companyId: string; parked: boolean; attempts: number; notBefore: number }>();
@@ -89,11 +92,13 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
               kind === "native" ? and(eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["running", "failed"]),
                 legacyWorkspaceRecoveryNotMigrated(),
                 eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId),
+                scoped ? nativeRunNotHeldByLivePeer() : undefined,
                 sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`)
                 : kind === "question" ? and(or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
                     pendingFailedNativeRetryCancellationCondition()),
                   sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
                   : and(eq(heartbeatRuns.status, "running"),
+                    scoped ? activeRunNotHeldByLivePeer() : undefined,
                     sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: kind === "native"

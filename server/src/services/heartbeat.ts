@@ -5011,6 +5011,11 @@ export function heartbeatService(
         nextScheduledRetryAt,
         resumeQueuedRunsAfterDrain,
         localDispatch,
+        resolveQueuedRunAgent: async (companyId, runId) => {
+          const [run] = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+          return run?.agentId;
+        },
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
