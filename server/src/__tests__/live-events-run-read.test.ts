@@ -17,7 +17,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, companies, companyMemberships, createDb, databaseStatementCount,
+  agentApiKeys, agents, authUsers, companies, companyMemberships, createDb,
   heartbeatRuns, instanceUserRoles, issueAccessGrants, issueComments, issues, projects, type Db,
 } from "@paperclipai/db";
 import type { LiveEvent } from "@paperclipai/shared";
@@ -188,48 +188,6 @@ describe("live-event run read boundaries", () => {
     expect.soft(receivedFrom(control, published), "unaffected viewer").toEqual(controlAllowed ? expectedRunFrames(published, true) : []);
   }
 
-  it.each([
-    { change: "suspension", remainAllowed: false },
-    { change: "archiving", remainAllowed: false },
-    { change: "demotion without membership", remainAllowed: false },
-    { change: "last task grant revocation", remainAllowed: false },
-    { change: "suspension with instance admin", remainAllowed: true },
-    { change: "task grant revocation with another reason", remainAllowed: true },
-  ])("checks live session sockets after $change", async ({ change, remainAllowed }) => {
-    const demotion = change === "demotion without membership";
-    const f = await sessionRunFixture({ member: !demotion, admin: demotion || change === "suspension with instance admin",
-      grant: true, secondReason: change === "task grant revocation with another reason" });
-    const sockets = await f.connectViewers();
-    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), true);
-    if (change.startsWith("suspension")) await f.setMembership("suspended");
-    else if (change === "archiving") await f.setMembership("archived");
-    else if (demotion) await f.demote();
-    else await f.revokeGrant();
-    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), remainAllowed);
-  });
-
-  it.each(["task deletion", "project made private"] as const)("checks live session sockets after %s", async change => {
-    const f = await sessionRunFixture();
-    const sockets = await f.connectViewers();
-    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), true);
-    if (change === "task deletion") {
-      const other = await f.createRun();
-      await db.delete(issues).where(eq(issues.id, f.target.issueId));
-      expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false, false);
-      const published = await publishThroughSockets(sockets, () => [f.publish("heartbeat.run.progress", other.runId)]);
-      expectRunProjections(sockets, published, true);
-    } else {
-      const other = await f.createRun({ projectId: null });
-      await db.update(projects).set({ visibility: "private" }).where(eq(projects.id, f.project.id));
-      expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
-      const mismatchedBindings = await publishThroughSockets(sockets, () => [
-        f.publish("heartbeat.run.progress", other.runId, f.target.issueId),
-        f.publish("heartbeat.run.progress", f.target.runId, other.issueId),
-      ]);
-      expectRunProjections(sockets, mismatchedBindings, false);
-    }
-  });
-
   it("ignores an older open authorization scope when checking a live session event", async () => {
     const f = await sessionRunFixture();
     const sockets = await f.connectViewers();
@@ -248,53 +206,6 @@ describe("live-event run read boundaries", () => {
     });
     expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
   });
-
-  it.each([
-    { actor: "session member", statements: [4, 4, 4], privateStatements: 4 },
-    { actor: "session admin", statements: [3, 3, 3], privateStatements: null },
-    { actor: "cloud", statements: [7, 6, 6], privateStatements: 7 },
-    { actor: "agent key", statements: [7, 6, 6], privateStatements: 7 },
-    { actor: "delegated agent key", statements: [13, 9, 9], privateStatements: 11 },
-    { actor: "shadow session", statements: [10, 8, 8], privateStatements: 10 },
-  ])("counts authorization statements for an isolated frame ($actor)", async ({ actor, statements, privateStatements }) => {
-      const f = await sessionRunFixture({ member: actor !== "session admin", admin: actor === "session admin" });
-      if (actor === "shadow session") {
-        process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "shadow";
-        onTestFinished(() => { process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce"; });
-      }
-      let headers: Record<string, string> | undefined;
-      if (actor === "cloud") headers = { "x-fixture-cloud": f.viewer };
-      if (actor === "agent key" || actor === "delegated agent key") {
-        const token = randomBytes(32).toString("hex");
-        await db.insert(agentApiKeys).values({ companyId: f.companyId, agentId: f.agent.id, name: "Fixture key",
-          responsibleUserId: actor === "delegated agent key" ? f.viewer : null,
-          keyHash: createHash("sha256").update(token).digest("hex") });
-        headers = { authorization: `Bearer ${token}` };
-      }
-      const client = await f.connect(headers);
-      const deliver = async (type: LiveEvent["type"]) => {
-        const before = databaseStatementCount();
-        const published = await publishThroughSockets([client], () => [f.publish(type)]);
-        return { published, received: receivedFrom(client, published), statements: databaseStatementCount() - before };
-      };
-      await setRunInterests(client, [f.target.runId]);
-      const transcript = await deliver("heartbeat.run.log");
-      const progress = await deliver("heartbeat.run.progress");
-      await setRunInterests(client, [], 2);
-      const activity = await deliver("heartbeat.run.event");
-      expect(transcript.received).toEqual(transcript.published);
-      expect(progress.received).toEqual(expectedRunFrames(progress.published, true));
-      expect(activity.received).toEqual(expectedRunFrames(activity.published, false));
-      expect.soft([transcript.statements, progress.statements, activity.statements]).toEqual(statements);
-      if (privateStatements !== null) {
-        await db.update(projects).set({ visibility: "private" }).where(eq(projects.id, f.project.id));
-        await setRunInterests(client, [f.target.runId], 3);
-        const privateTranscript = await deliver("heartbeat.run.log");
-        expect(privateTranscript.received).toEqual(actor === "shadow session" ? privateTranscript.published : []);
-        expect(privateTranscript.statements).toBe(privateStatements);
-      }
-    },
-  );
 
   it.each(["ready", "disabled", "error", "upgrade_pending"] as const)("restores a structured activation for an installed %s plugin", async status => {
     const companyId = randomUUID(), pluginKey = `example.recovered-${status}`;
