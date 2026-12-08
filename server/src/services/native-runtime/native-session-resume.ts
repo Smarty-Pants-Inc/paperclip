@@ -369,10 +369,8 @@ export async function nativeRunHasNoProviderWork(db: Db,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
     ...(options.allowProcessStartup && {
       status: heartbeatRuns.status,
-      cancellationSource: sql<string | null>`${heartbeatRuns.resultJson}#>>'{cancellation,source}'`,
       personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
         (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
-      beforeStart: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{nativeCancellation,beforeStart}' = 'true'::jsonb`,
     }),
     phase: nativeRunFinalizations.phase,
     resultId: nativeRunFinalizations.resultId,
@@ -405,10 +403,9 @@ export async function nativeRunHasNoProviderWork(db: Db,
       resultJson: { nativeStartupCleanup: evidence.startupCleanup } });
     if (hasCleanup && (startup?.state !== "complete" || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null)) return false;
 
-    // A person's Stop or an ordinary failed startup has no timeout proof. Keep its full checkpoint binding.
-    const ordinary = (evidence.status === "cancelled" && evidence.personStop === true) || (!hasCleanup && (
-      evidence.status === "failed" || (evidence.cancellationSource !== "control_plane" &&
-        (evidence.beforeStart === true || (recovery.kind === "bootstrap" && recovery.providerWorkStarted === false)))));
+    // Why a run ended is not read. With no startup-cleanup record, the full checkpoint binding and the shared
+    // no-work proof decide. With one, its receipt decides, unless a person's Stop is recorded on the run.
+    const ordinary = !hasCleanup || (evidence.status === "cancelled" && evidence.personStop === true);
     if (!(["companyId", "agentId", "issueId"] as const).every(key =>
       identity[key] === input[key] || (!ordinary && identity[key] === undefined))) return false;
     // Only a settled timeout can use a checkpoint bound by run and session alone.
