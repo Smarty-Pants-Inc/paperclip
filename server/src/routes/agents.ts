@@ -7778,7 +7778,7 @@ export function agentRoutes(
       },
     });
 
-    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation)) {
+    if (run) {
       await logActivity(db, {
         companyId: run.companyId,
         actorType: "user",
