@@ -446,6 +446,12 @@ class RunAdmissionClosedDuringClaim extends Error {}
 const unsavedWakeAdmissions = new Set<object>();
 export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size; }
 
+interface PluginWorkerWait {
+  scheduler: ReturnType<typeof createWorkScheduler>;
+}
+
+const pluginWorkerWaitsByDb = new WeakMap<Db, Map<string, PluginWorkerWait>>();
+
 export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "companyId" | "agentId" | "runtimeMode" | "contextSnapshot">): Promise<boolean> {
   const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -1023,31 +1029,39 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
-  const pluginWorkerWaits = new Set<string>();
+  const pluginWorkerWaits = pluginWorkerWaitsByDb.get(db) ?? new Map<string, PluginWorkerWait>();
+  pluginWorkerWaitsByDb.set(db, pluginWorkerWaits);
   const pluginWorkerRedispatch = createWorkScheduler();
   const PLUGIN_WORKER_REDISPATCH_DELAY_MS = 1_000;
+  let pluginWorkerRedispatchStopped = false;
 
   async function releaseRunForPluginWorker(run: HeartbeatRun, pending: Promise<boolean>) {
-    pluginWorkerWaits.add(run.id);
+    const wait: PluginWorkerWait = { scheduler: pluginWorkerRedispatch };
+    if (!pluginWorkerRedispatchStopped) pluginWorkerWaits.set(run.id, wait);
+    const clearWait = () => pluginWorkerWaits.get(run.id) === wait && pluginWorkerWaits.delete(run.id);
     let released = false;
     try {
       released = Boolean(await releaseRunClaimedJustBeforeSuppression(run.id, run));
       if (!released) return;
       void pending.then(ready => {
+        if (pluginWorkerWaits.get(run.id) !== wait) return;
         pluginWorkerRedispatch.schedule(run.id, Date.now() + (ready ? 0 : PLUGIN_WORKER_REDISPATCH_DELAY_MS), () => {
-          pluginWorkerWaits.delete(run.id);
+          if (!clearWait()) return;
           void startNextQueuedRunForAgent(run.agentId).catch(err => logger.warn({ err, runId: run.id },
             "Could not redispatch run waiting for the local plugin worker"));
         });
       });
     } finally {
-      if (!released) pluginWorkerWaits.delete(run.id);
+      if (!released) clearWait();
     }
   }
 
   function stopPluginWorkerRedispatch() {
+    pluginWorkerRedispatchStopped = true;
     pluginWorkerRedispatch.stop();
-    pluginWorkerWaits.clear();
+    for (const [runId, wait] of pluginWorkerWaits) {
+      if (wait.scheduler === pluginWorkerRedispatch) pluginWorkerWaits.delete(runId);
+    }
   }
 
   async function claimQueuedRun(
