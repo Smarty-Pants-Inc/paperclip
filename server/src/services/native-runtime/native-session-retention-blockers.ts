@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import { recordRawDatabaseStatement, type Db } from "@paperclipai/db";
 
 const SESSION_RETENTION_BLOCKERS_SQL = `
 with input as (
@@ -73,6 +73,7 @@ export type SessionRetentionAssessment = {
 export async function assessSessionRetention(db: Db, sessions: Array<{ key: string; identity: { runId: string; normalizedSessionId: string; environmentLeaseId: string | null }; scopeDigest: string | null }>,
   options: { closedBefore: Date | "infinity"; checkpoint: boolean }): Promise<Map<string, SessionRetentionAssessment>> {
   if (sessions.length === 0) return new Map();
+  recordRawDatabaseStatement(SESSION_RETENTION_BLOCKERS_SQL);
   const rows = await db.$client.unsafe<Array<{ key: string; company_id: string | null; agent_id: string | null; run_ids: string[] | null;
     issue_ids: string[] | null; owner_issue_id: string | null; lease_ids: string[] | null; closed_at: number | null; resumable: boolean; reason: string | null }>>(
     SESSION_RETENTION_BLOCKERS_SQL, [JSON.stringify(sessions.map(session => ({ key: session.key, run_id: session.identity.runId,
