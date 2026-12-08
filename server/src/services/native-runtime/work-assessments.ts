@@ -26,6 +26,8 @@ export async function recordNativeWorkAssessment(input: {
   monitorDelivery?: NativeMonitorDelivery | null;
   /** A persisted schedule can regain settlement authority after a policy repair. */
   monitorWaitAt?: string | null;
+  /** A verified manual clear can settle the wait without changing the work evidence. */
+  monitorWaitCleared?: boolean;
   preservedMonitorWait?: NativePreservedMonitorWait | null;
   supersededMonitorWait?: NativeSupersededMonitorWait | null;
   supersedesAssessmentId?: string | null;
@@ -34,6 +36,7 @@ export async function recordNativeWorkAssessment(input: {
     ...input.assessment,
     ...(input.monitorDelivery ? { monitorDelivery: input.monitorDelivery } : {}),
     ...(input.monitorWaitAt ? { monitorWaitAt: input.monitorWaitAt } : {}),
+    ...(input.monitorWaitCleared ? { monitorWaitCleared: true } : {}),
     ...(input.preservedMonitorWait ? { preservedMonitorWait: input.preservedMonitorWait } : {}),
     ...(input.supersededMonitorWait ? { supersededMonitorWait: input.supersededMonitorWait } : {}),
   } as unknown as Record<string, unknown>;
