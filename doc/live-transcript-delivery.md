@@ -132,6 +132,28 @@ The server does not persist a browser-specific event backlog. Canonical history
 is the recovery source. Execution continues whether there are zero viewers or
 many viewers.
 
+## Cross-process delivery
+
+With `PAPERCLIP_CROSS_PROCESS_WORK=true` outside volume-free mode, company
+WebSockets receive events from the shared PostgreSQL listener. API and
+controller processes receive the same committed stream. Existing in-process
+subscribers and volume-free deployment notifications do not change.
+
+A busy publisher sends at most one notifying commit per 100 ms, using at most
+32 notifications in that commit. Each JSON item is bounded to 7,000 bytes after
+escaping. The receiver reads referenced activity and run-event rows with one
+company-scoped statement per batch when local sockets need those rows. Status
+transitions and other frames without an immutable source travel inline. A frame
+that exceeds one item is split into ordered chunks in the same commit when it
+fits within the batch bound. Socket authorization and redaction still run at
+delivery time.
+
+PostgreSQL notifications are not a durable replay log. After a missed batch,
+listener reconnect, or full delivery queue, the existing socket recovery path
+asks browsers to catch up from authorized reads. Enable this mode only with a
+trusted database: roles that can listen on the database can see inline
+notification payloads.
+
 ## Verification
 
 The delivery tests cover legacy compatibility, authorization/redaction, revoked

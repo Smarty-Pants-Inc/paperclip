@@ -218,7 +218,7 @@ import type { recoveryService } from "../recovery/index.js";
 import type { companySkillService } from "../company-skills.js";
 import type { budgetService, BudgetServiceHooks } from "../budgets.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
-import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
+import { presentStorageFailureMessage, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -2309,6 +2309,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
     if (persistedEvent.disposition === "duplicate") return;
     const seq = persistedEvent.row.seq;
+    const mayRewriteError = event.eventType === "error"
+      && (sanitizedMessage === STORAGE_UNAVAILABLE_MESSAGE || sanitizedMessage === STORAGE_CREDENTIALS_REJECTED_MESSAGE);
 
     publishLiveEvent({
       companyId: run.companyId,
@@ -2328,7 +2330,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         lastEventAt: (progress?.lastEventAt ?? eventAt).toISOString(),
         payload: sanitizedPayload ?? null,
       },
-    });
+    }, mayRewriteError ? undefined : { runEventId: persistedEvent.row.id });
     if (progress && isHeartbeatRunRuntimeStatusActive(run.status)) {
       const status = setHeartbeatRunRuntimeStatus({
         companyId: run.companyId,

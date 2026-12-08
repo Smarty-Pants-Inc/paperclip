@@ -9,6 +9,7 @@ export const DELIVERY_QUEUES = {
   nativeCancellation: "native-cancellation",
   deploymentNotifications: "deployment-notifications",
   liveInvalidations: "live-invalidations",
+  liveEventPublication: "live-event-publication",
   nativeProcessSessions: "native-process-sessions",
   nativeQuestionCancellations: "native-question-cancellations",
   activeExecutionRecovery: "active-execution-recovery",
