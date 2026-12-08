@@ -38,7 +38,6 @@ import {
   saveDraftSubmission,
   clearDraftSubmission,
   settleDraftSubmission,
-  trackStoppedDraftEdit,
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
@@ -483,10 +482,7 @@ export function TaskChatComposer({
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
-  function changeBody(value: string, wholeBoxPaste?: boolean) {
-    if (draftKey && !creation && !queuedEdit && !submittingRef.current && !uncertainSubmission) {
-      trackStoppedDraftEdit(draftKey, bodyRef.current, value, wholeBoxPaste);
-    }
+  function changeBody(value: string) {
     bodyRef.current = value;
     if (creation) {
       creation.onChange(value);
@@ -1411,10 +1407,10 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
-        onChange={(value, wholeBoxPaste) => {
+        onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);
-          changeBody(value, wholeBoxPaste);
+          changeBody(value);
         }}
         placeholder={
           disabled
