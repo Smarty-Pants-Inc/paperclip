@@ -10,10 +10,8 @@ import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { answeredContinuousHeldRun, retainedChatSessionRecoveryBlocked } from "../native-runtime/continuous-session-input.js";
-import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
-  undeliveredContinuationContext, retryStartsFresh } from "../fresh-continuation-retry-fold.js";
+  undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
@@ -3015,7 +3013,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
-    let personRetryQuestionSource: { sourceRunId: string; userId: string } | undefined;
+    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -3032,12 +3030,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (retry.chatActionId ? !chatRetry :
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
-      if (!retry.initiatedBy) personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId };
+      personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
       enrichedContextSnapshot.forceFreshSession = true;
-      // A continuous session otherwise keeps a binding that can never be resumed.
-      if (!retry.initiatedBy && issueId && await retryStartsFresh(db, { companyId: receipt.companyId, sourceRunId: retry.sourceRunId })) {
-        enrichedContextSnapshot.explicitFreshSession = true;
-      }
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
@@ -4247,29 +4241,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (action.evidence.continuationDelivery !== "pending")
               return { kind: "skipped" as const };
-            // Delivery released the issue lock before calling wake. Revalidate
-            // here for EVERY restoration, including historical actions without
-            // freshContinuation.recordedAt, before admitting any new run.
-            if (await retainedChatSessionRecoveryBlocked(tx as unknown as Db, {
-              companyId: issue.companyId, issueId: issue.id, runId: sourceRunId,
-            })) {
-              await settleUnrecoverableExecutions(tx as unknown as Db, new Date(), {
-                restoredAction: { companyId: issue.companyId, id: action.id },
-              });
-              return { kind: "skipped" as const };
-            }
-            if (await answeredContinuousHeldRun(tx as unknown as Db, {
-              companyId: issue.companyId, issueId: issue.id, runId: sourceRunId,
-            })) {
-              await tx.update(issueRecoveryActions).set({ outcome: "cancelled", wakePolicy: null, monitorPolicy: null,
-                resolutionNote: "continuous_held_input_already_answered",
-                evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
-              }).where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
-              await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
-                companyId: issue.companyId, primaryId: action.id, delivery: "invalidated",
-              });
-              return { kind: "skipped" as const };
-            }
             // Under the task lock: a fresh continuation is the task's next run
             // only while nothing else continued it. A run started since it was
             // recorded (active or already finished, from a person's Retry or
@@ -5585,9 +5556,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (wakeCommentId && isAutomaticSteeringWake(reason, enrichedContextSnapshot)) {
               try {
                 const { steerCommittedQueuedComment } = await import("../../modules/wake-queue/index.js");
-                // An agent's comment steers here; a person's goes through the continuous drain (same ACK road).
-                if (!await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId }))
-                  await (await import("../native-runtime/native-continuous-drain.js")).drainPersonCommentAtPost(db, { companyId: agent.companyId, issueId: issueId!, agentId });
+                await steerCommittedQueuedComment(db, { companyId: agent.companyId, issueId: issueId!, agentId, commentId: wakeCommentId });
               } catch (err) {
                 // Closing/Stop/configuration and delivery races retain the exact
                 // durable wake, just as a failed page steer does.

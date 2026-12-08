@@ -3,13 +3,6 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
-import { PER_TURN_KEEPUP_TAKEN_KEY, owedKeptUpDueSql, owedKeptUpRowSql, perTurnKeepUpDueAtSql,
-  readPerTurnKeepUp } from "./per-turn-keepup.js";
-import { logger } from "../middleware/logger.js";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Warm sandbox expiry.
@@ -61,9 +54,7 @@ export function warmWindowEndsAtSql() {
   const window = sql`least(coalesce(
     ${positiveWindowSql(sql`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`)},
     ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS}), ${PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS})`;
-  // A per-turn keep-up owes its stop at the exact due time recorded on the row.
-  return sql`coalesce(${perTurnKeepUpDueAtSql()},
-    (extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS}))`;
+  return sql`(extract(epoch from ${environmentLeases.lastUsedAt}) * 1000 + ${window} + ${WARM_SANDBOX_IDLE_CLOSE_MARGIN_MS})`;
 }
 
 /**
@@ -92,19 +83,9 @@ export function warmSandboxExpiryCandidateCondition() {
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
     sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
       and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
-    // Another row on the same box holds it, except a row that itself only
-    // still owes its per-turn keep-up stop: the box's stop runs once, when its
-    // LAST owed row is due (latest due; ties by id) and no run is starting on
-    // any owed row's task, and settles every owed row on the box.
     sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
-      and other.status in ('active', 'retained', 'pending_cleanup')
-      and (not ${owedKeptUpRowSql({ status: sql.raw("other.status"), metadata: sql.raw("other.metadata") })}
-        or ${owedKeptUpDueSql(sql.raw("other.metadata"))} > ${warmWindowEndsAtSql()}
-        or (${owedKeptUpDueSql(sql.raw("other.metadata"))} = ${warmWindowEndsAtSql()} and other.id > ${environmentLeases.id})
-        or (other.issue_id is not null and exists (select 1 from heartbeat_runs starting
-          where starting.company_id = other.company_id and starting.status = 'running'
-          and (starting.issue_id = other.issue_id or starting.native_issue_id = other.issue_id)))))`,
+      and other.status in ('active', 'retained', 'pending_cleanup'))`,
     sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
       and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
       and ${environmentLeases.issueId} is not null
@@ -133,18 +114,10 @@ export async function stopWarmSandboxesPastWindow(db: Db, now = new Date()): Pro
   for (const { lease, endsAt } of due) {
     // The stop intent is a compare-and-swap on the exact retained row, so a run
     // that reacquired the sandbox since this read keeps it.
-    const keepUp = readPerTurnKeepUp(lease.metadata);
-    const keptUp = keepUp !== null || isRecord(lease.metadata?.[PER_TURN_KEEPUP_TAKEN_KEY]);
     const prepared = await prepareSupersededWarmSandboxStop(db, lease, {
       [WARM_WINDOW_EXPIRED_KEY]: true, warmWindowEndedAt: new Date(Number(endsAt)).toISOString(),
-      ...(keptUp ? { perTurnKeepUpDue: true } : {}),
     });
     if (prepared) stopping++;
-    if (prepared && keptUp) {
-      const lateMs = Math.max(0, now.getTime() - Number(endsAt));
-      logger.info({ leaseId: lease.id, dueAt: new Date(Number(endsAt)).toISOString(), late: lateMs > 60_000, lateMs,
-        taken: keepUp === null }, "deferred stop run");
-    }
   }
   return { stopping };
 }

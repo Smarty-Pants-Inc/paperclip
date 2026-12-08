@@ -14,7 +14,10 @@ import {
   eq,
   getTableColumns,
   gt,
+  isNotNull,
   isNull,
+  notExists,
+  notInArray,
   or,
   sql,
 } from "drizzle-orm";
@@ -33,7 +36,7 @@ import {
   workspaceRestoreFailureCodesSql,
   issues,
 } from "@paperclipai/db";
-import { notFound } from "../../errors.js";
+import { conflict, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerAdapter } from "../../adapters/index.js";
 import type {
@@ -1198,10 +1201,6 @@ export function createHeartbeatRunState(db: Db) {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode, nativePhase: heartbeatRuns.nativePhase,
-      // The lifecycle the run selected, as saved on its row at runtime selection.
-      // Per-turn keep-up reads it on a release road that is not the run's own teardown.
-      nativeLifecycleMode: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,session,lifecyclePolicy,mode}'`,
-      nativeResourceDisposition: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'nativeResourceDisposition'`,
     }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0] ?? null);
   }
 
@@ -2083,8 +2082,8 @@ export function createHeartbeatRunState(db: Db) {
       };
     },
 
-    listEvents: (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) =>
-      db
+    listEvents: async (runId: string, afterSeq = 0, limit = 200, conversationOnly = false) => {
+      const events = await db
         .select(conversationOnly ? conversationEventColumns(runId) : getTableColumns(heartbeatRunEvents))
         .from(heartbeatRunEvents)
         .where(
@@ -2095,7 +2094,22 @@ export function createHeartbeatRunState(db: Db) {
           ),
         )
         .orderBy(asc(heartbeatRunEvents.seq))
-        .limit(Math.max(1, Math.min(limit, 1000))),
+        .limit(Math.max(1, Math.min(limit, 1000)));
+      if (events.length || afterSeq !== 0) return events;
+
+      // A filtered page can be empty even when all saved activity is intact.
+      const [missing] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        isNotNull(heartbeatRuns.finishedAt),
+        notInArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+        gt(heartbeatRuns.nextEventSeq, 1),
+        notExists(db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+          .where(eq(heartbeatRunEvents.runId, runId))),
+      )).limit(1);
+      if (missing) throw conflict("Saved run activity is missing", { code: "native_run_activity_missing" });
+      return events;
+    },
 
     getRetryExhaustedReason: async (runId: string) => {
       const row = await db

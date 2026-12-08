@@ -1,0 +1,184 @@
+import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { parseObject } from "../../adapters/utils.js";
+import { isUuidLike } from "@paperclipai/shared";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
+import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
+import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
+import { currentConversationCommentCondition } from "../agent-conversations.js";
+import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql } from "../queued-comment-delivery.js";
+import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
+
+/** Settle passive receipts on delivery proof, independently of the run outcome. */
+async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
+  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  const person = issue.conversationUserId ?? run.responsibleUserId;
+  if (!person || run.responsibleUserId !== person || issue.assigneeAgentId !== run.agentId ||
+      issue.executionRunId && issue.executionRunId !== run.id ||
+      issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
+        run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
+  const wakes = await tx.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
+    // Never settle an ordinary wake, or even a marker without our source receipt key.
+    sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
+    issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
+    sql`exists (select 1 from ${heartbeatRuns} source_run
+      where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
+        and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
+        and source_run.status = 'failed'
+        and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
+  )).orderBy(asc(agentWakeupRequests.id)).for("update");
+  const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
+  if (!ids.length) return;
+  // Requested opening IDs, an unaccepted seal, and an uncited history read
+  // do not prove delivery. A later Stop does not revoke an accepted seal,
+  // whether its own release or a later run's release settles the receipt.
+  const delivered = await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
+    .from(heartbeatRuns).innerJoin(issueComments, and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
+      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
+      sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
+    )).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.responsibleUserId, person), isNotNull(heartbeatRuns.finishedAt),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
+      issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
+      sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
+        ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
+      sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
+        or ${readAndCitedCommentSql(heartbeatRuns)})`,
+    )).orderBy(issueComments.id, heartbeatRuns.id);
+  const owners = new Map(delivered.map(row => [row.id, row.runId]));
+  const now = new Date();
+  for (const wake of wakes) {
+    const original = queuedCommentIdsFromWakePayload(wake.payload);
+    const left = original.filter(id => !owners.has(id));
+    if (left.length === original.length) continue;
+    const runs = new Set(original.flatMap(id => owners.get(id) ?? []));
+    await tx.update(agentWakeupRequests).set({ updatedAt: now,
+      ...(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left) } : {
+        // Coalesced wakes require one target run for idle sleep. Split delivery
+        // has no single target, but every ID has already been delivered.
+        status: runs.size === 1 ? "coalesced" : "completed", finishedAt: now,
+        runId: runs.size === 1 ? [...runs][0] : null,
+      }),
+    }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
+  }
+}
+
+/** Issue-release hook: settle proved Pi input, or park input from a failed start. */
+export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
+  const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
+    ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+  if (!source?.issueId) return;
+  await db.transaction(async tx => {
+    // Serialize issue ownership without blocking a run event writer's FK KEY SHARE.
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.id, source.issueId!),
+      eq(issues.companyId, scope.companyId))).for("no key update");
+    const [row] = await tx.select({ run: heartbeatRuns, config: agents.adapterConfig }).from(heartbeatRuns)
+      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
+      .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
+      .for("update", { of: heartbeatRuns });
+    if (!issue || !row || row.config.provider !== "pi_rpc") return;
+    if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
+    if (row.run.status !== "failed") return;
+    const result = parseObject(row.run.resultJson);
+    const contextSnapshot = parseObject(row.run.contextSnapshot);
+    // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
+    // stock execution-evidence fence: a setup error label alone proves nothing.
+    const recovery = parseObject(result.executionRecovery);
+    const inheritedProcess = typeof row.run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
+    const preDispatch = recovery.providerWorkStarted !== true &&
+      (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result)) &&
+      !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
+      !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
+      !(await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+        eq(nativeRunResults.companyId, scope.companyId), eq(nativeRunResults.runId, scope.id))).limit(1)).length;
+    if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
+        issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
+        contextSnapshot.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
+    // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
+    if (parseObject(result.personStop).requestedAt !== undefined) return;
+    // One handback per failed run: its receipt's key is the record (this run's row lock serializes the check).
+    if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return;
+    const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(value => {
+      const ids = parseObject(value).questionCommentIds;
+      return Array.isArray(ids) ? ids : [];
+    }));
+    // A comment a person's Stop handed back to the input box is the person's to send again, never the next run's.
+    const returned = parseObject(result.personStop).returned;
+    if (Array.isArray(returned)) for (const id of returned) answered.add(id);
+    const inherited = parseObject(result.continuedSessionInput);
+    const inheritedIds = inherited.runId === row.run.id && inherited.sessionId === row.run.nativeSessionId && Array.isArray(inherited.commentIds)
+      ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [];
+    let ids = [...new Set([
+      ...Object.entries(parseObject(result.queuedSteeringAcknowledgements))
+        .filter(([, receipt]) => parseObject(receipt).status === "acknowledged")
+        .sort((a, b) => String(parseObject(a[1]).acknowledgedAt).localeCompare(String(parseObject(b[1]).acknowledgedAt)))
+        .map(([id]) => id),
+      ...inheritedIds,
+    ])].filter(id => !answered.has(id));
+    const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
+        eq(agentWakeupRequests.id, row.run.wakeupRequestId))) : [];
+    ids = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), contextSnapshot.wakeCommentId,
+      ...queuedCommentIdsFromWakePayload(wake?.payload), wake?.payload?.commentId,
+      parseObject(wake?.payload?._paperclipWakeContext).wakeCommentId,
+      ...(readFirstTurnQueuedInputReceipt(row.run)?.commentIds ?? []), ...ids])]
+      .filter((id): id is string => typeof id === "string" && isUuidLike(id) && !answered.has(id));
+    // A successor already admitted under this issue lock owns its input. A
+    // prior handback or ordinary deferred wake also keeps its exact receipt.
+    const owners = await tx.select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, row.run.agentId),
+        ne(heartbeatRuns.id, scope.id), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+        sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+          ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`));
+    const owned = new Set(owners.flatMap(owner => [
+      ...queuedCommentIdsFromRunContext(owner.context),
+      ...(typeof owner.context?.wakeCommentId === "string" ? [owner.context.wakeCommentId] : []),
+      ...(Array.isArray(parseObject(parseObject(owner.context).firstTurnQueuedInput).commentIds)
+        ? parseObject(parseObject(owner.context).firstTurnQueuedInput).commentIds as string[] : []),
+      ...Object.keys(parseObject(parseObject(owner.result).queuedSteeringAcknowledgements)),
+    ]));
+    const pending = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
+    for (const wake of pending) for (const id of queuedCommentIdsFromWakePayload(wake.payload)) owned.add(id);
+    const delivered = await deliveredQueuedCommentIds(tx, { companyId: scope.companyId, issueId: issue.id,
+      agentId: row.run.agentId, commentIds: ids });
+    // Messages, not the system retry's requester, carry the person's authority.
+    // Re-read authors/generation/boundary and chronology, never arbitrary IDs
+    // copied into a run context. Stop-returned inputs were removed above.
+    const person = issue.conversationUserId ?? row.run.responsibleUserId;
+    const comments = ids.length && person ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
+      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
+      sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
+    )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
+    ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
+    if (!ids.length) return;
+    const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
+      wakeReason: "issue_commented", forceFreshSession: false,
+      ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
+    }, ids);
+    await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
+      source: "issue", triggerDetail: "comment", reason: "issue_commented",
+      status: "deferred_issue_execution",
+      // This is a pending input receipt, not another automatic start. Only the
+      // existing bounded retry scheduler (or the person's next message/Retry)
+      // may start a successor; its first turn claims these saved inputs.
+      payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
+        preDispatchInputOnly: true, preDispatchSourceRunId: scope.id }, ids),
+      requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
+      idempotencyKey: `continuous-unanswered:${scope.id}` });
+  });
+}

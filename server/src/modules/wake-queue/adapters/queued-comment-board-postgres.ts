@@ -1,7 +1,6 @@
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
-import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
@@ -24,9 +23,7 @@ import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionRespo
 import type { QueuedCommentActor, QueuedCommentSteeringPort, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
-import { continuousSessionAcknowledgedCommentIds, reconcileContinuousSessionInput } from "../../../services/native-runtime/continuous-session-input.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
-import { resolveSessionContinuity } from "../../../services/native-runtime/continued-session.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -196,11 +193,10 @@ async function queueCommentsForWake(
 /** Release an idle hold for deferred work that cannot be person-message steering.
  * Keep every wake untouched: ordinary terminal cleanup/admission delivers it. */
 export async function closeConversationResetHold(executor: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
-  const [current] = await executor.select({ issue: issues, runId: heartbeatRuns.id, run: heartbeatRuns, config: agents.adapterConfig, agentStatus: agents.status }).from(issues)
+  const [current] = await executor.select({ issue: issues, runId: heartbeatRuns.id }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId),
       eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.agentId, issues.conversationAgentId),
       eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native")))
-    .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, issues.companyId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId))).limit(1);
   if (!current?.issue.conversationAgentId || current.issue.conversationState !== "active") return false;
   // The board snapshot intentionally hides automation wakes and prefers person
@@ -216,26 +212,9 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     if (queuedInteractionId(wake.payload)) return closeHeldNativeTurn(current.runId);
     const comments = await queueCommentsForWake(executor, scope.issueId, wake, null);
     const head = comments[0];
-    // Transfer agent input only when the continuous drain can actually take it.
-    // Otherwise stock close/release admission owns this unchanged wake.
     if (head && isAutomaticSteeringComment(head, current.issue.conversationAgentId) &&
         isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext))) {
       if (!head.authorAgentId) continue;
-      if (current.issue.assigneeAgentId === current.issue.conversationAgentId &&
-          current.run.contextSnapshot?.conversationSessionGeneration === current.issue.conversationSessionGeneration &&
-          !agentRunWritesRevoked(current.run) && !current.run.resultJson?.personStop &&
-          Object.keys((current.run.resultJson?.continuousReplies ?? {}) as object).length > 0 &&
-          current.config.provider === "pi_rpc" &&
-          resolveSessionContinuity("pi_rpc", current.config.sessionContinuity) === "continuous" &&
-          !["paused", "terminated", "pending_approval", "error"].includes(current.agentStatus)) {
-        const board = await readBoardQueuedComments({ executor, issue: current.issue, activeRun: current.run,
-          actor: { actorType: "agent", actorId: head.authorAgentId, agentId: head.authorAgentId,
-            runId: head.createdByRunId ?? null, agentApiKeyId: null },
-          queueState: { wake, state: "deferred", queueRun: null } });
-        if (board.steeringDisposition === "available" &&
-            (!board.executionWait || board.executionWait.reason === "execution_recovery") &&
-            !board.entries.some(entry => entry.source?.requiresFreshSession)) continue;
-      }
     }
     return closeHeldNativeTurn(current.runId);
   }
@@ -263,16 +242,12 @@ export async function readBoardQueuedComments(input: {
     : null;
   // Messages the active run took into its first turn are no longer queued.
   const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
-  const acknowledgedBySession = input.activeRun && wake
-    ? await continuousSessionAcknowledgedCommentIds(input.executor, {
-      companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id,
-    }) : new Set<string>();
   const comments = (await queueCommentsForWake(
     input.executor,
     input.issue.id,
     wake,
     response,
-  )).filter((comment) => !claimedByFirstTurn.has(comment.id) && !acknowledgedBySession.has(comment.id));
+  )).filter((comment) => !claimedByFirstTurn.has(comment.id));
   const assignedAgent = input.issue.assigneeAgentId
     ? await input.executor
         .select({ adapterType: agents.adapterType })
@@ -480,9 +455,6 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: { requireQue
     isDeliveryUncertain: steeringDeliveryIsUncertain,
 
     async withLockedTarget(input, apply) {
-      await reconcileContinuousSessionInput(db, {
-        companyId: input.issue.companyId, issueId: input.issue.id, runId: input.targetRunId,
-      });
       return db.transaction(async (tx) => {
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;

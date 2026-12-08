@@ -199,6 +199,18 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     expect(rest.map(e => e.seq)).toEqual([5, 6, 7, 8, 9]);
     expect(JSON.stringify([...first, ...rest])).not.toContain("large tool arguments");
     expect(await service.listEvents(runId)).toHaveLength(10);
+    expect(await service.listEvents(runId, 10, 1000, true)).toEqual([]);
+
+    const emptyRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: emptyRunId, companyId, agentId, runtimeMode: "native",
+      status: "succeeded", finishedAt: new Date(), nextEventSeq: 2 });
+    await expect(service.listEvents(emptyRunId, 0, 1000, true)).rejects.toMatchObject({
+      status: 409, details: { code: "native_run_activity_missing" },
+    });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: emptyRunId, seq: 1, eventType: "lifecycle" });
+    expect(await service.listEvents(emptyRunId, 0, 1000, true)).toEqual([]);
+    expect(await service.listEvents(emptyRunId)).toHaveLength(1);
+
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "succeeded", createdAt: new Date(Date.now() + 1000) });
     const activity = activityService(db);
     await db.insert(activityLog).values(Array.from({ length: 55 }, () => ({
