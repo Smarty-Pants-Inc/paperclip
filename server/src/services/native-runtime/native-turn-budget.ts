@@ -555,24 +555,28 @@ export function assertNativeQueuedTurnBound(runId: string, envelope: object, que
       : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });
   }
 }
-/** Shorten only saved finals with an exact read-back locator. Other handoff rows stay whole. */
-export function shortenNativeHandoffFinals(handoff: string, issueId: string, room: number): string {
-  const split = handoff.lastIndexOf("\n");
+/** Older replies are optional in a whole fresh handoff. Leave every other row intact. */
+export function shortenNativeHandoffFinals(handoff: string, issueId: string, fits: (candidate: string) => boolean): string {
+  const packetStart = handoff.lastIndexOf("\n") + 1;
   let packet: Record<string, unknown>;
-  try { packet = record(JSON.parse(handoff.slice(split + 1))); } catch { return handoff; }
-  if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(packet.entries)) return handoff;
+  try { packet = record(JSON.parse(handoff.slice(packetStart))); } catch { return handoff; }
+  if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(packet.entries) ||
+    typeof packet.omittedMessages !== "number" || !Number.isSafeInteger(packet.omittedMessages) || packet.omittedMessages < 0) return handoff;
   const entries = packet.entries.slice();
-  const note = "Earlier agent finals marked as omitted can be retrieved with call_api, operationId=\"GET /api/heartbeat-runs/{runId}/events\", using the saved runId and query (view=conversation, afterSeq=sequence-1, limit=1).";
+  const note = "Earlier agent replies marked below were omitted for size. If you need an omitted reply and it is unavailable, say so rather than guess.";
+  const prefix = `${handoff.slice(0, packetStart)}${note}\n`;
   let shortened = handoff;
+  // Whole packets already order replies oldest first. Omission counts refer to
+  // absent rows, not these retained rows whose bodies are marked as omitted.
   for (let i = 0; i < entries.length; i++) {
     const entry = record(entries[i]);
-    if (entry.kind !== "agent_reply" || typeof entry.runId !== "string" || !Number.isSafeInteger(entry.sequence) ||
-      typeof entry.body !== "string" || commandTextBytes(entry.body) <= 256) continue;
-    entries[i] = { ...entry, body: "[Saved agent final omitted for size]", truncated: true };
-    shortened = `${handoff.slice(0, split)}\n${note}\n${JSON.stringify({ ...packet, truncated: true, entries })}`;
-    if (commandTextBytes(shortened) <= room) break;
+    if (entry.kind !== "agent_reply" || typeof entry.body !== "string" || commandTextBytes(entry.body) <= 256) continue;
+    entries[i] = { ...entry, body: "[Earlier agent reply omitted for size]", truncated: true };
+    shortened = prefix + JSON.stringify({ ...packet, truncated: true, entries });
+    if (fits(shortened)) return shortened;
   }
-  return commandTextBytes(shortened) < commandTextBytes(handoff) ? shortened : handoff;
+  // The caller can still combine this reduction with its existing wake fit.
+  return shortened;
 }
 
 type FitComposedTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number) => Record<string, unknown> | undefined;
