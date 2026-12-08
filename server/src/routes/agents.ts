@@ -18,7 +18,7 @@ import { cancellationRequestId } from "../services/native-runtime/native-cancell
 import { claimedAdapterType } from "../services/conversation-continuation.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
 import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
-import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
+import { assertEnabledHireAdapter, assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
@@ -179,7 +179,6 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@paperclipai/shared";
-import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
@@ -194,7 +193,6 @@ import {
   detectAdapterModel,
   findActiveServerAdapter,
   findServerAdapter,
-  listServerAdapters,
   listAdapterModels,
   refreshAdapterModels,
   requireServerAdapter,
@@ -2003,16 +2001,7 @@ export function agentRoutes(
         );
       }
     }
-    const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
-    if (!disabled.has(adapterType)) return adapterType;
-    const available = listServerAdapters()
-      .map((a) => a.type)
-      .filter((t) => !disabled.has(t))
-      .sort();
-    throw unprocessable(
-      `Adapter "${adapterType}" is not available on this instance. `
-      + `Available adapters: ${available.length > 0 ? available.join(", ") : "(none configured)"}`,
-    );
+    return assertEnabledHireAdapter(db, adapterType);
   }
 
   async function assertFreshPaperclipRunnerProvider(

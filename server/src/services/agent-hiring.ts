@@ -18,9 +18,25 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
-import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { normalizePiHireConfig } from "../adapters/pi-model-selection.js";
+import { assertEnabledHireAdapter, resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+
+export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Record<string, unknown>, pending?: AgentHireRecord | null) {
+  const proposal = { ...pending, ...configPatchFromApprovalPayload(payload) };
+  if (pending === undefined) proposal.adapterType = String(payload.adapterType ?? "process");
+  if (proposal.adapterType !== "paperclip_runner" || proposal.adapterConfig?.provider !== "pi_rpc") return;
+  if (pending !== undefined && (!pending || pending.companyId !== companyId || pending.status !== "pending_approval")) {
+    throw unprocessable("The proposed hire no longer has a pending agent in this company.");
+  }
+  const selection = await resolveNewAgentRunnerForCompany(db, companyId, {
+    adapterType: proposal.adapterType, defaultEnvironmentId: proposal.defaultEnvironmentId,
+    adapterConfig: normalizePiHireConfig(proposal.adapterConfig),
+  });
+  await assertEnabledHireAdapter(db, selection.adapterType);
+  return { ...selection, defaultEnvironmentId: proposal.defaultEnvironmentId };
+}
 
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   assertNoInitialAgentInteractionPermissions(input.permissions);

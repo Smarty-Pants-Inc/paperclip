@@ -452,6 +452,14 @@ export async function assertRunnerTaskEnvironmentSupportsHarness(db: Db, company
   }
 }
 
+export async function assertEnabledHireAdapter(db: Db, adapterType: string) {
+  const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
+  if (!disabled.has(adapterType)) return adapterType;
+  const available = listServerAdapters().map(a => a.type).filter(t => !disabled.has(t)).sort();
+  throw unprocessable(`Adapter "${adapterType}" is not available on this instance. `
+    + `Available adapters: ${available.length > 0 ? available.join(", ") : "(none configured)"}`);
+}
+
 export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & {
   defaultEnvironmentId?: string | null;
   pluginWorkers?: PluginRunnerTaskWorkers;
