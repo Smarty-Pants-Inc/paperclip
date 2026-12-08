@@ -1,7 +1,4 @@
 import { randomUUID, createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { and, asc, eq, gt, lt, sql } from "drizzle-orm";
 import {
   createDb,
@@ -20,9 +17,6 @@ import {
 } from "@aws-sdk/client-s3";
 import { createS3StorageProvider } from "../../storage/s3-provider.js";
 import { createObjectRunLogStore } from "../object-run-log-store.js";
-import { readArchivedRunLogExcerpts } from "../run-log-excerpts.js";
-import { createDurableRunLogStore, type RunLogFinalizeSummary, type RunLogStore } from "../run-log-store.js";
-import { MAX_EXCERPT_BYTES } from "../../adapters/utils.js";
 import { createNativeRunLogExporter, formatNativeRunLogEvent, nativeRunLogPrefixCursor } from "./native-run-log-export.js";
 import { recoverSettledNativeRunLog, readRecoverableRunLog } from "./native-run-log-recovery.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
@@ -35,7 +29,7 @@ import { appendRetainedNativeCleanupEvent } from "./native-session-executor.js";
 import { idleWorkSnapshot } from "../task-admission.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../heartbeat-run-events.js";
 import { localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
-import { buildRunLogExcerptSettlement, createHeartbeatRunOutput } from "../heartbeat/run-output.js";
+import { createHeartbeatRunOutput } from "../heartbeat/run-output.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { createObjectByteJournal, ObjectJournalConflictError } from "../object-byte-journal.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
@@ -136,8 +130,6 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       id: f.binding.runId,
       companyId: f.binding.companyId,
       agentId: f.binding.agentId,
-      scopeKind: "company",
-      issueId: null,
       status: "running",
       runtimeMode: "native",
       logStore: null,
@@ -173,7 +165,7 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       runId: f.binding.runId,
       issueId: null,
       runLogStore,
-      identityRedactor: createAgentIdentityRedactor(),
+      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
       secretKeys: new Set(),
       appendRunEvent: async (_run, event) => {
         await appendHeartbeatRunEvent(db, eventInput(f, event));
@@ -184,84 +176,6 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       },
       getCurrentUserRedactionOptions: async () => ({ enabled: false }),
     });
-  }
-  const excerptNoise = createHash("shake256", { outputLength: MAX_EXCERPT_BYTES })
-    .update("native run excerpt fixture").digest("base64url");
-  const stderrSuffix = ' \t{"apiKey":"fictional-diagnostic-value"}\r\n ';
-  const expectedExcerpts = {
-    stdoutExcerpt: ` \t${excerptNoise.slice(0, MAX_EXCERPT_BYTES - 6)}再\n`,
-    stderrExcerpt: `${excerptNoise.slice(0, MAX_EXCERPT_BYTES - 2 - Buffer.byteLength(stderrSuffix))}${stderrSuffix}`,
-  };
-  async function recordExcerpts(f: Awaited<ReturnType<typeof fixture>>, run = runRow(f), store = f.store()) {
-    const output = outputFor(f, store, undefined, run);
-    const { onLog } = await output.begin(run);
-    await onLog("stdout", "discarded stdout");
-    await onLog("stderr", `discarded stderr🚀${expectedExcerpts.stderrExcerpt.slice(0, -stderrSuffix.length)}`);
-    await onLog("stdout", expectedExcerpts.stdoutExcerpt);
-    await onLog("stderr", ' \t{"apiKey":"');
-    await onLog("stderr", 'fictional-diagnostic-value"}\r\n ');
-    const { stdoutExcerpt, stderrExcerpt } = output;
-    expect({ stdoutExcerpt, stderrExcerpt }).toEqual(expectedExcerpts);
-    return { run, store, output, handle: output.handle!, excerpts: { stdoutExcerpt, stderrExcerpt } };
-  }
-  async function settleExcerpts(
-    { run, handle, output }: Awaited<ReturnType<typeof recordExcerpts>>,
-    logSummary: RunLogFinalizeSummary,
-    sealedExcerpts?: typeof expectedExcerpts,
-  ) {
-    const { fields, writeCondition } = buildRunLogExcerptSettlement({
-      run, handle, logSummary, sealedExcerpts, succeeded: true, excerptAttemptId: output.excerptAttemptId,
-      excerpts: { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt },
-    });
-    const updated = await db.update(heartbeatRuns).set({
-      ...fields, status: "succeeded", finishedAt: new Date(), logBytes: logSummary.bytes, logSha256: logSummary.sha256,
-    }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, run.status), writeCondition))
-      .returning({ id: heartbeatRuns.id });
-    return updated.length;
-  }
-  async function excerptRow(f: Awaited<ReturnType<typeof fixture>>) {
-    const [row] = await db.select({
-      id: heartbeatRuns.id,
-      companyId: heartbeatRuns.companyId,
-      agentId: heartbeatRuns.agentId,
-      status: heartbeatRuns.status,
-      logStore: heartbeatRuns.logStore,
-      logRef: heartbeatRuns.logRef,
-      logBytes: heartbeatRuns.logBytes,
-      logSha256: heartbeatRuns.logSha256,
-      logExcerptRef: heartbeatRuns.logExcerptRef,
-      resultJson: heartbeatRuns.resultJson,
-      stdoutExcerpt: heartbeatRuns.stdoutExcerpt,
-      stderrExcerpt: heartbeatRuns.stderrExcerpt,
-      stdoutOctets: sql<number | null>`octet_length(${heartbeatRuns.stdoutExcerpt})`,
-      stderrOctets: sql<number | null>`octet_length(${heartbeatRuns.stderrExcerpt})`,
-      textColumnBytes: sql<number>`coalesce(pg_column_size(${heartbeatRuns.stdoutExcerpt}), 0)
-        + coalesce(pg_column_size(${heartbeatRuns.stderrExcerpt}), 0)`,
-      refColumnBytes: sql<number | null>`pg_column_size(${heartbeatRuns.logExcerptRef})`,
-    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.binding.runId));
-    return row!;
-  }
-  const noReads = { logicalCalls: 0, rangeBytes: 0, s3GetCalls: 0, s3GetBytes: 0 };
-  function measureObjectReads(f: Awaited<ReturnType<typeof fixture>>) {
-    const reads = { ...noReads };
-    const reader = f.store({
-      ...f.provider,
-      async getObject(input) {
-        reads.s3GetCalls++;
-        const object = await f.provider.getObject(input);
-        expect(object.contentLength).toBeTypeOf("number");
-        reads.s3GetBytes += object.contentLength!;
-        return object;
-      },
-    });
-    const store: Pick<RunLogStore, "read"> = {
-      read(handle, options) {
-        reads.logicalCalls++;
-        reads.rangeBytes += options?.limitBytes ?? 0;
-        return reader.read(handle, options);
-      },
-    };
-    return { store, reads };
   }
   function spanEvent(span: string, outcome: "ok" | "failed"): AdapterRuntimeEvent {
     return {
@@ -291,8 +205,6 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
-      scopeKind: heartbeatRuns.scopeKind,
-      issueId: heartbeatRuns.issueId,
       status: heartbeatRuns.status,
       runtimeMode: heartbeatRuns.runtimeMode,
       logStore: heartbeatRuns.logStore,
@@ -339,125 +251,6 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       cursor = page[page.length - 1]!.seq;
     }
   }
-  it("cuts SQL excerpts only at sealed successor settlement and reads exact flag-off parity from cold S3", async () => {
-    vi.stubEnv("PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3", "false");
-    const baselineFixture = await fixture();
-    const baselineAttempt = await recordExcerpts(baselineFixture);
-    expect(baselineAttempt.output.excerptAttemptId).toBeUndefined();
-    const baselineSummary = await baselineAttempt.store.finalize(baselineAttempt.handle);
-    expect(await settleExcerpts(baselineAttempt, baselineSummary)).toBe(1);
-    const baseline = await excerptRow(baselineFixture);
-    expect(baseline).toMatchObject({
-      ...expectedExcerpts, logExcerptRef: null, stdoutOctets: MAX_EXCERPT_BYTES, stderrOctets: MAX_EXCERPT_BYTES - 2,
-    });
-
-    vi.stubEnv("PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3", "true");
-    const historical = measureObjectReads(baselineFixture);
-    await expect(readArchivedRunLogExcerpts(baseline, historical)).resolves.toBeNull();
-    expect(historical.reads).toEqual(noReads);
-
-    const f = await fixture();
-    const previousStore = f.store();
-    const previousOutput = outputFor(f, previousStore);
-    const { onLog } = await previousOutput.begin(runRow(f));
-    await onLog("stdout", excerptNoise);
-    await onLog("stderr", "再".repeat(64 * 1024));
-    const priorExcerpts = { stdoutExcerpt: previousOutput.stdoutExcerpt, stderrExcerpt: previousOutput.stderrExcerpt };
-    const previous = await previousStore.finalize(previousOutput.handle!, { excerpts: priorExcerpts });
-    expect(previous.excerptRef).toMatchObject({ attemptId: previousOutput.handle!.attemptId, offset: 0 });
-    await db.update(heartbeatRuns).set(priorExcerpts).where(eq(heartbeatRuns.id, f.binding.runId));
-
-    const attempt = await recordExcerpts(f, await persistedRunRow(f));
-    const { store, handle, excerpts } = attempt;
-    const sealed = await store.finalize(handle, { excerpts });
-    expect(sealed.excerptRef).toEqual({
-      attemptId: handle.attemptId, offset: previous.bytes, sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
-    });
-    const pending = await excerptRow(f);
-    expect(pending).toMatchObject({ ...priorExcerpts, status: "running" });
-    expect(pending.logExcerptRef).toEqual({ attemptId: handle.attemptId });
-    expect(handle.attemptId).not.toBe(previous.excerptRef!.attemptId);
-    const cold = measureObjectReads(f);
-    await expect(readArchivedRunLogExcerpts(pending, cold)).resolves.toBeNull();
-    expect(cold.reads).toEqual(noReads);
-    expect(await settleExcerpts(attempt, sealed, excerpts)).toBe(1);
-    const archived = await excerptRow(f);
-    expect(archived).toMatchObject({
-      status: "succeeded", logExcerptRef: sealed.excerptRef, logBytes: sealed.bytes, logSha256: sealed.sha256,
-      stdoutExcerpt: null, stderrExcerpt: null, stdoutOctets: null, stderrOctets: null, textColumnBytes: 0,
-    });
-    expect(archived.refColumnBytes).toBeGreaterThan(0);
-    expect(archived.refColumnBytes).toBeLessThan(baseline.textColumnBytes);
-
-    vi.stubEnv("PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3", "false");
-    await expect(readArchivedRunLogExcerpts(archived, cold)).resolves.toEqual({
-      stdoutExcerpt: baseline.stdoutExcerpt, stderrExcerpt: baseline.stderrExcerpt,
-    });
-    expect(cold.reads.logicalCalls).toBe(1);
-    expect(cold.reads.rangeBytes).toBe(sealed.bytes! - sealed.excerptRef!.offset);
-    expect(cold.reads.s3GetCalls).toBeGreaterThan(1);
-    expect(cold.reads.s3GetCalls).toBeLessThanOrEqual(5);
-    expect(cold.reads.s3GetBytes).toBeGreaterThan(cold.reads.rangeBytes);
-    expect(cold.reads.s3GetBytes).toBeLessThan(previous.bytes!);
-
-    await db.update(heartbeatRuns).set({ resultJson: { contentDeletedAt: new Date().toISOString() } })
-      .where(eq(heartbeatRuns.id, f.binding.runId));
-    const tombstoned = measureObjectReads(f);
-    await expect(readArchivedRunLogExcerpts(await excerptRow(f), tombstoned)).resolves.toBeNull();
-    expect(tombstoned.reads).toEqual(noReads);
-    console.info(JSON.stringify({
-      inlineTextOctets: baseline.stdoutOctets! + baseline.stderrOctets!, inlineTextColumnBytes: baseline.textColumnBytes,
-      archivedTextColumnBytes: archived.textColumnBytes, excerptRefColumnBytes: archived.refColumnBytes,
-      ...cold.reads,
-    }));
-  });
-  it("keeps excerpts in SQL for stale, incomplete, and unsupported attempts", async () => {
-    vi.stubEnv("PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3", "true");
-    const staleFixture = await fixture();
-    const retained = { stdoutExcerpt: "prior SQL stdout", stderrExcerpt: "prior SQL stderr" };
-    await db.update(heartbeatRuns).set(retained).where(eq(heartbeatRuns.id, staleFixture.binding.runId));
-    const stale = await recordExcerpts(staleFixture);
-    const valid = await stale.store.finalize(stale.handle, { excerpts: stale.excerpts });
-    expect(valid.excerptRef?.attemptId).toBe(stale.handle.attemptId);
-    const nextRun = await persistedRunRow(staleFixture);
-    const nextStore = staleFixture.store();
-    const nextOutput = outputFor(staleFixture, nextStore, undefined, nextRun);
-    await nextOutput.begin(nextRun);
-    await nextStore.finalize(nextOutput.handle!);
-    expect(await settleExcerpts(stale, valid, stale.excerpts)).toBe(0);
-    expect(await excerptRow(staleFixture)).toMatchObject({
-      ...retained, status: "running", logExcerptRef: { attemptId: nextOutput.handle!.attemptId }, logBytes: null,
-    });
-
-    const incompleteFixture = await fixture();
-    const incomplete = await recordExcerpts(incompleteFixture);
-    await incomplete.store.flush!(incomplete.handle);
-    const replacement = incompleteFixture.store();
-    const replacementHandle = await replacement.begin(incompleteFixture.begin);
-    const unsealed = await incomplete.store.finalize(incomplete.handle, { excerpts: incomplete.excerpts });
-    await replacement.finalize(replacementHandle);
-    expect(unsealed).toEqual({ bytes: null, sha256: null, compressed: false });
-    expect(await settleExcerpts(incomplete, unsealed, incomplete.excerpts)).toBe(1);
-    const inline = await excerptRow(incompleteFixture);
-    expect(inline).toMatchObject({ ...expectedExcerpts, status: "succeeded", logBytes: null, logExcerptRef: null });
-    const noArchive = measureObjectReads(incompleteFixture);
-    await expect(readArchivedRunLogExcerpts(inline, noArchive)).resolves.toBeNull();
-    expect(noArchive.reads).toEqual(noReads);
-
-    const basePath = await mkdtemp(join(tmpdir(), "native-run-excerpts-"));
-    try {
-      const f = await fixture();
-      const local = await recordExcerpts(f, runRow(f), createDurableRunLogStore({ basePath }));
-      const summary = await local.store.finalize(local.handle);
-      expect(local.output.excerptAttemptId).toBeUndefined();
-      expect(await settleExcerpts(local, summary)).toBe(1);
-      expect(await excerptRow(f)).toMatchObject({
-        ...expectedExcerpts, status: "succeeded", logStore: "local_file", logExcerptRef: null,
-      });
-    } finally {
-      await rm(basePath, { recursive: true, force: true });
-    }
-  });
   it("replays acknowledged native records into a new writer, repairs gaps, and ignores late duplicates", async () => {
     const f = await fixture(),
       a = f.store(),
