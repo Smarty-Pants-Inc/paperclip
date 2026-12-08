@@ -5424,9 +5424,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }, issueActivityPublications);
           }
 
-          const retryQuestionCommentIds = personRetryQuestionSource
-            ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
-              { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : [];
+          const carryFrom = personRetryQuestionSource ?? (explicitContinuation && opts.queuedCommentRequestId && opts.requestedByActorId // a saved message that continues a failed run retires that run's Retry, so it carries what that Retry would
+            ? { sourceRunId: explicitContinuation.previousRunId, userId: opts.requestedByActorId, automatic: true, unstopped: true } : undefined);
+          const retryQuestionCommentIds = !carryFrom ? [] : await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, ...carryFrom });
           if (retryQuestionCommentIds.length) Object.assign(enrichedContextSnapshot, withQueuedCommentIdsInRunContext(enrichedContextSnapshot,
             [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
               ...(typeof enrichedContextSnapshot.wakeCommentId === "string" ? [enrichedContextSnapshot.wakeCommentId] : []), ...retryQuestionCommentIds])]));

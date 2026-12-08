@@ -30,10 +30,9 @@ export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyI
 
 /** A Retry is not a new question. Carry each message the source was handed and left unanswered, in the order handed, so the
  * final-reply publisher writes its exact questionCommentIds receipt. A person's Retry of a source whose wake lost its IDs also gets
- * the newest owed question that predates it. A Retry the server requests takes only `held`: Agent Chat outbox receipts bound to a
- * source whose Runner is proven gone before it connected. Never one still in the outbox, or another task's, person's or generation's. */
-export async function personRetryOwedQuestionIds(tx: Db, input: { companyId: string; issueId: string; agentId: string;
-  sourceRunId: string; userId: string; automatic?: boolean }): Promise<string[]> {
+ * the newest owed question that predates it. A Retry the server requests takes only `held`: Agent Chat outbox receipts bound to a source whose Runner is proven gone before it connected.
+ * So does a saved message that continues that source in the Retry's place (`unstopped`), only when the source failed with no person's Stop on it. Never one still in the outbox, or another task's, person's or generation's. */
+export async function personRetryOwedQuestionIds(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean }): Promise<string[]> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
@@ -43,6 +42,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: { companyId: str
     eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
+    input.unstopped ? sql`${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return [];
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
