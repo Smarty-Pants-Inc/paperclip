@@ -17,16 +17,17 @@ export function registerNativeCommandTopics(db: Db): () => void {
   return () => { for (const stop of unsubscribe) stop(); };
 }
 
-const attachmentListeners = new Set<() => void>();
+let attachmentListeners: Set<() => void> | undefined;
 
-export function subscribeNativeCommandOwnerAttachment(wake: () => void): () => void {
-  if (!crossProcessWorkEnabled()) return () => {};
-  attachmentListeners.add(wake);
-  return () => { attachmentListeners.delete(wake); };
+export function subscribeNativeCommandOwnerAttachment(wake: () => void) {
+  if (!crossProcessWorkEnabled()) return undefined;
+  const listeners = attachmentListeners ??= new Set();
+  listeners.add(wake);
+  return () => { listeners.delete(wake); };
 }
 
 export function notifyNativeCommandOwnerAttached() {
-  for (const wake of attachmentListeners) wake();
+  if (attachmentListeners && crossProcessWorkEnabled()) for (const wake of attachmentListeners) wake();
 }
 
 export function notifyNativeCommand(tx: object, topic: DeliveryQueue, runId?: string): Promise<void> {

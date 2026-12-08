@@ -71,5 +71,5 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
   const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment(); await worker.stop(); } };
+  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment?.(); await worker.stop(); } };
 }

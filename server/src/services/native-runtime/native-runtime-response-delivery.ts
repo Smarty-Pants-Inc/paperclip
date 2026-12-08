@@ -17,6 +17,7 @@ import { assertNativeRuntimeRequestResolverAuthorized, NativeRuntimeRequestResol
 type ResponseCommand = {
   commandId: string;
   boardKeyId?: string | null;
+  denialReason?: "native_runtime_response_credential_unknown";
   request: PendingNativeRuntimeRequest;
   actor: NativeRuntimeRequestResolver;
   localImplicit: boolean;
@@ -49,7 +50,7 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
     if (!run || run.runtimeMode !== "native" || run.status !== "running") throw conflict("This runner session is no longer accepting runtime responses.");
     const existing = commands(run.resultJson);
     const prior = existing[key];
-    if (prior) {
+    if (prior && !(crossProcessWorkEnabled() && prior.state === "denied" && prior.denialReason === "native_runtime_response_credential_unknown")) {
       if (prior.fingerprint !== fingerprint) throw conflict("A different response was already submitted for this runtime request.");
       if (prior.state === "denied" || prior.state === "obsolete") throw conflict("This runtime request is no longer actionable.");
       return { commandId: prior.commandId };
@@ -98,6 +99,7 @@ async function authorize(db: Db, command: ResponseCommand) {
   return { pending, actor: { ...command.actor, isInstanceAdmin: admin } };
 }
 class RuntimeResponseObsoleteError extends Error {}
+class RuntimeResponseCredentialUnknownError extends Error {}
 
 export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
   const worker = coordinator.register(DELIVERY_QUEUES.nativeRuntimeResponses, {
@@ -116,7 +118,9 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
         signal.throwIfAborted();
         if (command.state !== "pending" || !activeNativeExecutionRunIds.has(row.id)) continue;
         let state: ResponseCommand["state"] = "queued";
+        let denialReason: ResponseCommand["denialReason"];
         try {
+          if (crossProcessWorkEnabled() && command.boardKeyId === undefined) throw new RuntimeResponseCredentialUnknownError();
           const { resolveNativeRuntimeRequest, NativeRuntimeRequestResolutionError } = await import("./native-session-executor.js");
           try {
             await resolveNativeRuntimeRequest({ runId: row.id, requestId: command.request.requestId,
@@ -134,7 +138,10 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
               pendingRequest: pending, actor, resolution: command.resolution, commandId: command.commandId });
           }
         } catch (error) {
-          if (error instanceof RuntimeResponseObsoleteError) state = "obsolete";
+          if (error instanceof RuntimeResponseCredentialUnknownError) {
+            state = "denied";
+            denialReason = "native_runtime_response_credential_unknown";
+          } else if (error instanceof RuntimeResponseObsoleteError) state = "obsolete";
           else if (error instanceof NativeRuntimeRequestResolutionAuthorizationError) state = "denied";
           else throw error; // The concrete pending command remains retryable.
         }
@@ -144,7 +151,7 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
           const saved = commands(current?.result ?? null);
           if (saved[key]?.commandId !== command.commandId || saved[key]?.state !== "pending") return;
           await tx.update(heartbeatRuns).set({ resultJson: { ...current.result, nativeRuntimeResponses: {
-            ...saved, [key]: { ...saved[key], state },
+            ...saved, [key]: { ...saved[key], state, ...(denialReason && { denialReason }) },
           } }, updatedAt: new Date() }).where(eq(heartbeatRuns.id, row.id));
         });
       }
@@ -153,5 +160,5 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
   const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment(); await worker.stop(); } };
+  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment?.(); await worker.stop(); } };
 }
