@@ -544,12 +544,21 @@ export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queu
  * to pre-seal. Guarded backends measure the actual command before queueing;
  * callers must not infer that guarantee for an unknown backend.
  */
-export function assertNativeQueuedTurnBound(runId: string, envelope: object, queuedInput: string | null, additions?: NativeQueuedTurnAdditions): void | false {
+export function assertNativeQueuedTurnBound(runId: string, envelope: object, queuedInput: string | null, additions?: NativeQueuedTurnAdditions, guardedHandoffIssueId?: string): void | false {
   if (queuedInput === null) return;
   const bytes = nativeQueuedTurnUpperBound(runId, envelope, queuedInput, additions);
   if (!Number.isFinite(bytes)) return false;
   if (bytes > NATIVE_TURN_COMMAND_MAX_BYTES) {
-    const queuedAlone = queuedInput && nativeQueuedTurnUpperBound(runId, envelope, null, additions) <= NATIVE_TURN_COMMAND_MAX_BYTES;
+    const withoutQueued = queuedInput ? nativeQueuedTurnUpperBound(runId, envelope, null, additions) : bytes;
+    const queuedAlone = queuedInput && withoutQueued <= NATIVE_TURN_COMMAND_MAX_BYTES;
+    // Only a caller with the binding issue ID and installed final guard can
+    // defer this history reduction. Keep the same queued prefix and all other
+    // additions in the dry run; the final guard owns the actual rewrite.
+    if (withoutQueued > NATIVE_TURN_COMMAND_MAX_BYTES && guardedHandoffIssueId && additions?.handoff) {
+      const fits = (handoff: string) => nativeQueuedTurnUpperBound(runId, envelope, queuedInput, { ...additions, handoff }) <= NATIVE_TURN_COMMAND_MAX_BYTES;
+      const reduced = shortenNativeHandoffFinals(additions.handoff, guardedHandoffIssueId, fits);
+      if (reduced !== additions.handoff && fits(reduced)) return;
+    }
     throw new NativeTurnPromptExceedsCommandBoundError(queuedAlone
       ? { kind: "queued_input", bytes: commandTextBytes(queuedInput!), remedies: nativePromptRefusalRemedies("queued_input") }
       : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });
@@ -562,20 +571,38 @@ export function shortenNativeHandoffFinals(handoff: string, issueId: string, fit
   try { packet = record(JSON.parse(handoff.slice(packetStart))); } catch { return handoff; }
   if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(packet.entries) ||
     typeof packet.omittedMessages !== "number" || !Number.isSafeInteger(packet.omittedMessages) || packet.omittedMessages < 0) return handoff;
-  const entries = packet.entries.slice();
+  const entries = packet.entries;
   const note = "Earlier agent replies marked below were omitted for size. If you need an omitted reply and it is unavailable, say so rather than guess.";
   const prefix = `${handoff.slice(0, packetStart)}${note}\n`;
-  let shortened = handoff;
+  const cuts: Array<{ index: number; marked: Record<string, unknown> }> = [];
   // Whole packets already order replies oldest first. Omission counts refer to
   // absent rows, not these retained rows whose bodies are marked as omitted.
   for (let i = 0; i < entries.length; i++) {
     const entry = record(entries[i]);
-    if (entry.kind !== "agent_reply" || typeof entry.body !== "string" || commandTextBytes(entry.body) <= 256) continue;
-    entries[i] = { ...entry, body: "[Earlier agent reply omitted for size]", truncated: true };
-    shortened = prefix + JSON.stringify({ ...packet, truncated: true, entries });
-    if (fits(shortened)) return shortened;
+    if (entry.kind !== "agent_reply" || typeof entry.body !== "string") continue;
+    const marked = { ...entry, body: "[Earlier agent reply omitted for size]", truncated: true };
+    if (commandTextBytes(JSON.stringify(marked)) < commandTextBytes(JSON.stringify(entry))) cuts.push({ index: i, marked });
   }
+  if (!cuts.length) return handoff;
+  const render = (count: number) => {
+    const shortenedEntries = entries.slice();
+    for (const { index, marked } of cuts.slice(0, count)) shortenedEntries[index] = marked;
+    return prefix + JSON.stringify({ ...packet, truncated: true, entries: shortenedEntries });
+  };
+  let shortened = render(cuts.length);
+  // The combined savings must pay for the shared note and packet marker.
+  if (commandTextBytes(shortened) >= commandTextBytes(handoff)) return handoff;
   // The caller can still combine this reduction with its existing wake fit.
+  if (!fits(shortened)) return shortened;
+  // Each marked row saves encoded bytes; find the smallest fitting oldest
+  // prefix without reserializing the complete turn for every reply.
+  let low = 1, high = cuts.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = render(mid);
+    if (fits(candidate)) { high = mid; shortened = candidate; }
+    else low = mid + 1;
+  }
   return shortened;
 }
 

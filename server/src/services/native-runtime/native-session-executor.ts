@@ -13715,7 +13715,7 @@ async function executePaperclipNativeSessionAttempt(
           let turnExecution = runnerExecution;
           return withComposedNativeTurnBudget(input.execution.binding.runId, () => turnQueuedInput !== undefined,
             (payload, measure) => {
-              const resumed = !freshReplacement && Boolean(persistedWarmSession || existingWarmSession);
+              const resumed = !turnHandoff && !freshReplacement && Boolean(persistedWarmSession || existingWarmSession);
               return fitComposedNativeTurn(payload, measure, {
                 execution: turnExecution, wakePayload: input.turnHistory?.wake, caseContext: input.turnHistory?.caseContext,
                 readState: nativeContinuationReadState(input.turnHistory?.readState, resumed && !existingWarmSession && persistedWarmSession ? {
@@ -13774,26 +13774,30 @@ async function executePaperclipNativeSessionAttempt(
               });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
+              const finalGuardInstalled = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true;
               turnQueuedInput = await claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
                 if (queuedInput === null) return;
-                const freshEnvelope = buildNativeModelEnvelope(runnerExecution);
-                const selectedEnvelope = persistedWarmSession
-                  ? buildNativeModelEnvelope(runnerExecution, { resumedSession: true }) : freshEnvelope;
+                // Runner only prepends a handoff on its fresh branch. Measure
+                // that branch's actual input, even if a saved resume was tried.
+                const budgetInput = turnHandoff ? turnExecution : runnerExecution;
+                const freshEnvelope = buildNativeModelEnvelope(budgetInput);
+                const selectedEnvelope = !turnHandoff && persistedWarmSession
+                  ? buildNativeModelEnvelope(budgetInput, { resumedSession: true }) : freshEnvelope;
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
                 return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
                   ...stockAdditions,
                   freshEnvelope, attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
                   constraints: turnBudgetBackend?.preparedTaskConstraints,
-                  skillInvocation: runnerExecution.provider.kind === "codex",
-                  workingDirectory: stockAdditions?.workingDirectory ?? persistedWarmSession?.workingDirectory ?? runnerExecution.workspace.cwd,
-                  ...(runnerExecution.provider.kind === "codex" && "reasoningEffort" in runnerExecution.provider
-                    ? { effort: runnerExecution.provider.reasoningEffort } : {}),
+                  skillInvocation: budgetInput.provider.kind === "codex",
+                  workingDirectory: stockAdditions?.workingDirectory ?? (!turnHandoff ? persistedWarmSession?.workingDirectory : null) ?? budgetInput.workspace.cwd,
+                  ...(budgetInput.provider.kind === "codex" && "reasoningEffort" in budgetInput.provider
+                    ? { effort: budgetInput.provider.reasoningEffort } : {}),
                   // Other providers/legacy task-wrapping sessions have no
                   // measured composition contract here. Whole queued claims
                   // require the separate positive final-guard signal below.
-                  unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(runnerExecution.provider.kind, runnerExecution.schema, stockAdditions),
-                });
-              }, { finalGuardInstalled: (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true }).catch((error) => {
+                  unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(budgetInput.provider.kind, budgetInput.schema, stockAdditions),
+                }, finalGuardInstalled ? input.execution.binding.issueId : undefined);
+              }, { finalGuardInstalled }).catch((error) => {
                 if (error instanceof NativeTurnPromptExceedsCommandBoundError) throw error;
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
                 return null;
