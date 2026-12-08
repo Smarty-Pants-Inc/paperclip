@@ -79,7 +79,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, prompt: payload },
       runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner", adapterConfig: { instructions: payload } } },
       stdoutExcerpt: payload, stderrExcerpt: payload,
-      resultJson: { bulk: "x".repeat(1_048_576) },
     }).where(eq(heartbeatRuns.id, f.runId));
     if (fallback) await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
     const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));

@@ -57,7 +57,7 @@ import {
 } from "../legacy-execution-recovery.js";
 import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
-import { evaluateAgentInvokability, indexAgentOrgRows, type AgentOrgRoster } from "../agent-invokability.js";
+import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
@@ -1363,15 +1363,12 @@ export function createHeartbeatScheduling(
     const agentsByCompany = groupAgentOrgRowsByCompany(
       allAgents.map(toAgentOrgRow),
     );
-    // One copied, indexed roster for each company, not one for each of its agents.
-    const rosterByCompany = new Map<string, AgentOrgRoster>();
-    for (const [companyId, rows] of agentsByCompany) rosterByCompany.set(companyId, indexAgentOrgRows(rows));
     const eligible: Array<{ agent: typeof agents.$inferSelect; intervalSec: number }> = [];
 
     for (const agent of allAgents) {
       const invokability = evaluateAgentInvokability(
         toAgentOrgRow(agent),
-        rosterByCompany.get(agent.companyId) ?? [],
+        agentsByCompany.get(agent.companyId) ?? [],
       );
       if (!invokability.invokable) continue;
       if (!supportsUnscopedTimerHeartbeat(agent)) continue;

@@ -37,7 +37,6 @@ import type {
   BudgetWindowKind,
 } from "@paperclipai/shared";
 import { HttpError, notFound, unprocessable } from "../errors.js";
-import { preparedStatement } from "./prepared-statements.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
@@ -111,34 +110,19 @@ function normalizeScopeName(scopeType: BudgetScopeType, name: string) {
   return name.trim().length > 0 ? name : scopeType;
 }
 
-// Every invocation check resolves its company and its agent scope.
-const companyScopeStatement = preparedStatement(db => db
-  .select({
-    companyId: companies.id,
-    name: companies.name,
-    status: companies.status,
-    pauseReason: companies.pauseReason,
-    pausedAt: companies.pausedAt,
-  })
-  .from(companies)
-  .where(eq(companies.id, sql.placeholder("scopeId")))
-  .prepare("budget_company_scope"));
-
-const agentScopeStatement = preparedStatement(db => db
-  .select({
-    companyId: agents.companyId,
-    name: agents.name,
-    status: agents.status,
-    pauseReason: agents.pauseReason,
-    lifecycleHolds: agents.lifecycleHolds,
-  })
-  .from(agents)
-  .where(eq(agents.id, sql.placeholder("scopeId")))
-  .prepare("budget_agent_scope"));
-
 async function resolveScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: string): Promise<ScopeRecord> {
   if (scopeType === "company") {
-    const row = await companyScopeStatement(db).execute({ scopeId }).then((rows) => rows[0] ?? null);
+    const row = await db
+      .select({
+        companyId: companies.id,
+        name: companies.name,
+        status: companies.status,
+        pauseReason: companies.pauseReason,
+        pausedAt: companies.pausedAt,
+      })
+      .from(companies)
+      .where(eq(companies.id, scopeId))
+      .then((rows) => rows[0] ?? null);
     if (!row) throw notFound("Company not found");
     return {
       companyId: row.companyId,
@@ -150,7 +134,17 @@ async function resolveScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: s
   }
 
   if (scopeType === "agent") {
-    const row = await agentScopeStatement(db).execute({ scopeId }).then((rows) => rows[0] ?? null);
+    const row = await db
+      .select({
+        companyId: agents.companyId,
+        name: agents.name,
+        status: agents.status,
+        pauseReason: agents.pauseReason,
+        lifecycleHolds: agents.lifecycleHolds,
+      })
+      .from(agents)
+      .where(eq(agents.id, scopeId))
+      .then((rows) => rows[0] ?? null);
     if (!row) throw notFound("Agent not found");
     return {
       companyId: row.companyId,

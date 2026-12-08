@@ -5,19 +5,6 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 import { wakeStoppingAgentLifecycleInTransaction } from "../modules/agent-lifecycle/index.js";
 import type { ProviderResourceDisposition } from "./environment-runtime.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
-import { preparedStatement } from "./prepared-statements.js";
-
-const runnerProcessStatement = preparedStatement(db =>
-  db.select({ processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId })
-    .from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
-    .prepare("native_run_runner_process"));
-
-const executionStartedEventStatement = preparedStatement(db =>
-  db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")), eq(heartbeatRunEvents.runId, sql.placeholder("runId")),
-    executionStartedEventPredicate(),
-  )).limit(1).prepare("native_run_execution_started_event"));
 
 export const LEASE_RELEASE_DEFERRAL_KEY = "releaseDeferral";
 const LEASE_RELEASE_RETRY_BASE_MS = 30_000;
@@ -99,8 +86,11 @@ export async function settleUnchangedNativeWorkspace(db: Db, runId: string, comp
 }
 
 export async function nativeRunNeverLaunchedRunner(db: Db, runId: string, companyId: string): Promise<boolean> {
-  const [run] = await runnerProcessStatement(db).execute({ runId, companyId });
+  const [run] = await db.select({ processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
   if (!run || run.processPid || run.processGroupId) return false;
-  const [started] = await executionStartedEventStatement(db).execute({ companyId, runId });
+  const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), executionStartedEventPredicate(),
+  )).limit(1);
   return !started;
 }
