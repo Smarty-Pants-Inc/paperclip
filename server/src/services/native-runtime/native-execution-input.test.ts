@@ -11,18 +11,21 @@ const { executeNativeSession } = await import(new URL("../../../../packages/pape
 const { nativeTaskConstraints } = await import(new URL("../../../../packages/paperclip-runner/src/backends/runtime-context.ts", import.meta.url).href) as { nativeTaskConstraints: (input: ReturnType<typeof parseNativeExecutionInput>) => string[] };
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { renderFirstTurnQueuedInput } from "./first-turn-queued-input.js";
-import { shouldWakeAssigneeForIssueComment } from "../issue-comment-wakeup.js";
 import { buildQueuedCommentQueueSnapshot } from "../issue-queued-comment-queue.js";
-import { assertNativeTurnCommandBound, boundNativeExecutionContinuation, nativeContinuationReadState } from "./native-turn-budget.js";
+import { shouldWakeAssigneeForIssueComment } from "../issue-comment-wakeup.js";
 import { renderNativeRunnerStagedAttachmentPrompt } from "./native-runner-file-handoff.js";
-import { clearNativeFreshFallback, registerNativeFreshFallback, nativeFreshFallbackPayload, nativeQueuedTurnUpperBound, assertNativeQueuedTurnBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, guardNativeTurnCommands, commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
+import {
+  assertNativeQueuedTurnBound, assertNativeTurnCommandBound, commandEnvelopeBytes, guardNativeTurnCommands,
+  nativeContinuationReadState, nativeQueuedTurnCompositionMeasured, nativeQueuedTurnUpperBound, observeNativeTurnBudgetSession,
+  withComposedNativeTurnBudget, NATIVE_TURN_COMMAND_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND,
+  type NativeContinuationReadState,
+} from "./native-turn-budget.js";
 import type { ExecutionContinuationEnvelope, AskUserQuestionsInteraction } from "@paperclipai/shared";
 
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
 import { nativeCompletionSource, buildNativeCompletionContract } from "./completion-contracts.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { buildNativeExecutionInput, budgetNativeFreshFallback } from "./native-execution-input.js";
-import { runnerApiOperation } from "./runner-api-catalog.js";
+import { assertNativeFreshFallbackCoverage, buildNativeExecutionInput, fitComposedNativeTurn } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope, canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
@@ -597,114 +600,122 @@ describe("native serialized-command budget", () => {
       humanResponses: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [], coverage: { kind: "full_task_history", throughCommentId: messages.at(-1)!.id, summaryThroughCommentId: null } };
   }
   function prepare(c: ExecutionContinuationEnvelope, extra: Partial<typeof args> = {}) {
-    let retained = c;
-    const input = buildNativeExecutionInput({ ...args, resumedSession: true, continuationProviderSessionId: "provider-generation-1", boundCommandBytes: true, wakePayload: { reason: c.trigger.reason, executionContinuation: c },
-      continuationReadState: { nativeSessionId: "session", providerSessionId: "provider-generation-1", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id) }, onContinuationBudgeted: value => { retained = value; }, ...extra });
-    return { input, retained };
+    const wakePayload = extra.wakePayload ?? { reason: c.trigger.reason, executionContinuation: c };
+    return { input: buildNativeExecutionInput({ ...args, ...extra, wakePayload }), wakePayload };
   }
-  it.each([["long-receipts 156/87", 156, 235936, 87], ["de496399", 10, 467000, 0], ["fresh 552 KB", 10, 546500, 0], ["resumed reopen", 31, 690000, 0], ["resumed task_retry", 31, 690000, 0]] as const)("bounds %s's full snapshot and preserves every receipt", (name, count, chars, actions) => {
-    const original = shape(count, chars, actions);
-    if (name === "fresh 552 KB") {
-      const stock = buildNativeExecutionInput({ ...args, wakePayload: { reason: original.trigger.reason, executionContinuation: original } });
-      expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeGreaterThan(550000);
-      expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeLessThan(555000);
-    }
-    if (name === "resumed task_retry") {
-      original.trigger.reason = "task_retry";
-      original.resumeDelta = { baseRunId: "previous", messages: [original.messages.at(-1)!] };
-    }
-    const { input, retained } = prepare(original, name.startsWith("resumed") ? { resumedSession: true, previousTurn: { runId: "previous", task: args.issue } } : {});
-    const envelope = buildNativeModelEnvelope(input, { resumedSession: name.startsWith("resumed") } as { resumedSession: true });
-    expect(commandEnvelopeBytes(envelope)).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(retained.messages.map(m => m.id)).toEqual(expect.arrayContaining([original.messages[0]!.id, original.messages.at(-1)!.id]));
-    expect(retained.completedActions).toHaveLength(actions);
-    expect(input.task.prompt).toContain("History was cut for this turn:");
-    expect(input.task.prompt).toContain("0 receipts omitted");
-    expect(input.task.prompt).toContain('call_api with operationId="GET /api/issues/{id}/comments/{commentId}"');
-    expect(runnerApiOperation("GET /api/issues/{id}/comments/{commentId}")).toMatchObject({ method: "GET", callPolicy: "rest" });
-    expect(input.task.prompt).toContain("LATEST HUMAN REQUEST");
-    if (name.startsWith("resumed")) expect(input.continuationPrompt).toBeNull();
-    expect(original.coverage).not.toHaveProperty("truncated");
-    console.log(JSON.stringify({ shape: name, knownCommandBytes: commandEnvelopeBytes(envelope), retainedMessages: retained.messages.length, coverage: retained.coverage }));
+  const generation = { nativeSessionId: "session", providerSessionId: "provider-generation-1" };
+  function readHistory(c: ExecutionContinuationEnvelope): NativeContinuationReadState {
+    return { ...generation, lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id) };
+  }
+  async function withGuard<T>(runId: string, run: (core: DurablePrpControlPlane) => T | Promise<T>): Promise<T> {
+    const directory = mkdtempSync(join(tmpdir(), "native-composed-bound-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: directory,
+      identity: { runnerInstanceId: "runner", environmentLeaseId: "lease", runId, normalizedSessionId: "session", turnId: "turn", itemId: "task" },
+      expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+    guardNativeTurnCommands(core);
+    try { return await run(core); }
+    finally { await core.stop(); rmSync(directory, { recursive: true, force: true }); }
+  }
+  type Prepared = ReturnType<typeof prepare>;
+  type Composition = Partial<Omit<Parameters<typeof fitComposedNativeTurn>[2], "execution" | "wakePayload">>;
+  function composed({ input, wakePayload }: Prepared, options: Composition = {}) {
+    const { resumed = false, readState, handoff = "", attachmentPrompt = "", queuedInput = null } = options;
+    const envelope = resumed ? buildNativeModelEnvelope(input, { resumedSession: true }) : buildNativeModelEnvelope(input);
+    const suffix = [attachmentPrompt, queuedInput].filter(Boolean).join("\n\n");
+    if ("task" in envelope) envelope.task.prompt = [handoff, envelope.task.prompt, suffix].filter(Boolean).join("\n\n");
+    else if (suffix) envelope.events += `\n\n${suffix}`;
+    const fit = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number) =>
+      fitComposedNativeTurn(payload, measure, { execution: input, wakePayload, handoff, attachmentPrompt, queuedInput, resumed,
+        readState: nativeContinuationReadState(readState, resumed ? generation : null) });
+    return { envelope, fit };
+  }
+  async function submit(prepared: Prepared, options?: Composition, prefix = "") {
+    const { envelope, fit } = composed(prepared, options);
+    const payload = { text: prefix + JSON.stringify(envelope) };
+    return withGuard(prepared.input.binding.runId, core => withComposedNativeTurnBudget(prepared.input.binding.runId, () => true, fit, () => {
+      const command = core.queueCommand("turn.start", payload, "composed");
+      expect(Buffer.byteLength(JSON.stringify(command))).toBeLessThanOrEqual(NATIVE_TURN_COMMAND_MAX_BYTES);
+      const text = String(command.payload.text);
+      expect(text.startsWith(prefix)).toBe(true);
+      return JSON.parse(text.slice(prefix.length)) as typeof envelope;
+    }));
+  }
+  function history(prompt: string) {
+    const data = prompt.split("\n").filter(line => line.startsWith("{") && line.endsWith("}")).map(line => JSON.parse(line));
+    return {
+      context: data.find(value => Array.isArray(value.messages)) as ExecutionContinuationEnvelope,
+      receipts: data.find(value => Array.isArray(value.completedActions)).completedActions as NonNullable<ExecutionContinuationEnvelope["completedActions"]>,
+    };
+  }
+  const measuredRefusal = {
+    code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND,
+    promptCause: { kind: "command", measure: "command" },
+    promptMeasure: { limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES, totalBytes: expect.any(Number) },
+  };
+  it.each([["long-receipts 156/87", 156, 235936, 87], ["resumed reopen", 31, 690000, 0], ["resumed task_retry", 31, 690000, 0]] as const)("fits %s's full snapshot and preserves every receipt", async (name, count, chars, actions) => {
+    const c = shape(count, chars, actions);
+    for (const receipt of c.completedActions!) receipt.result = { ok: true, status: 200, data: { id: receipt.receiptId, body: "r".repeat(3000) } };
+    if (name === "resumed task_retry") c.trigger.reason = "task_retry";
+    const prepared = prepare(c);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(prepared.input))).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
+    const envelope = await submit(prepared, { resumed: true, readState: readHistory(c) });
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context, receipts } = history(envelope.task.prompt);
+    expect(context.messages.map(m => m.id)).toEqual(expect.arrayContaining([c.messages[0]!.id, c.messages.at(-1)!.id]));
+    expect(receipts.map(receipt => receipt.receiptId)).toEqual(c.completedActions!.map(receipt => receipt.receiptId));
+    expect(envelope.task.prompt).toContain("History was cut for this turn:");
+    expect(envelope.task.prompt).toContain("0 receipts omitted");
+    expect(envelope.task.prompt).toContain('call_api with operationId="GET /api/issues/{id}/comments/{commentId}"');
+    expect(envelope.task.prompt).toContain("LATEST HUMAN REQUEST");
+    expect(c.coverage).not.toHaveProperty("truncated");
   });
-  it("budgets only the selected delta and retains the full baseline", () => {
+  it("sends the selected delta byte-identically and retains the full baseline", async () => {
     const c = shape(31, 900000);
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const wakePayload = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const extra = { resumedSession: true, previousTurn: { runId: "previous", task: args.issue }, wakePayload };
-    const stock = buildNativeExecutionInput({ ...args, ...extra });
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
-    const { input, retained } = prepare(c, extra);
-    expect(retained).toBe(c);
-    expect(JSON.stringify(input)).toBe(JSON.stringify(stock));
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input, { resumedSession: true }))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(input.continuationPrompt).not.toContain("History was cut");
+    const prepared = prepare(c, { resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
+    const full = buildNativeModelEnvelope(prepared.input);
+    expect(commandEnvelopeBytes(full)).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
+    const delta = buildNativeModelEnvelope(prepared.input, { resumedSession: true });
+    expect(delta.schema).toBe("paperclip.native-continuation.v1");
+    expect(await submit(prepared, { resumed: true })).toEqual(delta);
+    expect(prepared.input.continuationPrompt).not.toContain("History was cut");
+    expect(buildNativeModelEnvelope(prepared.input)).toEqual(full);
   });
-  it("budgets a failed-resume full bootstrap only when that fallback is selected", () => {
-    // Read-operation results may still be shortened; old-generation messages may not.
-    const c = shape(31, 100, 1);
-    c.completedActions![0]!.result = { body: "r".repeat(900000) };
-    c.trigger.reason = "issue_commented";
-    c.originCommentIds = [c.messages.at(-1)!.id];
-    c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const wake = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
-    expect(JSON.parse(input.continuationPrompt!).messages).toEqual([expect.objectContaining({ body: c.messages.at(-1)!.body })]);
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeGreaterThan(2 * NATIVE_TURN_KNOWN_MAX_BYTES);
-    const parsedCopy = parseNativeExecutionInput(input), originalPrompt = input.task.prompt;
-    const bounded = budgetNativeFreshFallback(input, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(message => message.id) });
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(input.continuationPrompt).toBeNull();
-    expect(bounded!.messages).toEqual(c.messages);
-    expect(bounded!.coverage).toMatchObject({ nativeSessionId: "session", shortenedCompletedActions: 1, omitted: [] });
-    expect(input.task.prompt).toContain("History was cut");
-    const copiedEnvelope = buildNativeModelEnvelope(parsedCopy);
-    copiedEnvelope.task.prompt = `late handoff\n\n${copiedEnvelope.task.prompt}\n\nlate attachment`;
-    registerNativeFreshFallback("fallback-copy", originalPrompt, input.task.prompt);
-    try {
-      const payload = nativeFreshFallbackPayload("fallback-copy", { text: JSON.stringify(copiedEnvelope) });
-      expect(JSON.parse(String(payload.text)).task.prompt).toBe(`late handoff\n\n${input.task.prompt}\n\nlate attachment`);
-      expect(commandEnvelopeBytes(JSON.parse(String(payload.text)))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    } finally { clearNativeFreshFallback("fallback-copy"); }
-  });
-  it.each([100, 900000])("preserves dollar replacement tokens byte-identically through failed-resume fallback (%s)", chars => {
+  it.each([100, 900000])("preserves late additions and dollar tokens through failed-resume composition (%s)", async chars => {
     const c = shape(31, 100, 1), body = "Person's exact words: $& $' $` $$ END";
-    c.completedActions![0]!.result = { body: "r".repeat(chars) };
+    c.completedActions![0]!.result = { ok: true, status: 200, data: { id: "receipt-target", body: "r".repeat(chars) } };
     c.messages.at(-1)!.body = body;
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const wake = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
-    const originalPrompt = input.task.prompt, stale = buildNativeModelEnvelope(input);
-    budgetNativeFreshFallback(input, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(message => message.id) });
-    const expected = input.task.prompt;
-    expect(expected.split(body)).toHaveLength(2);
-    expect(expected).toContain(body);
-    stale.task.prompt = `handoff\n\n${stale.task.prompt}\n\nattachment`;
-    registerNativeFreshFallback("dollar-copy", originalPrompt, expected);
-    try {
-      const payload = nativeFreshFallbackPayload("dollar-copy", { text: JSON.stringify(stale) });
-      expect(JSON.parse(String(payload.text)).task.prompt).toBe(`handoff\n\n${expected}\n\nattachment`);
-      expect(JSON.parse(String(payload.text)).task.prompt.split(body)).toHaveLength(2);
-    } finally { clearNativeFreshFallback("dollar-copy"); }
+    const prepared = prepare(c, { provider: "codex", resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
+    const options = { handoff: "handoff $&", attachmentPrompt: "attachment $'", queuedInput: "queued $$" };
+    const original = prepared.input.task.prompt;
+    const envelope = await submit(prepared, options, "$first $second\n\n");
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    expect(envelope.task.prompt.startsWith(`${options.handoff}\n\n`)).toBe(true);
+    expect(envelope.task.prompt.endsWith(`\n\n${options.attachmentPrompt}\n\n${options.queuedInput}`)).toBe(true);
+    const { context, receipts } = history(envelope.task.prompt);
+    expect(context.messages.map(message => message.body)).toEqual(c.messages.map(message => message.body));
+    expect(receipts[0]!.result).toMatchObject(chars === 100 ? c.completedActions![0]!.result as object
+      : { resultOmittedForSize: true, data: { id: "receipt-target" } });
+    expect(prepared.input.task.prompt).toBe(original);
   });
   // Pure byte guard plus real, unmodified Runner composition: no provider or
   // alternate renderer can stand in for the late joiners this bound protects.
-  it.each(["fresh", "retained", "failed-resume", "pair-f1", "escaped", "attachments-128", "dynamic-constraints", "conversation", "near-line"])("server upper bound covers the real Runner's complete command (%s)", async mode => {
-    const resumed = mode === "retained" || mode === "failed-resume" || mode === "pair-f1";
+  it.each(["fresh", "retained", "failed-resume", "escaped", "attachments-128", "dynamic-constraints", "conversation", "near-line"])("server upper bound covers the real Runner's complete command (%s)", async mode => {
+    const resumed = mode === "retained" || mode === "failed-resume";
     const c = shape(mode === "failed-resume" ? 31 : 3, 100, mode === "failed-resume" ? 1 : 0);
-    if (mode === "failed-resume") c.completedActions![0]!.result = { body: "r".repeat(900000) };
+    if (mode === "failed-resume") c.completedActions![0]!.result = { ok: true, status: 200, data: { id: "saved", body: "r".repeat(900000) } };
     c.trigger.reason = "issue_commented"; c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const wake = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
     const { input } = prepare(c, { wakePayload: wake, resumedSession: resumed,
       ...(resumed ? { previousTurn: { runId: "previous", task: args.issue } } : {}) });
     if (mode === "conversation" && input.provider.kind === "pi_rpc") input.provider.conversationMode = true;
-    if (mode === "pair-f1") input.task.prompt = "x".repeat(400029);
-    const copy = parseNativeExecutionInput(input), original = input.task.prompt;
+    const original = input.task.prompt;
     const queued = renderFirstTurnQueuedInput([{ id: "person", createdAt: new Date("2026-01-01Z"),
       body: mode === "escaped" ? '"\\\n\u0000日本語🦖\ud800'.repeat(1000) : "Whole queued person's input. END" }]);
     const attachments = renderNativeRunnerStagedAttachmentPrompt(Array.from({ length: mode === "attachments-128" ? 128 : 1 }, (_, i) => ({
@@ -723,21 +734,38 @@ describe("native serialized-command budget", () => {
         normalizedSessionId: identity.sessionId, turnId: "turn-bound", itemId: input.binding.issueId },
       expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
     guardNativeTurnCommands(core);
-    let upperBound = 0, actualBytes = 0, handoff = "";
+    let upperBound = 0, actualBytes = 0, handoff = "", freshReplacement = false;
+    let queuedInput: string | null | undefined;
+    const resumesTurn = () => resumed && !freshReplacement;
+    const fit = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, selectedQueue: string | null, dryRun = false) =>
+      fitComposedNativeTurn(payload, measure, { execution: input, wakePayload: wake, handoff, attachmentPrompt,
+        queuedInput: selectedQueue, resumed: resumesTurn(), dryRun,
+        readState: nativeContinuationReadState(readHistory(c), resumesTurn() ? generation : null) });
     const session = { identity: () => identity,
       async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
       async *events() {}, async result() { return null; }, async snapshot() { return checkpoint; }, async close() {},
       async startTurn(turn: { message: { text: string } }) {
-        actualBytes = Buffer.byteLength(JSON.stringify(core.queueCommand("turn.start", { text: turn.message.text, turnId: "turn-bound" }, "command-bound")));
+        const command = core.queueCommand("turn.start", { text: turn.message.text, turnId: "turn-bound" }, "command-bound");
+        actualBytes = Buffer.byteLength(JSON.stringify(command));
+        if (mode === "failed-resume") {
+          expect(Buffer.byteLength(turn.message.text)).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
+          const { task } = JSON.parse(String(command.payload.text));
+          expect(task.prompt).toContain("History was cut for this turn:");
+          expect(task.prompt).toContain(c.messages[0]!.body);
+          expect(task.prompt.startsWith(`${handoff}\n\n`)).toBe(true);
+          expect(task.prompt.endsWith(`${attachmentPrompt}\n\n${queued}`)).toBe(true);
+        }
         throw new Error("bound-captured-command");
       } };
     try {
-      await expect(executeNativeSession({ input: copy, persistedSession: resumed ? checkpoint : undefined,
+      await expect(withComposedNativeTurnBudget(input.binding.runId, () => queuedInput !== undefined,
+        (payload, measure) => fit(payload, measure, queuedInput ?? null), () => executeNativeSession({
+        input: parseNativeExecutionInput(input), persistedSession: resumed ? checkpoint : undefined,
         backend: { preparedTaskConstraints: constraints,
           async descriptor() { return { kind: "mock", name: "bound", version: "1", capabilities: await session.capabilities(),
             runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }; },
           async openSession() { return session; }, async openReplacementSession() { return session; },
-          async recoverSession() { return mode === "failed-resume" || mode === "pair-f1" ? { recovered: false, reason: "fixture history missing" } : { recovered: true, session }; } },
+          async recoverSession() { return mode === "failed-resume" ? { recovered: false, reason: "fixture history missing" } : { recovered: true, session }; } },
         controlPlane: { async openRun() {}, async checkpointSession() {}, async completeRun() {},
           async appendEvent(event) { const seq = "sourceSeq" in event ? event.sourceSeq : 0;
             return { cursor: seq, highestContiguousSourceSeq: seq, disposition: "committed" }; },
@@ -745,30 +773,25 @@ describe("native serialized-command budget", () => {
         getFreshSessionHandoff: async () => (handoff = "Whole handoff with quotes: \" $& $' $` $$ 🦖"),
         prepareWakeAttachmentPrompt: async () => attachmentPrompt,
         getFirstTurnQueuedInput: async () => {
-          // Executor owns input; Runner parsed copy before the continuity hook.
-          // Measure that SAME server object after the hook mutated it in place.
-          const freshEnvelope = buildNativeModelEnvelope(input);
-          upperBound = nativeQueuedTurnUpperBound(input.binding.runId, resumed ? buildNativeModelEnvelope(input, { resumedSession: true }) : freshEnvelope,
-            queued, { freshEnvelope, attachmentPrompt, handoff, constraints, workingDirectory: resumed ? checkpoint.workingDirectory : null });
-          return queued;
+          const envelope = resumesTurn() ? buildNativeModelEnvelope(input, { resumedSession: true }) : buildNativeModelEnvelope(input);
+          const additions = { attachmentPrompt, handoff, constraints, workingDirectory: checkpoint.workingDirectory };
+          upperBound = nativeQueuedTurnUpperBound(input.binding.runId, envelope, queued, additions);
+          if (mode === "failed-resume") {
+            expect(upperBound).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
+            expect(assertNativeQueuedTurnBound(input.binding.runId, envelope, queued, additions,
+              (payload, measure) => fit(payload, measure, null, true))).toBeUndefined();
+            expect(input.task.prompt).toBe(original);
+          }
+          return (queuedInput = queued);
         },
-        onContinuityBreak: async () => {
-          if (mode === "pair-f1") {
-            // Exact named pair input, at the executor's mutation/registration
-            // seam; the real cutting algorithm is exercised by failed-resume.
-            input.task.prompt = "b".repeat(44);
-            if ("completionSources" in input) delete input.completionSources;
-            input.continuationPrompt = null;
-          } else budgetNativeFreshFallback(input, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(message => message.id) });
-          registerNativeFreshFallback(input.binding.runId, original, input.task.prompt, buildNativeModelEnvelope(copy), buildNativeModelEnvelope(input));
-        }, runnerInstanceId: "runner-bound", controlPlaneInstanceId: "controller-bound",
-      })).rejects.toThrow("bound-captured-command");
+        onContinuityBreak: async () => { freshReplacement = true; },
+        runnerInstanceId: "runner-bound", controlPlaneInstanceId: "controller-bound",
+      }))).rejects.toThrow("bound-captured-command");
       expect(actualBytes).toBeGreaterThan(0);
+      expect(actualBytes).toBeLessThanOrEqual(NATIVE_TURN_COMMAND_MAX_BYTES);
       expect(upperBound).toBeGreaterThanOrEqual(actualBytes);
-      if (mode === "pair-f1") expect(upperBound).toBeLessThanOrEqual(500000);
-      console.info(JSON.stringify({ upperBoundFixture: mode, upperBound, actualBytes, margin: upperBound - actualBytes,
-        ...(mode === "pair-f1" ? { originalBytes: Buffer.byteLength(original), boundedBytes: Buffer.byteLength(input.task.prompt), admitted: true } : {}) }));
-    } finally { clearNativeFreshFallback(input.binding.runId); await core.stop(); rmSync(directory, { recursive: true, force: true }); }
+      expect(input.task.prompt).toBe(original);
+    } finally { await core.stop(); rmSync(directory, { recursive: true, force: true }); }
   });
   it("measures stock skill and optional payload fields through the real session/transport serializer", () => {
     const root = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -839,23 +862,13 @@ describe("native serialized-command budget", () => {
     expect(firstBackend.workingDirectory).toBe(cwd);
     expect(calls).toBe(2);
   });
-  it.each(["task_description", "newest_message"] as const)("reports the protected %s cause without suggesting a fresh session", kind => {
-    const c = shape(3, 100);
-    if (kind === "newest_message") c.messages.at(-1)!.body = "x".repeat(600000);
-    let refused: unknown;
-    try {
-      prepare(c, kind === "task_description" ? { issue: { ...args.issue, description: "x".repeat(600000) }, taskPrompt: "x".repeat(600000) } : {});
-      throw new Error("oversized protected input was accepted");
-    } catch (error) {
-      expect(error).toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind, bytes: 600000, remedies: kind === "task_description" ? ["edit_task_description", "new_followup_task"] : ["edit_message", "delete_own_message", "new_followup_task"] } });
-      expect(String(error)).not.toMatch(/new session|compact/);
-      refused = error;
-    }
+  it.each(["task_description", "newest_message"] as const)("retains the whole protected %s in the builder and refuses the oversized command", async kind => {
+    const c = shape(3, 100), body = "x".repeat(600000);
+    if (kind === "newest_message") c.messages.at(-1)!.body = body;
+    const prepared = prepare(c, kind === "task_description" ? { issue: { ...args.issue, description: body }, taskPrompt: body } : {});
+    expect(prepared.input.task.prompt).toContain(body);
+    await expect(submit(prepared, { resumed: true, readState: readHistory(c) })).rejects.toMatchObject(measuredRefusal);
     if (kind === "task_description") for (const size of [72_853, 100_000]) longBriefGoesOnce(size);
-    // The refusal also keeps the whole turn's size and each located part's bytes.
-    expect(refused).toMatchObject({ promptMeasure: { limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES, totalBytes: expect.any(Number),
-      parts: expect.arrayContaining([{ kind, bytes: 600000, encodedBytes: 600000, copies: 1 }]) } });
-    expect((refused as { promptMeasure: { totalBytes: number } }).promptMeasure.totalBytes).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
   });
   function longBriefGoesOnce(size: number) {
     // SMA-5632 (72,853 B) and 100 KB: a first turn with no person message. The
@@ -865,15 +878,15 @@ describe("native serialized-command budget", () => {
     const line = JSON.stringify(JSON.stringify({ type: "tool_result", content: JSON.stringify({ ok: false, args: { path: "a\\b", text: "<x>\n\"q\"" } }) })) + "\n";
     const description = ("# Brief\n" + line.repeat(Math.ceil(size / line.length))).slice(0, size - 1) + ".";
     expect(Buffer.byteLength(description)).toBe(size);
-    const bootstrap = (text: string, actions = 0, bound = true) => {
+    const bootstrap = (text: string) => {
       const issue = { ...args.issue, description: text };
-      const continuation: ExecutionContinuationEnvelope = { ...shape(2, 10, actions), messages: [], originCommentIds: [], objective: text,
+      const continuation: ExecutionContinuationEnvelope = { ...shape(2, 10), messages: [], originCommentIds: [], objective: text,
         objectiveSource: { kind: "description", id: issue.id, revision: createHash("sha256").update(text.trim()).digest("hex") },
         trigger: { reason: "issue_assigned", interactionId: null, sourceRunId: null },
         coverage: { kind: "full_task_history", throughCommentId: null, summaryThroughCommentId: null } };
       const wakePayload = { reason: "issue_assigned", executionContinuation: continuation, truncated: true, fallbackFetchNeeded: true,
         issue: { id: issue.id, identifier: issue.identifier, title: issue.title, description: text.slice(0, 12_000), descriptionTruncated: true, status: "todo", priority: "medium", workMode: "standard" } };
-      return { wakePayload, input: buildNativeExecutionInput({ ...args, issue, boundCommandBytes: bound, normalizedSessionId: null,
+      return { wakePayload, input: buildNativeExecutionInput({ ...args, issue, normalizedSessionId: null,
         taskPrompt: "# BUDGET-1: Continue\n\nIssue description:\n```text\n" + text + "\n```", wakePayload }) };
     };
     const carried = (prompt: string) => prompt.split(description).length - 1;
@@ -881,188 +894,76 @@ describe("native serialized-command budget", () => {
     const oneCopy = Buffer.byteLength(JSON.stringify(JSON.stringify(description))) - 6;
     // The second copy was the wake's fenced JSON: one more JSON pass, < and > as \u003c.
     const objectiveCopy = Buffer.byteLength(JSON.stringify(JSON.stringify(JSON.stringify(description).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")))) - 6;
-    expect(oneCopy + objectiveCopy).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
     expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(oneCopy + 16_000);
+    expect(objectiveCopy).toBeGreaterThan(16_000);
     expect(carried(input.task.prompt)).toBe(1);
     expect(input.task.prompt).not.toContain('"objective":');
     expect(input.task.prompt).toContain('"objectiveSource":{"kind":"description","id":"task"');
-    // History beside the long brief is still cut around it, in prepare and in a failed-resume bootstrap.
-    const cut = bootstrap(description, 200);
-    expect(cut.input.task.prompt).toContain("History was cut for this turn:");
-    expect(carried(cut.input.task.prompt)).toBe(1);
-    const stock = bootstrap(description, 200, false);
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock.input))).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    budgetNativeFreshFallback(stock.input, stock.wakePayload);
-    expect(stock.input.task.prompt).toContain("History was cut for this turn:");
-    expect(carried(stock.input.task.prompt)).toBe(1);
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(stock.input))).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
     // A changed brief is not attested by an older objective: both stay, nothing is dropped.
     const stale = bootstrap(description.slice(0, 20_000));
-    const staleWake = stale.wakePayload.executionContinuation;
-    staleWake.objective = "An earlier brief. " + "e".repeat(13_000);
-    expect(buildNativeExecutionInput({ ...args, issue: { ...args.issue, description: description.slice(0, 20_000) }, boundCommandBytes: true, normalizedSessionId: null,
+    stale.wakePayload.executionContinuation.objective = "An earlier brief. " + "e".repeat(13_000);
+    expect(buildNativeExecutionInput({ ...args, issue: { ...args.issue, description: description.slice(0, 20_000) }, normalizedSessionId: null,
       taskPrompt: stale.input.task.prompt, wakePayload: stale.wakePayload }).task.prompt).toContain('"objective":"An earlier brief. ');
-    // One copy of 1 MB still cannot fit the journal frame: refused by name with its sizes, never cut.
-    if (size === 100_000) expect(() => bootstrap("m".repeat(1_000_000))).toThrow(expect.objectContaining({ promptCause: { kind: "task_description", bytes: 1_000_000, remedies: ["edit_task_description", "new_followup_task"] },
-      promptMeasure: { totalBytes: expect.any(Number), limitBytes: NATIVE_TURN_KNOWN_MAX_BYTES, parts: [expect.objectContaining({ kind: "task_description", bytes: 1_000_000, encodedBytes: 1_000_000, copies: 1 })] } }));
   }
-  it("attributes a selected delta message to its source, not the equal unsent description", () => {
+  it("does not charge the full description to a selected delta with the same message text", async () => {
     const c = shape(3, 100), body = "n".repeat(480000);
     c.messages.at(-1)!.body = body;
     c.trigger.reason = "issue_commented";
     c.originCommentIds = [c.messages.at(-1)!.id];
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const issue = { ...args.issue, description: body };
-    const extra = { issue, taskPrompt: body, resumedSession: true,
-      previousTurn: { runId: "previous", task: issue },
-      wakePayload: { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c } };
-    const selectedBytes = commandEnvelopeBytes(buildNativeModelEnvelope(buildNativeExecutionInput({ ...args, ...extra }), { resumedSession: true }));
-    try { prepare(c, extra); throw new Error("oversized message was admitted"); }
-    catch (error) {
-      console.info(JSON.stringify({ pairProbe: "F3", descriptionBytes: Buffer.byteLength(body), newestMessageBytes: Buffer.byteLength(body), selectedBytes,
-        promptCause: (error as { promptCause?: unknown }).promptCause }));
-      expect(error).toMatchObject({ promptCause: { kind: "newest_message", bytes: 480000 } });
-    }
+    const prepared = prepare(c, { issue, taskPrompt: body, resumedSession: true, previousTurn: { runId: "previous", task: issue } });
+    const envelope = await submit(prepared, { resumed: true });
+    if (!("events" in envelope)) throw new Error("Expected a continuation turn");
+    expect(JSON.parse(envelope.events).messages).toEqual([expect.objectContaining({ id: c.messages.at(-1)!.id, body })]);
+    expect(commandEnvelopeBytes(buildNativeModelEnvelope(prepared.input))).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
   });
-  it("admits the pair's exact already-budgeted server prompt (400029 to 44 bytes)", () => {
-    const original = "x".repeat(400029), bounded = "b".repeat(44), runId = "pair-f1";
-    registerNativeFreshFallback(runId, original, bounded);
-    try {
-      const envelope = { task: { prompt: bounded } };
-      expect(nativeFreshFallbackPayload(runId, { text: JSON.stringify(envelope) })).toEqual({ text: JSON.stringify(envelope) });
-      const bound = nativeQueuedTurnUpperBound(runId, envelope, null, { freshEnvelope: envelope });
-      expect(bound).toBeLessThan(500000);
-      console.info(JSON.stringify({ pairProbe: "F1", originalBytes: Buffer.byteLength(original), boundedBytes: Buffer.byteLength(bounded), bound, admitted: true }));
-    } finally { clearNativeFreshFallback(runId); }
-  });
-  it("repairs a stale failed-resume envelope without losing stock skill prefixes or dollar tokens", () => {
-    const original = "old context".repeat(40000), bounded = "Whole person: $& $' $` $$ END";
-    registerNativeFreshFallback("skill-fallback", original, bounded);
-    try {
-      const prefix = "$first $second\n\n";
-      const payload = nativeFreshFallbackPayload("skill-fallback", { text: prefix + JSON.stringify({ task: { prompt: `handoff\n\n${original}\n\nattachment` } }) });
-      expect(payload.text).toBe(prefix + JSON.stringify({ task: { prompt: `handoff\n\n${bounded}\n\nattachment` } }));
-    } finally { clearNativeFreshFallback("skill-fallback"); }
-  });
-  it.each(["same-length", "prefix", "non-json"])("fails closed on a near-original stale fallback (%s)", variant => {
-    const runId = "near-original", original = "old bootstrap history ".repeat(18000), bounded = "Whole person's request $& $' $` $$ END";
-    registerNativeFreshFallback(runId, original, bounded);
-    try {
-      const changed = variant === "prefix" ? original.slice(0, -1) : original.slice(0, -1) + "!";
-      const text = variant === "non-json" ? changed : "$first $second\n\n" + JSON.stringify({ task: { prompt: changed } });
-      expect(() => nativeFreshFallbackPayload(runId, { text })).toThrow(expect.objectContaining({
-        code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "stale_copy", bytes: Buffer.byteLength(changed), remedies: ["report_defect"] },
-      }));
-    } finally { clearNativeFreshFallback(runId); }
-  });
-  it.each(["unrelated", "same-length-unrelated", "bounded-late-joiner", "exact-original", "near-original"] as const)("discriminates real failed-resume bootstrap content (%s)", async mode => {
-    // The stale original is BELOW the final command cap: the near-original
-    // refusal must come from removed history, not the ordinary byte guard.
-    const c = shape(31, 100, 1);
-    c.completedActions![0]!.result = { body: "r".repeat(460000) };
-    c.trigger.reason = "issue_commented";
-    c.originCommentIds = [c.messages.at(-1)!.id];
-    c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const wake = { reason: c.trigger.reason, commentIds: c.originCommentIds, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload: wake, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
-    const original = input.task.prompt;
-    budgetNativeFreshFallback(input, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(message => message.id) });
-    const bounded = input.task.prompt;
-    expect(bounded.length).toBeLessThan(original.length);
-    const unrelated = buildNativeExecutionInput({ ...args,
-      issue: { ...args.issue, id: "another-task", title: "Check a different report" },
-      taskPrompt: "Read the other report and preserve its findings.",
-      wakePayload: { reason: "issue_commented", comments: [{ id: "another-comment", body: "Check the new totals." }] },
-    }).task.prompt;
-    expect(unrelated.slice(0, 128)).toBe(original.slice(0, 128));
-    expect(unrelated).not.toContain(original);
-    // Change one byte in history actually removed by this cut, not boilerplate.
-    const omittedBody = (c.completedActions![0]!.result as { body: string }).body;
-    expect(bounded).not.toContain(omittedBody);
-    const changedAt = original.indexOf(omittedBody) + Math.floor(omittedBody.length / 2);
-    expect(changedAt).toBeGreaterThan(0);
-    const nearOriginal = original.slice(0, changedAt) + "!" + original.slice(changedAt + 1);
-    const late = "\n\nWhole late queued input: $& $' $` $$ END";
-    const prompt = mode === "unrelated" ? unrelated : mode === "same-length-unrelated" ? unrelated.padEnd(original.length, "z")
-      : mode === "bounded-late-joiner" ? bounded + late : mode === "exact-original" ? original + late : nearOriginal;
-    const prefix = "$first $second\n\n";
-    const text = prefix + JSON.stringify({ task: { prompt } });
-    const runId = `real-fallback-${mode}`;
-    const directory = mkdtempSync(join(tmpdir(), "native-real-fallback-"));
-    const core = new DurablePrpControlPlane({ stateDirectory: directory,
-      identity: { runnerInstanceId: "runner", environmentLeaseId: "lease", runId, normalizedSessionId: "session", turnId: "turn", itemId: "task" },
-      expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
-    registerNativeFreshFallback(runId, original, bounded);
-    guardNativeTurnCommands(core);
-    try {
-      if (mode === "near-original") {
-        // Without a fallback registration this exact command fits the guard.
-        const plainRun = new DurablePrpControlPlane({ stateDirectory: join(directory, "plain"),
-          identity: { ...core.store.state.identity, runId: `${runId}-plain` },
-          expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
-        guardNativeTurnCommands(plainRun);
-        try { expect(plainRun.queueCommand("turn.start", { text }, "fits-byte-guard").payload.text).toBe(text); }
-        finally { await plainRun.stop(); }
-        expect(() => core.queueCommand("turn.start", { text }, "near-original")).toThrow(expect.objectContaining({
-          promptCause: { kind: "stale_copy", bytes: Buffer.byteLength(nearOriginal), remedies: ["report_defect"] },
-        }));
+  it("fits only the ready first business turn in its own run and still guards later commands", async () => {
+    const c = shape(3, 100, 1);
+    c.completedActions![0]!.result = { ok: true, status: 200, data: { id: "saved", body: "r".repeat(550000) } };
+    const { envelope, fit } = composed(prepare(c));
+    const payload = { text: JSON.stringify(envelope) };
+    await withGuard(args.runId, core => {
+      let ready = false;
+      const queue = (id: string) => core.queueCommand("turn.start", payload, id);
+      expect(() => withComposedNativeTurnBudget("other-run", () => true, fit, () => queue("foreign")))
+        .toThrow(expect.objectContaining(measuredRefusal));
+      // The fitter must also decline a payload that does not match the owned composition.
+      const mismatched = structuredClone(envelope);
+      if (!("task" in mismatched)) throw new Error("Expected a full turn");
+      mismatched.task.prompt += "\n\nUnaccounted-for input";
+      expect(() => withComposedNativeTurnBudget(args.runId, () => true, fit,
+        () => core.queueCommand("turn.start", { text: JSON.stringify(mismatched) }, "mismatched")))
+        .toThrow(expect.objectContaining(measuredRefusal));
+      withComposedNativeTurnBudget(args.runId, () => ready, fit, () => {
+        expect(() => queue("not-ready")).toThrow(expect.objectContaining(measuredRefusal));
+        ready = true;
+        expect(() => core.queueCommand("semantic_tool.result", { result: { text: payload.text } }, "oversized-tool-result"))
+          .toThrow(expect.objectContaining(measuredRefusal));
         expect(core.store.state.commands).toHaveLength(0);
-      } else {
-        const command = core.queueCommand("turn.start", { text }, mode);
-        const expected = mode === "exact-original" ? bounded + late : prompt;
-        expect(command.payload.text).toBe(prefix + JSON.stringify({ task: { prompt: expected } }));
-        expect(core.store.state.commands).toHaveLength(1);
-        // An unrelated bootstrap is still measured, not exempted from the cap.
-        expect(() => core.queueCommand("turn.start", { text, attachment: "a".repeat(500000) }, "oversized"))
-          .toThrow(expect.objectContaining({ promptCause: expect.objectContaining({ kind: "command" }) }));
-        expect(core.store.state.commands).toHaveLength(1);
-      }
-      console.info(JSON.stringify({ realFallbackDiscrimination: mode, originalBytes: Buffer.byteLength(original), boundedBytes: Buffer.byteLength(bounded),
-        promptBytes: Buffer.byteLength(prompt), queuedCommands: core.store.state.commands.length }));
-    } finally { clearNativeFreshFallback(runId); await core.stop(); rmSync(directory, { recursive: true, force: true }); }
+        const first = queue("first");
+        expect(String(first.payload.text)).toContain("History was cut for this turn:");
+        expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(NATIVE_TURN_COMMAND_MAX_BYTES);
+        expect(() => queue("later-oversized")).toThrow(expect.objectContaining(measuredRefusal));
+        for (const text of [JSON.stringify({ disposition: "continue" }), "/compact"]) {
+          expect(core.queueCommand("turn.start", { text }, `later-${core.store.state.commands.length}`).payload.text).toBe(text);
+        }
+        expect(core.store.state.commands).toHaveLength(3);
+      });
+    });
   });
-  it("guards later turn.start commands after failed resume without requiring the stale bootstrap again", async () => {
-    const runId = "fallback-later-turn", original = "stale original bootstrap", bounded = "bounded bootstrap";
-    const directory = mkdtempSync(join(tmpdir(), "native-later-turn-"));
-    const core = new DurablePrpControlPlane({ stateDirectory: directory,
-      identity: { runnerInstanceId: "runner", environmentLeaseId: "lease", runId, normalizedSessionId: "session", turnId: "turn", itemId: "task" },
-      expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
-    registerNativeFreshFallback(runId, original, bounded);
-    guardNativeTurnCommands(core);
-    try {
-      const first = core.queueCommand("turn.start", { text: JSON.stringify({ task: { prompt: original } }) }, "first");
-      expect(JSON.parse(String(first.payload.text)).task.prompt).toBe(bounded);
-      for (const text of [JSON.stringify({ schema: "paperclip.native-continuation.v1", messages: [] }),
-        JSON.stringify({ disposition: "continue" }), "/compact", JSON.stringify({ task: { prompt: "An unrelated later task prompt" } })]) {
-        expect(core.queueCommand("turn.start", { text }, `later-${core.store.state.commands.length}`).payload.text).toBe(text);
-      }
-      expect(() => core.queueCommand("turn.start", { text: "later ".repeat(100000) }, "oversized-later"))
-        .toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
-    } finally { clearNativeFreshFallback(runId); await core.stop(); rmSync(directory, { recursive: true, force: true }); }
-  });
-  it.each([2, 10])("C31 v11: splitting 600000 bytes into %i unread messages still refuses; a short link-only follow-up passes", count => {
+  it.each([2, 10])("refuses 600000 bytes split across %i unread messages but admits a short link-only follow-up", async count => {
     const c = shape(count, 0);
     c.originCommentIds = [];
     for (const message of c.messages) { message.authorType = "user"; message.body = "x".repeat(600_000 / count); }
-    expect(() => prepare(c, { continuationReadState: { lastRunAt: null, readCommentIds: [] } })).toThrow(expect.objectContaining({
-      promptCause: count === 10 ? { kind: "unread_messages", bytes: 600_000, count, remedies: ["edit_message", "delete_own_message", "new_followup_task"] }
-        : { kind: "unread_message", bytes: 300_000, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-    }));
-    const short = buildNativeExecutionInput({ ...args, boundCommandBytes: true,
+    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
+    const short = buildNativeExecutionInput({ ...args,
       issue: { ...args.issue, id: "follow-up", title: "Read linked request", description: "Read the long request at https://example.test/saved-text" },
       taskPrompt: "Read the long request at https://example.test/saved-text" });
     expect(() => assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(short)) })).not.toThrow();
-    if (count === 10) {
-      const ownerAsk = "@owner please split this request";
-      c.messages.push({ ...c.messages[0]!, id: "owner-ask", body: ownerAsk });
-      expect(() => prepare(c, { continuationReadState: { lastRunAt: null, readCommentIds: [] } })).toThrow(expect.objectContaining({
-        promptCause: { kind: "unread_messages", bytes: 600_000 + Buffer.byteLength(ownerAsk), count: 11, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-      }));
-      console.info(JSON.stringify({ recoveryRow: "owner-ask-adds-to-combined-refusal", count: 11, bytes: 600_000 + Buffer.byteLength(ownerAsk) }));
-    }
-    console.info(JSON.stringify({ recoveryRow: "split-versus-new-task", count, combinedBytes: 600_000, splitRefused: true, linkOnlyFollowUpAdmitted: true }));
+
   });
-  it("C31 v11: asking the owner here wakes another refused turn and adds unread input; deleting your oversized message removes that size cause", () => {
+  it("wakes on a new request but does not fit until the oversized unread message is deleted", async () => {
     const c = shape(2, 0);
     c.originCommentIds = [];
     c.messages[0]!.authorType = "user";
@@ -1071,17 +972,12 @@ describe("native serialized-command budget", () => {
     const wakes = shouldWakeAssigneeForIssueComment({ selfComment: false, resumeRequested: false,
       issueAtCommentStart: {}, reopened: false, currentStatus: "blocked" });
     expect(wakes).toBe(true);
-    const readState = { lastRunAt: null, readCommentIds: [] };
-    expect(() => prepare(c, { continuationReadState: readState })).toThrow(expect.objectContaining({
-      promptCause: { kind: "unread_message", bytes: 600_000, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-    }));
+    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
     // execution-continuation projects a tombstoned comment as deleted + empty body.
     c.messages[0]!.body = "";
     c.messages[0]!.deleted = true;
-    const { input } = prepare(c, { continuationReadState: readState });
-    expect(() => assertNativeTurnCommandBound("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(input)) })).not.toThrow();
-    console.info(JSON.stringify({ recoveryRow: "owner-comment-and-author-delete", wakes, unreadMessagesBeforeDelete: 2,
-      beforeDeleteRefused: true, afterDeleteAdmitted: true, sendsContinuationMessage: true }));
+    const prepared = prepare(c);
+    expect(await submit(prepared)).toEqual(buildNativeModelEnvelope(prepared.input));
   });
   it("C31 v11: queued does not let another person edit a message", () => {
     const snapshot = (actorId: string) => buildQueuedCommentQueueSnapshot({ issueId: "task", queueId: "queue", state: "queued",
@@ -1091,39 +987,6 @@ describe("native serialized-command budget", () => {
     expect(snapshot("author").entries[0]!.canEdit).toBe(true);
     expect(snapshot("another-user").entries[0]!.canEdit).toBe(false);
     console.info(JSON.stringify({ recoveryRow: "author-only-queued-edit", authorCanEdit: true, otherCanEdit: false }));
-  });
-  it("names the unread SUM when no one message alone would make the turn fit", () => {
-    const c = shape(3, 100);
-    for (const message of c.messages) message.body = "u".repeat(250000);
-    c.originCommentIds = [];
-    expect(() => prepare(c, { continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] } })).toThrow(expect.objectContaining({
-      promptCause: { kind: "unread_messages", bytes: 750000, count: 3, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-    }));
-  });
-  it("names combined required inputs rather than blaming the largest insufficient part", () => {
-    const c = shape(3, 100); c.messages.at(-1)!.body = "n".repeat(450000);
-    expect(() => prepare(c, { issue: { ...args.issue, description: "d".repeat(450000) }, taskPrompt: "a".repeat(450000) })).toThrow(expect.objectContaining({
-      promptCause: { kind: "protected_inputs", bytes: expect.any(Number), measure: "protected_parts", remedies: ["new_followup_task"] },
-    }));
-  });
-  it("C31 v11: labels an envelope-only refusal instead of calling its bytes a raw-part sum", () => {
-    try {
-      buildNativeExecutionInput({ ...args, taskPrompt: "", boundCommandBytes: true,
-        issue: { ...args.issue, title: "x".repeat(600_000) } });
-      throw new Error("expected envelope-only refusal");
-    } catch (error) {
-      expect(error).toMatchObject({ promptCause: { kind: "protected_inputs", bytes: expect.any(Number), measure: "envelope_with_reserve" } });
-    }
-  });
-  it("names required task input specifically and budgets an unlocatable bootstrap whole", () => {
-    const c = shape(3, 100), wake = { executionContinuation: c };
-    const { input } = prepare(c);
-    input.task.prompt = "Older opaque bootstrap: $& $' $` $$";
-    const original = input.task.prompt;
-    expect(budgetNativeFreshFallback(input, wake)).toBe(c);
-    expect(input.task.prompt).toBe(original);
-    input.task.prompt = "x".repeat(600000);
-    expect(() => budgetNativeFreshFallback(input, wake)).toThrow(expect.objectContaining({ promptCause: { kind: "protected_input", bytes: 600000, remedies: ["new_followup_task"] } }));
   });
   it("C31 read-state parsing preserves provenance and fences selected generations", () => {
     const saved = { nativeSessionId: "session", providerSessionId: "provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: ["read", 3] };
@@ -1135,47 +998,47 @@ describe("native serialized-command budget", () => {
     expect(nativeContinuationReadState({ lastRunAt: saved.lastRunAt, readCommentIds: ["read"] },
       { nativeSessionId: "session", providerSessionId: "provider" }).readCommentIds).toEqual([]);
   });
-  it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("C31 fresh fallback never cuts old-only input (%s)", generation => {
+  it.each(["old-generation", "legacy", "other-provider", "other-native-session", "fresh"] as const)("never omits input without matching retained read evidence (%s)", async mode => {
     const c = shape(3, 100);
-    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(480000);
+    c.messages[1]!.body = "READ_ONLY_IN_OLD_GENERATION " + "x".repeat(520000);
     c.originCommentIds = [c.messages.at(-1)!.id];
-    const readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: c.messages.map(m => m.id),
-      ...(generation === "legacy" ? {} : { nativeSessionId: generation === "other-native-session" ? "another-session" : "session",
-        providerSessionId: generation === "other-provider" ? "another-provider" : "provider-generation-1" }) };
-    if (generation === "other-provider" || generation === "other-native-session" || generation === "fresh") {
-      expect(() => prepare(c, { continuationReadState: readState, ...(generation === "fresh" ? { resumedSession: false } : {}) }))
-        .toThrow(expect.objectContaining({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "unread_message" }) }));
-      return;
-    }
-    c.trigger.reason = "issue_commented";
-    c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
-    const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
-    const { input } = prepare(c, { wakePayload, previousTurn: { runId: "previous", task: args.issue }, continuationReadState: readState });
-    expect(() => budgetNativeFreshFallback(input, wakePayload, readState)).toThrow(expect.objectContaining({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 480028,
-        remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-    }));
-    expect(input.task.prompt).toContain(c.messages[1]!.body);
+    const readState = readHistory(c);
+    if (mode === "legacy") { delete readState.nativeSessionId; delete readState.providerSessionId; }
+    if (mode === "other-provider") readState.providerSessionId = "another-provider";
+    if (mode === "other-native-session") readState.nativeSessionId = "another-session";
+    const prepared = prepare(c);
+    await expect(submit(prepared, { resumed: mode !== "old-generation" && mode !== "fresh", readState: mode === "fresh" ? undefined : readState }))
+      .rejects.toMatchObject(measuredRefusal);
+    expect(prepared.input.task.prompt).toContain(c.messages[1]!.body);
     expect(c.coverage).not.toHaveProperty("omitted");
   });
-  it("C31 same-generation full resume still permits exact read-message omission", () => {
+  it("omits only the eligible message on full resume, preserving a read completion source", async () => {
     const c = shape(3, 100);
-    c.messages[1]!.body = "READ_IN_THIS_GENERATION " + "x".repeat(480000);
+    const evidence = c.messages[0]!, removable = c.messages[1]!;
+    removable.body = "READ_IN_THIS_GENERATION " + "x".repeat(520000);
     c.originCommentIds = [c.messages.at(-1)!.id];
-    const { input, retained } = prepare(c);
-    expect(retained.messages.map(m => m.id)).not.toContain(c.messages[1]!.id);
-    expect(retained.coverage).toMatchObject({ omitted: expect.arrayContaining([{ id: c.messages[1]!.id, updatedAt: c.messages[1]!.updatedAt }]) });
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
+    const source = nativeCompletionSource("comment", evidence.id, evidence.body);
+    const prepared = prepare(c, {
+      completionContract: { ...args.completionContract, contract: { ...args.completionContract.contract,
+        criteria: [{ id: "output", requirement: evidence.body }] }, sources: [{ id: "output", source }] },
+      turnContext: { version: 1, events: { owner: "wake_prompt", comments: [{ id: source.id, revision: source.revision }] } },
+    });
+    const envelope = await submit(prepared, { resumed: true, readState: readHistory(c) });
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context } = history(envelope.task.prompt);
+    expect(context.messages.map(m => m.id)).toEqual([evidence.id, c.messages.at(-1)!.id]);
+    expect(context.coverage).toMatchObject({ omitted: [{ id: removable.id, updatedAt: removable.updatedAt }] });
+    expect(envelope.completionContract.criteria).toEqual([{ id: "output", source: { ...source, location: "task.prompt" } }]);
   });
   it("C31 fresh fallback refuses a snapshot already missing old-generation omitted bodies", () => {
     const c = shape(3, 100);
     Object.assign(c.coverage, { nativeSessionId: "session", providerSessionId: "provider-generation-1", omitted: [{ id: "missing-old", updatedAt: "2026-01-01T00:00:00Z" }] });
     const { input } = prepare(c);
-    expect(() => budgetNativeFreshFallback(input, { executionContinuation: c })).toThrow(expect.objectContaining({
+    expect(() => assertNativeFreshFallbackCoverage(input, c)).toThrow(expect.objectContaining({
       code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "protected_inputs" }),
     }));
   });
-  it("classifies an unread oversized message when a kept turn falls back to fresh input", () => {
+  it("refuses the measured full bootstrap when the selected delta would have fit", async () => {
     const c = shape(3, 100);
     c.messages[1]!.body = "x".repeat(600000);
     c.trigger.reason = "issue_commented";
@@ -1183,38 +1046,32 @@ describe("native serialized-command budget", () => {
     c.resumeDelta = { baseRunId: "previous", messages: [c.messages.at(-1)!] };
     const wakePayload = { reason: c.trigger.reason, executionContinuation: c };
     const { input } = prepare(c, { wakePayload, resumedSession: true, previousTurn: { runId: "previous", task: args.issue } });
-    try {
-      budgetNativeFreshFallback(input, wakePayload, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] });
-      throw new Error("oversized unread fallback was accepted");
-    } catch (error) {
-      expect(error).toMatchObject({ promptCause: { kind: "unread_message", bytes: 600000 } });
-      expect(String(error)).toMatch(/unread message.*new short follow-up task/);
-    }
+    const prepared = { input, wakePayload };
+    expect((await submit(prepared, { resumed: true })).schema).toBe("paperclip.native-continuation.v1");
+    await expect(submit(prepared)).rejects.toMatchObject(measuredRefusal);
   });
-  it("carries an unread comment over the queued share whole or refuses with its cause, never shortens it", () => {
-    const c = shape(3, 100), readState = { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] };
-    c.messages[1]!.body = "UNREAD: " + "u".repeat(100000) + " END OF UNREAD WORDS";
-    expect(prepare(c, { continuationReadState: readState }).input.task.prompt).toContain(c.messages[1]!.body);
+  it("carries a 480 KB unread comment whole or refuses the complete oversized command", async () => {
+    const c = shape(3, 100);
+    c.messages[1]!.body = "UNREAD: " + "u".repeat(480000) + " END OF UNREAD WORDS";
+    const prepared = prepare(c);
+    expect(await submit(prepared)).toEqual(buildNativeModelEnvelope(prepared.input));
+    expect(prepared.input.task.prompt).toContain(c.messages[1]!.body);
     c.messages[1]!.body = "u".repeat(600000);
-    expect(() => prepare(c, { continuationReadState: readState })).toThrow(expect.objectContaining({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "unread_message", bytes: 600000, remedies: ["edit_message", "delete_own_message", "new_followup_task"] },
-    }));
+    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
   });
-  it.each(["humanResponses", "interactionResponses"] as const)("carries long %s answers whole or refuses with the answer cause", channel => {
+  it.each(["humanResponses", "interactionResponses"] as const)("carries long %s answers whole or refuses the complete command", async channel => {
     const c = shape(3, 100);
     const build = (body: string) => {
       const result = { version: 1, answers: [{ questionId: "scope", optionIds: [], otherText: body }] };
       c.humanResponses = channel === "humanResponses" ? [{ id: "answer", kind: "ask_user_questions", status: "answered",
         resolvedByUserId: "board", resolvedAt: "2026-01-01T00:00:00Z", result }] : [];
       return prepare(c, { interactionResponses: channel === "interactionResponses"
-        ? [{ interactionId: "answer", kind: "ask_user_questions", response: { status: "answered", result } }] : [] }).input;
+        ? [{ interactionId: "answer", kind: "ask_user_questions", response: { status: "answered", result } }] : [] });
     };
     const body = "PERSON'S ANSWER " + "a".repeat(100000) + " END OF ANSWER";
-    const input = build(body);
-    expect(channel === "humanResponses" ? input.task.prompt : JSON.stringify(buildNativeModelEnvelope(input))).toContain(body);
-    expect(() => build("a".repeat(600000))).toThrow(expect.objectContaining({
-      code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: { kind: "human_response", bytes: expect.any(Number), remedies: ["new_followup_task"] },
-    }));
+    const envelope = await submit(build(body));
+    expect(JSON.stringify(envelope)).toContain(body);
+    await expect(submit(build("a".repeat(600000)))).rejects.toMatchObject(measuredRefusal);
   });
   it("does not label an uncut delta with its full snapshot's earlier cut", () => {
     const c = shape(3, 100);
@@ -1223,13 +1080,6 @@ describe("native serialized-command budget", () => {
     const prompt = renderPaperclipWakePrompt({ executionContinuation: c }, { resumedSession: true });
     expect(prompt).not.toContain("History was cut");
     expect(prompt).toContain("earlier history remains in this session");
-  });
-  it("keeps short native input byte-identical and leaves unbounded non-native construction unchanged", () => {
-    const c = shape(3, 100);
-    const stock = buildNativeExecutionInput({ ...args, wakePayload: { reason: c.trigger.reason, executionContinuation: c } });
-    expect(JSON.stringify(prepare(c).input)).toBe(JSON.stringify(stock));
-    const large = shape(10, 690000);
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(prepare(large, { boundCommandBytes: false }).input))).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
   });
   // Pure rendering regression: the production refusal was dominated by the
   // agent's own write responses, not removable messages or a large objective.
@@ -1245,119 +1095,107 @@ describe("native serialized-command budget", () => {
     ];
     c.completedActions = operations.map((operationId, i) => ({ runId: "old-run", receiptId: `write-${i}`, operationId,
       result: { operationId, ok: true, status: 200, kind: "resource", target: `target-${i}`,
-        data: { id: `resource-${i}`, key: `key-${i}`, identifier: `RESOURCE-${i}`, number: i,
+        data: { id: `resource-${i}`, issueId: "task", key: `key-${i}`, identifier: `RESOURCE-${i}`, number: i,
           name: `Resource ${i}`, title: `Saved ${i}`, url: `https://example.test/resources/${i}`,
           // Nine refresh responses total about 91 KB, with a 24 KB largest body.
           body: "w".repeat(i === 26 ? 24000 : i >= 27 && i < 35 ? 8375 : 2600),
           nested: { id: "not-the-resource", body: "not retained" } } } }));
     return c;
   }
-  it.each([false, true])("fits 64 production-shaped write receipts without omitting any message or resource identity (messages read: %s)", messagesRead => {
+  it.each([false, true])("fits 64 production-shaped write receipts without omitting messages or resource identities (resumed: %s)", async resumed => {
     const c = writeHeavyShape(), before = JSON.stringify(c), description = "d".repeat(5000);
-    const extra = { issue: { ...args.issue, description }, taskPrompt: description,
-      continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messagesRead ? c.messages.map(message => message.id) : [] } };
-    const stock = buildNativeExecutionInput({ ...args, ...extra, wakePayload: { reason: c.trigger.reason, executionContinuation: c } });
-    const beforeBytes = commandEnvelopeBytes(buildNativeModelEnvelope(stock));
-    expect(c.completedActions).toHaveLength(64);
-    for (const receipt of c.completedActions!) expect(runnerApiOperation(receipt.operationId).method).toMatch(/^(POST|PATCH)$/);
-    const receiptBytes = Buffer.byteLength(JSON.stringify(c.completedActions));
-    expect(receiptBytes).toBeGreaterThan(250000);
-    expect(receiptBytes).toBeLessThan(280000);
-    expect(beforeBytes).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    const { input, retained } = prepare(c, extra);
-    const afterBytes = commandEnvelopeBytes(buildNativeModelEnvelope(input));
-    expect(afterBytes).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(retained.messages).toEqual(c.messages);
-    expect(retained.completedActions).toHaveLength(64);
-    expect(retained.coverage).toMatchObject({ omittedMessages: 0, omittedCompletedActions: 0 });
+    const prepared = prepare(c, { issue: { ...args.issue, description }, taskPrompt: description });
+    const options = { resumed, readState: readHistory(c), attachmentPrompt: "staged file reference ".repeat(2800) };
+    expect(commandEnvelopeBytes(composed(prepared, options).envelope)).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
+    const envelope = await submit(prepared, options);
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context, receipts } = history(envelope.task.prompt);
+    expect(context.messages.map(({ id, body }) => ({ id, body }))).toEqual(c.messages.map(({ id, body }) => ({ id, body })));
+    expect(receipts).toHaveLength(64);
+    expect(context.coverage).toMatchObject({ omittedMessages: 0, omittedCompletedActions: 0 });
     expect(JSON.stringify(c)).toBe(before);
-    for (const [i, receipt] of retained.completedActions!.entries()) {
+    let shortened = 0;
+    for (const [i, receipt] of receipts.entries()) {
       const original = c.completedActions![i]!;
-      expect(receipt).toMatchObject({ runId: original.runId, receiptId: original.receiptId, operationId: original.operationId });
+      expect(receipt).toMatchObject({ receiptId: original.receiptId, operationId: original.operationId });
       const result = receipt.result as Record<string, unknown>;
-      expect(result).toMatchObject({ operationId: original.operationId, ok: true, status: 200, kind: "resource", target: `target-${i}`,
-        data: { id: `resource-${i}`, key: `key-${i}`, identifier: `RESOURCE-${i}`, number: i,
-          name: `Resource ${i}`, title: `Saved ${i}`, url: `https://example.test/resources/${i}` } });
-      if (result.resultOmittedForSize) {
-        expect(result.resultSha256).toBe(`sha256:${createHash("sha256").update(JSON.stringify(original.result)).digest("hex")}`);
-        expect(result.note).toBe("Result omitted for size; the write succeeded. Re-read the target by its id if needed.");
-        expect(result.data).not.toHaveProperty("body");
-        expect(result.data).toHaveProperty("nested", { id: "not-the-resource" });
+      if (!result.resultOmittedForSize) {
+        expect(result).toEqual(original.result);
+        continue;
       }
+      shortened++;
+      expect(receipt.operationId).toBe("POST /api/issues/{id}/comments");
+      expect(result).toMatchObject({ operationId: original.operationId, ok: true, status: 200, kind: "resource", target: `target-${i}`,
+        data: { id: `resource-${i}`, issueId: "task", key: `key-${i}`, identifier: `RESOURCE-${i}`, number: i,
+          name: `Resource ${i}`, title: `Saved ${i}`, url: `https://example.test/resources/${i}`, nested: { id: "not-the-resource" } },
+        resultSha256: `sha256:${createHash("sha256").update(JSON.stringify(original.result)).digest("hex")}`,
+        note: expect.stringContaining("GET /api/issues/{id}/comments/{commentId}") });
+      expect(result.data).not.toHaveProperty("body");
     }
-    console.info(JSON.stringify({ writeReceiptRegression: true, messagesRead, receipts: 64, receiptBytes, beforeBytes, afterBytes,
-      messages: retained.messages.length, coverage: retained.coverage }));
+    expect(shortened).toBeGreaterThan(0);
+    expect(context.coverage).toMatchObject({ shortenedCompletedActions: shortened });
   });
-  it("also shortens write receipts when a failed resume selects the full bootstrap", () => {
-    const c = writeHeavyShape(), description = "d".repeat(5000);
-    const wake = { reason: c.trigger.reason, executionContinuation: c };
-    const input = buildNativeExecutionInput({ ...args, issue: { ...args.issue, description }, taskPrompt: description, wakePayload: wake });
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeGreaterThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    const retained = budgetNativeFreshFallback(input, wake, { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] })!;
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(retained.messages).toEqual(c.messages);
-    expect(retained.completedActions).toHaveLength(64);
-    expect(retained.coverage).toMatchObject({ omittedMessages: 0, omittedCompletedActions: 0, shortenedCompletedActions: expect.any(Number) });
-    expect(retained.completedActions!.some(receipt => (receipt.result as Record<string, unknown>).resultOmittedForSize === true)).toBe(true);
-  });
-  it("leaves under-bound write receipts and the complete input byte-identical", () => {
+  it("leaves under-bound write receipts and the complete input byte-identical", async () => {
     const c = writeHeavyShape();
     c.completedActions = c.completedActions!.slice(0, 2);
     const before = JSON.stringify(c);
-    const stock = buildNativeExecutionInput({ ...args, wakePayload: { reason: c.trigger.reason, executionContinuation: c } });
-    const { input, retained } = prepare(c);
-    expect(retained).toBe(c);
-    expect(JSON.stringify(retained)).toBe(before);
-    expect(JSON.stringify(input)).toBe(JSON.stringify(stock));
+    const prepared = prepare(c);
+    expect(await submit(prepared)).toEqual(buildNativeModelEnvelope(prepared.input));
+    expect(JSON.stringify(c)).toBe(before);
   });
-  it("shortens reads before larger writes, without omitting read messages", () => {
+  it("shortens reads before larger writes, without omitting read messages", async () => {
     const c = shape(3, 100, 1);
-    c.completedActions![0]!.result = { ok: true, data: "r".repeat(30000) };
+    c.completedActions![0]!.result = { ok: true, status: 200, data: { id: "read", body: "r".repeat(30000) } };
     c.completedActions!.push({ runId: "old-run", receiptId: "write", operationId: "POST /api/issues/{id}/comments",
-      result: { ok: true, data: { id: "saved", body: "w".repeat(415000) } } });
-    const { retained } = prepare(c);
-    expect(retained.messages).toEqual(c.messages);
-    expect(retained.completedActions![0]!.result).toMatchObject({ resultOmittedForSize: true });
-    expect(retained.completedActions![1]).toEqual(c.completedActions![1]);
-    expect(retained.coverage).toMatchObject({ shortenedCompletedActions: 1, omittedMessages: 0 });
+      result: { ok: true, status: 201, data: { id: "saved", issueId: "task", body: "w".repeat(475000) } } });
+    const envelope = await submit(prepare(c), { resumed: true, readState: readHistory(c) });
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context, receipts } = history(envelope.task.prompt);
+    expect(context.messages.map(({ id, body }) => ({ id, body }))).toEqual(c.messages.map(({ id, body }) => ({ id, body })));
+    expect(receipts[0]!.result).toMatchObject({ resultOmittedForSize: true });
+    expect(receipts[1]!.result).toEqual(c.completedActions![1]!.result);
+    expect(context.coverage).toMatchObject({ shortenedCompletedActions: 1, omittedMessages: 0 });
   });
-  it("shortens the largest successful write first and keeps top-level identity and status", () => {
+  it("shortens the largest successful write first and keeps top-level identity and status", async () => {
     const c = shape(3, 100);
     c.completedActions = [
-      { runId: "old-run", receiptId: "small", operationId: "POST /api/issues/{id}/comments", result: { id: "small", body: "s".repeat(20000) } },
-      { runId: "old-run", receiptId: "large", operationId: "PATCH /api/companies/{companyId}/skill-sources/{sourceId}",
+      { runId: "old-run", receiptId: "small", operationId: "PATCH /api/issues/{id}", result: { ok: true, status: 200, id: "small", body: "s".repeat(20000) } },
+      { runId: "old-run", receiptId: "large", operationId: "PATCH /api/issues/{id}",
         result: { ok: true, status: 200, id: "large", key: "source", identifier: "RESOURCE-0", number: 0,
-          name: "Source", title: "Saved source", url: "https://example.test/source", body: "l".repeat(430000) } },
+          name: "Source", title: "Saved source", url: "https://example.test/source", body: "l".repeat(485000) } },
     ];
-    const { retained } = prepare(c);
-    expect(retained.messages).toEqual(c.messages);
-    expect(retained.completedActions![0]).toEqual(c.completedActions![0]);
-    expect(retained.completedActions![1]!.result).toMatchObject({ ok: true, status: 200, id: "large", key: "source",
+    const envelope = await submit(prepare(c));
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context, receipts } = history(envelope.task.prompt);
+    expect(context.messages.map(({ id, body }) => ({ id, body }))).toEqual(c.messages.map(({ id, body }) => ({ id, body })));
+    expect(receipts[0]!.result).toEqual(c.completedActions[0]!.result);
+    expect(receipts[1]!.result).toMatchObject({ ok: true, status: 200, id: "large", key: "source",
       identifier: "RESOURCE-0", number: 0, name: "Source", title: "Saved source", url: "https://example.test/source", resultOmittedForSize: true });
-    expect(retained.coverage).toMatchObject({ shortenedCompletedActions: 1, omittedMessages: 0, omittedCompletedActions: 0 });
+    expect(context.coverage).toMatchObject({ shortenedCompletedActions: 1, omittedMessages: 0, omittedCompletedActions: 0 });
   });
-  // Pure budget rows: a second, smaller successful write allows inspection of
-  // an ineligible large result without omitting any message or receipt.
-  function receiptBudgetRow(result: Record<string, unknown>) {
+  // A second eligible write lets an ineligible result survive the exact fit.
+  async function receiptBudgetRow(result: Record<string, unknown>, operationId = "PATCH /api/issues/{id}") {
     const c = shape(3, 100);
     c.completedActions = [
-      { runId: "old-run", receiptId: "candidate", operationId: "POST /api/issues/{id}/comments", result: { ...result, padding: "x".repeat(420000) } },
-      { runId: "old-run", receiptId: "saver", operationId: "POST /api/issues/{id}/comments", result: { ok: true, status: 201, data: { id: "saver", body: "s".repeat(50000) } } },
+      { runId: "old-run", receiptId: "candidate", operationId, result: { ...result, padding: "x".repeat(460000) } },
+      { runId: "old-run", receiptId: "saver", operationId: "PATCH /api/issues/{id}", result: { ok: true, status: 201, data: { id: "saver", body: "s".repeat(50000) } } },
     ];
     const before = JSON.stringify(c);
-    const retained = boundNativeExecutionContinuation(c, value => commandEnvelopeBytes(value) + 10000,
-      undefined, () => false, undefined, () => true);
+    const envelope = await submit(prepare(c));
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context, receipts } = history(envelope.task.prompt);
     expect(JSON.stringify(c)).toBe(before);
-    expect(retained.messages).toEqual(c.messages);
-    expect(retained.completedActions).toHaveLength(2);
-    expect(retained.coverage).toMatchObject({ shortenedCompletedActions: 1, omittedMessages: 0, omittedCompletedActions: 0 });
-    return { original: c, retained, result: retained.completedActions![0]!.result as Record<string, unknown> };
+    expect(context.messages.map(({ id, body }) => ({ id, body }))).toEqual(c.messages.map(({ id, body }) => ({ id, body })));
+    expect(receipts.map(receipt => receipt.receiptId)).toEqual(["candidate", "saver"]);
+    expect(context.coverage).toMatchObject({ shortenedCompletedActions: 1, omittedMessages: 0, omittedCompletedActions: 0 });
+    return { original: c.completedActions, receipts, result: receipts[0]!.result as Record<string, unknown> };
   }
   it.each([
     ["422 validation", { ok: false, status: 422, data: { id: "refused" }, error: "validation", details: { reason: "invalid input" } }],
     ["500 unknown", { ok: false, status: 500, data: { id: "uncertain" }, error: "server_error", outcome: "unknown", guidance: "Inspect before retrying" }],
     ["transport failure", { ok: false, status: null, error: "api_transport_failure", outcome: "unknown", guidance: "Inspect before retrying" }],
     ["missing ok", { status: 200, id: "not-confirmed" }],
+    ["absent status", { ok: true, data: { id: "saved" } }],
     ["false ok with 2xx", { ok: false, status: 200, id: "not-confirmed" }],
     ["true ok with 422", { ok: true, status: 422, id: "not-confirmed" }],
     ["true ok with 500", { ok: true, status: 500, id: "not-confirmed" }],
@@ -1367,17 +1205,16 @@ describe("native serialized-command budget", () => {
     ["empty identity", { ok: true, status: 200, data: { id: "", key: null, identifier: {}, number: null } }],
     ["21 element bulk", { ok: true, status: 200, data: Array.from({ length: 21 }, (_, i) => ({ id: `saved-${i}` })) }],
     ["bulk element missing identity", { ok: true, status: 200, data: [{ id: "saved" }, { title: "Unfindable" }] }],
-  ])("keeps the entire %s write result, including errors and guidance", (_name, candidate) => {
-    const { original, retained, result } = receiptBudgetRow(candidate as Record<string, unknown>);
-    expect(result).toEqual(original.completedActions![0]!.result);
+  ])("keeps the entire %s write result, including errors and guidance", async (_name, candidate) => {
+    const { original, receipts, result } = await receiptBudgetRow(candidate as Record<string, unknown>);
+    expect(result).toEqual(original[0]!.result);
     expect(result).not.toHaveProperty("resultOmittedForSize");
     expect(result).not.toHaveProperty("note");
-    expect(retained.completedActions![1]!.result).toMatchObject({ resultOmittedForSize: true,
+    expect(receipts[1]!.result).toMatchObject({ resultOmittedForSize: true,
       note: "Result omitted for size; the write succeeded. Re-read the target by its id if needed." });
   });
   it.each([
     ["top-level id", { ok: true, status: 200, id: "saved" }, { id: "saved" }],
-    ["absent status", { ok: true, data: { id: "saved" } }, { data: { id: "saved" } }],
     ["2xx upper edge", { ok: true, status: 299, data: { key: "saved" } }, { data: { key: "saved" } }],
     ["number zero", { ok: true, status: 201, data: { number: 0 } }, { data: { number: 0 } }],
     ["nested identities", { ok: true, status: 201, data: { comment: { id: "comment", body: "omitted" }, issue: { identifier: "RESOURCE-1" } } },
@@ -1388,47 +1225,53 @@ describe("native serialized-command budget", () => {
       { data: { id: "document", issueId: "issue", key: "plan", latestRevisionId: "revision", latestRevisionNumber: 3 } }],
     ["artifact", { ok: true, status: 201, artifact: { artifactId: "asset", url: "/api/assets/asset/content", byteSize: 400000, sha256: "a".repeat(64) } },
       { artifact: { artifactId: "asset", url: "/api/assets/asset/content", byteSize: 400000, sha256: "a".repeat(64) } }],
-  ])("shortens a successful %s write while keeping its target and exact note", (_name, candidate, identity) => {
-    const { original, retained, result } = receiptBudgetRow(candidate as Record<string, unknown>);
+  ])("shortens a successful %s write while keeping its target and recovery note", async (_name, candidate, identity) => {
+    const document = _name === "document revision";
+    const { original, receipts, result } = await receiptBudgetRow(candidate as Record<string, unknown>, document ? "PUT /api/issues/{id}/documents/{key}" : undefined);
     expect(result).toMatchObject({ ...identity, resultOmittedForSize: true,
-      note: "Result omitted for size; the write succeeded. Re-read the target by its id if needed.",
-      resultSha256: `sha256:${createHash("sha256").update(JSON.stringify(original.completedActions![0]!.result)).digest("hex")}` });
+      note: expect.stringContaining(document ? "GET /api/issues/{id}/documents/{key}" : "Re-read the target by its id"),
+      resultSha256: `sha256:${createHash("sha256").update(JSON.stringify(original[0]!.result)).digest("hex")}` });
     expect(result).not.toHaveProperty("padding");
-    expect(retained.completedActions![1]).toEqual(original.completedActions![1]);
+    expect(receipts[1]!.result).toEqual(original[1]!.result);
     if (_name === "nested identities" || _name === "20 element bulk") expect(JSON.stringify(result)).not.toContain('"body"');
   });
-  it("refuses by name rather than shortening an irreducible failed write", () => {
+  it("refuses a full command rather than shortening an irreducible failed write", async () => {
     const c = shape(3, 100);
     c.completedActions = [{ runId: "old-run", receiptId: "failed", operationId: "POST /api/issues/{id}/comments",
-      result: { ok: false, status: 422, data: { id: "refused", body: "x".repeat(480000) }, error: "validation" } }];
-    expect(() => prepare(c)).toThrow(expect.objectContaining({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND }));
+      result: { ok: false, status: 422, data: { id: "refused", issueId: "task", body: "x".repeat(510000) }, error: "validation" } }];
+    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
   });
-  it("preserves small write and unknown receipts and counts only shortened results", () => {
-    const c = shape(30, 500000, 2);
+  it("preserves small write and unknown receipts and counts only shortened results", async () => {
+    const c = shape(10, 470000, 2);
+    for (const receipt of c.completedActions!) receipt.result = { ok: true, status: 200, id: receipt.receiptId, body: "r".repeat(35000) };
     Object.assign(c.coverage, { omittedCompletedActions: 3 });
     c.completedActions!.push({ runId: "r", receiptId: "write", operationId: "POST /api/issues/{id}/comments", result: { id: "saved", contentOmitted: true } },
       { runId: "r", receiptId: "unknown", operationId: "unknown GET", result: { marker: "do not repeat", text: "u".repeat(10000) } });
-    const { retained } = prepare(c);
-    expect(retained.completedActions!.slice(-2)).toEqual(c.completedActions!.slice(-2));
-    expect(retained.completedActions![0]!.result).toMatchObject({ resultOmittedForSize: true, resultSha256: expect.stringMatching(/^sha256:/) });
-    expect(retained.coverage).toMatchObject({ shortenedCompletedActions: 2, omittedCompletedActions: 3 });
+    const envelope = await submit(prepare(c));
+    if (!("task" in envelope)) throw new Error("Expected a full turn");
+    const { context, receipts } = history(envelope.task.prompt);
+    expect(receipts.slice(-2).map(receipt => receipt.result)).toEqual(c.completedActions!.slice(-2).map(receipt => receipt.result));
+    expect(receipts[0]!.result).toMatchObject({ resultOmittedForSize: true, resultSha256: expect.stringMatching(/^sha256:/) });
+    expect(context.coverage).toMatchObject({ shortenedCompletedActions: 2, omittedCompletedActions: 3 });
   });
-  it("never cuts unread, new, or edited-after-last-run messages; refuses an irreducible known prompt", () => {
+  it("never cuts unread, new, or edited-after-last-run messages", async () => {
     const c = shape(10, 690000);
-    for (const extra of [{ continuationReadState: { lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: [] } },
-      { continuationReadState: { lastRunAt: "2025-01-01T00:00:00Z", readCommentIds: c.messages.map(m => m.id) } },
-      { taskPrompt: "x".repeat(600000) }]) expect(() => prepare(c, extra)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
+    for (const edit of [{ readCommentIds: [] }, { lastRunAt: "2025-01-01T00:00:00Z" }]) {
+      await expect(submit(prepare(c), { resumed: true, readState: { ...readHistory(c), ...edit } })).rejects.toMatchObject(measuredRefusal);
+    }
     for (const message of c.messages) message.updatedAt = "2026-01-03T00:00:00Z";
-    expect(() => prepare(c)).toThrow(NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND);
-  }, 60_000);
-  it("counts both escaping passes and UTF-8 in multibyte, escape-heavy history", () => {
-    const c = shape(50, 300000);
-    for (const m of c.messages.slice(1, -1)) m.body = '"\\\n日本語🦖'.repeat(2200);
-    const { input } = prepare(c);
-    const envelope = buildNativeModelEnvelope(input);
-    const actual = Buffer.byteLength(JSON.stringify({ payload: { text: JSON.stringify(envelope) } }));
-    expect(actual).toBe(commandEnvelopeBytes(envelope) + Buffer.byteLength('{"payload":{"text":""}}'));
-    expect(commandEnvelopeBytes(envelope)).toBeLessThanOrEqual(NATIVE_TURN_KNOWN_MAX_BYTES);
+    await expect(submit(prepare(c), { resumed: true, readState: readHistory(c) })).rejects.toMatchObject(measuredRefusal);
+  });
+  it("counts JSON escaping and UTF-8 at the guard for multibyte history", async () => {
+    const c = shape(3, 100);
+    const unit = '"\\\n日本語🦖';
+    const message = c.messages[1]!;
+    message.body = unit.repeat(8000);
+    const prepared = prepare(c);
+    expect(await submit(prepared)).toEqual(buildNativeModelEnvelope(prepared.input));
+    message.body = unit.repeat(24000);
+    expect(Buffer.byteLength(message.body)).toBeLessThan(NATIVE_TURN_COMMAND_MAX_BYTES);
+    await expect(submit(prepare(c))).rejects.toMatchObject(measuredRefusal);
   });
 });
 

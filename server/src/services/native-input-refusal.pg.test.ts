@@ -5,10 +5,11 @@ import { agents, authUsers, companyMemberships, companies, createDb, heartbeatRu
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "../__tests__/helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "./heartbeat/queue.js";
-import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
-import { guardNativeTurnCommands, nativeInputRevision } from "./native-runtime/native-turn-budget.js";
+import { buildNativeExecutionInput, fitComposedNativeTurn } from "./native-runtime/native-execution-input.js";
+import { guardNativeTurnCommands, nativeInputRevision, withComposedNativeTurnBudget, NATIVE_TURN_COMMAND_MAX_BYTES } from "./native-runtime/native-turn-budget.js";
+import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
-import { nativeInputRefusalEvidence } from "./native-input-refusal.js";
+import { hasUnchangedNativeInputRefusal, nativeInputRefusalEvidence } from "./native-input-refusal.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -28,15 +29,24 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   const [message] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user, body: "x".repeat(600_038) }).returning();
   const revision = nativeInputRevision(issue, [{ id: message.id, authorType: "user", updatedAt: message.updatedAt.toISOString(), deleted: false }]);
   const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running", runtimeMode: "native", issueId: issue.id, nativeIssueId: issue.id, responsibleUserId: user, contextSnapshot: { issueId: issue.id, nativeInputRevision: revision }, startedAt: now }).returning();
-  const build = (runId: string, text: string) => buildNativeExecutionInput({
-    companyId: company.id, agentId: agent.id, runId, issue: { ...issue, workMode: "standard" }, taskPrompt: text,
-    inputRevision: revision, provider: "pi_rpc", boundCommandBytes: true, normalizedSessionId: null,
-    workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-    runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Answer", criteria: [{ id: "answer", requirement: "Answer the request" }] } },
-  });
+  const sent: Array<{ text: string }> = [];
+  const submit = async (runId: string, text: string) => {
+    const input = buildNativeExecutionInput({
+      companyId: company.id, agentId: agent.id, runId, issue: { ...issue, workMode: "standard" }, taskPrompt: text,
+      provider: "pi_rpc", normalizedSessionId: null,
+      workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      runtimeContext: nativeRuntimeContextFixture(), completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Answer", criteria: [{ id: "answer", requirement: "Answer the request" }] } },
+    });
+    const authority = { store: { state: { identity: { runId } } }, queueCommand: async (_type: string, payload: { text: string }) => { sent.push(payload); return payload; } };
+    guardNativeTurnCommands(authority as never);
+    return withComposedNativeTurnBudget(runId, () => true, (payload, measure) => fitComposedNativeTurn(payload, measure, {
+      execution: input, wakePayload: undefined, resumed: false, handoff: "", attachmentPrompt: "", queuedInput: null,
+    }), () => authority.queueCommand("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(input)) }));
+  };
   let error: unknown;
-  try { build(run.id, message.body); } catch (caught) { error = caught; }
-  expect(error).toMatchObject({ code: "native_turn_prompt_exceeds_command_bound" });
+  try { await submit(run.id, message.body); } catch (caught) { error = caught; }
+  expect(error).toMatchObject({ code: "native_turn_prompt_exceeds_command_bound", promptCause: { kind: "command", measure: "command" } });
+  expect(sent).toHaveLength(0);
   await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_turn_prompt_exceeds_command_bound", finishedAt: new Date(), resultJson: await nativeInputRefusalEvidence(db, run, error, "native_turn_prompt_exceeds_command_bound") }).where(eq(heartbeatRuns.id, run.id));
   const deps = createHeartbeatQueueTestDependencies(db);
   deps.getAgent.mockResolvedValue(agent); deps.instanceSettings.getExperimental.mockResolvedValue({} as never);
@@ -51,7 +61,11 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   expect(pending[0].payload).toMatchObject({ ...wakeOnly, nativeInputRefusalHold: true });
   console.info(JSON.stringify({ row: "C6-wake-only-deferred", requestId: pending[0].id, status: pending[0].status, payload: pending[0].payload }));
   const refused = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, company.id), eq(heartbeatRuns.issueId, issue.id)));
-  expect(refused).toHaveLength(1); expect(refused[0].status).toBe("failed");
+  expect(refused).toHaveLength(1);
+  expect(refused[0]).toMatchObject({ status: "failed", resultJson: {
+    nativeTurnPromptRefusalInput: revision,
+    nativeTurnPromptRefusalMeasure: { totalBytes: expect.any(Number), limitBytes: NATIVE_TURN_COMMAND_MAX_BYTES },
+  } });
   // This is a fixture-scale plan receipt, not a production-cardinality benchmark.
   const plan = await db.execute(sql`explain (analyze, buffers, format json)
     select error_code from heartbeat_runs where company_id = ${company.id}
@@ -68,13 +82,12 @@ it("holds automatic wakes after one oversized message and admits delete plus a s
   console.info(JSON.stringify({ row: "C5-full-refusal-query-plan", plan: refusalPlan }));
   await db.update(issueComments).set({ deletedAt: new Date(), updatedAt: new Date(), deletedByType: "user", deletedByUserId: user }).where(eq(issueComments.id, message.id));
   const [short] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorType: "user", authorUserId: user, body: "Please answer ready." }).returning();
+  expect(await hasUnchangedNativeInputRefusal(db, { companyId: company.id, issueId: issue.id })).toBe(false);
   const next = await queue.enqueueWakeup(agent.id, { source: "on_demand", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: user, payload: { issueId: issue.id, commentId: short.id }, contextSnapshot: { issueId: issue.id, wakeReason: "issue_commented", wakeCommentId: short.id } });
   expect(next).not.toBeNull();
-  const input = build(next!.id, short.body), sent: unknown[] = [];
-  const authority = { store: { state: { identity: { runId: next!.id } } }, queueCommand: async (_type: string, payload: unknown) => { sent.push(payload); return payload; } };
-  guardNativeTurnCommands(authority as never);
-  await authority.queueCommand("turn.start", { text: JSON.stringify(input) });
+  await submit(next!.id, short.body);
   expect(sent).toHaveLength(1);
+  expect(JSON.parse(sent[0]!.text).task.prompt).toContain(short.body);
   console.info(JSON.stringify({ row: "C4-delete-short-admitted", refusedRunId: run.id, nextRunId: next!.id, guardedCommands: sent.length, provider: "local transport test port" }));
   await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "operator_cancelled" }).where(eq(heartbeatRuns.id, next!.id));
 }, 120_000);

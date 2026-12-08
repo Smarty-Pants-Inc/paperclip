@@ -3,8 +3,7 @@ import { describe, expect, it } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
-import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError, nativePromptRefusalCause, nativePromptRefusalRemedies, assertNativeTurnCommandBound, assertNativeQueuedTurnBound, nativeQueuedTurnUpperBound, nativeSessionHandoffMaxBytes, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, type NativePromptRefusalCause } from "./native-runtime/native-turn-budget.js";
-import { renderNativeSessionHandoff } from "./native-runtime/native-session-handoff.js";
+import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError, nativePromptRefusalCause, nativePromptRefusalRemedies, assertNativeTurnCommandBound, assertNativeQueuedTurnBound, nativeQueuedTurnUpperBound, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, type NativePromptRefusalCause } from "./native-runtime/native-turn-budget.js";
 
 const issue = { id: "task", companyId: "11111111-1111-4111-8111-111111111111", status: "blocked", assigneeAgentId: "agent", projectId: "22222222-2222-4222-8222-222222222222" };
 const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: null,
@@ -68,20 +67,19 @@ describe("C31 v10 refusal measures and supported exits", () => {
     expect(projectCause(cause)?.failure?.detail).toContain("serialized command measured by the guard");
   });
 
-  it.each(["prompt", "envelope"] as const)("names the encoded %s measurement when no handoff room remains", measure => {
-    const text = '"'.repeat(140_000);
-    const cause = refusal(() => nativeSessionHandoffMaxBytes(measure === "prompt" ? text : { task: { prompt: text } }));
-    const bytes = Buffer.byteLength(JSON.stringify(JSON.stringify(measure === "prompt" ? text : { task: { prompt: text } }))) - (measure === "prompt" ? 6 : 2);
-    expect(cause).toEqual({ kind: "command", bytes, measure, remedies: ["edit_task_description", "new_followup_task", "report_defect"] });
+  it.each(["prompt", "envelope"] as const)("names the historical encoded %s measurement when no handoff room remained", measure => {
+    const cause: NativePromptRefusalCause = { kind: "command", bytes: measure === "prompt" ? 560_000 : 560_028,
+      measure, remedies: ["edit_task_description", "new_followup_task", "report_defect"] };
+    expect(projectCause(cause)?.failure).toMatchObject({ cause });
     expect(projectCause(cause)?.failure?.detail).toContain(measure === "prompt" ? "encoded prompt" : "encoded envelope");
     expect(projectCause(cause)?.failure?.detail).not.toContain("complete encoded turn");
     expect(nativePromptCauseFromError(new Error(String(new NativeTurnPromptExceedsCommandBoundError(cause))))).toEqual(cause);
   });
 
-  it("names a handoff note as a note, not a complete turn", () => {
-    const cause = refusal(() => { renderNativeSessionHandoff({ issueId: "task", generation: null, entries: [], omittedEntriesAtLeast: 0, maxBytes: 1 }); });
-    expect(cause).toMatchObject({ kind: "command", measure: "handoff_note" });
-    expect(cause.bytes).toBeLessThan(256);
+  it("names a historical handoff note as a note, not a complete turn", () => {
+    const cause: NativePromptRefusalCause = { kind: "command", bytes: 129, measure: "handoff_note",
+      remedies: ["edit_task_description", "new_followup_task", "report_defect"] };
+    expect(projectCause(cause)?.failure).toMatchObject({ cause });
     expect(projectCause(cause)?.failure?.detail).toContain("encoded history-omission note");
     expect(projectCause(cause)?.failure?.detail).not.toContain("complete encoded turn");
   });

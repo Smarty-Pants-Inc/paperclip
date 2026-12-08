@@ -13782,12 +13782,12 @@ async function executePaperclipNativeSessionAttempt(
                 if (queuedInput === null) return;
                 // A failed resume can start fresh even when the handoff is empty.
                 const resumed = resumesTurn();
-                const freshEnvelope = buildNativeModelEnvelope(turnExecution);
-                const selectedEnvelope = resumed ? buildNativeModelEnvelope(turnExecution, { resumedSession: true }) : freshEnvelope;
+                const selectedEnvelope = resumed
+                  ? buildNativeModelEnvelope(turnExecution, { resumedSession: true }) : buildNativeModelEnvelope(turnExecution);
                 const stockAdditions = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.nativeTurnBudgetAdditions?.();
                 return assertNativeQueuedTurnBound(input.execution.binding.runId, selectedEnvelope, queuedInput, {
                   ...stockAdditions,
-                  freshEnvelope, attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
+                  attachmentPrompt: turnAttachmentPrompt, handoff: turnHandoff,
                   constraints: turnBudgetBackend?.preparedTaskConstraints,
                   skillInvocation: turnExecution.provider.kind === "codex",
                   workingDirectory: stockAdditions?.workingDirectory ?? (resumed ? persistedWarmSession?.workingDirectory : null) ?? turnExecution.workspace.cwd,

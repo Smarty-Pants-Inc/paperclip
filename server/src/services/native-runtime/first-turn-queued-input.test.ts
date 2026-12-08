@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { buildNativeExecutionInput, budgetNativeFreshFallback } from "./native-execution-input.js";
+import { buildNativeExecutionInput, fitComposedNativeTurn } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
 import { eq, sql } from "drizzle-orm";
@@ -21,7 +21,7 @@ import {
 } from "./first-turn-queued-input.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
-import { assertNativeQueuedTurnBound, assertNativeTurnCommandBound, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, commandEnvelopeBytes, NATIVE_TURN_KNOWN_MAX_BYTES, nativePromptCauseFromError, commandTextBytes, FIRST_TURN_QUEUED_INPUT_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
+import { assertNativeQueuedTurnBound, assertNativeTurnCommandBound, guardNativeTurnCommands, nativeQueuedTurnCompositionMeasured, observeNativeTurnBudgetSession, withComposedNativeTurnBudget, nativePromptCauseFromError, commandTextBytes, FIRST_TURN_QUEUED_INPUT_MAX_BYTES, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 
 describe("first-turn encoded byte budget", () => {
   const message = (id: string, body: string, kind?: "interaction") => ({ id, body, kind, createdAt: new Date("2026-01-01Z") });
@@ -139,7 +139,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     expect(await claimFirstTurnQueuedInput(db, binding(f, f.runId))).toBeNull();
   });
 
-  it.each([[100, false], [900000, false], [900000, true]] as const)("budgets failed resume after the saved contextSnapshot makes a real JSONB round trip (%s, Unicode keys %s)", async (chars, unicodeKeys) => {
+  it.each([[100, false], [900000, false], [900000, true]] as const)("budgets failed resume after the saved contextSnapshot makes a real JSONB round trip (%s, top-level Unicode receipt keys %s)", async (chars, unicodeKeys) => {
     const f = await seed();
     const body = "Person's exact words: $& $' $` $$ END";
     const messages = Array.from({ length: 31 }, (_, i) => ({ id: `message-${i}`, authorType: i === 30 ? "user" : "agent", authorId: "author", createdByRunId: null,
@@ -147,12 +147,17 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const continuation: ExecutionContinuationEnvelope = { version: 1, companyId: f.companyId, issueId: f.issueId, objective: "Preserve the objective.",
       objectiveSource: { kind: "comment", id: "message-30", revision: "2026-01-01T00:00:00Z" }, trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
       originCommentIds: ["message-30"], messages, resumeDelta: { baseRunId: "previous", messages: [messages[30]!] },
-      completedActions: [{ runId: "old", receiptId: "receipt", operationId: "GET /api/issues/{id}/comments", result: unicodeKeys ? { "e\u0301": "decomposed", "é": "composed" } : { longerKeyFirst: "kept", a: "same receipt" } }],
+      // Force a real fit in the short-history row, including a match across reordered Unicode keys.
+      completedActions: [{ runId: "old", receiptId: "receipt", operationId: "GET /api/issues/{id}/comments", result: unicodeKeys
+        ? { "e\u0301": "decomposed", "é": "composed" }
+        : { longerKeyFirst: "kept", a: "same receipt", ...(chars === 100 ? {
+          ok: true, status: 200, data: { id: "read-target", body: "r".repeat(510_000), "e\u0301": "decomposed", "é": "composed" },
+        } : {}) } }],
       humanResponses: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
       coverage: { kind: "full_task_history", throughCommentId: "message-30", summaryThroughCommentId: null } };
     const wake = { reason: "issue_commented", commentIds: ["message-30"], executionContinuation: continuation };
     const issue = { id: f.issueId, identifier: "BUDGET-1", title: "Continue", description: null, workMode: "standard" };
-    const input = buildNativeExecutionInput({ ...f, boundCommandBytes: true, wakePayload: wake, issue, taskPrompt: "Preserve the objective.",
+    const input = buildNativeExecutionInput({ ...f, wakePayload: wake, issue, taskPrompt: "Preserve the objective.",
       normalizedSessionId: "session", resumedSession: true, provider: "pi_rpc", previousTurn: { runId: "previous", task: issue },
       workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, runtimeContext: nativeRuntimeContextFixture(),
       completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1",
@@ -162,25 +167,32 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     const savedWake = (await readRun(f.runId)).contextSnapshot!.paperclipWake;
     expect(savedWake).toEqual(wake);
     expect(JSON.stringify(savedWake)).not.toBe(JSON.stringify(wake));
-    const readState = { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id) };
+    expect(Object.keys((savedWake as typeof wake).executionContinuation.completedActions![0]!.result as object))
+      .not.toEqual(Object.keys(continuation.completedActions![0]!.result as object));
+    const authority = { store: { state: { identity: { runId: f.runId } } }, queueCommand: (_type: string, payload: { text: string }) => payload };
+    guardNativeTurnCommands(authority as never);
+    const bounded = await withComposedNativeTurnBudget(f.runId, () => true, (payload, measure) => fitComposedNativeTurn(payload, measure, {
+      execution: input, wakePayload: savedWake, resumed: false, handoff: "", attachmentPrompt: "", queuedInput: null,
+      readState: { nativeSessionId: "session", providerSessionId: "old-provider", lastRunAt: "2026-01-02T00:00:00Z", readCommentIds: messages.map(m => m.id) },
+    }), async () => authority.queueCommand("turn.start", { text: JSON.stringify(buildNativeModelEnvelope(input)) }))
+      .then(({ text }) => JSON.parse(text).task.prompt as string, (error: unknown) => error);
+    expect(input.task.prompt).toBe(originalPrompt);
+    expect(input.continuationPrompt).toContain(body);
+    expect(savedWake).toEqual(wake);
     if (chars > 100) {
-      expect(() => budgetNativeFreshFallback(input, savedWake, readState)).toThrow(expect.objectContaining({
-        code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, promptCause: expect.objectContaining({ kind: "unread_messages" }),
-      }));
-      expect(input.task.prompt).toBe(originalPrompt);
-      expect((savedWake as typeof wake).executionContinuation.messages).toEqual(messages);
+      expect(bounded).toMatchObject({ code: NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND,
+        promptCause: { kind: "command", measure: "command" } });
       console.info(JSON.stringify({ jsonbFallback: "fresh-refused-old-generation-cuts", chars, unicodeKeys, messagesKept: messages.length }));
       return;
     }
-    const bounded = budgetNativeFreshFallback(input, savedWake, readState);
-    expect(input.task.prompt).toBe(originalPrompt);
-    expect(commandEnvelopeBytes(buildNativeModelEnvelope(input))).toBeLessThan(NATIVE_TURN_KNOWN_MAX_BYTES);
-    expect(input.task.prompt.split(body)).toHaveLength(2);
-    expect(input.task.prompt).toContain(body);
-    expect(input.continuationPrompt).toBeNull();
-    console.info(JSON.stringify({ jsonbFallback: "fresh-cut", chars, unicodeKeys,
-      ...(unicodeKeys ? { inputKeys: Object.keys(continuation.completedActions![0]!.result as object), savedKeys: Object.keys((savedWake as typeof wake).executionContinuation.completedActions![0]!.result as object) } : {}),
-      knownBytes: commandEnvelopeBytes(buildNativeModelEnvelope(input)), retainedMessages: bounded!.messages.length }));
+    if (typeof bounded !== "string") throw bounded;
+    expect(bounded).toContain(body);
+    expect(bounded.split(body)).toHaveLength(2);
+    expect(bounded).toContain("0 messages left out; 1 receipt results shortened; 0 receipts omitted.");
+    expect(bounded.match(/"id":"message-\d+"/g)).toEqual(expect.arrayContaining(messages.map(({ id }) => `"id":"${id}"`)));
+    expect(bounded).toContain('"receiptId":"receipt"');
+    expect(bounded).toContain('"id":"read-target"');
+    console.info(JSON.stringify({ jsonbFallback: "fresh-cut", chars, unicodeKeys, retainedMessages: messages.length }));
   });
 
   it("gives a message that arrived during preparation to the first turn, without a stop", async () => {

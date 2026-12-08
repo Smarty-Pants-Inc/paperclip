@@ -25,11 +25,7 @@ export const NATIVE_HANDOFF_COMMAND_RESERVE_BYTES = 64 * 1024;
 export const FIRST_TURN_QUEUED_INPUT_MAX_BYTES = 96 * 1024;
 export const NATIVE_TURN_KNOWN_MAX_BYTES = NATIVE_TURN_COMMAND_MAX_BYTES
   - NATIVE_HANDOFF_COMMAND_RESERVE_BYTES;
-// Full-render budgeting leaves room for the handoff's minimal omission note.
-// This stays WITHIN the known/handoff allocation, never on top of the total cap.
-export const NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES = 256;
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
-export const NATIVE_WHOLE_HANDOFF_MAX_BYTES = 368_000;
 export const NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND = "native_turn_prompt_exceeds_command_bound";
 /** Bump when the turn command is built differently (what it carries, how often). */
 export const NATIVE_TURN_BUILD_REVISION = "measure-composed-command-2";
@@ -171,32 +167,17 @@ export type NativePromptRefusalMeasure = {
   totalBytes: number; limitBytes: number;
   parts: Array<{ kind: string; bytes: number; encodedBytes: number; copies: number }>;
 };
-const refusalMeasures = new WeakMap<object, NativePromptRefusalMeasure>();
-export function recordNativePromptRefusalMeasure<T extends NativePromptRefusalCause>(cause: T, measure: NativePromptRefusalMeasure): T {
-  refusalMeasures.set(cause, measure);
-  return cause;
-}
 export class NativeTurnPromptExceedsCommandBoundError extends Error {
-  inputRevision?: NativeInputRevision;
   promptMeasure?: NativePromptRefusalMeasure;
   readonly code = NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
   constructor(readonly promptCause?: NativePromptRefusalCause) {
     super(`${NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND}: ${nativePromptRefusalDetail(promptCause)}${promptCause ? ` [native_prompt_cause=${promptCause.kind}:${promptCause.bytes}${promptCause.count === undefined ? "" : `:count=${promptCause.count}`}${promptCause.measure === undefined ? "" : `:measure=${promptCause.measure}`}:remedies=${promptCause.remedies.join(",")}]` : ""}`);
-    const measure = promptCause && refusalMeasures.get(promptCause);
-    if (measure) this.promptMeasure = measure;
   }
 }
 
 // Text is JSON-escaped in the envelope, then in command.payload.text.
 export const commandTextBytes = (text: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(text)), "utf8") - 6;
 export const commandEnvelopeBytes = (envelope: object) => Buffer.byteLength(JSON.stringify(JSON.stringify(envelope)), "utf8") - 2;
-export function nativeSessionHandoffMaxBytes(promptOrEnvelope: string | object): number {
-  const room = NATIVE_TURN_KNOWN_MAX_BYTES - (typeof promptOrEnvelope === "string"
-    ? commandTextBytes(promptOrEnvelope) : commandEnvelopeBytes(promptOrEnvelope));
-  if (room < 0) throw new NativeTurnPromptExceedsCommandBoundError({ kind: "command", remedies: nativePromptRefusalRemedies("command"), bytes: NATIVE_TURN_KNOWN_MAX_BYTES - room,
-    measure: typeof promptOrEnvelope === "string" ? "prompt" : "envelope" });
-  return Math.min(NATIVE_WHOLE_HANDOFF_MAX_BYTES, room);
-}
 
 export type NativeContinuationReadState = {
   lastRunAt: string | null;
@@ -226,36 +207,17 @@ export function nativeContinuationReadState(value: unknown, target?: {
       ? state.readCommentIds.filter((id): id is string => typeof id === "string") : [] };
 }
 
-/** Resolve the previous provider from the saving run's own evidence, never
- * from a read projection stamped with the currently selected provider. */
-export function nativeContinuationProviderSessionId(
-  savingRun: { nativeSessionId: string | null; runnerProfileJson: unknown; contextSnapshot?: unknown } | null | undefined,
-  normalizedSessionId: string,
-  savingEventProviderId?: string | null,
-): string | null {
-  const checkpoint = record(record(savingRun?.runnerProfileJson).sessionCheckpoint);
-  if ((savingRun?.nativeSessionId ?? checkpoint.sessionId) !== normalizedSessionId) return null;
-  if (typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId) return checkpoint.providerSessionId;
-  if (typeof savingEventProviderId === "string" && savingEventProviderId) return savingEventProviderId;
-  const context = record(savingRun?.contextSnapshot);
-  const state = nativeContinuationReadState(context.nativeContinuationReadState);
-  return state.nativeSessionId === normalizedSessionId ? state.providerSessionId ?? null : null;
-}
-
-/** Pure rendering budget: unknown read state protects everything, never guesses. */
+/** Fit the composed command. Unknown read state protects all messages. */
 export function boundNativeExecutionContinuation(
   original: ExecutionContinuationEnvelope,
   measure: (continuation: ExecutionContinuationEnvelope) => number,
-  readState?: NativeContinuationReadState,
-  isReadOperation: (operationId: string) => boolean = () => false,
-  refusalCause?: NativePromptRefusalCause | (() => NativePromptRefusalCause),
-  isWriteOperation: (operationId: string) => boolean = () => false,
-  limitBytes = NATIVE_TURN_KNOWN_MAX_BYTES,
+  readState: NativeContinuationReadState | undefined,
+  isReadOperation: (operationId: string) => boolean,
+  isWriteOperation: (operationId: string) => boolean,
   completionCommentIds: readonly string[] = [],
   dryRun = false,
 ): ExecutionContinuationEnvelope {
-  if (measure(original) <= limitBytes) return original;
-  const exactCommand = limitBytes === NATIVE_TURN_COMMAND_MAX_BYTES;
+  if (measure(original) <= NATIVE_TURN_COMMAND_MAX_BYTES) return original;
   const continuation = { ...original, messages: [...original.messages], completedActions: [...(original.completedActions ?? [])],
     coverage: { ...original.coverage, omitted: [...((original.coverage as NativeContinuationCoverage).omitted ?? [])] } };
   const coverage = continuation.coverage as typeof continuation.coverage & {
@@ -283,7 +245,7 @@ export function boundNativeExecutionContinuation(
       .filter(([, child]) => findable(record(child))).map(([key, child]) => [key, identity(child)])) };
   };
   const cuts: Array<{ index: number; receipt: typeof receipts[number]["receipt"] }> = [];
-  // Exact composed fits use the same model projection as the evidence fence.
+  // Use the same model projection as the evidence fence.
   const evidenceText = (value: unknown) => JSON.stringify(withoutModelHiddenRunIds(value), (_key, item) =>
     typeof item === "string" ? item.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : item,
   )?.replace(/</g, "\\u003c").replace(/>/g, "\\u003e") ?? "null";
@@ -293,49 +255,38 @@ export function boundNativeExecutionContinuation(
     const result = record(receipt.result);
     if (result.resultOmittedForSize === true) continue;
     // The composed command only drops bodies of successful, recoverable results.
-    const keepIdentity = write || exactCommand;
-    if (keepIdentity && (result.ok !== true || result.status !== undefined
-      && !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
-      || result.outcome === "unknown" || result.error)) continue;
-    if (exactCommand && (typeof result.status !== "number" ||
-      (result.outcome !== undefined && result.outcome !== "succeeded" && result.outcome !== "completed") ||
-      (result.operationId !== undefined && result.operationId !== receipt.operationId))) continue;
-    if (keepIdentity && Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
-    const topIdentity = keepIdentity ? identity(result) : {};
-    const dataIdentity = keepIdentity ? (Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data)) : {};
+    if (result.ok !== true || !(typeof result.status === "number" && result.status >= 200 && result.status < 300)
+      || result.error || (result.outcome !== undefined && result.outcome !== "succeeded" && result.outcome !== "completed")
+      || (result.operationId !== undefined && result.operationId !== receipt.operationId)) continue;
+    if (Array.isArray(result.data) && (result.data.length > 20 || result.data.length === 0)) continue;
+    const topIdentity = identity(result);
+    const dataIdentity = Array.isArray(result.data) ? result.data.map(resourceIdentity) : resourceIdentity(result.data);
     const hasResourceIdentity = (value: Record<string, unknown>) => findable(value) || Object.values(value).some(child => findable(record(child)));
     // Every bulk target must remain findable. In particular, never hide the
     // targets after the 20-element cap behind a misleading re-read note.
-    if (keepIdentity && Array.isArray(dataIdentity) && !dataIdentity.every(hasResourceIdentity)) continue;
+    if (Array.isArray(dataIdentity) && !dataIdentity.every(hasResourceIdentity)) continue;
     const artifact = record(result.artifact);
-    if (keepIdentity && !findable(topIdentity) && !(Array.isArray(dataIdentity)
+    if (!findable(topIdentity) && !(Array.isArray(dataIdentity)
       ? dataIdentity.length > 0 : hasResourceIdentity(dataIdentity))
       && !locator(artifact.artifactId) && !locator(artifact.url)) continue;
-    const shortened = { ...pick(result, ["operationId", "ok", "status", "kind", "target"]),
-      ...(exactCommand ? pick(result, ["outcome", "guidance"]) : {}), ...topIdentity,
+    const shortened = { ...pick(result, ["operationId", "ok", "status", "kind", "target", "outcome", "guidance"]), ...topIdentity,
       ...(Object.keys(dataIdentity).length ? { data: dataIdentity } : {}),
-      ...(keepIdentity && result.artifact !== undefined ? { artifact: result.artifact } : {}),
+      ...(result.artifact !== undefined ? { artifact: result.artifact } : {}),
       resultOmittedForSize: true, note: write
         ? "Result omitted for size; the write succeeded. Re-read the target by its id if needed."
         : "Result omitted for size; re-read if needed.",
       resultSha256: `sha256:${createHash("sha256").update(serialized).digest("hex")}` };
-    if (exactCommand && receipt.operationId === "POST /api/issues/{id}/comments") {
+    if (receipt.operationId === "POST /api/issues/{id}/comments") {
       const data = record(dataIdentity), comment = record(data.comment ?? data);
       if (!locator(comment.id) || !locator(comment.issueId)) continue;
       shortened.note = "Result omitted for size; the comment was saved. Re-read it with GET /api/issues/{id}/comments/{commentId} using the saved issueId and comment id.";
-    } else if (exactCommand && receipt.operationId === "PUT /api/issues/{id}/documents/{key}") {
+    } else if (receipt.operationId === "PUT /api/issues/{id}/documents/{key}") {
       const data = record(dataIdentity), document = record(data.document ?? data);
       if (!locator(document.issueId) || !locator(document.key)) continue;
       shortened.note = "Result omitted for size; the document was saved. Re-read it with GET /api/issues/{id}/documents/{key} using the saved issueId and key.";
     }
     if (commandTextBytes(JSON.stringify(shortened)) >= bytes) continue;
     const cut = { ...receipt, result: shortened };
-    if (!exactCommand) {
-      continuation.completedActions[index] = cut;
-      mark(); coverage.shortenedCompletedActions! += 1;
-      if (measure(continuation) <= limitBytes) return continuation;
-      continue;
-    }
     // Advancing a marked prefix can add one decimal digit in each of the
     // coverage JSON and its note. It cannot expand the evidence fence if the
     // replacement contains no backticks. Fall back to exact sequential probes
@@ -354,7 +305,7 @@ export function boundNativeExecutionContinuation(
       while (active < count) { const cut = cuts[active++]!; continuation.completedActions[cut.index] = cut.receipt; }
       while (active > count) { const cut = cuts[--active]!; continuation.completedActions[cut.index] = original.completedActions![cut.index]!; }
       coverage.shortenedCompletedActions = originalCount + count;
-      return measure(continuation) <= limitBytes;
+      return measure(continuation) <= NATIVE_TURN_COMMAND_MAX_BYTES;
     };
     if (!monotone) {
       for (let count = 1; count <= cuts.length; count++) if (apply(count)) return continuation;
@@ -380,95 +331,38 @@ export function boundNativeExecutionContinuation(
     continuation.messages = continuation.messages.filter(candidate => candidate.id !== message.id);
     continuation.coverage.omitted.push({ id: message.id, updatedAt: message.updatedAt });
     mark(); coverage.omittedMessages! += 1;
-    if (measure(continuation) <= limitBytes) return continuation;
+    if (measure(continuation) <= NATIVE_TURN_COMMAND_MAX_BYTES) return continuation;
   }
-  throw new NativeTurnPromptExceedsCommandBoundError(typeof refusalCause === "function" ? refusalCause() : refusalCause);
+  throw new NativeTurnPromptExceedsCommandBoundError();
 }
 
-const freshFallbacks = new Map<string, { original: string; bounded: string; removedMiddle: string; staleEnvelope?: object; budgetedPrompt?: string }>();
-export function registerNativeFreshFallback(runId: string, original: string, bounded: string, staleEnvelope?: object, budgetedEnvelope?: object): void {
-  const prompt = record(record(budgetedEnvelope).task).prompt;
-  // Anchor only in the original's differing middle, never the shared wake
-  // preamble/footer or prompt length. Retained content alone is not evidence
-  // of a stale copy; the matcher below verifies the WHOLE differing slice.
-  let start = 0, end = original.length, boundedEnd = bounded.length;
-  while (start < end && start < boundedEnd && original[start] === bounded[start]) start++;
-  while (end > start && boundedEnd > start && original[end - 1] === bounded[boundedEnd - 1]) { end--; boundedEnd--; }
-  const removedMiddle = original.slice(start, end);
-  freshFallbacks.set(runId, { original, bounded, removedMiddle, staleEnvelope, ...(typeof prompt === "string" ? { budgetedPrompt: prompt } : {}) });
-}
-export function clearNativeFreshFallback(runId: string): void { freshFallbacks.delete(runId); }
-function withinOneEdit(original: string, candidate: string): boolean {
-  if (Math.abs(original.length - candidate.length) > 1) return false;
-  let first = 0;
-  while (first < original.length && first < candidate.length && original[first] === candidate[first]) first++;
-  if (first === original.length && first === candidate.length) return true;
-  return original.slice(first + (original.length >= candidate.length ? 1 : 0))
-    === candidate.slice(first + (candidate.length >= original.length ? 1 : 0));
-}
-function containsRemovedMiddle(text: string, original: string): boolean {
-  if (text.includes(original)) return true;
-  // One edit leaves at least one of two disjoint halves intact. Use those
-  // content anchors to locate candidates, then verify the complete removed
-  // slice (one substitution/insertion/deletion allowed). A retained half by
-  // itself must NOT refuse the bounded prompt plus a late joiner.
-  const split = Math.ceil(original.length / 2);
-  for (const [anchor, offset] of [[original.slice(0, split), 0], [original.slice(split), split]] as const) {
-    if (!anchor) continue;
-    // Bound work even for repetitive history; inspect both ends of the prompt,
-    // accommodating ordinary handoff/attachment wrappers without a quadratic
-    // scan of every occurrence of a repeated history fragment.
-    for (const found of new Set([text.indexOf(anchor), text.lastIndexOf(anchor)])) {
-      if (found < 0) continue;
-      for (const shift of [-1, 0, 1]) {
-        const start = found - offset + shift;
-        if (start < 0) continue;
-        for (const length of [original.length - 1, original.length, original.length + 1]) {
-          if (start + length <= text.length && withinOneEdit(original, text.slice(start, start + length))) return true;
-        }
-      }
-    }
+// The stock packet has at most four final replies, newest first. Omit only
+// these optional rows; never remove a person's message or a saved decision.
+export function shortenNativeHandoffReplies(handoff: string, issueId: string, fits: (packet: string) => boolean): string {
+  if (!handoff.startsWith("## Fresh session handoff\n")) return handoff;
+  const end = handoff.lastIndexOf("\n") + 1;
+  let packet: Record<string, unknown>;
+  try { packet = record(JSON.parse(handoff.slice(end))); } catch { return handoff; }
+  const { entries, omittedEntriesAtLeast: omitted } = packet;
+  if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(entries)
+    || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0) return handoff;
+  const remaining = [...entries];
+  let shortest = handoff, shortestBytes = commandTextBytes(handoff), removed = 0;
+  for (let i = remaining.length - 1; i >= 0; i--) {
+    if (record(remaining[i]).kind !== "agent_reply") continue;
+    remaining.splice(i, 1);
+    const next = `${handoff.slice(0, end)}Earlier agent replies were omitted to fit this turn.\n${JSON.stringify({
+      ...packet, truncated: true, omittedEntriesAtLeast: omitted + ++removed, entries: remaining,
+    })}`;
+    const bytes = commandTextBytes(next);
+    if (bytes >= shortestBytes) continue;
+    if (fits(next)) return next;
+    shortest = next;
+    shortestBytes = bytes;
   }
-  return false;
+  return shortest;
 }
-export function nativeFreshFallbackPayload(runId: string, payload: Record<string, unknown>): Record<string, unknown> {
-  const fallback = freshFallbacks.get(runId);
-  if (!fallback || typeof payload.text !== "string") return payload;
-  // Stock Codex prepends explicit skill invocations outside the JSON envelope.
-  // Preserve that exact provider-owned prefix while repairing the stale copy.
-  const prefix = payload.text.match(/^\$[a-zA-Z0-9_-]+(?: \$[a-zA-Z0-9_-]+)*\n\n/)?.[0] ?? "";
-  const looksLikeOriginal = (text: string) => fallback.removedMiddle.length > 0
-    && !fallback.bounded.includes(fallback.removedMiddle) && containsRemovedMiddle(text, fallback.removedMiddle);
-  const refuseStaleCopy = (text: string): never => { throw new NativeTurnPromptExceedsCommandBoundError({ kind: "stale_copy", bytes: Buffer.byteLength(text), remedies: nativePromptRefusalRemedies("stale_copy") }); };
-  let envelope: Record<string, unknown>;
-  try { envelope = record(JSON.parse(payload.text.slice(prefix.length))); } catch {
-    const text = payload.text.slice(prefix.length);
-    if (looksLikeOriginal(text)) refuseStaleCopy(text);
-    return payload;
-  }
-  const task = record(envelope.task);
-  // The executor budgets its own object IN PLACE. Its pre-seal envelope is
-  // already repaired; only the Runner's earlier parsed copy needs the swap.
-  // Exact equality, not a substring of a potentially tiny bounded prompt.
-  if (task.prompt === fallback.bounded || (fallback.budgetedPrompt !== undefined && task.prompt === fallback.budgetedPrompt)) return payload;
-  // The fallback remains registered for this run, but later continuation,
-  // disposition and compaction turns need not contain a bootstrap task.prompt.
-  // Unrelated later turns go to the byte guard. Only an exact copy (repaired
-  // below) or a ONE-edit copy whose removed-history anchors are unique in the
-  // prompt is caught and refused as stale_copy (not as an oversized input). Other stale copies under
-  // the final byte bound (two or more edits, or a removed region repeated
-  // elsewhere) go out with their history uncut; the final guard still bounds
-  // their bytes. No current producer of such copies is known.
-  if (typeof task.prompt !== "string") return payload;
-  if (!task.prompt.includes(fallback.original)) {
-    if (looksLikeOriginal(task.prompt)) refuseStaleCopy(task.prompt);
-    return payload;
-  }
-  // Runner parses/copies input before its continuity-break callback. Replace
-  // that exact old bootstrap in the FINAL envelope, preserving late joiners.
-  task.prompt = task.prompt.replace(fallback.original, () => fallback.bounded);
-  return { ...payload, text: prefix + JSON.stringify(envelope) };
-}
+
 function nativeTurnCommandBytes(type: string, payload: Record<string, unknown>, commandId?: string): number {
   return Buffer.byteLength(JSON.stringify({ schema: "paperclip.prp.command.v1", commandId: commandId ?? "x".repeat(160),
     controllerSeq: Number.MAX_SAFE_INTEGER, type, issuedAt: new Date().toISOString(), payload, status: "pending", result: null }), "utf8");
@@ -488,7 +382,7 @@ export function assertNativeTurnCommandBound(type: string, payload: Record<strin
 export const NATIVE_STOCK_CONSTRAINT_ALLOWANCE_BYTES = 2_293;
 export type NativeQueuedTurnAdditions = {
   attachmentPrompt?: string; handoff?: string; constraints?: readonly string[];
-  workingDirectory?: string | null; freshEnvelope?: object;
+  workingDirectory?: string | null;
   /** Resolved stock descriptor paths, or conservative longest-path alternatives. */
   skillInputs?: readonly { type: "skill"; name: string; path: string }[];
   skillInvocation?: boolean;
@@ -529,21 +423,15 @@ export function observeNativeTurnBudgetSession(session: Pick<NativeSession, "sna
  * A continuation may omit constraints/handoff; counting them is conservative.
  * No Runner preview callback, protocol change, or provider I/O is required.
  */
-function measureNativeQueuedTurn(runId: string, envelope: object, additions: NativeQueuedTurnAdditions) {
+function measureNativeQueuedTurn(envelope: object, additions: NativeQueuedTurnAdditions) {
   if (additions.unmeasuredPayload) return;
-  const fallback = freshFallbacks.get(runId);
-  const selected = fallback && additions.freshEnvelope ? additions.freshEnvelope : envelope;
-  const bounded = nativeFreshFallbackPayload(runId, { text: JSON.stringify(selected) });
-  // The Runner's parsed copy can retain completion source references while the
-  // server deletes its binding after a cut. Count BOTH, not the smaller copy.
-  const stale = fallback?.staleEnvelope && nativeFreshFallbackPayload(runId, { text: JSON.stringify(fallback.staleEnvelope) });
-  const selectedSkills = record(selected).requestedSkills;
+  const { requestedSkills: selectedSkills, schema } = record(envelope);
   const requested = Array.isArray(selectedSkills) ? selectedSkills.filter((name): name is string => typeof name === "string") : [];
   // A cached Codex session retains its earlier skillInputs across attachRun;
   // a full (non-continuation) turn can invoke them even if today's description
   // selects none. The warm compatibility digest fences the assigned context,
   // not the task description: cover ALL available descriptor alternatives.
-  const invokesSkills = additions.skillInvocation !== false && record(selected).schema !== "paperclip.native-continuation.v1";
+  const invokesSkills = additions.skillInvocation !== false && schema !== "paperclip.native-continuation.v1";
   const validSkillName = (name: string) => /^[a-zA-Z0-9_-]+$/.test(name);
   if (invokesSkills && (requested.length > 64 || new Set(requested).size !== requested.length || requested.some(name => !validSkillName(name)))) return;
   // Assigned availability may exceed 64; counting its whole superset remains
@@ -561,7 +449,7 @@ function measureNativeQueuedTurn(runId: string, envelope: object, additions: Nat
   const encodedTextBytes = (text: unknown) => Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
   const workingDirectoryBytes = additions.workingDirectory ? commandTextBytes(additions.workingDirectory) : 0;
   const constraintAllowance = NATIVE_STOCK_CONSTRAINT_ALLOWANCE_BYTES + Math.max(0, constraintBytes - 2_084);
-  const originalTextBytes = Math.max(encodedTextBytes(bounded.text), stale ? encodedTextBytes(stale.text) : 0)
+  const originalTextBytes = encodedTextBytes(JSON.stringify(envelope))
     + supplements.reduce((bytes, text) => bytes + commandTextBytes(`\n\n${text}`), 0);
   // Every stock facade (Pi/Codex/OpenCode/ACPX) uses runnerd's turn.start
   // builder. These are ALL non-compaction fields at that boundary. Optional
@@ -584,10 +472,10 @@ function measureNativeQueuedTurn(runId: string, envelope: object, additions: Nat
       - (NATIVE_TURN_KNOWN_MAX_BYTES - FIRST_TURN_QUEUED_INPUT_MAX_BYTES)));
     return shellBytes + withoutQueued + reserve + queuedBytes;
   };
-  return { measure, encodedTextBytes, selected, hasFallback: fallback !== undefined };
+  return { measure, encodedTextBytes };
 }
-export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queuedInput: string | null, additions: NativeQueuedTurnAdditions = {}): number {
-  const measured = measureNativeQueuedTurn(runId, envelope, additions);
+export function nativeQueuedTurnUpperBound(_runId: string, envelope: object, queuedInput: string | null, additions: NativeQueuedTurnAdditions = {}): number {
+  const measured = measureNativeQueuedTurn(envelope, additions);
   return measured?.measure(queuedInput ? commandTextBytes(`\n\n${queuedInput}`) : 0) ?? Number.POSITIVE_INFINITY;
 }
 /** Called inside the queued-input transaction, before any receipt is written.
@@ -597,20 +485,19 @@ export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queu
  * guard owns the actual rewrite and measures the final command before queueing.
  */
 const queuedFitWitness = new WeakMap<FitComposedTurn, { original: string; witnessBytes: number }>();
-export function assertNativeQueuedTurnBound(runId: string, envelope: object, queuedInput: string | null, additions: NativeQueuedTurnAdditions = {}, fit?: FitComposedTurn): void | false {
+export function assertNativeQueuedTurnBound(_runId: string, envelope: object, queuedInput: string | null, additions: NativeQueuedTurnAdditions = {}, fit?: FitComposedTurn): void | false {
   if (queuedInput === null) return;
-  const measured = measureNativeQueuedTurn(runId, envelope, additions);
+  const measured = measureNativeQueuedTurn(envelope, additions);
   if (!measured) return false;
   const queuedBytes = queuedInput ? commandTextBytes(`\n\n${queuedInput}`) : 0;
   const bytes = measured.measure(queuedBytes);
   if (!Number.isFinite(bytes)) return false;
   if (bytes <= NATIVE_TURN_COMMAND_MAX_BYTES) return;
 
-  const task = record(record(measured.selected).task);
-  // A continuation has no task prompt to fit. With a stale registry entry,
-  // the estimate must cover both copies; a single synthetic prompt cannot.
-  const previewText = fit && !measured.hasFallback && typeof task.prompt === "string"
-    ? JSON.stringify({ ...measured.selected, task: { ...task,
+  const task = record(record(envelope).task);
+  // A continuation has no task prompt to fit.
+  const previewText = fit && typeof task.prompt === "string"
+    ? JSON.stringify({ ...envelope, task: { ...task,
       prompt: `${additions.handoff ? `${additions.handoff}\n\n` : ""}${task.prompt}${additions.attachmentPrompt ? `\n\n${additions.attachmentPrompt}` : ""}` } })
     : undefined;
   const fits = (fixedQueuedBytes: number) => {
@@ -658,8 +545,6 @@ export function guardNativeTurnCommands(authority: DurablePrpControlPlane): void
         budget.fit = undefined; // This scope owns only its first composed business turn.
         const measure = (candidate: Record<string, unknown>) => nativeTurnCommandBytes(type, candidate, commandId);
         if (measure(payload) > NATIVE_TURN_COMMAND_MAX_BYTES) payload = fit(payload, measure) ?? payload;
-      } else if (!budget) {
-        payload = nativeFreshFallbackPayload(runId, payload);
       }
     }
     // Every PRP command can carry text or nested instructions/tool payloads.
