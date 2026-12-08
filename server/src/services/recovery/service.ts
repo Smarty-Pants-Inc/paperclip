@@ -126,6 +126,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { liveNativePreparationControllerExpiresAt, selectLiveNativePreparationController } from "../native-runtime/native-preparation-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -6815,6 +6816,12 @@ export function recoveryService(
       return { terminalized: false, status: run.status };
     }
 
+    const preparationDeadline = await liveNativePreparationControllerExpiresAt(db, run);
+    if (preparationDeadline) {
+      options?.onDeferredDeadline?.(preparationDeadline.getTime());
+      return { terminalized: false, status: run.status };
+    }
+
     const authority = issueTerminalStatus ? "issue_terminal" : "process_gone";
     const terminalStatus = issueTerminalStatus ?? "interrupted";
     const errorCode = issueTerminalStatus
@@ -6833,6 +6840,9 @@ export function recoveryService(
         eq(heartbeatRuns.status, "running"),
         eq(heartbeatRuns.runtimeMode, run.runtimeMode),
         nativeRunnerOwnershipNotHeldCondition(),
+        run.runtimeMode === "native"
+          ? notExists(selectLiveNativePreparationController(tx, run, sql`${heartbeatRuns.controllerProcess}->>'bootId'`))
+          : undefined,
         // Provider exit is expected while the native coordinator resumes a
         // session or copies its completed workspace back. The coordinator
         // owns those retries, including expired leases and future attempts.
