@@ -1,3 +1,4 @@
+import { startTrace22682 } from "./trace-22682.js";
 import { createLiveEventDelivery, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { skillAccessService } from "../services/skill-access.js";
@@ -269,6 +270,7 @@ export function setupLiveEventsWebSocketServer(
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
 ) {
+  startTrace22682();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);

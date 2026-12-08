@@ -29,7 +29,45 @@ export function recordRawDatabaseStatement(query: string): void {
   sourceProbe?.record(query, "raw");
 }
 
+// The Drizzle logger above sees issuance, not settlement. postgres.js 3.4.9
+// funnels tagged, unsafe and transaction queries through Query.handle on first
+// consumption. Observe its existing resolve/reject without consuming a promise,
+// forcing lazy SQL, or installing an extra promise reaction.
+const tracedPrototypes = new WeakSet<object>();
+let started = 0, settled = 0, totalMs = 0, maxMs = 0, pending = 0, previousDrizzle = 0;
+export function takeStatementTrace22682() {
+  const result = { drizzleIssued: statements - previousDrizzle, started, settled, pending, totalMs, maxMs };
+  previousDrizzle = statements;
+  started = settled = totalMs = maxMs = 0;
+  return result;
+}
+function installDurationProbe(client: postgres.Sql) {
+  type Query = { executed: boolean; handle(): unknown; resolve(x: unknown): unknown; reject(x: unknown): unknown };
+  const proto: Query = Object.getPrototypeOf(client.unsafe("")); // never executed
+  if (tracedPrototypes.has(proto)) return;
+  tracedPrototypes.add(proto);
+  const handle = proto.handle;
+  proto.handle = function () {
+    if (!this.executed) {
+      const start = performance.now();
+      started++; pending++;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        const ms = performance.now() - start;
+        settled++; pending--; totalMs += ms; maxMs = Math.max(maxMs, ms);
+      };
+      const resolve = this.resolve, reject = this.reject;
+      this.resolve = function (x) { finish(); return resolve.call(this, x); };
+      this.reject = function (x) { finish(); return reject.call(this, x); };
+    }
+    return handle.call(this);
+  };
+}
+
 export function installStatementSourceBeginProbe(client: postgres.Sql): void {
+  if (process.env.PAPERCLIP_TRACE_22682 === "1") installDurationProbe(client);
   if (!sourceProbe) return;
   const begin = client.begin;
   client.begin = (async (...args: unknown[]) => {

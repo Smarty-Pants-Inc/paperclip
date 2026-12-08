@@ -1,3 +1,4 @@
+import { trace22682 } from "../realtime/trace-22682.js";
 import { EventEmitter } from "node:events";
 import type { LiveEvent, LiveEventType } from "@paperclipai/shared";
 
@@ -31,6 +32,7 @@ export function publishLiveEvent(input: {
   payload?: LiveEventPayload;
 }) {
   const event = toLiveEvent(input);
+  trace22682?.publish(event);
   emitter.emit(input.companyId, event);
   emitter.emit(allCompanyEvents, event);
   return event;
@@ -41,6 +43,7 @@ export function publishGlobalLiveEvent(input: {
   payload?: LiveEventPayload;
 }) {
   const event = toLiveEvent({ companyId: "*", type: input.type, payload: input.payload });
+  trace22682?.publish(event);
   emitter.emit("*", event);
   return event;
 }
