@@ -6,10 +6,75 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQu
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
-import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 
-/** Hand back unconsumed Pi input after a proven pre-dispatch failure. */
+/** Settle only this module's passive, source-bound receipts at successful issue release.
+ * An opening claim counts on success; a first-turn seal also needs provider acceptance.
+ * Older successful turns may prove delivery of receipts left behind by an earlier release. */
+async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
+  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  const person = issue.conversationUserId ?? run.responsibleUserId;
+  if (!person || run.responsibleUserId !== person || issue.assigneeAgentId !== run.agentId ||
+      issue.executionRunId && issue.executionRunId !== run.id ||
+      issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
+        run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) ||
+      parseObject(run.resultJson?.personStop).requestedAt !== undefined) return;
+  const wakes = await tx.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
+    // Never settle an ordinary wake, or even a marker without our source receipt key.
+    sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
+    issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
+    sql`exists (select 1 from ${heartbeatRuns} source_run
+      where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
+        and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
+        and source_run.status = 'failed'
+        and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
+  )).orderBy(asc(agentWakeupRequests.id)).for("update");
+  const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
+  if (!ids.length) return;
+  // Use the delivery reader's exact opening/revision and accepted-seal evidence,
+  // restricted here to successful runs of this person, issue and generation.
+  // History, chronology alone, or an unaccepted seal must not erase owed input.
+  const delivered = await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
+    .from(heartbeatRuns).innerJoin(issueComments, and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
+      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
+      sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
+    )).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.responsibleUserId, person), eq(heartbeatRuns.status, "succeeded"),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
+      issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
+      sql`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}' is null`,
+      sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
+        ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
+      sql`((${heartbeatRuns.startedAt} > ${issueComments.createdAt} and ${heartbeatRuns.startedAt} >= ${issueComments.updatedAt}
+        and ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${issueComments.id}::text)
+        or (${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text)`,
+    )).orderBy(issueComments.id, heartbeatRuns.id);
+  const owners = new Map(delivered.map(row => [row.id, row.runId]));
+  const now = new Date();
+  for (const wake of wakes) {
+    const original = queuedCommentIdsFromWakePayload(wake.payload);
+    const left = original.filter(id => !owners.has(id));
+    if (left.length === original.length) continue;
+    const runs = new Set(original.flatMap(id => owners.get(id) ?? []));
+    await tx.update(agentWakeupRequests).set({ updatedAt: now,
+      ...(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left) } : {
+        status: "coalesced", finishedAt: now,
+        // Keep a run binding only when that run actually received all these IDs.
+        runId: runs.size === 1 ? [...runs][0] : null,
+      }),
+    }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
+  }
+}
+
+/** Issue-release hook: hand back unconsumed Pi input on failure, settle it on success. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
   const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
@@ -23,8 +88,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
       .for("update", { of: heartbeatRuns });
-    if (!issue || !row || row.run.status !== "failed" ||
-        row.config.provider !== "pi_rpc") return;
+    if (!issue || !row || row.config.provider !== "pi_rpc") return;
+    if (row.run.status === "succeeded") return settlePassiveInput(tx, issue, row.run);
+    if (row.run.status !== "failed") return;
     const result = parseObject(row.run.resultJson);
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
