@@ -194,6 +194,12 @@ function statusCopy(text: string, content: ReactNode) {
 
 export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus">) {
   const { heldVisible } = useTaskChatStatus();
+  // Optimism is only a placeholder. Server-owned setup/access/repair facts
+  // already have their own branches below, and must remain reachable.
+  const optimistic = props.optimistic && !(props.presentation?.projectAccess || props.presentation?.setupFailure || props.presentation?.workspaceFailure);
+  // Repair already has a visible branch during Retry. Keep its pending label;
+  // only the slow-status placeholder needs to yield to that server fact.
+  const takingLonger = props.takingLonger && !hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait);
   const repair = props.blocker?.workspaceRepairRequired || props.queuedMessageWait?.reason === "workspace_repair_required"
     || props.presentation?.retryWait?.reason === "workspace_repair_required";
   const stopped = isPersonStoppedRun({ resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
@@ -203,8 +209,8 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     && !(refused && props.presentation?.state === "failed" && props.presentation.failure);
   const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
-  const retryError = props.error && !props.optimistic && !props.takingLonger ? describeError(props.error).body : null;
-  return <><ExecutionBlockerNoticeContent {...props} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
+  const retryError = props.error && !optimistic && !takingLonger ? describeError(props.error).body : null;
+  return <><ExecutionBlockerNoticeContent {...props} optimistic={optimistic} takingLonger={takingLonger} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
     {retryError && statusCopy(retryError, <div role="alert" className={cn("text-sm text-destructive", props.className)}>{retryError}</div>)}
     {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
       <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
@@ -242,12 +248,6 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   agentName?: string;
   projectName?: string;
 }) {
-  // Optimism is only a placeholder. Server-owned setup/access/repair facts
-  // already have their own branches below, and must remain reachable.
-  if (presentation?.projectAccess || presentation?.setupFailure || presentation?.workspaceFailure) optimistic = false;
-  // Repair already has a visible branch during Retry. Keep its pending label;
-  // only the slow-status placeholder needs to yield to that server fact.
-  if (hasDecisiveStartupFact(presentation, blocker, queuedMessageWait)) takingLonger = false;
   const repairWait = queuedMessageWait?.reason === "workspace_repair_required" ? queuedMessageWait
     : presentation?.retryWait?.reason === "workspace_repair_required" ? presentation.retryWait : null;
   const workspaceRepairRequired = blocker?.workspaceRepairRequired || Boolean(repairWait);
@@ -319,7 +319,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const recoveryFailure = blocker?.nextAction?.trim()
     ? blocker.nextAction
     : recoveryRetryAllowed
-      ? `This conversation paused after a problem on our side.${savedPersonInput}${error ? "" : " Press Retry to continue."}`
+      ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
       : messageContinues
         ? `This conversation paused after a problem on our side.${savedPersonInput} Send a message to continue.`
         : cannotContinue
