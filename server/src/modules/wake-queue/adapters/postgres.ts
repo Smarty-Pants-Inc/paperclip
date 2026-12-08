@@ -921,7 +921,7 @@ export async function recordFailedTurnRefusal(tx: Db, run: ReleaseRun, issue: Is
   }
   if (issue.assigneeUserId || recordedUserStop(run)) return null;
   const id = await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now, true);
-  if (typeof id !== "string") return null; // Stock may have found an already answered turn.
+  if (typeof id !== "string") return null;
   // createOnly can return a concurrent owner's row. Commit only an exact stock handback.
   const h = issueRecoveryActions;
   const [hold] = await tx.select({ id: h.id }).from(h).where(and(

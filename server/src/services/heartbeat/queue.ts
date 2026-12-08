@@ -5871,8 +5871,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const [company] = refusal === "company.inactive" ? await tx.select({status: companies.status}).from(companies).where(eq(companies.id, companyId)) : [];
     const final = !issue || (refusal === "company.inactive" && (!company || company.status === "archived")) || issue.assigneeAgentId !== agentId || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status)
       || recordedUserStop(run) || hasRecordedUserStopRequest(run) || stop.kind === "stopped" || isGovernancePauseStop(run)
-      || (run.status === "cancelled" && (await issueTreeControlService(tx).findOwedPauseResume(companyId, issueId))?.interruptedRunId === run.id)
-      || await answeredContinuousHeldRun(tx, { companyId, issueId, runId: run.id });
+      || (run.status === "cancelled" && (await issueTreeControlService(tx).findOwedPauseResume(companyId, issueId))?.interruptedRunId === run.id);
     let hold = owner?.id;
     if (!successor && !hold && !final) {
       if (run.status !== "failed" || !run.finishedAt) return false;
