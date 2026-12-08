@@ -1175,6 +1175,8 @@ describe("native serialized-command budget", () => {
   }
   it.each([false, true])("fits 64 production-shaped write receipts without omitting messages or resource identities (resumed: %s)", async resumed => {
     const c = writeHeavyShape(), before = JSON.stringify(c), description = "d".repeat(5000);
+    const receiptBytes = Buffer.byteLength(JSON.stringify(c.completedActions));
+    expect(receiptBytes).toBeGreaterThan(Buffer.byteLength(before) - receiptBytes);
     const prepared = prepare(c, { issue: { ...args.issue, description }, taskPrompt: description });
     const options = { resumed, readState: readHistory(c), attachmentPrompt: "staged file reference ".repeat(2800) };
     expect(commandEnvelopeBytes(composed(prepared, options).envelope)).toBeGreaterThan(NATIVE_TURN_COMMAND_MAX_BYTES);
@@ -1195,15 +1197,18 @@ describe("native serialized-command budget", () => {
         continue;
       }
       shortened++;
-      expect(receipt.operationId).toBe("POST /api/issues/{id}/comments");
       expect(result).toMatchObject({ operationId: original.operationId, ok: true, status: 200, kind: "resource", target: `target-${i}`,
         data: { id: `resource-${i}`, issueId: "task", key: `key-${i}`, identifier: `RESOURCE-${i}`, number: i,
           name: `Resource ${i}`, title: `Saved ${i}`, url: `https://example.test/resources/${i}`, nested: { id: "not-the-resource" } },
         resultSha256: `sha256:${createHash("sha256").update(JSON.stringify(original.result)).digest("hex")}`,
-        note: expect.stringContaining("GET /api/issues/{id}/comments/{commentId}") });
+        note: original.operationId === "POST /api/issues/{id}/comments"
+          ? expect.stringContaining("GET /api/issues/{id}/comments/{commentId}")
+          : "Result omitted for size; the write succeeded. Re-read the target by its id if needed." });
       expect(result.data).not.toHaveProperty("body");
     }
-    expect(shortened).toBeGreaterThan(0);
+    const largest = receipts[26]!;
+    expect(largest.operationId).toBe("POST /api/companies/{companyId}/skill-sources/{sourceId}/refresh");
+    expect((largest.result as Record<string, unknown>).resultOmittedForSize).toBe(true);
     expect(context.coverage).toMatchObject({ shortenedCompletedActions: shortened });
   });
   it("leaves under-bound write receipts and the complete input byte-identical", async () => {

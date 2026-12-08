@@ -684,8 +684,7 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
       return bytes;
     }, readState,
     operationId => { try { return ["GET", "HEAD"].includes(runnerApiOperation(operationId).method); } catch { return false; } },
-    operationId => ["PATCH /api/issues/{id}", "POST /api/issues/{id}/comments", "PUT /api/issues/{id}/documents/{key}"].includes(operationId)
-      && isNativeWriteOperation(operationId),
+    isNativeWriteOperation,
     "completionSources" in execution ? execution.completionSources?.criteria.flatMap(({ source }) => source.kind === "comment" ? [source.id] : []) : undefined,
     input.dryRun);
   } catch (error) {
