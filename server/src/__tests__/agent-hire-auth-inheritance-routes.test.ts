@@ -173,12 +173,12 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
           UNRELATED_PRIVACY_FIXTURE: "do-not-copy",
         });
         if (native) await db.update(agents).set({ adapterConfig: {
-          ...parent.adapterConfig, provider: "pi_rpc", model: "paperclip/claude-opus-5-5",
+          ...parent.adapterConfig, provider: "pi_rpc", model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: "medium",
         } }).where(eq(agents.id, parent.id));
 
         const res = await hire(agentActor(companyId, parent.id), companyId, {
           name: "Privacy child", role: "engineer", adapterType: native ? "paperclip_runner" : "codex_local",
-          ...(road === "caller-native" ? { inheritRuntimeFrom: "caller" } : native ? { adapterConfig: { provider: "pi_rpc" } } : {}),
+          ...(road === "caller-native" ? { inheritRuntimeFrom: "caller" } : native ? { adapterConfig: { provider: "pi_rpc", model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: "medium" } } : {}),
         });
 
         expect(res.status, JSON.stringify(res.body)).toBe(201);
@@ -762,8 +762,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       }
       const res = await hire(agentActor(companyId, parent.id), companyId, {
         name: "Environment Child", role: "engineer", adapterType: "paperclip_runner",
-        adapterConfig: { provider, ...(provider === "codex" && requestedEnvironment === environmentId ? { model: "gpt-6.1-sol" } : {}), ...(requestedEnvironment === environmentId
-          ? { [provider === "codex" ? "modelReasoningEffort" : "piRpcThinkingLevel"]: "high" } : {}) },
+        adapterConfig: { provider, ...(provider === "pi_rpc" ? { model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: requestedEnvironment === environmentId ? "high" : "medium" }
+          : requestedEnvironment === environmentId ? { model: "gpt-6.1-sol", modelReasoningEffort: "high" } : {}) },
         defaultEnvironmentId: requestedEnvironment,
       });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
@@ -839,10 +839,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
   });
 
   it.each([
-    { name: "defaults rather than copying the caller level", board: false, callerLevel: "xhigh", requestedLevel: undefined, expectedLevel: "medium" },
     { name: "keeps an explicitly named level", board: false, callerLevel: "xhigh", requestedLevel: "low", expectedLevel: "low" },
-    { name: "defaults a board hire", board: true, callerLevel: "xhigh", requestedLevel: undefined, expectedLevel: "medium" },
-    { name: "defaults when the caller has no level", board: false, callerLevel: undefined, requestedLevel: undefined, expectedLevel: "medium" },
   ])("pi_rpc hire thinking level: $name", async ({ board, callerLevel, requestedLevel, expectedLevel }) => {
     const companyId = await seedCompany();
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -869,7 +866,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const res = await request(createApp(db, userActor()))
       .post(`/api/companies/${companyId}/${endpoint}`).send({
         name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "pi_rpc", [key]: level },
+        adapterConfig: { provider: "pi_rpc", model: "openai-codex/gpt-5.6", [key]: level },
       });
     if (typeof level !== "string" || level === "unknown") {
       expect(res.status, JSON.stringify(res.body)).toBe(422);
@@ -891,15 +888,15 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     { config: { piThinkingLevel: "high" }, expected: "high" },
     { config: { thinking: "low" }, expected: "low" },
     { config: { piRpcThinkingLevel: "auto", piThinkingLevel: "high" }, expected: "high" },
-    { config: {}, expected: "medium" },
-    { config: { extraArgs: ["--verbose"] }, expected: null },
-    { config: { args: ["--verbose"] }, expected: null },
-    { config: { command: "custom-pi" }, expected: null },
-    { config: { stdoutLogMode: "full" }, expected: null },
+    { config: {}, expected: null },
+    { config: { piRpcThinkingLevel: "high", extraArgs: ["--verbose"] }, expected: null, rejectedField: "extraArgs" },
+    { config: { piRpcThinkingLevel: "high", args: ["--verbose"] }, expected: null, rejectedField: "args" },
+    { config: { piRpcThinkingLevel: "high", command: "custom-pi" }, expected: null, rejectedField: "command" },
+    { config: { piRpcThinkingLevel: "high", stdoutLogMode: "full" }, expected: null, rejectedField: "stdoutLogMode" },
     { config: { model: "unqualified" }, expected: null },
     { config: { piThinkingLevel: "unknown" }, expected: null },
     { config: { piRpcThinkingLevel: "low", thinking: "unknown" }, expected: null },
-  ].map(row => ({ endpoint, ...row }))))("direct pi_rpc $endpoint validates and stores $config", async ({ endpoint, config, expected }) => {
+  ].map(row => ({ endpoint, ...row }))))("direct pi_rpc $endpoint validates and stores $config", async ({ endpoint, config, expected, rejectedField }) => {
     const companyId = await seedCompany();
     const res = await request(createApp(db, userActor())).post(`/api/companies/${companyId}/${endpoint}`).send({
       name: "Native Pi Child", role: "engineer", adapterType: "paperclip_runner",
@@ -908,6 +905,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const rows = await db.select().from(agents).where(eq(agents.companyId, companyId));
     expect(res.status, JSON.stringify(res.body)).toBe(expected === null ? 422 : 201);
     if (expected === null) {
+      if (rejectedField) expect(res.body.details.fields).toEqual([rejectedField]);
       expect(rows).toHaveLength(0);
       return;
     }
@@ -937,7 +935,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
 
   it.each((["agents", "agent-hires"] as const).flatMap(endpoint =>
     [undefined, null, "", " \t\n"].map(unset => ({ endpoint, unset })),
-  ))("pi_rpc $endpoint persists defaults for unset $unset", async ({ endpoint, unset }) => {
+  ))("pi_rpc $endpoint refuses unset $unset", async ({ endpoint, unset }) => {
     const companyId = await seedCompany();
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
     await db.update(agents).set({ adapterConfig: {
@@ -949,12 +947,9 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
         name: "Pi Child", role: "engineer", adapterType: "paperclip_runner",
         adapterConfig: { provider: "pi_rpc", model: unset, piRpcThinkingLevel: unset },
       });
-    expect(res.status, JSON.stringify(res.body)).toBe(201);
-    const responseAgent = endpoint === "agents" ? res.body : res.body.agent;
-    const [child] = await db.select().from(agents).where(eq(agents.id, responseAgent.id));
-    const expected = { piRpcThinkingLevel: "medium", model: "paperclip/claude-opus-5-5" };
-    expect(child!.adapterConfig).toMatchObject(expected);
-    expect(responseAgent.adapterConfig).toMatchObject(expected);
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details.fields).toEqual(["model", "piRpcThinkingLevel"]);
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
   });
 
   it.each([
@@ -966,7 +961,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     // The other runtimes resolve modelReasoningEffort ?? reasoningEffort ?? effort. Create writes Grok's to reasoningEffort; PATCH can leave either.
     ...([["gpt-6.1-sol", { provider: "codex" }], ["claude-sonnet-5", { provider: "acpx", acpxAgent: "claude" }], ["grok-4.7", { provider: "acpx", acpxAgent: "grok" }]] as const)
       .flatMap(([callerModel, runtime]) => ["reasoningEffort", "effort"].map(key => ({ callerModel, saved: { ...runtime, [key]: "high" }, level: "high" }))),
-  ])("caller-runtime hire preserves settings or rejects a missing caller model ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
+  ])("caller-runtime hire preserves settings or rejects an unchosen Pi model or level ($callerModel, $saved)", async ({ callerModel, saved, level }) => {
     const companyId = await seedCompany();
     await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, companyId));
     const parent = await seedParentAgent(companyId, "paperclip_runner", {});
@@ -976,9 +971,11 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Pi Tool Child", role: "engineer", adapterType: "paperclip_runner", inheritRuntimeFrom: "caller",
     });
-    if (!callerModel?.trim()) {
+    const autoLevel = (saved as Record<string, string>).piRpcThinkingLevel === "auto";
+    if (!callerModel?.trim() || autoLevel) {
+      if (autoLevel) expect(piRpcThinking(saved)).toBe(level);
       expect(res.status, JSON.stringify(res.body)).toBe(422);
-      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: ["model"] } });
+      expect(res.body).toMatchObject({ code: "agent_runner_config_incompatible", details: { fields: [autoLevel ? "piRpcThinkingLevel" : "model"] } });
       expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
       return;
     }
@@ -1085,7 +1082,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const defaultEnvironmentId = selection === "explicit" ? explicitEnvironmentId : selection;
     const res = await request(createApp(db, actor === "agent" ? agentActor(companyId, parent.id) : userActor()))
       .post(`/api/companies/${companyId}/agents`).send({ name: "Plain child", adapterType,
-        ...(adapterType === "pi_local" ? { adapterConfig: { model: "paperclip/claude-opus-5-5" } } : {}),
+        ...(adapterType === "pi_local" ? { adapterConfig: { model: "paperclip/claude-opus-5-5", piRpcThinkingLevel: "medium" } } : {}),
         ...(selection === undefined ? {} : { defaultEnvironmentId }) });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const [child] = await db.select().from(agents).where(eq(agents.id, res.body.id));
