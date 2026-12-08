@@ -23,7 +23,7 @@ import {
 import { currentWorkspaceWorker, requestWorkspaceWorkerStopProof, type WorkspaceWorker, type WorkspaceWorkerStopProof } from "./native-workspace-platform-proof.js";
 import { copybackOwnerOnAnotherHost, currentProcessGroupId, proveCopybackOwnerGone, proveLocalWorkspaceOwnerStopped, type LocalWorkspaceOwnerStop } from "./native-workspace-owner-stop-proof.js";
 import { currentDeploymentIdentity, proveOwnerGone } from "../owner-proof.js";
-import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { proveControllerInstance } from "../controller-instance-lease.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 
@@ -202,7 +202,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         let localProof: Extract<LocalWorkspaceOwnerStop, { status: "verified" }>["proof"] | null = null;
         let localStopPending = false;
         let deploymentProof: { reason: "deployment_replaced"; previousDeploymentId: string; worker: WorkspaceWorker } | null = null;
-        let controllerProof: { reason: "controller_stopped" | "controller_fenced"; previousBootId: string } | null = null;
+        let controllerProof: { reason: "controller_stopped" | "controller_fenced" | "pid_dead" | "pid_reused"; previousBootId: string } | null = null;
         const waitReason = () => platformStopPending ? "platform_stop_pending" as const
           : localStopPending ? "local_stop_pending" as const : "owner_unverified" as const;
         if (rawPrior != null) {
@@ -269,10 +269,25 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Shared prover: the receipt's PID space, or this host for older receipts.
             const copybackProof = await proveCopybackOwnerGone(prior);
             const bootProof = copybackProof.reason === "controller_stopped" || copybackProof.reason === "controller_fenced";
-            const remoteSnapshot = input.recoverAcceptedRemoteSnapshot && crossProcessWorkEnabled()
-              && (bootProof || copybackOwnerOnAnotherHost(copybackProof)) && run.profile?.nativeWorkspaceSync == null
+            const canRecoverRemote = input.recoverAcceptedRemoteSnapshot && crossProcessWorkEnabled()
+              && run.profile?.nativeWorkspaceSync == null;
+            const pidProof = canRecoverRemote && prior.hostHash && copybackProof.verdict === "gone"
+              && (copybackProof.reason === "pid_dead" || copybackProof.reason === "pid_reused") ? copybackProof.reason : null;
+            const remoteSnapshot = canRecoverRemote && (pidProof || bootProof || copybackOwnerOnAnotherHost(copybackProof))
               ? remoteWorkspaceRunReferenceSchema.safeParse(run.profile?.remoteWorkspace) : null;
-            if (remoteSnapshot?.success && prior.controllerBootId) {
+            if (remoteSnapshot?.success && prior.controllerBootId && pidProof) {
+              const reference = remoteSnapshot.data;
+              const [workspace] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+                eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, reference.workspaceId),
+              )).limit(1);
+              const authority = remoteWorkspaceAuthoritySchema.safeParse(workspace?.metadata?.remoteWorkspace);
+              if (authority.success && authority.data.epoch === reference.epoch
+                && ((authority.data.writerRunId === input.runId && authority.data.location?.leaseId === reference.leaseId)
+                  || (authority.data.writerRunId === null && reference.state === "saved"
+                    && reference.snapshotId && authority.data.snapshotId === reference.snapshotId))) {
+                controllerProof = { reason: pidProof, previousBootId: prior.controllerBootId };
+              }
+            } else if (remoteSnapshot?.success && prior.controllerBootId) {
               const [attempt] = await input.db.select({ updatedAt: workspaceOperations.updatedAt }).from(workspaceOperations).where(and(
                 eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, input.runId),
                 eq(workspaceOperations.phase, "workspace_finalize"),

@@ -1,6 +1,7 @@
 import { and, asc, eq, gt, ne, notExists } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { onNativeWorkspaceFinalizationRelease, type NativeWorkspaceFinalizationScope } from "../native-workspace-finalization-notifications.js";
@@ -23,11 +24,13 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
   onWorkspaceSettled(input: { runId: string; companyId: string; agentId: string; succeeded: boolean }): Promise<void>;
 }) {
   function candidates(scope?: NativeWorkspaceFinalizationScope, after?: string) {
-    return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    const projection = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
-      ...nativeFinalizationControllerColumns,
-    }).from(nativeRunFinalizations)
+      updatedAt: nativeRunFinalizations.updatedAt };
+    const selected: typeof projection & Partial<typeof nativeFinalizationControllerColumns> =
+      crossProcessWorkEnabled() ? { ...projection, ...nativeFinalizationControllerColumns } : projection;
+    return db.select(selected).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
       .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
@@ -77,7 +80,9 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     if (!row) return null;
     const due = entry(row);
     if (due.dueAt > Date.now()) return due;
-    if (await foreignNativeFinalizationControllerHeld(row)) return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
+    if ("controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
+      return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
+    }
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
     const outcome = await measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
       db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,

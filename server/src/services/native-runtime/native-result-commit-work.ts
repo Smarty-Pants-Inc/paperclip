@@ -40,11 +40,12 @@ function recordedFinalizationErrorCondition(db: Db): SQL {
 
 export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
   function candidates(scope?: NativeResultCommitScope, after?: string) {
-    return db.select({ id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
+    const projection = { id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
-      leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
-      ...nativeFinalizationControllerColumns,
-    }).from(nativeRunFinalizations)
+      leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt };
+    const selected: typeof projection & Partial<typeof nativeFinalizationControllerColumns> =
+      crossProcessWorkEnabled() ? { ...projection, ...nativeFinalizationControllerColumns } : projection;
+    return db.select(selected).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId)))
       .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
@@ -91,7 +92,9 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
     // the recheck still finds the run if that notification is lost.
     if (liveNativeFinalizationReserved(current.id)) return { ...due, dueAt: Math.max(due.dueAt, Date.now() + LIVE_HEARTBEAT_RECHECK_MS) };
     if (due.dueAt > Date.now()) return due;
-    if (await foreignNativeFinalizationControllerHeld(row)) return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
+    if ("controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
+      return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
+    }
     const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, current.id)));
     if (!run) return null;

@@ -260,10 +260,11 @@ With `PAPERCLIP_CROSS_PROCESS_WORK=true`, controllers receive scoped wakes for
 workspace finalization and result commit. A controller waits for the recorded
 execution lease and verifies that the previous controller stopped before taking
 its work. For remote workspace snapshots, a stopped or fenced controller boot
-is sufficient across PID namespaces: the snapshot does not copy files into a
-shared host workspace. The advisory lock, exact owner token, and workspace
-publication checks still apply. A host copyback continues to require its own
-process-group proof. Recovery applies the accepted result; it does not start a
+is sufficient across PID namespaces. In the same PID namespace, a dead or
+reused controller PID is sufficient when the saved workspace authority matches
+the run. The snapshot does not copy files into a shared host workspace. The
+advisory lock, exact owner token, and workspace publication checks still apply.
+A host copyback continues to require its own process-group proof. Recovery applies the accepted result; it does not start a
 new provider turn.
 
 **Same-host restart (automatic).** A control-plane restart that kills the
