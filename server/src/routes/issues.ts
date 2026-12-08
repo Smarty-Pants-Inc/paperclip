@@ -10385,13 +10385,15 @@ export function issueRoutes(
     const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
     await recordAgentChildTaskRead(db, req, issue);
     res.setHeader("Server-Timing", timing.header());
-    const [safeIssue] = await attentionVisibility.redactRows(req.actor, issue.companyId, [{ ...issue, blockerAttention }]);
+    const [{ blockerAttention: visibleBlockerAttention, ...safeIssue }] = await attentionVisibility.redactRows(
+      req.actor, issue.companyId, [{ ...issue, blockerAttention }],
+    );
     res.json({
       ...stripIssueClaimTokenHash(safeIssue),
       ...inboxArchiveFields,
       goalId: goal?.id ?? issue.goalId,
       ancestors,
-      ...(safeIssue.blockerAttention ? { blockerAttention: safeIssue.blockerAttention } : {}),
+      ...(visibleBlockerAttention ? { blockerAttention: visibleBlockerAttention } : {}),
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
       executionBlocker,
