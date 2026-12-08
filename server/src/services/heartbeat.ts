@@ -4222,7 +4222,7 @@ export function heartbeatService(
           output: runOutput,
           session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },
           readFailureReportSecrets,
-          runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered, configFreshnessResultMetadata,
+          runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered,
           nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
         });

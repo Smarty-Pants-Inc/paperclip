@@ -1,7 +1,6 @@
 import { issueService } from "../issues.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 import { DELETED_TEXT } from "../tool-access/connections/content-cleaning.js";
-import { instanceSettingsService } from "../instance-settings.js";
 import * as issueCommentWrites from "../issue-comment-writes.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { plugins } from "@paperclipai/db";
@@ -18,7 +17,6 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
 import {
   activityLog,
-  agentTaskSessions,
   agentWakeupRequests,
   agents,
   assets,
@@ -117,7 +115,6 @@ describe("PaperclipControlPlanePort conformance", () => {
       temporary = await startRecoveryPostgres("paperclip-native-port-");
       db = createDb(temporary.connectionString);
     }
-    await instanceSettingsService(db).updateExperimental({ autoFreshSessionOnRecovery: true });
     const identity = CONTROL_PLANE_CONFORMANCE_OPEN.identity;
     await db.insert(companies).values({ id: identity.companyId, name: "Phase 6", issuePrefix: "P6C" });
     await db.insert(agents).values({
@@ -322,7 +319,6 @@ describe("PaperclipControlPlanePort conformance", () => {
       await db.delete(issueWorkProducts);
       await db.delete(issueRelations);
       await db.delete(heartbeatRunEvents);
-      await db.delete(agentTaskSessions);
       await db.delete(heartbeatRuns);
       await db.delete(completionContracts);
       await db.delete(issues);
@@ -481,7 +477,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       sql`${issueComments.presentation}->>'kind' = 'system_notice'`));
     await db.insert(issues).values({ id: issueId, companyId, title: "Fresh-session disclosure",
       assigneeAgentId: agentId,
-      conversationAgentId: agentId, conversationUserId: randomUUID(), conversationState: "active", });
+      conversationAgentId: agentId, conversationUserId: randomUUID(), conversationState: "active" });
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.id, contractId));
     await db.insert(completionContracts).values({ ...contract!, id: fixtureContractId, issueId });
     let replayFirst: () => Promise<unknown> = async () => {};
@@ -528,9 +524,6 @@ describe("PaperclipControlPlanePort conformance", () => {
           : new Date(Math.max(wakeAt.getTime() - 1, previousReplyAt.getTime() + 1));
         expect(comments[0]!.createdAt).toEqual(expectedAt);
         const [receipt] = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
-        const [startedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-        // Without a wake, preserve the original recovery marker's run-creation assertion.
-        if (mode === "no wake") expect(comments[0]!.createdAt).toEqual(startedRun.createdAt);
         expect(comments[0]!.createdAt.getTime()).toBeLessThanOrEqual(receipt!.createdAt.getTime());
         await db.update(issueComments).set({ deletedAt: new Date(runAt.getTime() + 10_000) }).where(eq(issueComments.id, comments[0]!.id));
         await port.appendEvent(event);

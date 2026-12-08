@@ -942,10 +942,6 @@ class HarnessNativeSession implements NativeSession {
     };
   }
 
-  async readUserMessages(): Promise<string[] | null> {
-    return this.#session.readUserMessages?.() ?? null;
-  }
-
   async readUserInputIds(): Promise<string[] | null> {
     return this.#session.readUserInputIds?.() ?? null;
   }

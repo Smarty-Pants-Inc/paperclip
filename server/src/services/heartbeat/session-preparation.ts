@@ -6,7 +6,6 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -217,18 +216,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     managedAiRuntime.sessionIdentity,
     managedAiRuntime.identity,
   );
-  // A real stored identity change must let stock choose a new native session.
-  const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
-    !taskSessionCredentialCompatible ? run.id : null;
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
-    excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
-      ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
-        .filter((id): id is string => id !== null)])],
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
@@ -253,7 +246,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, taskSessionForRun,
-    taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    taskSessionCredentialCompatible, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {
@@ -383,9 +376,6 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       fingerprintVersion: sessionConfigMetadata.version,
       categories: sessionConfigMetadata.categories,
       reset: resetTaskSession,
-      // This identity-only reset is independent of configuration freshness.
-      // Bind its authority to this run; a matching start receipt is still required.
-      credentialIdentityResetRunId: prepared.credentialIdentityResetRunId,
       resetReasons: sessionConfigFreshness.reasons,
       changedCategories: sessionConfigFreshness.changedCategories,
       taskSessionAvailable: taskSession != null,
