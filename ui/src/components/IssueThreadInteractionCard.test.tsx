@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
+import { queryKeys } from "@/lib/queryKeys";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
@@ -123,13 +124,13 @@ vi.mock("./task-chat/TaskChatRichInput", () => ({
 
 function renderCard(
   props: Partial<ComponentProps<typeof IssueThreadInteractionCard>> = {},
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  }),
 ) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
 
   act(() => {
     root?.render(
@@ -1286,11 +1287,16 @@ describe("IssueThreadInteractionCard", () => {
   });
 
   it.each([undefined, "/stale-display-link"])("opens a confirmation's bound attachment in Classic when href is %s", href => {
+    const { issueId } = pendingRequestConfirmationInteraction;
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.workspacePreferences.mine("viewer"), { userId: "viewer", coordinatorWorkspaceEnabled: false });
+    client.setQueryData(queryKeys.issues.attachments(issueId), [{ id: "immutable-file", originalFilename: "report.html", contentType: "text/html", byteSize: 20 }]);
     const host = renderCard({ interaction: { ...pendingRequestConfirmationInteraction, payload: {
       version: 1, prompt: "Review the attached copy", target: {
         type: "issue_attachment", attachmentId: "immutable-file", assetId: "asset", sha256: "hash", href,
       },
-    } } });
+    } } }, client);
     expect(host.querySelector('a[href="/api/attachments/immutable-file/content"]')?.getAttribute("target")).toBe("_blank");
   });
 
