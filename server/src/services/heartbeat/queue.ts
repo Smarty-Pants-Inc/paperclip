@@ -81,6 +81,7 @@ import {
 } from "../native-runtime/native-review-participant.js";
 import { claimQueuedNativeReviewRun } from "../native-runtime/native-review-dispatch.js";
 import { nativeCleanupHoldsAdmission } from "../native-runtime/native-cleanup-admission-hold.js";
+import { coalesceNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
 import {
@@ -5474,9 +5475,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (continuationToDeliver)
                 await deliverContinuationAsRun(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                   runId, continuation: continuationToDeliver });
-              else if (reconciledSourceRunId)
+              else if (reconciledSourceRunId) {
+                // Use the original wake payload, not the copy normalized from run context.
+                const incomingCommentIds = new Set(queuedCommentIdsFromWakePayload(opts.payload));
+                if (incomingCommentIds.size) {
+                  const [successor] = await tx.select({ wakeCommentIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentIds'` })
+                    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, runId)));
+                  const openingCommentIds = queuedCommentIdsFromRunContext(successor).filter(id => incomingCommentIds.has(id));
+                  await coalesceNativePreDispatchInput(tx as unknown as Db, {
+                    companyId: issue.companyId,
+                    issueId: issue.id,
+                    agentId,
+                    sourceRunId: reconciledSourceRunId,
+                    successorRunId: runId,
+                    openingCommentIds,
+                    conversationGeneration: issue.conversationAgentId ? issue.conversationSessionGeneration : null,
+                  });
+                }
                 await foldWaitingRetriesIntoRecordedContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                   runId, recoveryActionId: readNonEmptyString(enrichedContextSnapshot.recoveryActionId), sourceRunId: reconciledSourceRunId });
+              }
             },
           });
           if (!newRun) return { kind: "deferred" as const };
