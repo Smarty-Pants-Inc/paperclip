@@ -5374,9 +5374,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
-          // A just-finished run may have left older person input deferred.
-          // Serialize this decision with admission, not with a later sweep: a
-          // new comment must not create an old-session run ahead of /new.
+          const waitForEarlier = () => {
+            continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
+            return deferBlockedExecution(continuationHold());
+          };
+          let pending: (typeof agentWakeupRequests.$inferSelect)[] = [];
           if (opts.requestedByActorType === "user" && wakeCommentId) {
             const older = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
@@ -5392,21 +5394,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
             const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db,
               issue.companyId, issue.id, agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-            oldestPersonWake = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
-            if (oldestPersonWake) {
-              continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
-              return deferBlockedExecution(continuationHold());
+            pending = older.filter(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+            if (pending.length && isConversation(issue)) {
+              oldestPersonWake = pending[0];
+              return waitForEarlier();
             }
           }
 
+          // Fresh recovery can settle a hold, reopen the issue or promote a
+          // durable primary before we know the actual set of adopted receipts.
+          // If any older input would be left behind, commit none of that work.
+          const publicationsBeforeFresh = issueActivityPublications.length;
+          const actionsBeforeFresh = issuePostCommitActions.length;
+          if (pending.length) await tx.execute(sql`savepoint before_fresh_issue_run`);
+          const freshContext = pending.length ? { ...enrichedContextSnapshot } : enrichedContextSnapshot;
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
-            enrichedContextSnapshot.forceFreshSession = true;
-            enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
-            enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
+            freshContext.forceFreshSession = true;
+            freshContext.previousRunId = explicitContinuation.previousRunId;
+            freshContext.explicitUserContinuation = explicitContinuation;
           }
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {
@@ -5423,9 +5432,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const retryQuestionCommentIds = personRetryQuestionSource
             ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
               { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource }) : [];
-          if (retryQuestionCommentIds.length) Object.assign(enrichedContextSnapshot, withQueuedCommentIdsInRunContext(enrichedContextSnapshot,
-            [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
-              ...(typeof enrichedContextSnapshot.wakeCommentId === "string" ? [enrichedContextSnapshot.wakeCommentId] : []), ...retryQuestionCommentIds])]));
+          if (retryQuestionCommentIds.length) Object.assign(freshContext, withQueuedCommentIdsInRunContext(freshContext,
+            [...new Set([...queuedCommentIdsFromRunContext(freshContext),
+              ...(typeof freshContext.wakeCommentId === "string" ? [freshContext.wakeCommentId] : []), ...retryQuestionCommentIds])]));
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5453,7 +5462,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
               : opts.failedRunId ?? automaticParentRunId,
-            contextSnapshot: enrichedContextSnapshot,
+            contextSnapshot: freshContext,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,
             reconciledSourceRunId,
@@ -5481,7 +5490,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // doesn't start it). It will be stamped in claimQueuedRun() once the run
           // transitions to "running" — Fix A (lazy locking).
 
-          return { kind: "queued" as const, run: newRun };
+          if (!pending.length) return { kind: "queued" as const, run: newRun };
+          return { kind: "queued" as const, run: newRun, async deferIfOutOfOrder() {
+            const bound = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.runId, newRun.id),
+              inArray(agentWakeupRequests.id, pending.map(wake => wake.id)),
+            ));
+            if (bound.length === pending.length) return;
+            await tx.execute(sql`rollback to savepoint before_fresh_issue_run`);
+            issueActivityPublications.length = publicationsBeforeFresh;
+            issuePostCommitActions.length = actionsBeforeFresh;
+            oldestPersonWake = pending[0];
+            return waitForEarlier();
+          } };
         },
         {
           saved: () => admission?.saved(),

@@ -51,7 +51,8 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
 }
 
 export type IssueWakeAdmissionOutcome<Run> =
-  | { kind: "queued" | "coalesced" | "replayed"; run: Run }
+  | { kind: "queued"; run: Run; deferIfOutOfOrder?(): Promise<{ kind: "deferred"; admitted?: boolean } | undefined> }
+  | { kind: "coalesced" | "replayed"; run: Run }
   | { kind: "durable"; receipt: { runId: string | null } }
   | { kind: "deferred"; admitted?: boolean }
   | { kind: "skipped" };

@@ -1373,7 +1373,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
     }) => Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow>>,
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
-      return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+      const admit = withDurableChatAdmission(durableChatRequest, async (tx) => {
         // Mentions may target another agent, but every admission must share the issue lock.
         let lockedIssue: IssueAdmissionRow | null = null;
         const lockIssue = async () => {
@@ -1447,7 +1447,16 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           writer: createWakeAdmissionWriter(tx, companyId),
           fresh: createFreshIssueRunStore(tx, companyId),
         });
-      }));
+      });
+      return await db.transaction(async tx => {
+        const outcome = await admit(tx);
+        if (outcome.kind !== "queued" || !outcome.deferIfOutOfOrder) return outcome;
+        // A durable chat's owner can bind authorized riders in onAdmitted.
+        // Inspect the actual bindings, still under the lock, after that write.
+        const saved = await outcome.deferIfOutOfOrder();
+        return saved ? withDurableChatAdmission(durableChatRequest, async () => saved)(tx)
+          : { kind: "queued" as const, run: outcome.run };
+      });
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
