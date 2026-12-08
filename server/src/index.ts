@@ -772,7 +772,9 @@ async function startServerWithDatabaseTeardown(
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
   let stopCrossProcessWork: (() => Promise<void>) | undefined;
+  let stopCrossProcessLiveEvents: (() => Promise<void>) | undefined;
   const closeDatabaseClients = async () => {
+    if (stopCrossProcessLiveEvents) await stopCrossProcessLiveEvents();
     await stopCrossProcessWork?.();
     setSentryRunLinkResolver(null);
     stopRunIntakeStallWatch();
@@ -1117,7 +1119,11 @@ async function startServerWithDatabaseTeardown(
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
     pluginWorkerManager,
   });
-  const crossProcessLiveEvents = crossProcessWork ? registerCrossProcessLiveEvents(db as any, deliveryWork) : null;
+  const crossProcessLiveEvents = crossProcessWork ? registerCrossProcessLiveEvents(db as any) : null;
+  if (crossProcessLiveEvents) {
+    stopCrossProcessLiveEvents = crossProcessLiveEvents.stop;
+    await crossProcessLiveEvents.ready;
+  }
   const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
     deploymentMode: config.deploymentMode,
     subscribeInvalidation: deploymentHints?.subscribeCompany,

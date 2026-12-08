@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { isUuidLike, LIVE_EVENT_TYPES, type LiveEvent } from "@paperclipai/shared";
-import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { registerCrossProcessWorkTopic, publishCrossProcessWorkBatch } from "../services/cross-process-work.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
@@ -14,7 +14,11 @@ import {
 } from "./live-event-batch.js";
 
 export const CROSS_PROCESS_LIVE_EVENT_TOPIC = "live-events";
+const LIVE_EVENT_PUBLISHERS_TOPIC = "live-event-publishers";
 const TICK_MS = 100;
+const PUBLISHER_HEARTBEAT_MS = 5_000;
+const PUBLISHER_TIMEOUT_MS = 3 * PUBLISHER_HEARTBEAT_MS;
+const SHUTDOWN_FLUSH_MS = 5_000;
 const MAX_QUEUE_BYTES = 1024 * 1024;
 const MAX_QUEUED_EVENTS = 4000;
 const MAX_PUBLISHERS = 1024;
@@ -49,9 +53,22 @@ function parseEntry(entry: unknown): LiveEventEntry {
   throw new Error("Invalid live event entry");
 }
 
-export function registerCrossProcessLiveEvents(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
+export function registerCrossProcessLiveEvents(db: Db) {
   const unregisterTopic = registerCrossProcessWorkTopic(db, CROSS_PROCESS_LIVE_EVENT_TOPIC, {
     roles: ["api", "controller"], payload: "batch", selfDelivery: true,
+  });
+  const unregisterPublishers = registerCrossProcessWorkTopic(db, LIVE_EVENT_PUBLISHERS_TOPIC, {
+    roles: ["api", "controller"], payload: "batch",
+  });
+  const stopWatching = subscribeDatabaseWork(db, LIVE_EVENT_PUBLISHERS_TOPIC, (event, items) => {
+    if (event !== "settled" || !items) return;
+    for (const item of items) {
+      if (isUuidLike(item)) {
+        observePeer(item);
+      } else if (item.startsWith("-") && isUuidLike(item.slice(1))) {
+        peers.delete(item.slice(1));
+      }
+    }
   });
   const stopReceiving = subscribeDatabaseWork(db, CROSS_PROCESS_LIVE_EVENT_TOPIC, (event, items) => {
     if (event !== "settled") return;
@@ -67,12 +84,15 @@ export function registerCrossProcessLiveEvents(db: Db, coordinator: ReturnType<t
   const publisher = randomUUID();
   const clients = new Map<string, Set<Client>>();
   const seen = new Map<string, number>();
+  const peers = new Map<string, number>();
   const queue: EncodedLiveEvent[] = [];
   let queuedBytes = 0;
   let sequence = 0;
   let nextFlushAt: number | null = null;
+  let nextHeartbeatAt = Date.now();
   let retry: string[] | undefined;
   let stopped = false;
+  let stopping: Promise<void> | undefined;
   let receiving = Promise.resolve();
   let generation = 0;
   let pendingBytes = 0;
@@ -91,38 +111,61 @@ export function registerCrossProcessLiveEvents(db: Db, coordinator: ReturnType<t
     resync();
   }
 
+  function observePeer(peer: string) {
+    if (peer === publisher) return;
+    peers.delete(peer);
+    if (peers.size >= MAX_PUBLISHERS) peers.delete(peers.keys().next().value!);
+    peers.set(peer, Date.now() + PUBLISHER_TIMEOUT_MS);
+  }
+
+  const expiry = setInterval(() => {
+    const now = Date.now();
+    let lostPublisher = false;
+    for (const [peer, deadline] of peers) {
+      if (deadline > now) continue;
+      peers.delete(peer);
+      lostPublisher = true;
+    }
+    if (lostPublisher) resync();
+  }, PUBLISHER_HEARTBEAT_MS);
+  expiry.unref?.();
+
+  function publishPresence(item: string) {
+    return db.transaction(tx => publishCrossProcessWorkBatch(tx, LIVE_EVENT_PUBLISHERS_TOPIC, [item]));
+  }
+
+  async function flush() {
+    if (!retry && queue.length) {
+      const batch = packLiveEventBatch(publisher, ++sequence, queue);
+      queue.splice(0, batch.length);
+      queuedBytes -= batch.bytes;
+      retry = batch.packets;
+    }
+    if (!retry) return;
+    const packets = retry;
+    await db.transaction(tx => publishCrossProcessWorkBatch(tx, CROSS_PROCESS_LIVE_EVENT_TOPIC, packets));
+    retry = undefined;
+  }
+
+  const coordinator = createDeliveryWorkCoordinator({
+    owner: db,
+    canRun: () => true,
+    onError: error => logger.warn({ err: error }, "could not publish cross-process live events"),
+  });
   const sender = coordinator.register(DELIVERY_QUEUES.liveEventPublication, {
     retryMs: TICK_MS,
     coalesceMs: TICK_MS,
-    runDuringDrain: true,
     async run() {
+      if (Date.now() >= nextHeartbeatAt) {
+        await publishPresence(publisher);
+        nextHeartbeatAt = Date.now() + PUBLISHER_HEARTBEAT_MS;
+      }
       if (nextFlushAt === null || Date.now() < nextFlushAt) return;
-      if (!retry && queue.length) {
-        const batch = packLiveEventBatch(publisher, ++sequence, queue);
-        queue.splice(0, batch.length);
-        queuedBytes -= batch.bytes;
-        retry = batch.packets;
-      }
-      if (retry) {
-        const packets = retry;
-        try {
-          await db.transaction(tx => publishCrossProcessWorkBatch(tx, CROSS_PROCESS_LIVE_EVENT_TOPIC, packets));
-        } finally {
-          nextFlushAt = Date.now() + TICK_MS;
-        }
-      }
-      retry = undefined;
-      if (!queue.length) nextFlushAt = null;
+      try { await flush(); }
+      finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : null; }
     },
     hasPending: async () => false,
-    nextRunAt: () => nextFlushAt,
-    onStop: () => {
-      stopped = true;
-      generation++;
-      unsubscribe();
-      stopReceiving();
-      unregisterTopic();
-    },
+    nextRunAt: () => Math.min(nextHeartbeatAt, nextFlushAt ?? Infinity),
   });
 
   function append(event: EncodedLiveEvent) {
@@ -189,6 +232,7 @@ export function registerCrossProcessLiveEvents(db: Db, coordinator: ReturnType<t
     if (index + 1 !== count) return;
     const { items, bytes } = assembly;
     assembly = undefined;
+    observePeer(publisher);
     if (pendingBytes + bytes > MAX_QUEUE_BYTES) { reconnect(); return; }
     if (seen.size >= MAX_PUBLISHERS && !seen.has(publisher)) seen.delete(seen.keys().next().value!);
     seen.delete(publisher);
@@ -202,7 +246,32 @@ export function registerCrossProcessLiveEvents(db: Db, coordinator: ReturnType<t
     }).finally(() => { pendingBytes -= bytes; });
   }
 
+  async function stop() {
+    stopped = true;
+    generation++;
+    unsubscribe();
+    stopReceiving();
+    stopWatching();
+    clearInterval(expiry);
+    const deadline = AbortSignal.timeout(SHUTDOWN_FLUSH_MS);
+    const expired = new Promise<never>((_, reject) => {
+      deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+    });
+    try {
+      await Promise.race([coordinator.stop(), expired]);
+      while (retry || queue.length) await Promise.race([flush(), expired]);
+      await Promise.race([publishPresence(`-${publisher}`), expired]);
+    } catch (error) {
+      logger.warn({ err: error }, "could not finish cross-process live event publication");
+    } finally {
+      unregisterTopic();
+      unregisterPublishers();
+    }
+  }
+
   return {
+    ready: sender.ready,
+    stop: () => stopping ??= stop(),
     subscribe(companyId: string, event: Client["event"], resync: Client["resync"]) {
       let listeners = clients.get(companyId);
       if (!listeners) clients.set(companyId, listeners = new Set());
