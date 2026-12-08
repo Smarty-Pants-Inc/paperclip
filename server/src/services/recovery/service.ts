@@ -126,7 +126,8 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
-import { liveNativePreparationControllerExpiresAt, selectLiveNativePreparationController } from "../native-runtime/native-preparation-owner.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -6816,7 +6817,8 @@ export function recoveryService(
       return { terminalized: false, status: run.status };
     }
 
-    const preparationDeadline = await liveNativePreparationControllerExpiresAt(db, run);
+    const protectPreparation = crossProcessWorkEnabled() && run.runtimeMode === "native";
+    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run) : null;
     if (preparationDeadline) {
       options?.onDeferredDeadline?.(preparationDeadline.getTime());
       return { terminalized: false, status: run.status };
@@ -6840,8 +6842,8 @@ export function recoveryService(
         eq(heartbeatRuns.status, "running"),
         eq(heartbeatRuns.runtimeMode, run.runtimeMode),
         nativeRunnerOwnershipNotHeldCondition(),
-        run.runtimeMode === "native"
-          ? notExists(selectLiveNativePreparationController(tx, run, sql`${heartbeatRuns.controllerProcess}->>'bootId'`))
+        protectPreparation
+          ? notExists(selectUnreleasedNativePreparation(tx, run, sql`${heartbeatRuns.controllerProcess}->>'bootId'`))
           : undefined,
         // Provider exit is expected while the native coordinator resumes a
         // session or copies its completed workspace back. The coordinator
