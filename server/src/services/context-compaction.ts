@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import type { IssueContextCompaction } from "@paperclipai/shared";
@@ -42,6 +42,11 @@ export function readContextCompactionRequest(
   return typeof before === "number" && Number.isSafeInteger(before) && before >= 0
     ? { requestId, contextTokensBefore: before }
     : { requestId };
+}
+
+export function isContextCompactionRunSql(context: SQLWrapper) {
+  return sql<boolean>`coalesce(jsonb_typeof(${context}->'contextCompactionRequestId') = 'string'
+    and ${context}->>'contextCompactionRequestId' ~ '[^[:space:]]', false)`;
 }
 
 export function isContextCompactionRun(context: unknown): boolean {

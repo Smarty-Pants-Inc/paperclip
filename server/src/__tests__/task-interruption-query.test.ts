@@ -189,6 +189,16 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     await db.update(heartbeatRuns).set({ errorCode: "unmapped_error" }).where(eq(heartbeatRuns.id, runId));
     expect((await taskInterruptionPresentation(db, issue))?.failure).toEqual({ code: "unmapped_error",
       title: "The agent's run failed", detail: "This attempt did not finish. Your message is saved." });
+    // A successful compact maintained the session, not the task. Retry still refers to the failed turn.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue", status: "succeeded",
+      runtimeMode: "native", createdAt: new Date(message.createdAt.getTime() + 2000), finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 4, contextCompactionRequestId: randomUUID(), skipIssueComment: true } });
+    expect(await taskInterruptionPresentation(db, issue)).toMatchObject({ state: "failed", canRetry: true,
+      observedRunId: runId, failure: { code: "unmapped_error" } });
+    // A newer ordinary success still wins, even before its answer has been published.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue", status: "succeeded",
+      createdAt: new Date(message.createdAt.getTime() + 3000), contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 4 } });
+    expect(await taskInterruptionPresentation(db, issue)).toBeNull();
     // Newer failures from another session or predating this input do not explain this message.
     await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issue.id, scopeKind: "issue", status: "failed",
       runtimeMode: "native", errorCode: "provider_quota", createdAt: new Date(), finishedAt: new Date(),

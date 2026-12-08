@@ -249,11 +249,6 @@ export async function loadLatestInterruptionRuns(
         eq(ownerRun.id, reqIssue.executionRunId),
         sql`${ownerRun.status} in ('queued', 'running')`,
         ownerMatchesIssue,
-        taskAttemptCondition({
-          status: sql`${ownerRun.status}`,
-          startedAt: sql`${ownerRun.startedAt}`,
-          errorCode: sql`${ownerRun.errorCode}`,
-        }),
       ),
     )
     .leftJoinLateral(nativeCandidate, sql`true`)

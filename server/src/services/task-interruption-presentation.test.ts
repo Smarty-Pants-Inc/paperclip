@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { projectTaskInterruption } from "./task-interruption-presentation.js";
-import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { nonSupersededAttemptCondition } from "./task-retry-eligibility.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError, nativePromptRefusalCause, nativePromptRefusalRemedies, assertNativeTurnCommandBound, assertNativeQueuedTurnBound, nativeQueuedTurnUpperBound, nativeSessionHandoffMaxBytes, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, type NativePromptRefusalCause } from "./native-runtime/native-turn-budget.js";
 import { renderNativeSessionHandoff } from "./native-runtime/native-session-handoff.js";
 
@@ -439,8 +439,8 @@ describe("suppressed disposition-repair cancellation presentation", () => {
     })).toMatchObject({ state: "failed", canRetry: true });
   });
 
-  it("excludes suppressed and unstarted superseded disposition-repair runs in taskAttemptCondition", () => {
-    const query = new PgDialect().sqlToQuery(taskAttemptCondition());
+  it("excludes suppressed and unstarted superseded disposition-repair runs", () => {
+    const query = new PgDialect().sqlToQuery(nonSupersededAttemptCondition());
     const boundParams: Array<string | number | bigint | null> = [];
     const sqliteSql = query.sql.replace(/\$(\d+)/g, (_m, idx) => {
       const value = query.params[Number(idx) - 1];
