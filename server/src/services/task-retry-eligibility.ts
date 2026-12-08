@@ -1,6 +1,5 @@
-import { and, desc, eq, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { isContextCompactionRunSql } from "./context-compaction.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
 const UNSTARTED_SUPERSEDED_RUN_CODES = [
@@ -23,16 +22,11 @@ export function isSuppressedDispositionRepairRun(run: {
   );
 }
 
-export function nonSupersededAttemptCondition(run = heartbeatRuns) {
+export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.status; startedAt: SQL | typeof heartbeatRuns.startedAt;
+  errorCode: SQL | typeof heartbeatRuns.errorCode } = heartbeatRuns) {
   return sql`not (${run.status} = 'cancelled' and ((${run.startedAt} is null
     and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
     or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
-}
-
-export function taskAttemptCondition() {
-  // The task read and the Retry click must observe the same turn. Compacting the session did not answer it.
-  return and(nonSupersededAttemptCondition(),
-    or(ne(heartbeatRuns.status, "succeeded"), not(isContextCompactionRunSql(heartbeatRuns.contextSnapshot))));
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {

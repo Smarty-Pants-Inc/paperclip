@@ -1,8 +1,7 @@
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
-import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, ne, not, notExists, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, ne, notExists, or, sql, type SQL } from "drizzle-orm";
 import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects } from "@paperclipai/db";
-import { isContextCompactionRunSql } from "../context-compaction.js";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 
 const laterDecisions = alias(statusDecisions, "later_status_decisions");
@@ -17,7 +16,8 @@ export function laterConversationTurn(issueId: SQL | string) {
     gt(laterTurns.createdAt, heartbeatRuns.createdAt),
     eq(laterTurns.agentId, heartbeatRuns.agentId), ne(laterTurns.status, "queued"),
     or(ne(laterTurns.status, "cancelled"), isNotNull(laterTurns.startedAt)),
-    not(isContextCompactionRunSql(laterTurns.contextSnapshot)),
+    sql`not coalesce(jsonb_typeof(${laterTurns.contextSnapshot}->'contextCompactionRequestId') = 'string'
+      and ${laterTurns.contextSnapshot}->>'contextCompactionRequestId' ~ '[^[:space:]]', false)`,
   );
 }
 
