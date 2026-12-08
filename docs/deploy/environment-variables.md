@@ -52,6 +52,13 @@ with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
 callbacks on that port. Keep the heartbeat scheduler enabled on controllers.
 The role does not override bind settings or Cloud HTTP and WebSocket admission.
 
+With cross-process work enabled, the API can send Stop, queued-comment steer,
+answers, and approvals to the controller that owns the native run. Stop and
+steer report success only after the owner records its acknowledgement. If the
+wait expires, the API reports that the command is pending. The command remains
+on the run for the owner or its replacement. This does not enable the
+volume-free deployment handoff.
+
 Size PostgreSQL for the sum of the process budgets, migrations, and other
 clients. For this configuration, budget the following connections per process:
 

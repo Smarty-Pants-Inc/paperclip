@@ -30,6 +30,7 @@ import { providerFailureFromError, providerStartupFailedStage } from "../../vend
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
+import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -10614,6 +10615,7 @@ export async function steerNativeSession(input: {
   runId: string;
   message: string;
   correlationId: string;
+  expectedTurnId?: string;
   timeoutMs?: number;
   onAcknowledged?: () => Promise<void>;
 }): Promise<{ turnId: string }> {
@@ -10651,7 +10653,9 @@ export async function steerNativeSession(input: {
     }
     const snapshot = await active.session.snapshot();
     const turnId = snapshot.activeTurnId ?? null;
-    if (!turnId) throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
+    if (!turnId || (input.expectedTurnId && turnId !== input.expectedTurnId)) {
+      throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
+    }
     // A close can commit while either provider read is awaiting; never dispatch past it.
     await active.refreshHeldTurnWork?.();
     if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
@@ -10927,7 +10931,7 @@ async function performNativeCancellation(
     const effects = cancellationDecision.effects.map((effect) => effect.kind);
     let intentPublication: Parameters<typeof publishActivity>[0] | null = null;
     const intent = await options.db.transaction(async (tx) => {
-      await notifyNativeCancellation(tx);
+      await notifyNativeCancellation(tx, runId);
       const lockedRun = await tx
         .select({
           agentId: heartbeatRuns.agentId,
@@ -11247,7 +11251,7 @@ async function performNativeCancellation(
         decisionId = committed.decision.id;
       }
       const acknowledgement = await options.db.transaction(async (tx) => {
-        await notifyNativeCancellation(tx);
+        await notifyNativeCancellation(tx, runId);
         const lockedRun = await tx
           .select({
             agentId: heartbeatRuns.agentId,
@@ -14202,6 +14206,7 @@ async function executePaperclipNativeSessionAttempt(
                   await active.refreshHeldTurnWork();
                   reconcileHeldTurn(input.execution.binding.runId, active);
                 }
+                notifyNativeCommandOwnerAttached();
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 const stopBeforeProviderTurn = startup?.stopRequested === true && startup.sessionPublished !== true
                   && startup.providerWorkMayPrecede !== true;
