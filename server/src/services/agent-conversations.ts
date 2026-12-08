@@ -773,6 +773,8 @@ export function conversationNativeDecision(input: {
     input.workspaceFinalizeStatus !== "succeeded" ||
     input.hasGovernanceGate ||
     input.decision.statusAction === "blocked" ||
+    // Keep the verified clear's assessment identity and locked checkout release.
+    input.decision.reasonCode === "scheduled_monitor_cleared" ||
     input.decision.effects.some(
       (effect) =>
         effect.kind === "schedule_retry" ||
