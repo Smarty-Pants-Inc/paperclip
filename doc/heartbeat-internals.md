@@ -495,9 +495,13 @@ select the provider. Each lookup reads current registry state without a cache.
 
 With `PAPERCLIP_CROSS_PROCESS_WORK=true`, both API and controller processes
 reconcile their local plugin workers after registry and company config changes.
-These notifications are hints. Each process reads the current registry and
-updates only its own worker and scheduler registration. Resource lifecycle
-callback delivery still uses its separate durable journal.
+Each process coalesces incoming hints and reads the current registry. On
+reconnect it also checks its active workers so a missed purge stops the local
+worker. Peers use the prepared plugin database namespace; a local startup
+failure does not change the shared registry status. A config restart drains
+jobs in that worker before replacing it, without cancelling jobs owned by
+another process. Resource lifecycle callbacks still use their separate durable
+journal.
 
 Before a newly claimed run acquires an environment lease, the controller can
 start a missing local worker for the selected environment. If an enabled plugin
@@ -506,6 +510,8 @@ claim. The same run returns to the queue without a failed attempt or a Retry.
 All heartbeat queues in the releasing process skip that run while its local
 worker reconciles. If reconciliation fails, a short local backoff applies before
 redispatch. A peer with a ready worker can claim the run in the meantime.
+The plugin receives `agent.run.started` after the worker preflight, not on a
+provisional claim that can be released while the worker starts.
 
 Run-to-issue links authorize through `getRunReadAccess`, which reads only the run
 ID, company ID, scope kind, and issue ID. The existing visibility policy then

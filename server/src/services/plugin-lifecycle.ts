@@ -442,13 +442,15 @@ export function pluginLifecycleManager(
   async function deactivatePluginRuntime(
     pluginId: string,
     pluginKey: string,
+    drainJobs = false,
   ): Promise<void> {
     const supportsRuntimeDeactivation =
       typeof pluginLoaderInstance.hasRuntimeServices === "function"
       && typeof pluginLoaderInstance.unloadSingle === "function";
 
     if (supportsRuntimeDeactivation && pluginLoaderInstance.hasRuntimeServices()) {
-      await pluginLoaderInstance.unloadSingle(pluginId, pluginKey);
+      if (drainJobs) await pluginLoaderInstance.unloadSingle(pluginId, pluginKey, true);
+      else await pluginLoaderInstance.unloadSingle(pluginId, pluginKey);
       return;
     }
 
@@ -822,7 +824,7 @@ export function pluginLifecycleManager(
         // Bouncing the worker process alone (`handle.restart()`) leaves plugin
         // schema out of sync with worker code whenever a hot reload adds a new
         // migration, which makes downstream queries fail against missing tables.
-        await deactivatePluginRuntime(pluginId, plugin.pluginKey);
+        await deactivatePluginRuntime(pluginId, plugin.pluginKey, crossProcessWorkEnabled());
         await activateReadyPlugin(pluginId);
         afterConnectorPluginActivated(pluginId, plugin.pluginKey);
       } else {

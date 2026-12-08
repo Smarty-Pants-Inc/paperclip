@@ -35,6 +35,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { TERMINAL_WORKSPACE_PLUGIN_HINT } from "./terminal-workspace-work.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 import { notifyPluginWorkerSync } from "./plugin-worker-sync-notifications.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 function sameBundledPluginRegistration(existing: typeof plugins.$inferSelect, packageName: string, manifest: PaperclipPluginManifestV1): boolean {
   return existing.pluginKey === manifest.id && existing.packageName === packageName && existing.version === manifest.version && isDeepStrictEqual(existing.manifestJson, manifest);
@@ -96,7 +97,7 @@ export function pluginRegistryService(db: Db) {
     return db.transaction(async tx => {
       await notifyExternalObjectRefresh(tx);
       if (reconsiderWorkspaces) await notifyDeliveryWork(tx, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
-      await notifyPluginWorkerSync(tx, pluginId);
+      if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId);
       return write(tx as unknown as Db);
     });
   }
@@ -320,7 +321,7 @@ export function pluginRegistryService(db: Db) {
 
       return writePluginJobChange(db, async db => {
         await notifyExternalObjectRefresh(db);
-        await notifyPluginWorkerSync(db, id);
+        if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(db, id);
         if (removeData) {
           // Hard delete – plugin_config cascades via FK onDelete
           return db
@@ -383,7 +384,7 @@ export function pluginRegistryService(db: Db) {
     upsertConfig: async (pluginId: string, companyId: string, input: UpsertPluginConfig) => {
       return db.transaction(async tx => {
         const db = tx as unknown as Db;
-        await notifyPluginWorkerSync(tx, pluginId, companyId);
+        if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId, companyId);
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
