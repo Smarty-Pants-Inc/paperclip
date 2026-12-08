@@ -4,11 +4,13 @@ import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifySkillVersionRetention, notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
-import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
+import { agentAppearanceSchema, createAgentHireSchema, randomAgentAppearance, supportedEnvironmentDriversForAdapter } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { agents, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
-import { unprocessable } from "../errors.js";
+import { and, eq } from "drizzle-orm";
+import { notFound, unprocessable } from "../errors.js";
+import { assertNoNewAgentLegacyPromptTemplate } from "../adapters/instructions-capability.js";
+import { checkAgentProtectedEnvironmentKeys } from "./protected-environment-keys.js";
 import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
@@ -18,9 +20,73 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
-import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
+import { environmentService } from "./environments.js";
+import { prepareHireRunnerSelection } from "./hire-runner-selection.js";
+import { assertEnabledHireAdapter, assertKnownAdapterType, isPiRunnerInput, resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+
+type HireTarget = Pick<AgentHireRecord, "adapterType" | "adapterConfig" | "defaultEnvironmentId" | "companyId" | "status">;
+
+async function prepareProposalRunner(db: Db, companyId: string, payload: Record<string, unknown>, pending?: HireTarget | null, submitted = false) {
+  // A stored link can outlive its agent, leaving just the native provider as its identity.
+  const adapterType = typeof payload.adapterType === "string" ? payload.adapterType.trim()
+    : pending?.adapterType ?? (pending === null ? "paperclip_runner" : "process");
+  const defaultEnvironmentId = Object.hasOwn(payload, "defaultEnvironmentId")
+    ? typeof payload.defaultEnvironmentId === "string" ? payload.defaultEnvironmentId : null : pending?.defaultEnvironmentId;
+  const replayAgent = !submitted && !Object.hasOwn(payload, "adapterConfig") && adapterType === pending?.adapterType;
+  const requested = isPlainRecord(payload.adapterConfig) ? payload.adapterConfig : (replayAgent ? pending?.adapterConfig : undefined) ?? {};
+  // A replacement inherits identity, not the superseded model or reasoning choice.
+  const adapterConfig = pending && adapterType === pending.adapterType && requested.provider == null
+    ? { ...requested, provider: pending.adapterConfig?.provider } : requested;
+  const input = { adapterType, adapterConfig, defaultEnvironmentId };
+  // Only unrelated proposals retain the old unmodified config. A Pi card can select Legacy.
+  if (!isPiRunnerInput(input)) return;
+  const runner = createAgentHireSchema.shape.runner.safeParse(payload.runner);
+  if (!runner.success) throw unprocessable("Expected auto, paperclip or legacy for runner");
+  const { runner: selected, explicitConfig } = await prepareHireRunnerSelection(db, companyId, { ...input, runner: runner.data }, requested);
+  if (pending !== undefined && (!pending || pending.companyId !== companyId || pending.status !== "pending_approval")) {
+    throw unprocessable("The proposed hire no longer has a pending agent in this company.");
+  }
+  await assertEnabledHireAdapter(db, assertKnownAdapterType(selected.adapterType));
+  assertNoNewAgentLegacyPromptTemplate(selected.adapterType, selected.adapterConfig);
+  await assertEnvironmentSelectionForCompany(environmentService(db), companyId, defaultEnvironmentId, {
+    allowedDrivers: supportedEnvironmentDriversForAdapter(selected.adapterType),
+  });
+  await checkAgentProtectedEnvironmentKeys(db, selected.adapterConfig, defaultEnvironmentId);
+  return { runner: { ...selected, defaultEnvironmentId }, explicitConfig };
+}
+
+export async function resolveApprovedHireRunner(db: Db, companyId: string, payload: Record<string, unknown>, pending?: HireTarget | null) {
+  return (await prepareProposalRunner(db, companyId, payload, pending))?.runner;
+}
+
+/** Validate a submitted replacement or replay the locked stored proposal without rewriting it. */
+export async function prepareHireProposal(db: Db, companyId: string, payload: Record<string, unknown>, submitted: boolean, storedLink?: unknown) {
+  if (submitted && payload.adapterType != null && typeof payload.adapterType !== "string") throw unprocessable("Expected an adapter type string");
+  const link = payload.agentId ?? storedLink;
+  let target: HireTarget | null | undefined;
+  if (typeof link === "string") {
+    if (!createAgentHireSchema.shape.setupAgentId.safeParse(link).success) throw notFound("Pending agent not found");
+    const [row] = await db.select({ companyId: agents.companyId, status: agents.status, adapterType: agents.adapterType,
+      adapterConfig: agents.adapterConfig, defaultEnvironmentId: agents.defaultEnvironmentId }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, link))).for("no key update");
+    target = row ?? null;
+  }
+  const prepared = await prepareProposalRunner(db, companyId, payload, target, submitted);
+  if (!submitted) return payload;
+  if (typeof payload.agentId === "string" && target?.status !== "pending_approval") throw notFound("Pending agent not found");
+  if (prepared && typeof storedLink === "string") {
+    if (link !== storedLink) throw unprocessable("The proposal no longer refers to this agent.");
+    payload = { ...payload, agentId: storedLink };
+  }
+  // Store the choices, not a translated runner config. The decision selects again under lock.
+  if (prepared?.explicitConfig) payload = { ...payload, adapterConfig: prepared.explicitConfig };
+  return secretService(db).normalizeHireApprovalPayloadForPersistence(companyId, payload, {
+    strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
+  });
+}
 
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   assertNoInitialAgentInteractionPermissions(input.permissions);
