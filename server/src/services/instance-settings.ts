@@ -716,7 +716,7 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       const now = new Date();
       const [updated] = await db.transaction(async tx => {
         const consumers = Object.hasOwn(patch, "enableManagedSandboxOnly") ||
-          toExperimentalView(current.experimental).enableManagedSandboxOnly !== nextExperimental.enableManagedSandboxOnly
+          toExperimentalView(current.experimental).enableManagedSandboxOnly !== toExperimentalView(nextExperimental).enableManagedSandboxOnly
           ? await lockHeldNativeSettingsConsumers(tx as unknown as Db) : undefined;
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
