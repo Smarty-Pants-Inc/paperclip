@@ -258,6 +258,7 @@ export type ScanSilentActiveRunsOptions = {
   onDeferredDeadline?: (at: number) => void;
   companyId?: string;
   issueCreatedAtGte?: Date | null;
+  controllerBootId?: string;
 };
 
 type InspectOutcome =
@@ -337,6 +338,7 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
       runId: opts?.runId,
       suspicionBefore,
       issueCreatedAtGte: opts?.issueCreatedAtGte,
+      ...(opts?.controllerBootId ? { controllerBootId: opts.controllerBootId } : {}),
     });
 
     const result: ScanSilentActiveRunsResult = {
