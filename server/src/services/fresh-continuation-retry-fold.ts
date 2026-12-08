@@ -2,7 +2,6 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatConversations, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { sessionCannotContinue } from "./native-runtime/continued-session.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -19,13 +18,6 @@ export async function isChatTask(tx: Pick<Db, "select">, companyId: string, issu
   const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)
     .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId))).limit(1);
   return Boolean(chat);
-}
-
-/** A person's Retry of a task whose session can never be resumed starts a new session. */
-export async function retryStartsFresh(tx: Pick<Db, "select">, input: { companyId: string; sourceRunId: string }) {
-  const [source] = await tx.select({ error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId)));
-  return sessionCannotContinue(source);
 }
 
 /** A Retry is not a new question. Carry the source's still-owed question into
@@ -71,12 +63,6 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
   const retries = waiting.filter(wake => queuedCommentIdsFromWakePayload(wake.payload).length === 0
     && retrySourceRunId(wake.payload) === input.sourceRunId).map(wake => wake.id);
   if (!retries.length) return;
-  // A person's folded Retry starts a new session; carry that to the continuation that answers it.
-  const personRetry = waiting.some(wake => retries.includes(wake.id) &&
-    !(wake.payload as { taskRetry?: { initiatedBy?: unknown } } | null)?.taskRetry?.initiatedBy);
-  if (personRetry && await retryStartsFresh(tx, { companyId: input.companyId, sourceRunId: input.sourceRunId })) await tx.update(heartbeatRuns)
-    .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || '{"explicitFreshSession":true}'::jsonb` })
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "queued")));
   const { readTaskRetryIntent } = await import("./task-retry.js");
   const retry = waiting.map(wake => ({ wake, intent: readTaskRetryIntent(wake.payload) })).find(({ wake, intent }) =>
     retries.includes(wake.id) && intent && !intent.initiatedBy && intent.actorId === wake.actorId)?.intent;
