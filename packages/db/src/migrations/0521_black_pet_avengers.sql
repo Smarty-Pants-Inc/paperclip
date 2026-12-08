@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_running_dispatch_idx" ON "heartbeat_runs" USING btree ("id") WHERE "heartbeat_runs"."status" = 'running';

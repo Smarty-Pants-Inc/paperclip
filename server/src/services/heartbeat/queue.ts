@@ -8,6 +8,8 @@ import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolate
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
+import { processRunDispatch } from "./process-run-dispatch.js";
+import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
@@ -2383,7 +2385,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   // Release admission promptly without first scanning unrelated recovery work.
   // Every run still passes the ordinary per-agent claim and dispatch gates.
-  async function resumeQueuedRunsAfterDrain(scope?: { companyId: string }) {
+  async function resumeQueuedRunsAfterDrain(scope?: RunDispatchScope) {
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
@@ -2396,6 +2398,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         and(
           eq(heartbeatRuns.status, "queued"),
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+          scope?.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined,
+          scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
           eq(companies.status, "active"),
           cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
         ),
@@ -2684,7 +2688,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots);
+          const local = processRunDispatch(db);
+          if (await local.deferToWarmOwner(queuedRun, agent.adapterType)) {
+            await start.release();
+            continue;
+          }
+          const admission = await local.claim(queuedRun, () => !isRunAdmissionClosed() && !signal.aborted,
+            () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots));
+          if (admission.full) {
+            await start.release();
+            break;
+          }
+          claimed = admission.result;
         } catch (err) {
           await start.release();
           if (isPermanentClaimRejection(err)) {

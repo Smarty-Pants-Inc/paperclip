@@ -5,6 +5,7 @@ import { registerDeadlineWork } from "../deadline-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { createQueuedRunRedriveSchedule, type QueuedRunRedrivePlan, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
+import type { processRunDispatch } from "./process-run-dispatch.js";
 
 export function registerRunDispatchWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -14,6 +15,7 @@ export function registerRunDispatchWork(
     resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
     listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
     schedulingSuppressed(): Promise<boolean>;
+    localDispatch?: ReturnType<typeof processRunDispatch>;
   },
   canRun: () => boolean,
 ) {
@@ -40,6 +42,7 @@ export function registerRunDispatchWork(
     onSettled: hints => { for (const hint of hints ?? ["*"]) scopes.add(hint); },
     onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
     run: async signal => {
+      for (const hint of owner.localDispatch?.takeDueAffinityHints() ?? []) scopes.add(hint);
       const dueWakes = takeDueAutomaticRunWakes();
       if (dueWakes.all) scopes.add("*");
       for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
@@ -63,7 +66,15 @@ export function registerRunDispatchWork(
       }
     },
     next: async () => {
-      if (!owner.listUndispatchedQueuedRuns) return null;
+      const affinityAt = () => {
+        const next = owner.localDispatch?.nextAffinityAt() ?? null;
+        if (next !== null && next <= Date.now()) {
+          queue.wake();
+          return null;
+        }
+        return next;
+      };
+      if (!owner.listUndispatchedQueuedRuns) return affinityAt();
       const list = owner.listUndispatchedQueuedRuns;
       const refreshed = dispatched;
       dispatched = new Set();
@@ -82,14 +93,15 @@ export function registerRunDispatchWork(
         throw error;
       }
       for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
-      const wakeAt = nextAutomaticRunWakeAt();
-      return plan.nextAt === null ? wakeAt : wakeAt === null ? plan.nextAt : Math.min(plan.nextAt, wakeAt);
+      const deadlines = [plan.nextAt, nextAutomaticRunWakeAt(), affinityAt()].filter(at => at !== null);
+      return deadlines.length > 0 ? Math.min(...deadlines) : null;
     },
   });
   const refresh = () => {
     if (canRun() && !queue.reconciliationSnapshot().reconciled) queue.wake();
   };
   const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
+  if (owner.localDispatch) unsubscribe.push(owner.localDispatch.subscribeAffinityDeadlines(queue.wake));
   unsubscribeRefresh = () => { for (const stop of unsubscribe) stop(); };
   return {
     retries,
