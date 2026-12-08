@@ -67,6 +67,7 @@ import {
 import { onboardingGreetingNeeded } from "../onboarding-chat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
+import { createWorkScheduler } from "../work-scheduler.js";
 import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
@@ -1028,6 +1029,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
+  const pluginWorkerWaits = new Set<string>();
+  const pluginWorkerRedispatch = createWorkScheduler();
+  const PLUGIN_WORKER_REDISPATCH_DELAY_MS = 1_000;
+
+  async function releaseRunForPluginWorker(run: HeartbeatRun, pending: Promise<boolean>) {
+    pluginWorkerWaits.add(run.id);
+    let released = false;
+    try {
+      released = Boolean(await releaseRunClaimedJustBeforeSuppression(run.id, run));
+      if (!released) return;
+      void pending.then(ready => {
+        pluginWorkerRedispatch.schedule(run.id, Date.now() + (ready ? 0 : PLUGIN_WORKER_REDISPATCH_DELAY_MS), () => {
+          pluginWorkerWaits.delete(run.id);
+          void startNextQueuedRunForAgent(run.agentId).catch(err => logger.warn({ err, runId: run.id },
+            "Could not redispatch run waiting for the local plugin worker"));
+        });
+      });
+    } finally {
+      if (!released) pluginWorkerWaits.delete(run.id);
+    }
+  }
+
+  function stopPluginWorkerRedispatch() {
+    pluginWorkerRedispatch.stop();
+    pluginWorkerWaits.clear();
+  }
+
   async function claimQueuedRun(
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
@@ -1036,6 +1064,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     slots?: { full: boolean },
   ) {
     if (run.status !== "queued") return run;
+    if (pluginWorkerWaits.has(run.id)) return null;
     // Every start path ends here (dispatch passes, executeRun of a queued run,
     // a delivered continuation). A server whose run admission is closed (it
     // received SIGTERM and is draining) or that yields new starts to a
@@ -2022,12 +2051,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // activeRunExecutionPromises while the wakeup stayed "claimed" or the
   // issue stayed locked to a queued run — task-drain status would then read
   // quiescent while the database still held part of the old claim.
-  async function releaseRunClaimedJustBeforeSuppression(runId: string) {
+  async function releaseRunClaimedJustBeforeSuppression(runId: string, owned?: HeartbeatRun) {
     const now = new Date();
-    await db.transaction(async (tx) => {
+    return db.transaction(async (tx) => {
       const [candidate] = await tx.select({ companyId: heartbeatRuns.companyId, contextSnapshot: heartbeatRuns.contextSnapshot })
-        .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).for("update");
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"), owned
+          ? and(eq(heartbeatRuns.companyId, owned.companyId),
+            owned.controllerBootId ? eq(heartbeatRuns.controllerBootId, owned.controllerBootId) : isNull(heartbeatRuns.controllerBootId),
+            owned.startedAt ? eq(heartbeatRuns.startedAt, owned.startedAt) : isNull(heartbeatRuns.startedAt),
+            or(eq(heartbeatRuns.executionStage, "preparing"), isNull(heartbeatRuns.executionStage)))
+          : undefined)).for("update");
       if (!candidate) return;
+      if (owned) await notifyQueuedRunDispatch(tx, { companyId: owned.companyId, runId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyChatRunMilestones(tx, { companyId: candidate.companyId, runId,
         issueId: readNonEmptyString(parseObject(candidate.contextSnapshot).issueId) ?? undefined });
@@ -2037,6 +2072,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           status: "queued",
           startedAt: null,
           responsibleUserId: null,
+          ...(owned ? { controllerBootId: null, controllerProcess: null, controllerLeaseExpiresAt: null, executionStage: null } : {}),
           updatedAt: now,
         })
         .where(
@@ -2072,6 +2108,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ),
           );
       }
+      return released;
     });
   }
 
@@ -2754,7 +2791,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
-      const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
+      const queuedRuns = (await listQueuedRunCandidates(agentId, cutoff)).filter(run => !pluginWorkerWaits.has(run.id));
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
@@ -6150,6 +6187,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     countRunningRunsForAgent,
     releaseClaimBackoffsForTask,
     releaseRunClaimedJustBeforeSuppression,
+    releaseRunForPluginWorker,
+    stopPluginWorkerRedispatch,
     claimQueuedRun,
     withChatControlRecoveryGate,
     trackWakeup,
