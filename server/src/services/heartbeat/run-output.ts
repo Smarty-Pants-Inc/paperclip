@@ -1,6 +1,6 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
@@ -8,12 +8,13 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
 import { publishLiveEvent } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
-import { isRunLogStoreType, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
+import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
 import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { NATIVE_RUN_SPAN_EVENT_TYPE, NATIVE_RUN_SPAN_SCHEMA } from "../native-runtime/native-run-trace.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import {
   isHeartbeatRunRuntimeStatusActive,
   publishHeartbeatRunRuntimeProgress,
@@ -29,6 +30,58 @@ export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type CanonicalNativeLog = { kind: "canonical_native"; sourceCursor: number };
+
+export const runLogContentNotDeletedSql = sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`;
+
+export function runLogExcerptsInS3Enabled() {
+  return process.env.PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3 === "true";
+}
+
+type RunLogExcerpts = { stdoutExcerpt: string; stderrExcerpt: string };
+
+export function buildRunLogExcerptSettlement(input: {
+  run: Pick<Run, "id" | "companyId" | "agentId" | "scopeKind" | "issueId">;
+  handle: RunLogHandle | null;
+  excerptAttemptId?: string;
+  excerpts: RunLogExcerpts;
+  sealedExcerpts?: RunLogExcerpts;
+  logSummary?: RunLogFinalizeSummary | null;
+  succeeded: boolean;
+}): {
+  fields: {
+    stdoutExcerpt: string | null;
+    stderrExcerpt: string | null;
+    logExcerptRef?: NonNullable<RunLogFinalizeSummary["excerptRef"]> | null;
+  };
+  writeCondition?: SQL;
+} {
+  const { run, handle, excerptAttemptId, excerpts, sealedExcerpts, logSummary, succeeded } = input;
+  const fields = { stdoutExcerpt: excerpts.stdoutExcerpt, stderrExcerpt: excerpts.stderrExcerpt };
+  if (handle?.store !== "s3_segments" || !excerptAttemptId) {
+    return { fields, writeCondition: undefined };
+  }
+  const canonicalLogRef = `${run.companyId}/${run.agentId}/${run.id}`;
+  const writeCondition = and(
+    eq(heartbeatRuns.id, run.id),
+    eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.agentId, run.agentId),
+    eq(heartbeatRuns.scopeKind, run.scopeKind),
+    sql`${heartbeatRuns.issueId} is not distinct from ${run.issueId}::uuid`,
+    eq(heartbeatRuns.logStore, "s3_segments"),
+    eq(heartbeatRuns.logRef, canonicalLogRef),
+    eq(heartbeatRuns.logRef, handle.logRef),
+    sql`${heartbeatRuns.logExcerptRef} = ${JSON.stringify({ attemptId: excerptAttemptId })}::jsonb`,
+    runLogContentNotDeletedSql,
+  );
+  const proof = logSummary?.excerptRef;
+  if (succeeded && sealedExcerpts && proof && proof.attemptId === excerptAttemptId && proof.attemptId === handle.attemptId &&
+      logSummary?.sha256 && typeof logSummary.bytes === "number" &&
+      Number.isSafeInteger(proof.offset) && proof.offset >= 0 && proof.offset < logSummary.bytes &&
+      sealedExcerpts.stdoutExcerpt === excerpts.stdoutExcerpt && sealedExcerpts.stderrExcerpt === excerpts.stderrExcerpt) {
+    return { fields: { stdoutExcerpt: null, stderrExcerpt: null, logExcerptRef: proof }, writeCondition };
+  }
+  return { fields: { ...fields, logExcerptRef: null }, writeCondition };
+}
 
 function isJournaledNativeSpan(event: AdapterRuntimeEvent): boolean {
   return event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE &&
@@ -85,6 +138,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
+  let excerptAttemptId: string | undefined;
   let stdoutExcerpt = "";
   let stderrExcerpt = "";
   let outputSeq = Number(run.lastOutputSeq ?? 0);
@@ -142,6 +196,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   // above use only the immutable run ID from the initial row.
   async function begin(currentRun: Run) {
     const run = currentRun;
+    if (run.resultJson?.[RUN_CONTENT_DELETED_MARKER] != null) throw new Error("run_log_content_deleted");
+    const excerptOptIn = runLogExcerptsInS3Enabled();
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
     const previousStore = run.logStore ?? undefined;
@@ -210,6 +266,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     handle = writer;
 
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
+    excerptAttemptId = excerptOptIn && writer.store === "s3_segments" ? writer.attemptId : undefined;
     outputSeq = writer.initialSequence ?? outputSeq;
     persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
     const spanIndexForWriter = runSpanIndexForWriter(writer.store === "s3_segments" ? writer.attemptId ?? null : null);
@@ -219,6 +276,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         logStore: writer.store,
         logRef: writer.logRef,
         ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+        ...(writer.store === "s3_segments" || run.logExcerptRef != null ? {
+          logExcerptRef: excerptAttemptId ? { attemptId: excerptAttemptId } : null,
+        } : {}),
         ...(writer.store === "s3_segments" || run.logSpanIndex != null ? {
           logSpanIndex: spanJournalEnabled
             ? spanIndexForWriter
@@ -226,7 +286,12 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         } : {}),
         updatedAt: new Date(),
       })
-      .where(eq(heartbeatRuns.id, runId));
+      .where(and(
+        eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.agentId, run.agentId),
+        runLogContentNotDeletedSql,
+      ));
 
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const appendIdentityRedactedLog = async (
@@ -482,6 +547,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     begin,
     get handle() {
       return handle;
+    },
+    get excerptAttemptId() {
+      return excerptAttemptId;
     },
     outputProgressState,
     flushOutputProgress,

@@ -80,6 +80,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1239,9 +1240,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure: true },
+    options?: { setupFailure?: true; writeCondition?: SQL },
+    terminalStderrExcerpt?: string,
   ) {
-    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
+    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
+      terminalStderrExcerpt === undefined ? options : { ...options, terminalStderrExcerpt });
   }
 
   // Move a run to a new status only when its current status is one of
@@ -1258,6 +1261,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
+      writeCondition?: SQL;
+      terminalStderrExcerpt?: string;
       /**
        * Write only while no native executor lease on the run is live. Locks the
        * coordinator row first, the order the owner takes back a lapsed lease in
@@ -1334,7 +1339,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             patch,
             fromStatuses,
             reconcileIfNeeded: true,
-            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
+            writeConditions: [nativeRunnerOwnershipNotHeldCondition(),
+              ...(cancellationCondition ? [cancellationCondition] : []),
+              ...(options?.writeCondition ? [options.writeCondition] : []),
+            ],
           })
         : writer
             .update(heartbeatRuns)
@@ -1363,7 +1371,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                     sql`${heartbeatRuns}.xmin::text = ${previous?.rowVersion ?? null}`,
                   ]
                   : []),
-                ...(cancellationCondition ? [cancellationCondition] : []),
+                cancellationCondition,
+                options?.writeCondition,
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
@@ -1395,7 +1404,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      const expected = patch?.logExcerptRef;
+      const committed = updated.logExcerptRef;
+      const stderrExcerpt = options?.terminalStderrExcerpt;
+      const telemetryRun = updated.status === "succeeded" && stderrExcerpt !== undefined &&
+        expected?.offset !== undefined && expected.sha256 !== undefined && committed &&
+        committed.attemptId === expected.attemptId && committed.offset === expected.offset && committed.sha256 === expected.sha256
+        ? { ...updated, stderrExcerpt } : updated;
+      emitTerminalAgentTaskRun(telemetryRun, previousStatus?.status ?? null, failureReport);
       return { run: updated, updated: true as const };
     }
 
