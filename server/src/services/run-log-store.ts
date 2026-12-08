@@ -54,6 +54,22 @@ export interface RunLogFinalizeSummary {
   compressed: boolean;
 }
 
+export interface RunLogSpanEntry {
+  message: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface RunLogSpanBatchRange {
+  offset: number;
+  length: number;
+  count: number;
+}
+
+export interface RunLogPublishedSpanBatch extends RunLogSpanBatchRange {
+  ts: string;
+  spanEvents: readonly RunLogSpanEntry[];
+}
+
 export interface RunLogBeginInput {
   companyId: string;
   agentId: string;
@@ -66,6 +82,7 @@ export interface RunLogBeginInput {
   assertWriterAuthority?: () => Promise<void>;
   previousStore?: RunLogStoreType;
   signal?: AbortSignal;
+  onSpanBatchesPublished?: (batches: readonly RunLogPublishedSpanBatch[]) => Promise<void>;
 }
 
 export interface RunLogStore {
@@ -74,7 +91,8 @@ export interface RunLogStore {
     handle: RunLogHandle,
     event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number; sourceCursor?: number;
       /** Caller proved this is ordered canonical output or a non-native diagnostic. */
-      preservesSourceCoverage?: boolean },
+      preservesSourceCoverage?: boolean;
+      spanEvents?: readonly RunLogSpanEntry[] },
   ): Promise<number>;
   enqueue?(
     handle: RunLogHandle,
@@ -373,6 +391,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     },
 
     async append(handle, event) {
+      if (event.spanEvents !== undefined) throw new Error("Run log span batches require an object journal writer");
       if (handle.store !== "local_file" || closingHandles.has(handle)) return 0;
       const absPath = resolveWithin(basePath, handle.logRef);
       const line = JSON.stringify({
@@ -594,6 +613,8 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
     append: (handle, event) => writable(handle).append(handle, event),
     enqueue: (handle, event) => {
       const store = writable(handle);
+      if (event.spanEvents !== undefined && (handle.store !== "s3_segments" || !store.enqueue))
+        return Promise.reject(new Error("Run log span batches require an object journal writer"));
       return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
     },
     flush: async handle => { await writable(handle).flush?.(handle); },

@@ -1,6 +1,6 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
@@ -8,22 +8,35 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
 import { publishLiveEvent } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
-import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../run-log-store.js";
-import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "./run-log.js";
+import { isRunLogStoreType, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
+import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
+import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
+import { NATIVE_RUN_SPAN_EVENT_TYPE, NATIVE_RUN_SPAN_SCHEMA } from "../native-runtime/native-run-trace.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
   isHeartbeatRunRuntimeStatusActive,
   publishHeartbeatRunRuntimeProgress,
+  readRuntimeStatusIssueIdCandidate,
   type createHeartbeatLifecycle,
 } from "./run-lifecycle.js";
 
 const MAX_LIVE_LOG_CHUNK_BYTES = 8 * 1024;
+const MAX_SPAN_EVENTS_PER_RECORD = 32;
+const SPAN_RECORD_BYTE_LIMIT = 256 * 1024;
 export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
 export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type CanonicalNativeLog = { kind: "canonical_native"; sourceCursor: number };
+
+function isJournaledNativeSpan(event: AdapterRuntimeEvent): boolean {
+  return event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE &&
+    event.payload?.schema === NATIVE_RUN_SPAN_SCHEMA &&
+    event.payload.outcome === "ok" &&
+    typeof event.payload.span === "string" &&
+    event.payload.span !== "runner.process.launch";
+}
 
 export interface HeartbeatRunOutputInput {
   run: Run;
@@ -132,29 +145,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
     const previousStore = run.logStore ?? undefined;
-    handle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
-      companyId: run.companyId,
-      agentId: run.agentId,
-      runId,
-      newRun: isNewRunLog(run),
-      assertWriterAuthority: input.assertWriterAuthority,
-      previousStore,
-      signal: input.signal,
-    }), input.signal));
-
-    outputSeq = handle.initialSequence ?? outputSeq;
-    persistedLogBytes = handle.initialBytes ?? persistedLogBytes;
-    await db
-      .update(heartbeatRuns)
-      .set({
-        logStore: handle.store,
-        logRef: handle.logRef,
-        ...(handle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, runId));
-
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const spanOptIn = process.env.PAPERCLIP_RUN_LOG_SPANS_IN_S3 === "true";
     const reportRecordingFailure = async (err?: unknown) => {
       if (recordingFailureReported) return;
       recordingFailureReported = true;
@@ -167,6 +158,77 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         payload: { reason: "object_log_persistence_failed" },
       }).catch(() => undefined);
     };
+    const onSpanBatchesPublished = async (batches: readonly RunLogPublishedSpanBatch[]) => {
+      try {
+        let seq = await publishRunSpanBatches(db, run, writer, batches);
+        const eventIssueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+        let publishFailure: { err: unknown; seq: number } | undefined;
+        for (const { ts, spanEvents } of batches) {
+          for (const { message, payload } of spanEvents) {
+            try {
+              publishLiveEvent({
+                companyId: run.companyId,
+                type: "heartbeat.run.event",
+                payload: {
+                  runId: run.id,
+                  agentId: run.agentId,
+                  issueId: eventIssueId,
+                  seq,
+                  eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
+                  stream: "system",
+                  level: "info",
+                  color: null,
+                  message,
+                  currentToolName: null,
+                  lastAssistantSnippet: null,
+                  lastEventAt: ts,
+                  transcriptBody: false,
+                  payload,
+                },
+              });
+            } catch (err) {
+              publishFailure ??= { err, seq };
+            }
+            seq++;
+          }
+        }
+        if (publishFailure) logger.warn({ ...publishFailure, runId }, "Committed run span live publication failed");
+      } catch (err) {
+        await reportRecordingFailure(err);
+      }
+    };
+    const writer: RunLogHandle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
+      companyId: run.companyId,
+      agentId: run.agentId,
+      runId,
+      newRun: isNewRunLog(run),
+      assertWriterAuthority: input.assertWriterAuthority,
+      previousStore,
+      signal: input.signal,
+      ...(spanOptIn ? { onSpanBatchesPublished } : {}),
+    }), input.signal));
+    handle = writer;
+
+    const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
+    outputSeq = writer.initialSequence ?? outputSeq;
+    persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
+    const spanIndexForWriter = runSpanIndexForWriter(writer.store === "s3_segments" ? writer.attemptId ?? null : null);
+    await db
+      .update(heartbeatRuns)
+      .set({
+        logStore: writer.store,
+        logRef: writer.logRef,
+        ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+        ...(writer.store === "s3_segments" || run.logSpanIndex != null ? {
+          logSpanIndex: spanJournalEnabled
+            ? spanIndexForWriter
+            : sql`case when ${heartbeatRuns.logSpanIndex} is not null then ${spanIndexForWriter} else null end`,
+        } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(heartbeatRuns.id, runId));
+
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const appendIdentityRedactedLog = async (
       stream: "stdout" | "stderr",
       chunk: string,
@@ -345,12 +407,63 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       const normalized = normalizeAdapterEvent(event);
       if (normalized) await appendRunEvent(currentRun, normalized);
     };
+    const enqueueSpanEvents = async (events: readonly AdapterRuntimeEvent[]) => {
+      const ts = new Date().toISOString();
+      const envelope = { stream: "system", chunk: "", ts } as const;
+      const envelopeBytes = Buffer.byteLength(JSON.stringify({ ...envelope, attemptId: writer.attemptId, spanEvents: [] })) + 1;
+      let bytes = envelopeBytes;
+      let spanEvents: RunLogSpanEntry[] = [];
+      const admit = async () => {
+        if (spanEvents.length === 0) return;
+        try {
+          if (!runLogStore.enqueue) throw new Error("run_span_enqueue_unavailable");
+          const { committed } = await runLogStore.enqueue(writer, { ...envelope, spanEvents, preservesSourceCoverage: true });
+          void committed.catch(reportRecordingFailure);
+        } catch (err) {
+          void reportRecordingFailure(err);
+        }
+        spanEvents = [];
+        bytes = envelopeBytes;
+      };
+      for (const event of events) {
+        const { message, payload } = sanitizeStructuredRunEventContent(event, currentUserRedactionOptions);
+        if (!payload) {
+          await appendRunEvent(currentRun, event);
+          continue;
+        }
+        const entry = { message: message ?? null, payload };
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry));
+        if (envelopeBytes + entryBytes >= SPAN_RECORD_BYTE_LIMIT) {
+          await appendRunEvent(currentRun, event);
+          continue;
+        }
+        if (spanEvents.length === MAX_SPAN_EVENTS_PER_RECORD || bytes + entryBytes + 1 >= SPAN_RECORD_BYTE_LIMIT) await admit();
+        bytes += entryBytes + (spanEvents.length > 0 ? 1 : 0);
+        spanEvents.push(entry);
+      }
+      await admit();
+    };
+    const onSpanEvent = spanJournalEnabled ? async (event: AdapterRuntimeEvent) => {
+      if (!isJournaledNativeSpan(event)) return onAdapterEvent(event);
+      const normalized = normalizeAdapterEvent(event);
+      if (normalized) await enqueueSpanEvents([normalized]);
+    } : undefined;
     const onDeferredSpanEvents = appendRunEventBatch && (async (events: readonly AdapterRuntimeEvent[]) => {
+      const journaled: AdapterRuntimeEvent[] | undefined = spanJournalEnabled ? [] : undefined;
       const normalized = events.flatMap((event) => {
         const entry = normalizeAdapterEvent(event);
-        return entry ? [entry] : [];
+        if (!entry) return [];
+        if (journaled && isJournaledNativeSpan(event)) {
+          journaled.push(entry);
+          return [];
+        }
+        return [entry];
       });
-      if (normalized.length > 0) await appendRunEventBatch(currentRun, normalized);
+      try {
+        if (normalized.length > 0) await appendRunEventBatch(currentRun, normalized);
+      } finally {
+        if (journaled?.length) await enqueueSpanEvents(journaled);
+      }
     });
 
     return {
@@ -360,6 +473,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onPersistedNativeLog,
       onAdapterMeta,
       onAdapterEvent,
+      onSpanEvent,
       onDeferredSpanEvents,
     };
   }
