@@ -239,16 +239,15 @@ describe("live-event run read boundaries", () => {
       actor: { type: "board", userId: f.viewer, source: "session" }, action: "company_scope:read",
       resource: { type: "company", companyId: f.companyId },
     })).allowed;
-    const publishProgress = () => [f.publish("heartbeat.run.progress")];
-    expectRunProjections(sockets, await publishThroughSockets(sockets, publishProgress), true);
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), true);
     await withFreshAuthorizationReads(async () => {
       expect(await canReadCompany()).toBe(true);
       await f.setMembership("suspended");
       expect(await withFreshAuthorizationReads(canReadCompany)).toBe(false);
       expect(await canReadCompany()).toBe(true);
-      expectRunProjections(sockets, await publishThroughSockets(sockets, publishProgress), false);
+      expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
     });
-    expectRunProjections(sockets, await publishThroughSockets(sockets, publishProgress), false);
+    expectRunProjections(sockets, await publishThroughSockets(sockets, f.publishRun), false);
   });
 
   it.each([
