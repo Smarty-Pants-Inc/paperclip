@@ -520,7 +520,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       expect(comments).toHaveLength(index === 0 ? 0 : 1);
       if (index === 1) {
         expect(comments[0]).toMatchObject({ authorType: "system", authorAgentId: null, authorUserId: null,
-          body: "New session · Earlier messages and files are still available.",
+          body: "New session · Earlier messages are still available.",
           createdByRunId: null, conversationSessionGeneration: 0, metadata: { sourceRunId: runId, workspaceContinuity },
           presentation: { kind: "system_notice", tone: "neutral" } });
         // Marker time orders the input, not the later session.started receipt.
