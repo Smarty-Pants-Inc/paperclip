@@ -15,6 +15,7 @@ const READINESS_PRECONDITIONS: Record<string, string> = {
   runtime_control_operations: "releases control operations the previous process left running, bounded by its in-flight work",
   execution_policy: "a bad forced execution policy must fail startup, before any run starts",
   managed_environments: "declared environments must exist before queued runs resume (fails closed)",
+  run_dispatch_lease: "a shared run controller makes its first dispatch lease attempt before queued runs resume",
   worktree_run_execution: "one settings read that decides whether run execution is armed",
   scheduling_suppression: "one read that decides whether this runtime schedules heartbeats at all",
   native_recovery: "adoption of old runs and the gates that can refuse a start finish before taking over",
