@@ -27,7 +27,10 @@ export function approvalResolutionRecords(db: Db) {
     decidedByUserId: string,
     decisionNote: string | null | undefined,
     database: Db = db,
+    beforeDecision?: (approval: ApprovalRecord) => Promise<void>,
   ): Promise<ResolutionResult> {
+    // A decision preflight must see the exact proposal that will be resolved in this transaction.
+    if (beforeDecision) await database.select({ id: approvals.id }).from(approvals).where(eq(approvals.id, id)).for("update");
     const existing = await getExistingApproval(id, database);
     if (!canResolveStatuses.has(existing.status)) {
       if (existing.status === targetStatus) {
@@ -38,6 +41,7 @@ export function approvalResolutionRecords(db: Db) {
       );
     }
 
+    await beforeDecision?.(existing);
     const now = new Date();
     const updated = await writeApprovalChange(database, existing.companyId, async tx => {
       await notifyToolReviewChange(tx, existing.companyId);
