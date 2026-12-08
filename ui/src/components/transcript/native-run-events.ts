@@ -1189,16 +1189,28 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       if (!value && (itemKind !== "reasoning" || event.eventType !== "item.started")) continue;
       if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
       const delta = inline || (!completion && event.eventType === "item.delta");
+      // One streamed item can carry several provider messages. Until its
+      // completion supplies the canonical text, each starts its own paragraph.
+      const streamedMessage = isAssistantItemKind(itemKind) && event.eventType === "item.delta" && !completion;
+      const messageId = streamedMessage ? providerMessageId(payload) : null;
+      const startsNewMessage = lastAssistantDeltaIndex === entries.length - 1 && lastAssistantDeltaItemId === itemId
+        && messageId !== null && lastAssistantDeltaMessageId !== null && messageId !== lastAssistantDeltaMessageId;
       append(itemKind === "reasoning" ? {
         kind: "thinking", ts, text: value, ...(delta ? { delta: true } : {}), completedAt: completion?.ts, contentVersion: completion?.contentVersion,
         lifecycle: event.eventType === "item.completed" ? "completed" : "started",
         channel: contentIdentity.reasoningChannel,
         ...(itemId ? { itemId } : {}),
       } : {
-        kind: "assistant", ts, text: value, ...(delta ? { delta: true } : {}), completedAt: completion?.ts, contentVersion: completion?.contentVersion,
+        kind: "assistant", ts, text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
+        ...(delta ? { delta: true } : {}), completedAt: completion?.ts, contentVersion: completion?.contentVersion,
         channel: contentIdentity.assistantChannel,
         ...(itemId ? { itemId } : {}),
       });
+      if (streamedMessage) {
+        lastAssistantDeltaIndex = entries.length - 1;
+        lastAssistantDeltaItemId = itemId ?? null;
+        lastAssistantDeltaMessageId = messageId;
+      }
       continue;
     }
 
