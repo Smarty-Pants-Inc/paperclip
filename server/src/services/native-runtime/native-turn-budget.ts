@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { continuationResultIdentityKeys } from "../execution-continuation-identity.js";
 import type { DurablePrpControlPlane, NativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -251,6 +252,7 @@ export function boundNativeExecutionContinuation(
   isWriteOperation: (operationId: string) => boolean = () => false,
   limitBytes = NATIVE_TURN_KNOWN_MAX_BYTES,
   completionCommentIds: readonly string[] = [],
+  dryRun = false,
 ): ExecutionContinuationEnvelope {
   if (measure(original) <= limitBytes) return original;
   const exactCommand = limitBytes === NATIVE_TURN_COMMAND_MAX_BYTES;
@@ -280,6 +282,12 @@ export function boundNativeExecutionContinuation(
     return { ...identity(resource), ...Object.fromEntries(Object.entries(resource)
       .filter(([, child]) => findable(record(child))).map(([key, child]) => [key, identity(child)])) };
   };
+  const cuts: Array<{ index: number; receipt: typeof receipts[number]["receipt"] }> = [];
+  // Exact composed fits use the same model projection as the evidence fence.
+  const evidenceText = (value: unknown) => JSON.stringify(withoutModelHiddenRunIds(value), (_key, item) =>
+    typeof item === "string" ? item.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : item,
+  )?.replace(/</g, "\\u003c").replace(/>/g, "\\u003e") ?? "null";
+  let monotone = true;
   for (const write of [false, true]) for (const { receipt, index, serialized, bytes } of receipts) {
     if (write ? isReadOperation(receipt.operationId) || !isWriteOperation(receipt.operationId) : !isReadOperation(receipt.operationId)) continue;
     const result = record(receipt.result);
@@ -321,9 +329,45 @@ export function boundNativeExecutionContinuation(
       shortened.note = "Result omitted for size; the document was saved. Re-read it with GET /api/issues/{id}/documents/{key} using the saved issueId and key.";
     }
     if (commandTextBytes(JSON.stringify(shortened)) >= bytes) continue;
-    continuation.completedActions[index] = { ...receipt, result: shortened };
-    mark(); coverage.shortenedCompletedActions! += 1;
-    if (measure(continuation) <= limitBytes) return continuation;
+    const cut = { ...receipt, result: shortened };
+    if (!exactCommand) {
+      continuation.completedActions[index] = cut;
+      mark(); coverage.shortenedCompletedActions! += 1;
+      if (measure(continuation) <= limitBytes) return continuation;
+      continue;
+    }
+    // Advancing a marked prefix can add one decimal digit in each of the
+    // coverage JSON and its note. It cannot expand the evidence fence if the
+    // replacement contains no backticks. Fall back to exact sequential probes
+    // when a projected result cannot guarantee nonincreasing command bytes.
+    if (monotone) {
+      const shorter = evidenceText(shortened);
+      monotone = !shorter.includes("`") && commandTextBytes(evidenceText(receipt.result)) - commandTextBytes(shorter) >= 2;
+    }
+    cuts.push({ index, receipt: cut });
+  }
+  if (cuts.length) {
+    mark();
+    const originalCount = coverage.shortenedCompletedActions!;
+    let active = 0;
+    const apply = (count: number) => {
+      while (active < count) { const cut = cuts[active++]!; continuation.completedActions[cut.index] = cut.receipt; }
+      while (active > count) { const cut = cuts[--active]!; continuation.completedActions[cut.index] = original.completedActions![cut.index]!; }
+      coverage.shortenedCompletedActions = originalCount + count;
+      return measure(continuation) <= limitBytes;
+    };
+    if (!monotone) {
+      for (let count = 1; count <= cuts.length; count++) if (apply(count)) return continuation;
+    } else if (apply(cuts.length)) {
+      if (dryRun) return continuation; // The seal needs one fit witness, not the smallest cut.
+      let low = 1, high = cuts.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (apply(mid)) high = mid;
+        else low = mid + 1;
+      }
+      if (apply(low)) return continuation;
+    }
   }
   const read = new Set(readState?.readCommentIds ?? []);
   const lastRunAt = Date.parse(readState?.lastRunAt ?? "");
@@ -534,14 +578,13 @@ function measureNativeQueuedTurn(runId: string, envelope: object, additions: Nat
   // This queued-input calculation retains its 96 KiB allocation, including
   // the no-queued baseline used to classify a queued-input refusal. Prepare
   // and handoff do not know the later claim's candidates and reserve no such room.
-  const measure = (queuedBytes: number, composedText?: string) => {
-    const withoutQueued = (composedText === undefined ? originalTextBytes : encodedTextBytes(composedText))
-      + workingDirectoryBytes + constraintAllowance;
+  const measure = (queuedBytes: number, composedTextBytes = originalTextBytes) => {
+    const withoutQueued = composedTextBytes + workingDirectoryBytes + constraintAllowance;
     const reserve = Math.max(0, NATIVE_HANDOFF_COMMAND_RESERVE_BYTES - Math.max(0, withoutQueued + shellBytes
       - (NATIVE_TURN_KNOWN_MAX_BYTES - FIRST_TURN_QUEUED_INPUT_MAX_BYTES)));
     return shellBytes + withoutQueued + reserve + queuedBytes;
   };
-  return { measure, selected, hasFallback: fallback !== undefined };
+  return { measure, encodedTextBytes, selected, hasFallback: fallback !== undefined };
 }
 export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queuedInput: string | null, additions: NativeQueuedTurnAdditions = {}): number {
   const measured = measureNativeQueuedTurn(runId, envelope, additions);
@@ -553,6 +596,7 @@ export function nativeQueuedTurnUpperBound(runId: string, envelope: object, queu
  * final guard. The preview omits queued text, whose full cost stays fixed; the
  * guard owns the actual rewrite and measures the final command before queueing.
  */
+const queuedFitWitness = new WeakMap<FitComposedTurn, { original: string; witnessBytes: number }>();
 export function assertNativeQueuedTurnBound(runId: string, envelope: object, queuedInput: string | null, additions: NativeQueuedTurnAdditions = {}, fit?: FitComposedTurn): void | false {
   if (queuedInput === null) return;
   const measured = measureNativeQueuedTurn(runId, envelope, additions);
@@ -571,11 +615,20 @@ export function assertNativeQueuedTurnBound(runId: string, envelope: object, que
     : undefined;
   const fits = (fixedQueuedBytes: number) => {
     if (!fit || previewText === undefined) return false;
-    const measure = (candidate: Record<string, unknown>) =>
+    // Each claim previews increasing whole prefixes of this same prompt.
+    // Reuse a witnessed prompt size only with this claim's fitter and exact
+    // original text; measure again with the current queue, shell and reserve.
+    const saved = queuedFitWitness.get(fit);
+    if (saved?.original === previewText && measured.measure(fixedQueuedBytes, saved.witnessBytes) <= NATIVE_TURN_COMMAND_MAX_BYTES) return true;
+    const textBytes = (candidate: Record<string, unknown>) =>
       typeof candidate.text === "string" && Object.keys(candidate).length === 1 && Object.hasOwn(candidate, "text")
-        ? measured.measure(fixedQueuedBytes, candidate.text) : Number.POSITIVE_INFINITY;
-    const winner = fit({ text: previewText }, measure);
-    return winner !== undefined && measure(winner) <= NATIVE_TURN_COMMAND_MAX_BYTES;
+        ? measured.encodedTextBytes(candidate.text) : Number.POSITIVE_INFINITY;
+    const winner = fit({ text: previewText }, candidate => measured.measure(fixedQueuedBytes, textBytes(candidate)));
+    if (!winner) return false;
+    const witnessBytes = textBytes(winner);
+    if (measured.measure(fixedQueuedBytes, witnessBytes) > NATIVE_TURN_COMMAND_MAX_BYTES) return false;
+    queuedFitWitness.set(fit, { original: previewText, witnessBytes });
+    return true;
   };
   if (fits(queuedBytes)) return;
   const queuedAlone = queuedInput && (measured.measure(0) <= NATIVE_TURN_COMMAND_MAX_BYTES || fits(0));
@@ -583,67 +636,6 @@ export function assertNativeQueuedTurnBound(runId: string, envelope: object, que
     ? { kind: "queued_input", bytes: commandTextBytes(queuedInput), remedies: nativePromptRefusalRemedies("queued_input") }
     : { kind: "command", bytes, measure: "command_upper_bound", remedies: nativePromptRefusalRemedies("command") });
 }
-/** Older replies are optional in a whole fresh handoff. Leave every other row intact. */
-export function shortenNativeHandoffFinals(handoff: string, issueId: string, fits: (candidate: string) => boolean): string {
-  const packetStart = handoff.lastIndexOf("\n") + 1;
-  let packet: Record<string, unknown>;
-  try { packet = record(JSON.parse(handoff.slice(packetStart))); } catch { return handoff; }
-  if (packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId || !Array.isArray(packet.entries) ||
-    typeof packet.omittedMessages !== "number" || !Number.isSafeInteger(packet.omittedMessages) || packet.omittedMessages < 0) return handoff;
-  const entries = packet.entries;
-  const note = "Earlier agent replies marked below were omitted for size. If you need an omitted reply and it is unavailable, say so rather than guess.";
-  const prefix = `${handoff.slice(0, packetStart)}${note}\n`;
-  const cuts: Array<{ index: number; marked: Record<string, unknown> }> = [];
-  const replyRows: number[] = [];
-  // Whole packets already order replies oldest first. Omission counts refer to
-  // absent rows, not these retained rows whose bodies are marked as omitted.
-  for (let i = 0; i < entries.length; i++) {
-    const entry = record(entries[i]);
-    if (entry.kind !== "agent_reply" || typeof entry.body !== "string") continue;
-    replyRows.push(i);
-    const marked = { ...entry, body: "[Earlier agent reply omitted for size]", truncated: true };
-    if (commandTextBytes(JSON.stringify(marked)) < commandTextBytes(JSON.stringify(entry))) cuts.push({ index: i, marked });
-  }
-  const smallestFit = (high: number, best: string, render: (count: number) => string) => {
-    let low = 1;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      const candidate = render(mid);
-      if (fits(candidate)) { high = mid; best = candidate; }
-      else low = mid + 1;
-    }
-    return best;
-  };
-  const renderMarked = (count: number) => {
-    const shortenedEntries = entries.slice();
-    for (const { index, marked } of cuts.slice(0, count)) shortenedEntries[index] = marked;
-    return prefix + JSON.stringify({ ...packet, truncated: true, entries: shortenedEntries });
-  };
-  let shortened = handoff;
-  if (cuts.length) {
-    const marked = renderMarked(cuts.length);
-    // The combined savings must pay for the shared note and packet marker.
-    if (commandTextBytes(marked) < commandTextBytes(handoff)) {
-      if (fits(marked)) return smallestFit(cuts.length, marked, renderMarked);
-      shortened = marked;
-    }
-  }
-  // If even all the markers leave too much row overhead, omit whole optional
-  // replies like the bounded handoff does, keeping every other entry intact.
-  const { omittedMessages, omittedEntriesAtLeast } = packet;
-  if (!replyRows.length || typeof omittedEntriesAtLeast !== "number" || !Number.isSafeInteger(omittedEntriesAtLeast) || omittedEntriesAtLeast < 0) return shortened;
-  const renderDropped = (count: number) => {
-    const removed = new Set(replyRows.slice(0, count));
-    return `${handoff.slice(0, packetStart)}Additional earlier agent replies omitted for size: ${count}. If you need an omitted reply and it is unavailable, say so rather than guess.\n`
-      + JSON.stringify({ ...packet, truncated: true, omittedMessages: omittedMessages + count, omittedEntriesAtLeast: omittedEntriesAtLeast + count,
-        entries: entries.filter((_, index) => !removed.has(index)) });
-  };
-  const dropped = renderDropped(replyRows.length);
-  if (commandTextBytes(dropped) >= commandTextBytes(shortened)) return shortened;
-  // The caller can still combine this reduction with its existing wake fit.
-  return fits(dropped) ? smallestFit(replyRows.length, dropped, renderDropped) : dropped;
-}
-
 type FitComposedTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number) => Record<string, unknown> | undefined;
 const composedTurn = new AsyncLocalStorage<{ runId: string; ready: () => boolean; fit?: FitComposedTurn }>();
 export function withComposedNativeTurnBudget<T>(runId: string, ready: () => boolean, fit: FitComposedTurn, run: () => T): T {

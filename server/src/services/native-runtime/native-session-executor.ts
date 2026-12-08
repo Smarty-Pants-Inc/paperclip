@@ -13714,13 +13714,13 @@ async function executePaperclipNativeSessionAttempt(
           let turnQueuedInput: string | null | undefined;
           let turnExecution = runnerExecution;
           const resumesTurn = () => !turnHandoff && !freshReplacement && Boolean(persistedWarmSession || existingWarmSession);
-          const fitTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, queuedInput: string | null) => {
+          const fitTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, queuedInput: string | null, dryRun = false) => {
             const resumed = resumesTurn();
             return fitComposedNativeTurn(payload, measure, {
               execution: turnExecution, wakePayload: input.turnHistory?.wake, caseContext: input.turnHistory?.caseContext,
               readState: nativeContinuationReadState(input.turnHistory?.readState, resumed && !existingWarmSession && persistedWarmSession ? {
                 nativeSessionId: turnExecution.session.normalizedSessionId, providerSessionId: persistedWarmSession.providerSessionId ?? null,
-              } : null), handoff: turnHandoff, attachmentPrompt: turnAttachmentPrompt, queuedInput, resumed,
+              } : null), handoff: turnHandoff, attachmentPrompt: turnAttachmentPrompt, queuedInput, resumed, dryRun,
             });
           };
           return withComposedNativeTurnBudget(input.execution.binding.runId, () => turnQueuedInput !== undefined,
@@ -13777,6 +13777,7 @@ async function executePaperclipNativeSessionAttempt(
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               const finalGuardInstalled = (turnBudgetBackend as ManagedRunnerdBackend | undefined)?.finalGuardInstalled === true;
+              const fitQueuedTurn = (payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number) => fitTurn(payload, measure, null, true);
               turnQueuedInput = await claimFirstTurnQueuedInput(input.db, input.execution.binding, queuedInput => {
                 if (queuedInput === null) return;
                 // A failed resume can start fresh even when the handoff is empty.
@@ -13796,7 +13797,7 @@ async function executePaperclipNativeSessionAttempt(
                   // measured composition contract here. Whole queued claims
                   // require the separate positive final-guard signal below.
                   unmeasuredPayload: !nativeQueuedTurnCompositionMeasured(turnExecution.provider.kind, turnExecution.schema, stockAdditions),
-                }, finalGuardInstalled ? (payload, measure) => fitTurn(payload, measure, null) : undefined);
+                }, finalGuardInstalled ? fitQueuedTurn : undefined);
               }, { finalGuardInstalled }).catch((error) => {
                 if (error instanceof NativeTurnPromptExceedsCommandBoundError) throw error;
                 logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");

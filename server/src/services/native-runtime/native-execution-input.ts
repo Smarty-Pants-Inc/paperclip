@@ -2,7 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, shortenNativeHandoffFinals, commandTextBytes, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_COMMAND_MAX_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
+import { boundNativeExecutionContinuation, commandEnvelopeBytes, nativeInputRevision, nativeContinuationReadState, nativePromptRefusalRemedies, recordNativePromptRefusalMeasure, commandTextBytes, NATIVE_HANDOFF_CUT_NOTE_RESERVE_BYTES, NATIVE_TURN_COMMAND_MAX_BYTES, NATIVE_TURN_KNOWN_MAX_BYTES, NativeTurnPromptExceedsCommandBoundError, type NativeContinuationReadState, type NativeContinuationCoverage, type NativePromptRefusalCause, type NativeInputRevision } from "./native-turn-budget.js";
 import { runnerApiOperation } from "./runner-api-catalog.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { decideNativeContinuation } from "./continued-session.js";
@@ -586,7 +586,7 @@ function orderIndependentWakeMatch(text: string): string {
  * before Runner composes the fresh envelope. No unused bootstrap can refuse a delta.
  */
 export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakePayload: unknown, readState?: NativeContinuationReadState, caseContext?: CaseExecutionContext,
-  composed?: { measure: (prompt: string) => number; retained: boolean }): ExecutionContinuationEnvelope | null {
+  composed?: { measure: (prompt: string) => number; retained: boolean; dryRun?: boolean }): ExecutionContinuationEnvelope | null {
   // A replacement has retained none of the previous generation's reads.
   if (!composed?.retained) readState = nativeContinuationReadState(readState, null);
   const limit = composed ? NATIVE_TURN_COMMAND_MAX_BYTES : NATIVE_TURN_KNOWN_MAX_BYTES;
@@ -638,7 +638,7 @@ export function budgetNativeFreshFallback(execution: NativeExecutionInput, wakeP
   composed ? operationId => ["PATCH /api/issues/{id}", "POST /api/issues/{id}/comments", "PUT /api/issues/{id}/documents/{key}"].includes(operationId)
     && isNativeWriteOperation(operationId) : isNativeWriteOperation, limit,
   composed && "completionSources" in execution ? execution.completionSources?.criteria
-    .flatMap(({ source }) => source.kind === "comment" ? [source.id] : []) : undefined);
+    .flatMap(({ source }) => source.kind === "comment" ? [source.id] : []) : undefined, composed?.dryRun);
   if ("completionSources" in execution) delete execution.completionSources;
   if ("continuationPrompt" in execution) execution.continuationPrompt = null;
   return bounded;
@@ -657,7 +657,7 @@ export function assertNativeFreshFallbackCoverage(execution: NativeExecutionInpu
 /** Run the existing budgeter on the owned full-history part of an oversized command. */
 export function fitComposedNativeTurn(payload: Record<string, unknown>, measure: (candidate: Record<string, unknown>) => number, input: {
   execution: NativeExecutionInput; wakePayload: unknown; readState?: NativeContinuationReadState;
-  caseContext?: CaseExecutionContext; handoff: string; attachmentPrompt: string; queuedInput: string | null; resumed: boolean;
+  caseContext?: CaseExecutionContext; handoff: string; attachmentPrompt: string; queuedInput: string | null; resumed: boolean; dryRun?: boolean;
 }): Record<string, unknown> | undefined {
   const { execution, handoff, resumed } = input;
   if (typeof payload.text !== "string") return;
@@ -669,33 +669,23 @@ export function fitComposedNativeTurn(payload: Record<string, unknown>, measure:
   try { envelope = JSON.parse(raw); } catch { return; }
   const addition = [input.attachmentPrompt, input.queuedInput].filter(Boolean).join("\n\n");
   const guidance = base.task.prompt.slice(0, base.task.prompt.length - execution.task.prompt.length);
-  const compose = (history: string, prompt: string) => `${history ? `${history}\n\n` : ""}${guidance}${prompt}${addition ? `\n\n${addition}` : ""}`;
+  const compose = (prompt: string) => `${handoff ? `${handoff}\n\n` : ""}${guidance}${prompt}${addition ? `\n\n${addition}` : ""}`;
   if (envelope?.schema !== base.schema || envelope.task?.identifier !== base.task.identifier || envelope.task?.title !== base.task.title ||
-    envelope.task?.prompt !== compose(handoff, execution.task.prompt) || JSON.stringify(envelope) !== raw) return;
-  const candidate = (history: string, prompt: string) => ({ ...payload,
-    text: prefix + JSON.stringify({ ...envelope, task: { ...envelope.task, prompt: compose(history, prompt) } }) });
-  const max = NATIVE_TURN_COMMAND_MAX_BYTES;
+    envelope.task?.prompt !== compose(execution.task.prompt) || JSON.stringify(envelope) !== raw) return;
+  const candidate = (prompt: string) => ({ ...payload,
+    text: prefix + JSON.stringify({ ...envelope, task: { ...envelope.task, prompt: compose(prompt) } }) });
   const wake = normalizePaperclipWakePayload(input.wakePayload);
-  const fitWake = (history: string) => {
-    if (wake?.executionContinuation?.issueId !== execution.binding.issueId || wake.executionContinuation.companyId !== execution.binding.companyId) return;
-    const copy = { ...execution, task: { ...execution.task } };
-    try {
-      budgetNativeFreshFallback(copy, input.wakePayload, input.readState, input.caseContext, {
-        measure: prompt => measure(candidate(history, prompt)), retained: resumed,
-      });
-    } catch (error) {
-      if (error instanceof NativeTurnPromptExceedsCommandBoundError) return; // The unchanged guard saves measured whole-command refusal.
-      throw error;
-    }
-    return candidate(history, copy.task.prompt);
-  };
-  const recoverable = fitWake(handoff);
-  if (recoverable || !handoff) return recoverable;
-  const reducedHandoff = shortenNativeHandoffFinals(handoff, execution.binding.issueId,
-    history => measure(candidate(history, execution.task.prompt)) <= max);
-  if (reducedHandoff === handoff) return;
-  const reduced = candidate(reducedHandoff, execution.task.prompt);
-  return measure(reduced) <= max ? reduced : fitWake(reducedHandoff);
+  if (wake?.executionContinuation?.issueId !== execution.binding.issueId || wake.executionContinuation.companyId !== execution.binding.companyId) return;
+  const copy = { ...execution, task: { ...execution.task } };
+  try {
+    budgetNativeFreshFallback(copy, input.wakePayload, input.readState, input.caseContext, {
+      measure: prompt => measure(candidate(prompt)), retained: resumed, dryRun: input.dryRun,
+    });
+  } catch (error) {
+    if (error instanceof NativeTurnPromptExceedsCommandBoundError) return; // The unchanged guard saves measured whole-command refusal.
+    throw error;
+  }
+  return candidate(copy.task.prompt);
 }
 
 /** Verify source identities and revisions, never guess provenance from requirement text. */
