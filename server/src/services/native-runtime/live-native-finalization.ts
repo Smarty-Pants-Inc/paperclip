@@ -1,4 +1,8 @@
-import type { Db } from "@paperclipai/db";
+import { nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { proveOwnerGone } from "../owner-proof.js";
+import { nativeControllerOwnerStamp } from "./native-owner-stamps.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization, releaseNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { logger } from "../../middleware/logger.js";
@@ -12,6 +16,21 @@ const reservedRuns = new Map<string, number>();
 
 export function liveNativeFinalizationReserved(runId: string): boolean {
   return reservedRuns.has(runId);
+}
+
+export const nativeFinalizationControllerColumns = {
+  controllerBootId: nativeRunFinalizations.controllerBootId,
+  controllerHostHash: nativeRunFinalizations.controllerHostHash,
+  controllerPid: nativeRunFinalizations.controllerPid,
+  controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+  updatedAt: nativeRunFinalizations.updatedAt,
+};
+
+export async function foreignNativeFinalizationControllerHeld(row: Pick<typeof nativeRunFinalizations.$inferSelect,
+  keyof typeof nativeFinalizationControllerColumns>): Promise<boolean> {
+  if (!crossProcessWorkEnabled() || !row.controllerBootId || row.controllerBootId === currentControllerBootId()) return false;
+  const proof = await proveOwnerGone({ ...nativeControllerOwnerStamp(row, "native_finalization"), touchedAt: row.updatedAt.toISOString() });
+  return proof.verdict !== "gone";
 }
 
 /**

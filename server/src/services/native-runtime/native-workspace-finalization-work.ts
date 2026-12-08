@@ -7,6 +7,7 @@ import { onNativeWorkspaceFinalizationRelease, type NativeWorkspaceFinalizationS
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { measureRunPhase, withRunWorkspaceFinalizationTiming } from "../execution-preparation-timing.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
+import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./live-native-finalization.js";
 import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
@@ -25,7 +26,7 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
-      updatedAt: nativeRunFinalizations.updatedAt,
+      ...nativeFinalizationControllerColumns,
     }).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
         eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
@@ -76,6 +77,7 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     if (!row) return null;
     const due = entry(row);
     if (due.dueAt > Date.now()) return due;
+    if (await foreignNativeFinalizationControllerHeld(row)) return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
     const outcome = await measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
       db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,

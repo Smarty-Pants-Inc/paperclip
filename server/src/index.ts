@@ -1089,13 +1089,12 @@ async function startServerWithDatabaseTeardown(
 
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
   if (crossProcessWorkEnabled()) {
-    const unregisterQueuedRunDispatch = registerCrossProcessWorkTopic(db as any, DELIVERY_QUEUES.queuedRunDispatch, {
-      roles: ["controller"],
-    });
+    const unregisterControllerTopics = [DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.nativeWorkspaceFinalization,
+      DELIVERY_QUEUES.nativeResultCommit].map(topic => registerCrossProcessWorkTopic(db as any, topic, { roles: ["controller"] }));
     const stopListener = await startCrossProcessWork(db as any,
       process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString, processMayOwnRuns);
     stopCrossProcessWork = async () => {
-      unregisterQueuedRunDispatch();
+      for (const unregister of unregisterControllerTopics) unregister();
       await stopListener();
     };
   }
