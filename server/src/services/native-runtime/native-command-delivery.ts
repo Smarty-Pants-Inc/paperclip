@@ -29,7 +29,7 @@ export function notifyNativeCommandOwnerAttached() {
   for (const wake of attachmentListeners) wake();
 }
 
-export function notifyNativeCommand(tx: object, topic: DeliveryQueue, runId: string): Promise<void> {
+export function notifyNativeCommand(tx: object, topic: DeliveryQueue, runId?: string): Promise<void> {
   return notifyDeliveryWork(tx, topic, crossProcessWorkEnabled() ? runId : undefined);
 }
 

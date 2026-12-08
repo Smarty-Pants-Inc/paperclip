@@ -7,7 +7,7 @@ import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-export const notifyNativeCancellation = (tx: object, runId: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
+export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
 
 /** Called only when this process has neither an active handle nor a startup.
  * Expiry/release authorizes recovery, not a no-op acknowledgement: the remote
