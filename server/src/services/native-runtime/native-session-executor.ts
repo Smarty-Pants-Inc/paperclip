@@ -8362,8 +8362,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
       retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
     } catch (error) {
       // With a left receipt a refused binding keeps its earlier answer: the
-      // fence holds the conversation. The binding refusal as this run's error
-      // would call the session lost (continued-session.ts sessionCannotContinue).
+      // fence holds the conversation.
       if (leftReceipt && error instanceof Error
         && error.message === "native_controller_recovery_missing_evidence:retained_sandbox_binding") return;
       throw error;
@@ -11468,6 +11467,7 @@ export async function executePaperclipNativeSession(input: {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
+  onDeferredSpanEvents?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
   /** Only this run's registered private instruction entry.
    * Probe at terminal; persist only after owned shutdown. */
   instructionWorkingCopy?: NativeInstructionWorkingCopy;
@@ -12011,6 +12011,7 @@ async function executePaperclipNativeSessionAttempt(
     runId: traceRunId,
     startedAtMs: preparationStarts.runStartedAtMs,
     onEvent: input.onEvent,
+    onDeferredSpanEvents: input.onDeferredSpanEvents,
     onFinish: () => {
       if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
     },
@@ -15263,7 +15264,10 @@ async function executePaperclipNativeSessionAttempt(
     }
   } finally {
     clearNativeFreshFallback(input.execution.binding.runId);
-    releaseHeldConfigurationObserver?.();
+    // A kept session never reports null to onSession, so its goal controller
+    // stayed registered after the turn and held the session. The broker is used
+    // only while a run is active: release it here, with the held observer.
+    releaseRegisteredGoalController();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.

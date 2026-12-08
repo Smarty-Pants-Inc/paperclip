@@ -85,7 +85,8 @@ function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status
     && (run.processPid !== null || run.processGroupId !== null) && detail?.recoveryMode === "exact_checkpoint_resume";
 }
 
-type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId">;
+type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId">
+  & Partial<Pick<typeof issues.$inferSelect, "conversationAgentId">>;
 type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "status" | "scheduledRetryAt" | "errorCode" | "livenessState" | "resultJson"> &
   Partial<Pick<typeof heartbeatRuns.$inferSelect, "agentId" | "error" | "companyId" | "nativeIssueId" | "runtimeMode" | "startedAt"
@@ -884,7 +885,9 @@ export async function taskInterruptionPresentations(
   const pauses = new Set(pauseRows.map(row => row.issueId));
   const admissionWaitMap = byIssue(admissionWaits);
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
-  const owedInputs = await conversationOwedInputs(db, companyId, ids);
+  // A null agent rules out a conversation. Sparse projections still need the lookup.
+  const conversationCandidates = selected.filter(issue => issue.conversationAgentId !== null);
+  const owedInputs = await conversationOwedInputs(db, companyId, conversationCandidates.map(issue => issue.id));
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,

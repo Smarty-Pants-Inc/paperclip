@@ -74,11 +74,15 @@ test("Stop then queued /new resets unpause the conversation without losing histo
     const fresh = await json(await request.get(f.chatPath));
     expect(fresh.id).toBe(issue.id);
     expect(fresh.conversationSessionGeneration).toBe(2);
-    await expect(
-      page.getByText("Reply generation 2: Fresh followup", { exact: true }),
-    ).toBeVisible();
+    const reply = page.getByText("Reply generation 2: Fresh followup", { exact: true });
+    const dividers = page.getByText("New session", { exact: true });
+    await expect(reply).toBeVisible();
+    await expect(dividers).toHaveCount(2);
+    expect(await dividers.evaluateAll((rows, answer) => rows.every(row =>
+      Boolean(row.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING)), await reply.elementHandle())).toBe(true);
     await page.reload();
-    await expect(page.getByText("New session", { exact: true })).toHaveCount(2);
+    await expect(dividers).toHaveCount(2);
+    await expect(page.getByText("/new", { exact: true })).toHaveCount(0);
     await expect(
       page.getByRole("separator", { name: "Run completed", exact: true }),
     ).toHaveCount(0);

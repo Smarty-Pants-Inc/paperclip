@@ -33,6 +33,7 @@ export interface HeartbeatRunOutputInput {
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
+  appendRunEventBatch?: ReturnType<typeof createHeartbeatLifecycle>["appendRunEventBatch"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
@@ -67,6 +68,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     identityRedactor,
     secretKeys,
     appendRunEvent,
+    appendRunEventBatch,
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
@@ -324,21 +326,32 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
 
-    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+    const normalizeAdapterEvent = (event: AdapterRuntimeEvent): AdapterRuntimeEvent | undefined => {
       event = identityRedactor.redact(event);
       const eventType = event.eventType.trim();
       // This namespace attests host-owned handoff cleanup. Legacy adapters do
       // not carry nativeSource identities, so they must never author it.
       if (!eventType || eventType.startsWith("legacy.case_handoff_")) return;
-      await appendRunEvent(currentRun, {
+      return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,
         level: event.level,
         color: event.color,
         message: event.message,
         payload: event.payload,
-      });
+      };
     };
+    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+      const normalized = normalizeAdapterEvent(event);
+      if (normalized) await appendRunEvent(currentRun, normalized);
+    };
+    const onDeferredSpanEvents = appendRunEventBatch && (async (events: readonly AdapterRuntimeEvent[]) => {
+      const normalized = events.flatMap((event) => {
+        const entry = normalizeAdapterEvent(event);
+        return entry ? [entry] : [];
+      });
+      if (normalized.length > 0) await appendRunEventBatch(currentRun, normalized);
+    });
 
     return {
       currentUserRedactionOptions,
@@ -347,6 +360,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onPersistedNativeLog,
       onAdapterMeta,
       onAdapterEvent,
+      onDeferredSpanEvents,
     };
   }
 
