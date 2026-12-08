@@ -18,6 +18,7 @@ import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleRe
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
+import { executionBlockerPredicate, nativeExecutionRecoveryActionPredicate, restoreHoldPredicate } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -914,16 +915,42 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
   };
 }
 
-// Caller holds the issue and exact pending intent locks, with no verified successor or recovery owner.
-export async function recordFailedTurnRefusal(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<string | null> {
+// Caller holds the issue and exact pending intent locks and has verified a refusal with no successor.
+export async function recordFailedTurnRefusal(tx: Db, turn: Parameters<typeof failedTurnRecoveryOwner>[1], issue: IssueRow, now: Date): Promise<string | null> {
+  const { run } = turn;
   if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || run.companyId !== issue.companyId || (run.nativeIssueId !== null && run.nativeIssueId !== issue.id)) {
     throw new Error("wake-queue: retry refusal requires this task's failed native source");
   }
   if (issue.assigneeUserId || recordedUserStop(run)) return null;
-  const id = await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now, true);
-  if (typeof id !== "string") return null;
-  // createOnly can return a concurrent owner's row. Commit only an exact stock handback.
+
+  // Lock the open slot, but retire it only on positive proof of reset obsolescence.
   const h = issueRecoveryActions;
+  const [slot] = await tx.execute<{ id: string; obsolete: boolean }>(sql`select ${h.id},
+    (${executionBlockerPredicate()}) is true and not (${nativeExecutionRecoveryActionPredicate()})
+    and (${restoreHoldPredicate()}) is not true and exists (select 1 from ${issueComments}
+      where ${issueComments.id} = ${issue.conversationAgentId ? issue.conversationBoundaryCommentId : null}
+        and (${issueComments.companyId}, ${issueComments.issueId}) = (${h.companyId}, ${h.sourceIssueId})
+        and ${h.createdAt} <= ${issueComments.createdAt}) as obsolete
+    from ${h} where ${h.companyId} = ${issue.companyId} and ${h.sourceIssueId} = ${issue.id}
+      and ${h.status} in ('active', 'escalated') for update`);
+  const owner = await failedTurnRecoveryOwner(tx, turn);
+  if (owner) return owner.id;
+  if (slot && !slot.obsolete) {
+    // Preserve the unrelated row and use the stock blocked projection, without binding the intent to that row.
+    await recordNativeTerminalRecoveryIfNeeded(tx, run, issue, now);
+    return null;
+  }
+  if (slot) {
+    const retired = await issueRecoveryActionService(tx).resolveActiveForIssue({
+      companyId: issue.companyId, sourceIssueId: issue.id, actionId: slot.id,
+      status: "cancelled", outcome: "cancelled", resolutionNote: "Superseded after conversation reset.",
+    });
+    if (!retired) throw new Error("wake-queue: reset-obsolete recovery action changed before retirement");
+  }
+
+  const id = await writeNativeTerminalRecovery(tx, run, issue, now, true);
+  if (typeof id !== "string") throw new Error("wake-queue: missing refusal handback");
+  // createOnly can return a concurrent owner's row. Commit only an exact stock handback.
   const [hold] = await tx.select({ id: h.id }).from(h).where(and(
     eq(h.id, id), eq(h.companyId, issue.companyId), eq(h.sourceIssueId, issue.id),
     eq(h.kind, "active_run_watchdog"), eq(h.cause, "native_continuation_requires_reconciliation"),
@@ -934,7 +961,11 @@ export async function recordFailedTurnRefusal(tx: Db, run: ReleaseRun, issue: Is
   return hold.id;
 }
 
-async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date, createOnly = false) {
+async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
+  return (await writeNativeTerminalRecovery(tx, run, issue, now)) !== false;
+}
+
+async function writeNativeTerminalRecovery(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date, createOnly = false) {
   const applies =
     run.runtimeMode === "native" &&
     ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
@@ -960,12 +991,13 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
         eq(issueRecoveryActions.sourceIssueId, issue.id),
         or(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          createOnly ? undefined : sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
+          sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
         ),
+        createOnly ? inArray(issueRecoveryActions.status, ["active", "escalated"]) : undefined,
       ),
     )
     .limit(1);
-  if (createOnly && existing[0]) return existing[0].id; // Never project over an existing owner.
+  if (createOnly && existing.length) throw new Error("wake-queue: refusal recovery slot changed; recheck ownership");
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
@@ -1011,7 +1043,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     const action = await issueRecoveryActionService(tx).upsertSourceScoped({
       companyId: issue.companyId,
       sourceIssueId: issue.id,
-      createOnly,
+      ...(createOnly ? { createOnly: true } : {}),
       kind: "active_run_watchdog",
       ownerType: "board",
       returnOwnerAgentId: run.agentId,

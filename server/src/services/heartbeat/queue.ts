@@ -5898,7 +5898,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (refusal === "input_size") lifted = !await hasUnchangedNativeInputRefusal(tx, scope);
       if (refusal === "interaction_hold") lifted = !await hasAutomaticInteractionDeliveryHold(tx, { ...scope, payload: intent.payload, context: intent.payload?._paperclipWakeContext, actorType: "system" });
       if (lifted) throw new Error("Native retry admission gate lifted before handback");
-      hold = await recordFailedTurnRefusal(tx, run, issue, new Date()) ?? undefined;
+      hold = await recordFailedTurnRefusal(tx, turn, issue, new Date()) ?? undefined;
     }
     await tx.update(agentWakeupRequests).set({ status: successor?.own ? "coalesced" : final ? "cancelled" : "skipped",
       runId: successor?.own ? successor.id : null, finishedAt: new Date(), updatedAt: new Date(), payload: { ...intent.payload,
@@ -5968,7 +5968,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         null;
       const key = issueId && payload.retryCause === "native_run_failed" && candidate.reason === "issue_status_changed"
         ? { companyId: candidate.companyId, agentId: candidate.agentId, issueId, intentId: candidate.id } : undefined;
-      const turn = key && await loadFailedTurn(db, key), failedTurn = turn ? key : undefined;
+      const turn = key && await loadFailedTurn(db, key);
+      // Timeout and interruption use ordinary admission and stock terminal release, not the failed-run handoff.
+      const failedTurn = turn && !["timed_out", "interrupted"].includes(turn.run.status) ? key : undefined;
       const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
       const existingDispatch = await db
         .select()
