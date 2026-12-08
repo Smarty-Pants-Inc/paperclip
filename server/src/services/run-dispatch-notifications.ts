@@ -1,12 +1,18 @@
 import { notifyAgentRecovery, notifyCompanyRecovery, notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
+export type QueuedRunAgentScope = { companyId: string; agentId?: string };
 /** `everyTask` re-checks every task of the company; see IssueRecoveryScope. */
-export type RunDispatchScope = { companyId: string; issueId?: string | null; agentId?: string; runId?: string | null; everyTask?: boolean };
+export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
-  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
-    scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
+  const targeted = crossProcessWorkEnabled() && !scope?.everyTask;
+  const hint = scope ? {
+    companyId: scope.companyId,
+    ...(targeted && (scope.agentId ? { agentId: scope.agentId } : scope.runId ? { runId: scope.runId } : {})),
+  } : undefined;
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch, hint ? JSON.stringify(hint) : "*");
 }
 
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {

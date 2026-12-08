@@ -1,9 +1,10 @@
 import { subscribeTaskDrainChanges, subscribeTaskDrainExpiry } from "../task-admission.js";
-import type { RunDispatchScope } from "../run-dispatch-notifications.js";
+import type { QueuedRunAgentScope, RunDispatchScope } from "../run-dispatch-notifications.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerDeadlineWork } from "../deadline-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { createQueuedRunRedriveSchedule, type QueuedRunRedrivePlan, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
+import { createQueuedRunRedriveSchedule, queuedRunScopeKey, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
 
@@ -12,8 +13,9 @@ export function registerRunDispatchWork(
   owner: {
     promoteDueScheduledRetries(): Promise<unknown>;
     nextScheduledRetryAt(): Promise<number | null>;
-    resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
-    listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
+    resolveQueuedRunAgent?(companyId: string, runId: string): Promise<string | undefined>;
+    resumeQueuedRunsAfterDrain(scope?: QueuedRunAgentScope): Promise<unknown>;
+    listUndispatchedQueuedRuns?(scope?: QueuedRunAgentScope): Promise<UndispatchedQueuedRun[]>;
     schedulingSuppressed(): Promise<boolean>;
     localDispatch?: ReturnType<typeof processRunDispatch>;
   },
@@ -33,7 +35,8 @@ export function registerRunDispatchWork(
   });
   const scopes = new Set<string>(["*"]);
   const redrive = createQueuedRunRedriveSchedule();
-  let dispatched: "all" | Set<string> = new Set();
+  const scoped = crossProcessWorkEnabled();
+  let dispatched: "all" | Map<string, QueuedRunAgentScope> = new Map();
   let unsubscribeRefresh: (() => void) | undefined;
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
@@ -55,10 +58,16 @@ export function registerRunDispatchWork(
           return;
         }
         try {
-          const scope = requested[index] === "*" ? undefined : JSON.parse(requested[index]) as RunDispatchScope;
+          const hint = dispatchScope(requested[index]!, scoped);
+          let scope: QueuedRunAgentScope | undefined;
+          if (hint) {
+            const agentId = hint.agentId ?? (hint.runId ? await owner.resolveQueuedRunAgent?.(hint.companyId, hint.runId) : undefined);
+            if (hint.runId && !agentId) continue;
+            scope = agentId ? { companyId: hint.companyId, agentId } : { companyId: hint.companyId };
+          }
           await owner.resumeQueuedRunsAfterDrain(scope);
           if (!scope) dispatched = "all";
-          else if (dispatched !== "all") dispatched.add(scope.companyId);
+          else if (dispatched !== "all") dispatched.set(queuedRunScopeKey(scope), scope);
         } catch (error) {
           for (const hint of requested.slice(index)) scopes.add(hint);
           throw error;
@@ -77,23 +86,30 @@ export function registerRunDispatchWork(
       if (!owner.listUndispatchedQueuedRuns) return affinityAt();
       const list = owner.listUndispatchedQueuedRuns;
       const refreshed = dispatched;
-      dispatched = new Set();
+      dispatched = new Map();
       const keep = () => {
         if (refreshed === "all" || dispatched === "all") dispatched = "all";
-        else for (const companyId of refreshed) dispatched.add(companyId);
+        else for (const [key, scope] of refreshed) dispatched.set(key, scope);
       };
-      let plan: QueuedRunRedrivePlan;
+      let nextAt: number | null;
       try {
         if (await owner.schedulingSuppressed()) { keep(); return null; }
         const runs = refreshed === "all" ? await list()
-          : (await Promise.all([...refreshed].map(companyId => list({ companyId })))).flat();
-        plan = redrive.refresh(refreshed, runs);
+          : (await Promise.all([...refreshed.values()].map(scope => list(scope)))).flat();
+        if (scoped) {
+          const plan = redrive.refreshScoped(refreshed, runs);
+          for (const hint of plan.hints) scopes.add(hint);
+          nextAt = plan.nextAt;
+        } else {
+          const plan = redrive.refresh(refreshed === "all" ? "all" : new Set([...refreshed.values()].map(scope => scope.companyId)), runs);
+          for (const companyId of plan.companyIds) scopes.add(queuedRunScopeKey({ companyId }));
+          nextAt = plan.nextAt;
+        }
       } catch (error) {
         keep();
         throw error;
       }
-      for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
-      const deadlines = [plan.nextAt, nextAutomaticRunWakeAt(), affinityAt()].filter(at => at !== null);
+      const deadlines = [nextAt, nextAutomaticRunWakeAt(), affinityAt()].filter(at => at !== null);
       return deadlines.length > 0 ? Math.min(...deadlines) : null;
     },
   });
@@ -109,4 +125,18 @@ export function registerRunDispatchWork(
     wake() { scopes.add("*"); retries.wake(); queue.wake(); },
     async stop() { await Promise.all([retries.stop(), queue.stop()]); },
   };
+}
+
+const isUuid = (id: unknown): id is string => typeof id === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
+
+function dispatchScope(hint: string, scoped: boolean): RunDispatchScope | undefined {
+  if (hint === "*") return undefined;
+  if (!scoped) return { companyId: (JSON.parse(hint) as RunDispatchScope).companyId };
+  try {
+    const scope = JSON.parse(hint) as RunDispatchScope | null;
+    if (!scope || !isUuid(scope.companyId)) return undefined;
+    if (isUuid(scope.agentId)) return { companyId: scope.companyId.toLowerCase(), agentId: scope.agentId.toLowerCase() };
+    if (isUuid(scope.runId)) return { companyId: scope.companyId.toLowerCase(), runId: scope.runId.toLowerCase() };
+    return { companyId: scope.companyId.toLowerCase() };
+  } catch { return undefined; }
 }
