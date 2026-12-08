@@ -35,6 +35,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import type { Db } from "@paperclipai/db";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import type {
   PaperclipPluginManifestV1,
   PluginLauncherDeclaration,
@@ -422,6 +423,7 @@ export interface PluginRuntimeServices {
    * scoped to its capabilities and plugin ID.
    */
   buildHostHandlers: (pluginId: string, manifest: PaperclipPluginManifestV1) => WorkerToHostHandlers;
+  disposeHostHandlers?: (pluginId: string) => void;
   /**
    * Host instance information passed to the worker during initialization.
    * Includes the instance ID and host version.
@@ -479,6 +481,7 @@ export interface PluginLoadSingleOptions {
 interface PluginActivateOptions {
   markErrorOnFailure: boolean;
   activationTimeoutRetry?: number;
+  localOnly?: boolean;
 }
 
 /**
@@ -688,6 +691,8 @@ export interface PluginLoader {
   requestActivationTimeoutRecovery(plugin: { id: string; status: string; lastError: string | null }): boolean;
 
   /** Cancel pending activation-timeout retries and await the ones already running. */
+  isRuntimeCurrent(plugin: PluginRecord): boolean;
+  reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean>;
   stopActivationTimeoutRecovery(): Promise<void>;
 
   /**
@@ -1221,6 +1226,60 @@ export function pluginLoader(
   const activeActivationRecoveries = new Set<Promise<unknown>>();
   const onDemandActivations = new Map<string, { at: number; inFlight: boolean }>();
   let shuttingDown = false;
+  const localActivations = new Map<string, { result: PluginLoadResult; localOnly: boolean }>();
+  const runtimeOperations = new Map<string, Promise<unknown>>();
+
+  function serializeRuntime<T>(pluginId: string, operation: () => Promise<T>): Promise<T> {
+    const prior = runtimeOperations.get(pluginId);
+    const next = (prior ? prior.catch(() => undefined).then(operation) : Promise.resolve().then(operation))
+      .finally(() => { if (runtimeOperations.get(pluginId) === next) runtimeOperations.delete(pluginId); });
+    runtimeOperations.set(pluginId, next);
+    return next;
+  }
+
+  function isRuntimeCurrent(plugin: PluginRecord): boolean {
+    const active = localActivations.get(plugin.id)?.result.plugin;
+    return Boolean(active && active.version === plugin.version && active.packageName === plugin.packageName
+      && active.packagePath === plugin.packagePath && isDeepStrictEqual(active.manifestJson, plugin.manifestJson)
+      && runtimeServices?.workerManager.isRunning(plugin.id));
+  }
+
+  async function reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean> {
+    if (!runtimeServices || shuttingDown) return false;
+    return serializeRuntime(pluginId, async () => {
+      if (shuttingDown) return false;
+      const plugin = await registry.getById(pluginId);
+      const { workerManager } = runtimeServices;
+      const local = localActivations.get(pluginId)?.result.plugin;
+      if (plugin?.status !== "ready") {
+        if (local || (plugin && workerManager.getWorker(pluginId))) {
+          await teardownPluginRuntime(pluginId, (local ?? plugin)!.pluginKey, true);
+        }
+        return false;
+      }
+      if (!isRuntimeCurrent(plugin)) {
+        if (local || workerManager.getWorker(pluginId)) await teardownPluginRuntime(pluginId, plugin.pluginKey, true);
+        return (await activatePluginRuntime(plugin, { markErrorOnFailure: false, localOnly: true })).success;
+      }
+      if (configCompanies) {
+        const configs = await registry.listConfigs(pluginId);
+        workerManager.setProactiveCompanyScopes(pluginId, configs.map(row => row.companyId));
+        for (const row of configs) {
+          if (configCompanies !== "all" && !configCompanies.has(row.companyId)) continue;
+          try {
+            await workerManager.call(pluginId, "configChanged", { config: row.configJson ?? {}, companyId: row.companyId });
+          } catch (error) {
+            if ((error as { code?: number } | null)?.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED) {
+              await workerManager.getWorker(pluginId)?.restart();
+              break;
+            }
+            log.warn({ err: error, pluginId, companyId: row.companyId }, "Could not deliver plugin config to local worker");
+          }
+        }
+      }
+      return workerManager.isRunning(pluginId);
+    });
+  }
 
   function trackActivationRecovery(work: () => Promise<unknown>, label: string, pluginId: string) {
     const running = work().catch((err: unknown) => {
@@ -1234,6 +1293,7 @@ export function pluginLoader(
     shuttingDown = true;
     activationRetryScheduler.stop();
     while (activeActivationRecoveries.size > 0) await Promise.allSettled([...activeActivationRecoveries]);
+    await Promise.allSettled([...runtimeOperations.values()]);
   }
 
   async function activateForRecovery(plugin: PluginRecord, activationTimeoutRetry: number) {
@@ -1490,7 +1550,8 @@ export function pluginLoader(
     }
 
     assertPackageActivation?.({ packageRoot, installedPackagePath: plugin.packagePath, pluginKey: plugin.pluginKey, manifest, previousManifest: plugin.manifestJson });
-    if (isDeepStrictEqual(manifest, plugin.manifestJson)) {
+    const registryManifest = crossProcessWorkEnabled() ? JSON.parse(JSON.stringify(manifest)) as PaperclipPluginManifestV1 : manifest;
+    if (isDeepStrictEqual(registryManifest, plugin.manifestJson)) {
       return plugin;
     }
 
@@ -1505,7 +1566,7 @@ export function pluginLoader(
       version: manifest.version,
       apiVersion: manifest.apiVersion,
       categories: manifest.categories,
-      manifestJson: manifest,
+      manifestJson: registryManifest,
     };
   }
 
@@ -2211,7 +2272,8 @@ export function pluginLoader(
         "plugin-loader: unloading single plugin",
       );
 
-      await teardownPluginRuntime(pluginId, pluginKey);
+      if (crossProcessWorkEnabled()) await serializeRuntime(pluginId, () => teardownPluginRuntime(pluginId, pluginKey));
+      else await teardownPluginRuntime(pluginId, pluginKey);
 
       log.info(
         { pluginId, pluginKey },
@@ -2244,6 +2306,8 @@ export function pluginLoader(
       return true;
     },
 
+    isRuntimeCurrent,
+    reconcileRuntime,
     stopActivationTimeoutRecovery,
 
     async shutdownAll(): Promise<void> {
@@ -2277,8 +2341,10 @@ export function pluginLoader(
   async function teardownPluginRuntime(
     pluginId: string,
     pluginKey: string,
+    localOnly = false,
   ): Promise<void> {
     if (!runtimeServices) return;
+    localActivations.delete(pluginId);
 
     const {
       workerManager,
@@ -2289,7 +2355,8 @@ export function pluginLoader(
 
     // 1. Unregister from job scheduler (cancels in-flight runs)
     try {
-      await jobScheduler.unregisterPlugin(pluginId);
+      if (localOnly) jobScheduler.detachPlugin?.(pluginId);
+      else await jobScheduler.unregisterPlugin(pluginId);
     } catch (err) {
       log.warn(
         { pluginId, err: err instanceof Error ? err.message : String(err) },
@@ -2305,7 +2372,7 @@ export function pluginLoader(
 
     // 4. Stop the worker process
     try {
-      if (workerManager.isRunning(pluginId)) {
+      if (localOnly ? workerManager.getWorker(pluginId) : workerManager.isRunning(pluginId)) {
         await workerManager.stopWorker(pluginId);
       }
     } catch (err) {
@@ -2313,6 +2380,8 @@ export function pluginLoader(
         { pluginId, err: err instanceof Error ? err.message : String(err) },
         "plugin-loader: failed to stop worker during unload (best-effort)",
       );
+    } finally {
+      if (crossProcessWorkEnabled()) runtimeServices.disposeHostHandlers?.(pluginId);
     }
   }
 
@@ -2328,7 +2397,31 @@ export function pluginLoader(
    * Failures are caught and reported in the result. By default the plugin is
    * marked as `error` in the database when activation fails.
    */
-  async function activatePlugin(
+  function activatePlugin(plugin: PluginRecord, options?: PluginActivateOptions): Promise<PluginLoadResult> {
+    if (!crossProcessWorkEnabled()) return activatePluginRuntime(plugin, options);
+    return serializeRuntime(plugin.id, async () => {
+      const latest = await registry.getById(plugin.id);
+      if (latest?.status !== "ready") return {
+        plugin: latest ?? plugin, success: false, error: "Plugin is no longer ready to activate",
+        registered: { worker: false, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
+      };
+      plugin = latest;
+      const existing = localActivations.get(plugin.id);
+      if (existing && isRuntimeCurrent(plugin)) {
+        if (existing.localOnly && runtimeServices) {
+          await runtimeServices.jobStore.syncJobDeclarations(plugin.id, plugin.manifestJson.jobs ?? []);
+          existing.localOnly = false;
+        }
+        return existing.result;
+      }
+      if (existing || runtimeServices?.workerManager.getWorker(plugin.id)) {
+        await teardownPluginRuntime(plugin.id, plugin.pluginKey, true);
+      }
+      return activatePluginRuntime(plugin, options);
+    });
+  }
+
+  async function activatePluginRuntime(
     plugin: PluginRecord,
     options: PluginActivateOptions = { markErrorOnFailure: true },
   ): Promise<PluginLoadResult> {
@@ -2377,7 +2470,7 @@ export function pluginLoader(
       // ------------------------------------------------------------------
       const packageRoot = resolvePackageRoot ? resolvePackageRoot(activePlugin) : resolvePluginPackageRoot(activePlugin, localPluginDir);
       assertPackageActivation?.({ pluginKey, packageRoot, installedPackagePath: activePlugin.packagePath });
-      activePlugin = await refreshPluginManifestFromPackage(activePlugin, packageRoot);
+      if (!options.localOnly) activePlugin = await refreshPluginManifestFromPackage(activePlugin, packageRoot);
       manifest = activePlugin.manifestJson;
       const verifiedDistribution = assertPackageActivation?.({ pluginKey, packageRoot, installedPackagePath: activePlugin.packagePath, manifest });
       const workerEntrypoint = resolvePackageRoot
@@ -2530,7 +2623,7 @@ export function pluginLoader(
       // 6. Sync job declarations and register with scheduler
       // ------------------------------------------------------------------
       const jobDeclarations = manifest.jobs ?? [];
-      await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
+      if (!options.localOnly) await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
       await jobScheduler.registerPlugin(pluginId);
       if (jobDeclarations.length > 0) {
         registered.jobs = jobDeclarations.length;
@@ -2611,13 +2704,15 @@ export function pluginLoader(
         "plugin-loader: plugin activated successfully",
       );
 
-      if (activePlugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX)) {
+      if (!options.localOnly && activePlugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX)) {
         activePlugin = ((await registry.updateStatusIf(pluginId,
           { status: "ready", lastErrorPrefix: PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX }, { status: "ready", lastError: null })) as PluginRecord | null)
           ?? activePlugin;
       }
 
-      return { plugin: activePlugin, success: true, registered };
+      const result = { plugin: activePlugin, success: true, registered };
+      if (crossProcessWorkEnabled()) localActivations.set(pluginId, { result, localOnly: options.localOnly ?? false });
+      return result;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
 
@@ -2668,12 +2763,12 @@ export function pluginLoader(
             "plugin-loader: failed to mark plugin as error after activation failure",
           );
         }
-      } else if (registered.worker) {
+      } else if (registered.worker || options.localOnly) {
         // The shared plugin row stays untouched, but this process spawned a
         // worker before the failure — tear down the partially-registered
         // runtime so a half-activated plugin does not linger locally.
         try {
-          await teardownPluginRuntime(pluginId, pluginKey);
+          await teardownPluginRuntime(pluginId, pluginKey, options.localOnly);
         } catch (cleanupErr) {
           log.warn(
             {
