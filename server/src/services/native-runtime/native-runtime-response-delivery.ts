@@ -5,7 +5,8 @@ import type { HarnessRuntimeRequestResolution } from "../../vendor/paperclip-run
 import { accessService } from "../access.js";
 import { loadConfig } from "../../config.js";
 import { conflict } from "../../errors.js";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { notifyNativeCommand, subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -39,7 +40,7 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
   const key = requestKey(input.request.requestId);
   const fingerprint = JSON.stringify({ request: input.request, userId: input.actor.userId, resolution: input.resolution });
   return db.transaction(async tx => {
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeRuntimeResponses);
+    await notifyNativeCommand(tx, DELIVERY_QUEUES.nativeRuntimeResponses, input.request.runId);
     const [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, input.request.runId), eq(heartbeatRuns.companyId, input.request.companyId),
     )).for("update").limit(1);
@@ -137,5 +138,6 @@ export function registerNativeRuntimeResponseDelivery(db: Db, coordinator: Retur
     hasPending: async () => false,
   });
   const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); await worker.stop(); } };
+  const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);
+  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment(); await worker.stop(); } };
 }

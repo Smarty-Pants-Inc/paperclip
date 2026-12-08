@@ -7,6 +7,7 @@ export const DELIVERY_QUEUES = {
   mcpRevocationIndex: "mcp-revocation-index",
   nativeRuntimeResponses: "native-runtime-responses",
   nativeCancellation: "native-cancellation",
+  nativeSteering: "native-steering",
   deploymentNotifications: "deployment-notifications",
   liveInvalidations: "live-invalidations",
   nativeProcessSessions: "native-process-sessions",

@@ -1,0 +1,66 @@
+import type { Db } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
+
+export function durableNativeResponsesEnabled(): boolean {
+  return process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" || crossProcessWorkEnabled();
+}
+
+export function registerNativeCommandTopics(db: Db): () => void {
+  if (!crossProcessWorkEnabled()) return () => {};
+  const unsubscribe = [
+    registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativeCancellation, { roles: ["api", "controller"] }),
+    registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativeSteering, { roles: ["api", "controller"] }),
+    registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativeRuntimeResponses, { roles: ["controller"] }),
+  ];
+  return () => { for (const stop of unsubscribe) stop(); };
+}
+
+const attachmentListeners = new Set<() => void>();
+
+export function subscribeNativeCommandOwnerAttachment(wake: () => void): () => void {
+  if (!crossProcessWorkEnabled()) return () => {};
+  attachmentListeners.add(wake);
+  return () => { attachmentListeners.delete(wake); };
+}
+
+export function notifyNativeCommandOwnerAttached() {
+  for (const wake of attachmentListeners) wake();
+}
+
+export function notifyNativeCommand(tx: object, topic: DeliveryQueue, runId: string): Promise<void> {
+  return notifyDeliveryWork(tx, topic, crossProcessWorkEnabled() ? runId : undefined);
+}
+
+export function waitForNativeCommandAck<T>(db: Db, topic: DeliveryQueue, runId: string, timeoutMs: number,
+  pendingError: () => Error, read: () => Promise<T | undefined>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false, reading = false, dirty = false;
+    const finish = (error?: unknown, result?: T) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe();
+      if (error) reject(error); else resolve(result!);
+    };
+    const check = async () => {
+      dirty = true;
+      if (reading || settled) return;
+      reading = true;
+      try {
+        do {
+          dirty = false;
+          const result = await read();
+          if (result !== undefined) finish(undefined, result);
+        } while (dirty && !settled);
+      } catch (error) { finish(error); }
+      finally { reading = false; }
+    };
+    const unsubscribe = subscribeDatabaseWork(db, topic, (event, hints) => {
+      if (event === "settled" && (!hints || hints.has(runId))) void check();
+    });
+    const timer = setTimeout(() => finish(pendingError()), timeoutMs);
+    void check();
+  });
+}

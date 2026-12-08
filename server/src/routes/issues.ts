@@ -470,6 +470,7 @@ import {
 import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -18690,9 +18691,9 @@ export function issueRoutes(
       const { queue, turnId, duplicate } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-        }),
+        }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
-      await logActivity(db, {
+      if (!crossProcessWorkEnabled()) await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,

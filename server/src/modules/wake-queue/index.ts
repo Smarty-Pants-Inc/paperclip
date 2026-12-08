@@ -12,7 +12,7 @@ import {
   type IssueWakeContinuationResult,
 } from "./adapters/postgres.js";
 import { createQueuedCommentIssueLockWriter } from "./adapters/queued-comment-postgres.js";
-import { createQueuedCommentSteeringAdapter, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
+import { createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
@@ -23,7 +23,6 @@ import {
   createDiscardQueuedComment,
   createEditQueuedComment,
   createReorderQueuedComments,
-  createSteerQueuedComment,
 } from "./application/queued-comment-use-cases.js";
 import type {
   IssueSnapshot,
@@ -165,7 +164,7 @@ export function createQueuedCommentQueue(db: Db, deps: QueuedCommentQueuePostgre
   return {
     readBoardQueue: readBoardQueuedComments,
     lockBoardQueue: lockBoardQueuedComments,
-    steerQueuedComment: createSteerQueuedComment(createQueuedCommentSteeringAdapter(db)),
+    steerQueuedComment: createBoardQueuedCommentSteering(db),
     editQueuedComment: createEditQueuedComment({ issueLock }),
     reorderQueuedComments: createReorderQueuedComments({ issueLock }),
     discardQueuedComment: createDiscardQueuedComment({ issueLock }),
